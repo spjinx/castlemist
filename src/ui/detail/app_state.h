@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <array>
@@ -27,12 +28,14 @@
 #include <vector>
 
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/ui/sliced.h"
 #include "castlemist/ui/theme.h"
 
 #include "castlemist/character/key_vault.h"
 #include "castlemist/character/manifest.h"
 #include "castlemist/db/data_status.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
@@ -40,11 +43,13 @@
 #include "castlemist/media/audio_player.h"
 #include "castlemist/media/video_player.h"
 #include "castlemist/render/d3d_renderer.h"
+#include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/BinaryParser.h"
+#include "castlemist/ui/export_jobs.h"
 #include "castlemist/ui/hexview.h"
 #include "castlemist/ui/info_panel.h"
 #include "castlemist/ui/mft_listview.h"
@@ -52,6 +57,7 @@
 #include "castlemist/ui/splitter.h"
 #include "castlemist/ui/struct_tree.h"
 #include "castlemist/ui/texture_panel.h"
+#include "index_columns.h"
 #include "video_subtitles.h"
 
 namespace castlemist::exportgltf::sky {
@@ -165,6 +171,9 @@ constexpr UINT_PTR ID_TOOLS_DATA_STATUS = 1021;    // Data status window: is eve
 constexpr UINT_PTR ID_TOOLS_MAP_WINDOW = 1022;     // Map Window: fly/walk one map (ui/map_window.cpp)
 constexpr UINT_PTR ID_TOOLS_SETUP = 1024;          // Set up castlemist: the guided first-run setup (ui/setup_wizard.cpp)
 constexpr UINT_PTR ID_TOOLS_ARMOR_SETS = 1026;       // Armor sets window (castlemist/ui/shell_armor.h)
+constexpr UINT_PTR ID_TOOLS_WHATS_NEW = 1027;        // What's new window (castlemist/ui/shell_whats_new.h)
+constexpr UINT_PTR ID_TOOLS_MANIFESTS = 1028;        // Manifests window (castlemist/ui/shell_manifests.h)
+constexpr UINT_PTR ID_TOOLS_HOMESTEAD = 1029;        // Open a homestead layout in the Map Window (detail/homestead_open.h)
 constexpr UINT_PTR ID_TOOLS_CHARACTER_EDITOR = 1025; // Character Creation: dress and pose a race on Game 1:1 (ui/char_editor.cpp)
 constexpr UINT_PTR ID_VIEW_TEXTURE_GALLERY = 2240; // Texture Gallery: thumbnails of every image entry (ui/texture_gallery.cpp)
 constexpr UINT_PTR ID_VIEW_PARTICLE_BROWSER = 2241; // Particle Browser: every effect model / object, run by fxsim (ui/particle_browser.cpp)
@@ -174,7 +183,9 @@ constexpr UINT_PTR ID_FILE_EXPORT_GLTF_MODEL_ATLAS = 1018; // Export glTF... (si
 constexpr UINT_PTR ID_FILE_EXPORT_VRCHAT_MODEL = 2185;     // Export for VRChat (Model)... (folder: glb, fbx, blend, Textures, materials.json)
 constexpr UINT_PTR ID_FILE_EXPORT_SKYBOX_MAP = 2186;       // Export Skybox (Map)... (folder: sky.json, <mode>/baked, <mode>/skybox)
 constexpr UINT_PTR ID_FILE_EXPORT_UNITY = 2187;            // Export to Unity project... (model or map, unity_export.h)
+constexpr UINT_PTR ID_FILE_EXPORT_PNG = 2191;              // Export Picture as PNG... (image_export.cpp)
 constexpr UINT_PTR ID_FILE_UNITY_PROJECT = 2188;           // Choose Unity project...
+constexpr UINT_PTR ID_FILE_EXPORT_STARS_3D = 2192;         // checked item: map exports for Unity get live 3D stars
 constexpr UINT_PTR ID_FILE_EXPORT_MAP_SOUNDS = 2189;       // checked item: map exports include prop and weather sounds
 // Chat-link decoder popup controls.
 constexpr int ID_CL_INPUT = 2070;
@@ -464,6 +475,17 @@ constexpr UINT_PTR ID_MW_SKY_APPROX = 2228;
 constexpr UINT_PTR ID_MW_INGAME = 2229;
 /// The Map window's Fog toggle (WorldMaterialSettings::fog; kept in HKCU as MapWindowFog).
 constexpr UINT_PTR ID_MW_FOG = 2230;
+/// The Map window's Sounds toggle (map_window_sounds.h; kept in HKCU as MapWindowSounds).
+constexpr UINT_PTR ID_MW_SOUNDS = 2231;
+/// The Map window's Effects toggle (WorldView::set_effects; kept in HKCU as MapWindowEffects).
+constexpr UINT_PTR ID_MW_EFFECTS = 2232;
+/// The Map window's homestead layout (detail/homestead_open.h): its layer, and open, frame, take
+/// away, and what was placed.
+constexpr UINT_PTR ID_MW_HOMESTEAD = 2233;
+constexpr UINT_PTR ID_MW_HOMESTEAD_OPEN = 2234;
+constexpr UINT_PTR ID_MW_HOMESTEAD_FRAME = 2235;
+constexpr UINT_PTR ID_MW_HOMESTEAD_OFF = 2236;
+constexpr UINT_PTR ID_MW_HOMESTEAD_TEXT = 2237;
 /// Map window timers (on the map window, not the main one): the 16 ms frame
 /// pump and the ~4 Hz status line.
 constexpr UINT_PTR TIMER_MW_FRAME = 6;
@@ -472,6 +494,9 @@ constexpr UINT_PTR TIMER_MW_STATUS = 7;
 /// is open shows up without a click.
 constexpr UINT_PTR TIMER_DATA_STATUS = 5;
 constexpr UINT kDataStatusPollMs = 2 * 60 * 1000;
+/// Looks whether the views' graphics device is still there (check_lost_views).
+constexpr UINT_PTR TIMER_LOST_VIEWS = 9;
+constexpr UINT kLostViewsMs = 1000;
 constexpr int ID_STATUS_LABEL = 2040;
 constexpr int ID_PROGRESS = 2041;
 
@@ -483,7 +508,7 @@ constexpr UINT WM_APP_CMAP_DONE = WM_APP + 2;
 constexpr UINT WM_APP_INDEX_PROGRESS = WM_APP + 3;
 /// Posted when the build (or its deferred publication) ends; wparam = castlemist::db::BuildOutcome.
 constexpr UINT WM_APP_INDEX_DONE = WM_APP + 4;
-/// Posted when a background glTF export finishes; result is in g_gltf_export_result.
+/// Posted when a background glTF export finishes; lparam owns the result (wparam 1: GltfExportMsg, 0: a map's).
 constexpr UINT WM_APP_GLTF_EXPORT_DONE = WM_APP + 5;
 // Character Ripper workers -> dialog; lParam owns a heap result the dialog deletes.
 constexpr UINT WM_APP_CHAR_NAMES_DONE = WM_APP + 6;
@@ -533,6 +558,13 @@ constexpr UINT WM_APP_STRUCT_READ = WM_APP + 33;
 constexpr UINT WM_APP_VIDEO_SUBS_DONE = WM_APP + 34;
 /// shell_map_names.cpp: the worker read the maps' names (on_map_names_done takes them).
 constexpr UINT WM_APP_MAP_NAMES_DONE = WM_APP + 35;
+/// Map window worker result, as WM_APP_MAPWIN_WORLD and the rest: the props' particles.
+constexpr UINT WM_APP_MAPWIN_EFFECTS = WM_APP + 36;
+/// preview.cpp's worker -> main window: the see-through surfaces of the model on show are ready.
+/// wparam = the job's id (on_surfaces_done).
+constexpr UINT WM_APP_SURFACES_DONE = WM_APP + 37;
+/// background_open.cpp: a read ended (wparam: its number).
+constexpr UINT WM_APP_BACKGROUND_READ = WM_APP + 38;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -642,8 +674,8 @@ struct AppState {
     bool dat_loaded = false;
 
     // Index-DB navigation (Stage 2). When an index is loaded, the list gains
-    // Type/Container columns + filters. index_meta maps base_id -> interned
-    // (typeIdx<<16 | contIdx) so 800k rows cost ~3MB, not per-cell SQL.
+    // Type/Container columns + filters. index_meta maps base_id -> places in the two
+    // name lists, so 800k rows cost ~3MB, not per-cell SQL (detail/index_columns.h).
     bool index_loaded = false;
     // N10: an index refused for the open archive (unverified, unfinished, or another
     // revision) is closed, so nothing mistakes "no answer" for "no entries"; its path
@@ -651,7 +683,7 @@ struct AppState {
     std::wstring rejected_index_path;
     std::string rejected_index_reason;
     std::vector<std::string> idx_type_names, idx_cont_names;
-    std::unordered_map<uint32_t, uint32_t> index_meta;
+    IndexMeta index_meta;
     // Real decompressed size per base_id, straight from the index. base_ids are
     // dense (1..N with density 1.000 on a retail dat), so a flat array indexed by
     // base_id is both the smallest and fastest choice (~6MB for 808k entries) --
@@ -661,6 +693,9 @@ struct AppState {
     bool has_loaded_entry = false; // current_entry reflects a *completed* extraction, safe to export
     std::wstring loose_path;       // the file current_entry came from, when it is not an archive entry
     uint64_t loose_bytes = 0;      // that file's size on disk, for the inspector
+    /// A preview a tool made (an NPC's dressed body): its name and what it is. It is no
+    /// archive entry and no file, so the header and the inspector say these instead.
+    std::string made_title, made_note;
     /// The loose file's identity: path and size go and come back together.
     struct LooseFile {
         std::wstring path;
@@ -669,6 +704,8 @@ struct AppState {
     void set_loose(LooseFile f) {
         loose_path = std::move(f.path);
         loose_bytes = loose_path.empty() ? 0 : f.bytes;
+        made_title.clear();
+        made_note.clear();
     }
     void clear_loose() { set_loose({}); }
     /// Runs @p apply (which re-applies the entry and so forgets a loose file) and gives
@@ -776,6 +813,9 @@ struct AppState {
     HWND hwnd_fit = nullptr;
     HWND hwnd_alpha = nullptr;
     HWND hwnd_channel[5] = {};  // RGB, R, G, B, A
+    ULONGLONG last_device_loss = 0;   // GetTickCount64; 0: none yet (device_lost.cpp)
+    ULONGLONG said_view_gone = 0;     // when say_view_gone() last said so
+    bool views_down = false;          // no graphics device: tried again when the next entry opens
     HWND hwnd_pimg_full = nullptr;  // "Full atlas": shown for a PIMG atlas preview only
     /// The "Game 1:1" bgfx surface and its toolbar toggle. Both stay null when
     /// the build has no bgfx (castlemist::gw2bgfxview::available() == false).
@@ -901,6 +941,14 @@ struct AppState {
     /// Set when the current entry has been handed to the bgfx view, so the
     /// surface is not reloaded on every repaint.
     bool bgfx_model_loaded = false;
+    /// The turn and zoom Game 1:1 had before its device was taken away, for the same model's
+    /// next load (sync_bgfx_view). Gone with the next entry.
+    std::optional<castlemist::gw2bgfxview::ViewTurn> bgfx_turn_kept;
+    /// Tool windows with a Game 1:1 view of their own, by owner: what that view held is gone.
+    std::map<const void*, std::function<void()>> on_game_views_emptied;
+    /// A device was taken away and the graphics card may have been busy: while the views are
+    /// drawn in software, the next file asks for the card again.
+    bool ask_card_again = false;
     /// The baseId of the model an animation file or graph plays on, while the entry on show is
     /// one: what "Game 1:1" loads then, with the clips on show. 0: the entry itself.
     uint32_t anim_host_base = 0;
@@ -1176,6 +1224,16 @@ bool audio_seek_to(double target);
 void update_video_ui(bool reset);
 void layout_video_subtitle();
 void present_video_frame();
+// ---- device_lost.cpp
+/// The graphics device of the picture or 3D view was taken away: a new one, with what is on show
+/// put up again. Lost again within 30 seconds (the file itself may be the cause), or no new device:
+/// one message, and nothing more until an entry opens.
+void check_lost_views();
+/// Before an entry shows: the views have a device again if there is one.
+void wake_lost_views();
+/// Notes a loss at @p last; true when the one before was less than 30 seconds ago.
+bool lost_again(ULONGLONG& last);
+void say_view_gone(HWND owner);
 void stop_video_stream();
 void stop_video();
 void populate_video_tracks();
@@ -1226,6 +1284,8 @@ void apply_struct_read(std::unique_ptr<StructRead> read);
 // click without re-parsing anything for tabs the user isn't looking at.
 void populate_struct_tree_if_visible();
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry);
+/// Shows a model a tool made in the main preview, under @p title and @p note ("NPC 1202, asuramale look 1 of 3").
+void show_made_model(std::shared_ptr<ModelPreview> model, std::string title, std::string note);
 /// Stops the classic pane's audio clip (snd::play) and its seek-bar timer, and lets
 /// the decoded clip go (snd::unload): the entry it came from is being replaced. Moves
 /// the player's playback generation on, so a viewer's clip asked for before is not
@@ -1244,12 +1304,14 @@ void cancel_preview_extract();
 bool load_dat_path(HWND hwnd, const wchar_t* path);
 /// load_dat_path's second half, for an archive already read (on a worker, by the setup
 /// window): makes @p fresh the open archive and resets every view of the old one.
-void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path);
+/// @p revision: its archive identity when the reader has worked it out already.
+void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path, std::string revision = {});
 /// The one binding transition for g_app->data_gw2 (review R20 #9): every path that puts
 /// an archive there calls this right after. Binds its revision (index queries then answer
 /// only from a complete index of it), retires a content map of another revision, closes
 /// an open index that may not answer for it, and refreshes the Data status window.
-void on_archive_installed();
+/// @p revision: as install_loaded_dat().
+void on_archive_installed(std::string revision = {});
 /// How many archives on_archive_installed() has bound so far (UI thread): a job that
 /// recorded it can tell whether the archive it started with is still the open one,
 /// even when the same path was reopened or opened again after another.
@@ -1264,15 +1326,43 @@ void load_keys_from(const std::wstring& csv_path);
 void do_load_keys(HWND hwnd);
 void try_autoload_keys();
 void do_export(HWND hwnd, bool export_compressed);
+/// The texture on show as a PNG, encoded on a worker.
+void do_export_png(HWND hwnd);
+/// What a save dialog starts with for the entry on show: its name, or its file id when it
+/// has none (a guess is no name), then @p extension (with its dot).
+std::wstring suggested_save_name(const std::wstring& extension);
+/// The extension for an entry's decompressed bytes: ".dds", ".png", ".jpg", ".webp", else ".bin".
+std::wstring decompressed_extension(const std::vector<uint8_t>& data);
+/// The status line's "Saved <path>".
+void set_saved_status(const std::wstring& path);
+/// GetSaveFileNameW, or the test's answer (set_save_picker).
+bool ask_save_path(OPENFILENAMEW& ofn);
 void do_export_gltf_model(HWND hwnd);
 void do_export_gltf_model_atlas(HWND hwnd);
+/// Forgets an atlas bake that waits for its bar to show (the app is closing).
+/// Answers the save dialog of an entry's, a model's and a texture's export in its place (nullopt:
+/// cancelled); empty, Windows asks. For tests.
+using SavePicker = std::function<std::optional<std::wstring>()>;
+void set_save_picker(SavePicker picker);
 void do_export_world_map(HWND hwnd);
 /// @brief The File menu's "Prop and weather sounds" choice for map exports (on unless turned off; kept per user).
 bool map_export_sounds();
 void set_map_export_sounds(bool on);
+/// @brief The File menu's "3D Stars in Map Exports" choice (off unless turned on; kept per user).
+bool map_export_stars_3d();
+void set_map_export_stars_3d(bool on);
 /// Export to Unity project... on a map (unity_export.h): the world export into the project.
 void do_export_unity_world(HWND hwnd);
-void on_gltf_export_done(HWND hwnd);
+/// What a model glTF export hands back with WM_APP_GLTF_EXPORT_DONE. Each export has its own: two can run at once.
+struct GltfExportMsg {
+    castlemist::exportgltf::GltfExportResult result;
+    std::string humanoid_note;
+    std::string note;   ///< what the bake could not do, or empty
+};
+/// Writes @p model to @p glbPath on a thread, which ends @p job and posts a GltfExportMsg to @p hwnd.
+void start_gltf_export(HWND hwnd, std::shared_ptr<const ModelPreview> model, const std::string& glbPath, uint32_t fileId,
+                       const std::string& note, const ExportJob& job);
+void on_gltf_export_done(HWND hwnd, LPARAM lparam);
 void on_world_export_done(HWND hwnd, LPARAM lparam);
 bool world_export_running();
 /// Asks a running world export to stop (the app is closing; review I5).
@@ -1374,6 +1464,10 @@ std::optional<CmapEnsure> rebuild_precheck(bool building, int readers, bool dat_
 void acquire_content_map_reader();
 void release_content_map_reader();
 int content_map_readers();
+/// Moves whenever the archive, the content map or the index's words are about to change:
+/// what a search in slices points into (castlemist/ui/sliced.h). Any thread.
+uint64_t names_epoch();
+void next_names_epoch();
 std::wstring cmap_cache_path();
 /// Ready if built or the disk cache loads; Building/Started post WM_APP_CMAP_DONE
 /// to `notify` when the background build finishes; NeedDat/NeedIndex: the caller
@@ -1382,7 +1476,28 @@ CmapEnsure ensure_content_map(HWND notify);
 /// Drops the map and its disk cache, then ensure_content_map(notify) -- unless
 /// rebuild_precheck() refuses, in which case nothing is touched.
 CmapEnsure rebuild_content_map(HWND notify);
+/// May the archive's content map be built without being asked? Only with the archive and its
+/// own index open, and once per archive (@p tried: the one it was last started for), so a
+/// build that fails is not started over and over.
+bool renewal_due(bool dat_loaded, bool index_usable, const std::string& bound, const std::string& tried);
+/// What the status bar says of that build: there is no map at @p map_file, or it is one of
+/// another version of castlemist or of other game files.
+const wchar_t* renewal_line(const std::wstring& map_file);
+/// Starts that build in the background when the archive has no usable map, and says so in the
+/// status bar. Called whenever an archive or an index was opened. While it runs: says so again.
+void renew_content_map(HWND hwnd);
+/// That build runs, for the archive that is open.
+bool renewing_content_map();
+/// WM_APP_CMAP_DONE: when that build ended, says so and shows the names.
+void on_content_map_renewed(HWND hwnd);
 bool content_map_building();
+/// For a worker that loads the disk cache itself (load_names_ahead): from true until
+/// end_content_map_load() the map counts as being built, so nobody else reads it. False: a
+/// map is in memory or in use, and is left alone.
+bool begin_content_map_load();
+void end_content_map_load();
+/// The start is over: tells the windows that still wait for a map, unless one is being built.
+void release_content_map_waiters();
 /// The build's thread has not ended yet (it outlasts content_map_building() by its
 /// notifications): what app exit waits for.
 bool content_map_worker_running();
@@ -1396,7 +1511,8 @@ bool content_map_usable();
 void retire_stale_content_map();
 
 // ---- content_names.cpp -- game names + chat links for what uses a file
-/// The cached game name of a content object: nullptr = not fetched yet, "" = none.
+/// The game name of a content object: the web API's when it is cached, else the one in the
+/// game's own text. nullptr = neither, and the API was not asked yet; "" = none.
 const std::string* cached_content_name(uint32_t type, uint32_t id);
 /// The same, copied under the cache's lock (a fetch may replace a value while it is read).
 std::optional<std::string> content_name_copy(uint32_t type, uint32_t id);
@@ -1444,6 +1560,14 @@ void on_names_bulk_done(bool ok, size_t total);
 /// Base ids of every entry used by a content object whose cached name contains
 /// `key` (name_query_key form), or whose Name cell shows a content folder that does. `named_total`: how many names are cached.
 std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* named_total);
+/// The same in slices, into @p out. Only while names_epoch() stays as it was.
+Sliced find_names(std::wstring key, std::vector<uint32_t>& out, size_t* named_total);
+/// Every base id whose Name cell may show something now, sorted. No other one shows
+/// anything (without starting work for it), so a pass over all names asks only for these:
+/// most of an archive's 800,000 entries have none.
+std::vector<uint32_t> base_ids_with_names();
+/// The same in slices, into @p out. Only while names_epoch() stays as it was.
+Sliced list_names(std::vector<uint32_t>& out);
 /// Re-show the current entry's info panel (e.g. once names or the map arrive).
 void refresh_entry_info();
 /// refresh_entry_info() within about 200 ms, once for a burst of callers (game-name
@@ -1452,6 +1576,9 @@ void request_entry_info_refresh();
 /// Loads the content map's disk cache and content_names.tsv for the archive just bound,
 /// so the list's first paint does not (name_for_files would, inside LVN_GETDISPINFO).
 void warm_name_caches();
+/// The same, plus the content folders and the lookup by file, for the archive @p dat of
+/// @p revision before it is installed. On a worker, between begin_ and end_content_map_load().
+void load_names_ahead(Gw2Dat& dat, const std::string& revision);
 /// The archive's own map names take the place of the API's in the name cache (in memory):
 /// the names search, the info panel and the guesses then use them, and none is fetched.
 void adopt_map_names(const castlemist::format::MapNames& names);
@@ -1469,7 +1596,8 @@ void stop_map_names();
 bool map_names_reading();
 /// Starts a read if one is needed. The function it gives is for a worker thread: it waits
 /// for that read and returns the names (never null; empty when they did not read).
-std::function<std::shared_ptr<const castlemist::format::MapNames>()> map_names_waiter();
+/// @p quit ends the wait early (what is here then, maybe nothing).
+std::function<std::shared_ptr<const castlemist::format::MapNames>()> map_names_waiter(std::function<bool()> quit = {});
 /// The worker's thread runs (any thread).
 bool map_names_worker_running();
 /// The developers' name of the map file at @p base_id when the game has none for it, or null.
@@ -1481,6 +1609,15 @@ std::wstring map_names_text_for(uint32_t mft_index);
 /// The main list's mft::GuessProvider: the guess for a row the index says is a model.
 /// `fetch` queues the row for a background read when nothing is known yet. Never throws.
 bool guess_for_row(uint32_t base_id, bool fetch, std::wstring& text);
+// The words the open index holds for its models (detail/index_side.h): a row shows them at
+// once, until its own guess is read.
+/// The rows whose guess has those words and @p key in them, by base id: never a row with
+/// a real name.
+std::vector<uint32_t> base_ids_matching_guess(const std::wstring& key);
+/// The same in slices, into @p out. Only while names_epoch() stays as it was.
+Sliced find_guesses(std::wstring key, std::vector<uint32_t>& out);
+/// Appends the base ids with a finished guess, or with words in the index.
+void add_guessed_bases(std::vector<uint32_t>& out);
 /// The main list's mft::GuessShownPeek, for custom draw: whether the Name cell of
 /// this row shows a guess. Looks only at what is cached; starts and loads nothing.
 bool guess_shown_peek(uint32_t base_id, const std::vector<uint32_t>& file_ids);
@@ -1654,6 +1791,10 @@ void run_material_selftest(const std::string& dir, uint32_t donorModel);
 /// shows it in every view without reloading the model. False when the model
 /// has no dye channels.
 bool rebake_armor_dyes();
+/// WM_APP_SURFACES_DONE: puts them into the model on show, unless another one or another dye came since.
+void on_surfaces_done(uint64_t id);
+/// A copy of the model on show for an export, whole: surfaces still being made are finished first.
+std::shared_ptr<ModelPreview> copy_shown_model();
 /// The dye picks the current model uses: shader_dyes or armor_dyes.
 std::array<castlemist::ripper::DyeChoice, 4>& current_dyes();
 std::wstring utf8_to_wide(const std::string& s);
@@ -1763,11 +1904,20 @@ std::wstring asset_age_text(uint32_t mft_index);
 void clear_age_filters();
 
 // ---- index_ui.cpp -- opening a gw2index SQLite and wiring its filters
+/// Reads the index just opened (castlemist::db) and puts it in place; the window stands
+/// still meanwhile (start_open_index, detail/background_open.h, does not).
 void finish_open_index(HWND hwnd, bool silent);
+struct IndexSide;
+/// Its second half: @p read is what read_index_side() read of the open index.
+void apply_index(HWND hwnd, bool silent, IndexSide&& read);
+/// The Gw2.dat the open index was built from, when no archive is open; empty when it is gone.
+std::wstring dat_of_index(HWND hwnd, bool silent);
 void do_open_index(HWND hwnd);
 /// Exe-relative places the gw2index database may live, best first.
 std::vector<std::wstring> index_db_candidates();
-void try_autoload_index(HWND hwnd);
+/// Opens the first of them that answers for the open archive, in the background in the
+/// browser shell. @p then runs once one is in place, or none was.
+void try_autoload_index(HWND hwnd, std::function<void()> then);
 
 // ---- star_view.cpp -- the STAR star-field preview surface
 /// Creates the star view (its toolbar and map) as a hidden child of @p parent.
@@ -1779,8 +1929,11 @@ void star_view_set_entry(const StarFieldPreview* sf);
 // application.cpp: the classic startup, in parts the browser shell shares (shell_bridge.cpp).
 /// Theme, fonts, the Bink DLL, setup paths, common controls, OLE and the window classes.
 void prepare_process(HINSTANCE instance);
-/// `castlemist.exe [<Gw2.dat>] [<baseId>]`.
-void apply_command_line(HWND hwnd);
+/// The main window's Direct3D views, each once: they say so when they cannot be made.
+void start_picture_view(HWND hwnd);
+void start_model_view(HWND hwnd);
+/// `castlemist.exe [<Gw2.dat>] [<baseId>]`. @p then runs once that archive is open, or none is.
+void apply_command_line(HWND hwnd, std::function<void()> then);
 /// The index autoload, the data-status check, the setup offer and the gallery and
 /// particle hooks, once the window shows.
 void startup_autoload(HWND hwnd, bool mapwin_hook);
@@ -1789,6 +1942,8 @@ void startup_autoload(HWND hwnd, bool mapwin_hook);
 int shutdown_tail(int exit_code);
 
 HMENU build_menu();
+/// What closing asks while an export runs; empty when none does.
+std::wstring running_export_question();
 LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);

@@ -24,7 +24,7 @@ struct CMTessVertex
     float2 uv3 : TEXCOORD3;
     float2 uv4 : TEXCOORD4;
     float4 uv7 : TEXCOORD7;
-    float2 uv6 : TEXCOORD6;
+    float4 uv6 : TEXCOORD6;
     half4 color : COLOR;
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };

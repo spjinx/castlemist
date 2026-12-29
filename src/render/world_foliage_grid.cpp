@@ -5,6 +5,7 @@
 #include "castlemist/render/world_foliage_grid.h"
 
 #include "castlemist/world/world_scene.h"
+#include "castlemist/world/zone_tint.h"
 
 #include <algorithm>
 #include <cmath>
@@ -111,10 +112,12 @@ FoliageGrid build_foliage_grid(const castlemist::world::WorldScene& s, float til
     g.models = static_cast<uint32_t>(models);
     g.world.resize(n * 16);
     g.mesh.assign(n, UINT32_MAX);
+    g.tint.resize(n);
     g.modelStart.assign(models + 1, 0);
     for (size_t i = 0; i < n; ++i) {
         const ZoneInstance& z = zi[i];
         if (g.collider[i]) ++g.colliders;
+        g.tint[i] = castlemist::world::zone_instance_tint(s.zones, z);
         std::memcpy(&g.world[i * 16], z.world, sizeof z.world);   // row-vector = the column-major bytes
         bool finite = true;
         for (int k = 0; k < 16 && finite; ++k) finite = std::isfinite(z.world[k]);

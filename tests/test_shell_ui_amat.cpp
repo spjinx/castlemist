@@ -246,7 +246,8 @@ CM_TEST(shell_ui_amat, model_names_and_the_technique_table_keep_their_room) {
         v.set_tree(std::make_shared<slint::VectorModel<AmatTreeItem>>());
         const Changed table = difference(with, c.draw(w, h, 1, "no-table"));
         v.set_tree(tree);
-        CHECK(table.h() >= 130);
+        CHECK(table.h() > 60);
+        CHECK(h - table.y0 >= 130);   // it goes down to the pane's edge; its last text may end higher
         CHECK(table.y0 > name.y1);
     }
 }

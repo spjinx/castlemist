@@ -16,6 +16,11 @@ Click an animation file. The side panel lists its **Clips**.
   clip's events.
 - **Load every clip** loads them all at once.
 
+A model has a **Clips** tab too. Its own clips come first. The ones under **Shared** come from
+a file that many models use, so they may look wrong on this model.
+
+**Try it:** base id 118599 (a tree boss). *bossPunch* is its own. The *ugmwalk* clip is shared.
+
 ## Animation graph
 
 Some files (`anic`) hold the game's animation plan: which clip plays when.
@@ -70,7 +75,8 @@ on the model the game uses it for. If the game uses it for more than one model, 
 over the view step through them.
 
 - Drag a slider to change the model at once. A **region** (bold) moves all of its bones.
-- Click a bone to see its nine values: turn, size and move.
+- Click a bone to see its nine values: turn, size and place.
+  Place is how far the bone sits from the one before it.
 - **Before** shows the model without the scales. **After** shows it with them.
 - The round arrow next to a bone puts it back. **Reset all** puts everything back.
 - **Table** shows the plain numbers. You also get the table when no model is known.
@@ -81,7 +87,7 @@ Nothing is written to the game file.
 !!! note "What is sure and what is a guess"
     Sure: which model goes with the file. The game's content names both together.
     Also sure: a bone passes its size on to the bones after it, unless the file's flag says
-    it keeps it. A guess: a bone that keeps its size does not move the bones after it.
+    it keeps it. A bone that keeps its size does not move the bones after it.
 
 **Try it:** base id 588412 (a big suit of armor), 669430 (a turtle), 613765 (14 models).
 

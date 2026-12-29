@@ -1,8 +1,10 @@
 #include "castlemist/format/dds.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <dxgiformat.h>
+#include <limits>
 
 namespace castlemist::dds {
 
@@ -268,9 +270,53 @@ bool decode_rgba8(const uint8_t* data, size_t size, uint32_t& width, uint32_t& h
             }
             return true;
         }
+        // One float a pixel (FourCC 114, D3DFMT_R32F: 43 files such as 3317433). Their values fill
+        // a narrow band (0.94..0.98), so the file's own range is stretched over black to white.
+        if (std::memcmp(data, "DDS ", 4) == 0 && (pf.flags & DDPF_FOURCC) && pf.four_cc == 114 &&
+            h.width > 0 && h.height > 0) {
+            const size_t count = static_cast<size_t>(h.width) * h.height;
+            const size_t off = sizeof(uint32_t) + sizeof(DdsHeader);
+            if (count > (size - off) / 4) return false;
+            auto at = [&](size_t i) { float v; std::memcpy(&v, data + off + i * 4, 4); return v; };
+            float lo = std::numeric_limits<float>::max(), hi = std::numeric_limits<float>::lowest();
+            for (size_t i = 0; i < count; ++i)
+                if (const float v = at(i); std::isfinite(v)) lo = std::min(lo, v), hi = std::max(hi, v);
+            width = h.width;
+            height = h.height;
+            rgba.resize(count * 4);
+            for (size_t i = 0; i < count; ++i) {
+                const float v = at(i);
+                const double k = std::isfinite(v) && hi > lo ? (double(v) - lo) / (double(hi) - lo) : 0.0;
+                std::fill_n(&rgba[i * 4], 3, static_cast<uint8_t>(k * 255 + 0.5));
+                rgba[i * 4 + 3] = 255;
+            }
+            return true;
+        }
     }
     const std::optional<DdsInfo> info = parse_dds(data, size);
     if (!info) return false;
+    if (info->dxgi_format == DXGI_FORMAT_R8_UNORM || info->dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM) {
+        const bool grey = info->dxgi_format == DXGI_FORMAT_R8_UNORM;
+        const size_t count = static_cast<size_t>(info->width) * info->height;
+        if (count > (size - info->data_offset) / (grey ? 1 : 2)) return false;
+        width = info->width;
+        height = info->height;
+        rgba.resize(count * 4);
+        const uint8_t* s = data + info->data_offset;
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t* d = &rgba[i * 4];
+            if (grey) {
+                d[0] = d[1] = d[2] = s[i];
+                d[3] = 255;
+            } else {
+                d[0] = static_cast<uint8_t>((s[i * 2 + 1] & 15) * 17);
+                d[1] = static_cast<uint8_t>((s[i * 2] >> 4) * 17);
+                d[2] = static_cast<uint8_t>((s[i * 2] & 15) * 17);
+                d[3] = static_cast<uint8_t>((s[i * 2 + 1] >> 4) * 17);
+            }
+        }
+        return true;
+    }
     bool bgra = false, opaque = false;
     switch (info->dxgi_format) {
     case DXGI_FORMAT_B8G8R8A8_UNORM:

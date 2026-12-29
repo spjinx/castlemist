@@ -14,6 +14,7 @@
 /// cinematic. An entry that does not open as a cinematic is logged and skipped.
 
 #include "shell_cinematic.h"
+#include "shell_cinematic_stage.h"
 
 #include "shell_app.h"
 #include "shell_win32.h"
@@ -253,6 +254,32 @@ private:
                 shot(tag + "-cine-resources.png", [this, done] {
                     app.cinematic->select_tab(0);
                     done();
+                });
+            });
+            // The scene in 3D: loaded, played for some seconds (its voices muted), stopped.
+            steps.push_back([this, tag](auto done) {
+                if (skip) return done();
+                app.cinematic->select_tab(3);
+                CinematicStage& stage = app.cinematic->stage();
+                wait_until([&stage] { return stage.state() && !stage.state()->loading; }, [this, &stage, tag, done] {
+                    const auto* s = stage.state();
+                    log << "  3D: " << (s && s->error.empty() ? "ready" : "nothing") << (s && s->map ? ", in its map" : ", no map") << ", \""
+                        << (s ? s->error + s->missing : std::string()) << "\"\n";
+                    if (!s || !s->error.empty()) {
+                        app.cinematic->select_tab(0);
+                        return done();
+                    }
+                    stage.toggle_play();
+                    wait_ms(6000, [this, &stage, tag, done] {
+                        const cm::CinematicState* c = app.cinematic->state();
+                        log << "    after 6 s: at " << stage.time() << " s, voice \"" << (c ? c->playback.label + c->playback.error : std::string())
+                            << "\"\n";
+                        shot(tag + "-cine-3d.png", [this, &stage, done] {
+                            stage.pause();
+                            app.cinematic->select_tab(0);
+                            done();
+                        });
+                    });
                 });
             });
             // The classic movie player one action away, and back.

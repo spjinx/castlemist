@@ -546,7 +546,8 @@ CM_TEST(pimg_paged_dat, a_second_large_map_and_its_export) {
 // than 300 textured pages, is what it was before the paged viewer: the hashes below
 // were taken on 2026-12-21 from a build without it (2633465), with
 // the same archive. Only a large atlas of 300 or more pages changed: its preview no
-// longer holds every 30th page.
+// longer holds every 30th page. 166390, 243152 and 224031 have two layers of terrain data:
+// their size and hash are from 2026-12-29, when the layers were put side by side.
 CM_TEST(pimg_paged_dat, small_atlases_are_composed_as_before) {
     Gw2Dat& dat = shared_dat();
     if (!measured(dat)) SKIP_NO_DATA("the hashes are for the 2026-12-21 archive");
@@ -559,11 +560,11 @@ CM_TEST(pimg_paged_dat, small_atlases_are_composed_as_before) {
     const Want wants[] = {
         {300322, 512, 512, 0x22edee3f7f409016ull, false},   {448883, 1024, 1024, 0xf748eed8b69d0383ull, false},
         {378739, 1024, 1024, 0x43418a5c1feca418ull, false}, {710431, 1024, 512, 0xd648875812e94345ull, false},
-        {378795, 2048, 1024, 0x07c80ad9083633fbull, false}, {166390, 1536, 1536, 0xb1a57a3524938531ull, false},
+        {378795, 2048, 1024, 0x07c80ad9083633fbull, false}, {166390, 2048, 1024, 0x89daa60a42a314eeull, true},
         {412966, 2048, 2048, 0x8e068c517f9d0383ull, true},  // larger than 2048 px: its old preview was shrunk
         // Larger than 2048 px, fewer than 300 pages: paged in the viewer, the preview composed as before.
-        {558218, 2048, 1137, 0xc853b555bc668383ull, true},  {243152, 1638, 2048, 0x801c8b52d68fa213ull, true},
-        {224031, 2048, 1638, 0xccd06f4b1ae79855ull, true},  {542633, 2048, 1303, 0xb10d10ef12da8db2ull, true},
+        {558218, 2048, 1137, 0xc853b555bc668383ull, true},  {243152, 2048, 1280, 0xbdf4c41f58a9617cull, true},
+        {224031, 2048, 819, 0xbe2350202111e7b5ull, true},  {542633, 2048, 1303, 0xb10d10ef12da8db2ull, true},
         {376862, 1462, 2048, 0x252127ed9b7700d0ull, true},
     };
     for (const Want& want : wants) {
@@ -628,7 +629,9 @@ void compare_cell(const std::vector<uint8_t>& a, int aw, int ax0, int ay0, int a
 // Where two pages share a cell (two layers, or a solid page under a texture), the map
 // view draws both, one over the other, exactly as the composed preview does. Before,
 // it kept one page a cell: base 224420 lost its alpha in half the picture, 767069 its
-// layer 0 (2026-12-21). Three checks for each atlas:
+// layer 0 (2026-12-21). Those three have two layers of terrain data: since 2026-12-29 the
+// layers stand side by side as stored (PimgAtlas::isData), and any cell with a texture is
+// checked. Three checks for each atlas:
 //   - the overview against the composed preview, block by block;
 //   - full-size tiles of cells with two textures against the composed preview;
 //   - those tiles, pixel for pixel, against the cell's textures blended here.
@@ -678,7 +681,8 @@ CM_TEST(pimg_paged_dat, cells_with_two_pages_are_drawn_as_the_composed_preview) 
                 int textured = 0;
                 for (const ex::PagedImage::Page* p = map.at(c, r); p; p = p->next >= 0 ? &map.pages[size_t(p->next)] : nullptr)
                     textured += p->file_id != 0;
-                if (textured >= 2) doubles.push_back({c, r});
+                if (textured >= (map.data ? 1 : 2)) doubles.push_back({c, r});
+                if (map.data) CHECK(textured < 2);  // the layers are apart
                 int x0, y0, x1, y1;
                 preview_cell(c, r, x0, y0, x1, y1);
                 const int n = std::min({4, x1 - x0, y1 - y0, opw, oph});
@@ -713,12 +717,15 @@ CM_TEST(pimg_paged_dat, cells_with_two_pages_are_drawn_as_the_composed_preview) 
                 ModelTextureCPU tex;
                 ok = ok && ex::decode_texture_exact(dat, p->file_id, tex) && tex.width == map.page_w && tex.height == map.page_h;
                 if (!ok) break;
-                for (size_t k = 0; k < want.size(); k += 4) ex::paged_blend(&want[k], &tex.rgba[k]);
+                if (map.data)
+                    want = tex.rgba;  // as stored
+                else
+                    for (size_t k = 0; k < want.size(); k += 4) ex::paged_blend(&want[k], &tex.rgba[k]);
             }
             ++checked;
             exact += ok && want == tile.rgba;
         }
-        std::printf("    base %u: %d x %d pages, %zu textured in %zu cells, %zu cells with two textures; overview differs "
+        std::printf("    base %u: %d x %d pages, %zu textured in %zu cells, %zu cells to check; overview differs "
                     "strongly from the preview in %.2f %% of %zu blocks; %zu full tiles in %.2f %% of %zu, %zu of %zu exact\n",
                     base, map.cols, map.rows, map.textured, map.textured_cells, doubles.size(), overview.share(), overview.blocks,
                     checked, tiles.share(), tiles.blocks, exact, checked);

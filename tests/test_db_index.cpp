@@ -428,7 +428,8 @@ CM_TEST(index_db, open_lookup_close_from_two_threads) {
     const std::wstring wa = a.wpath(), wb = b.wpath();
     constexpr int kIterations = 10000;
     std::atomic<bool> done{false};
-    std::atomic<int> bad{0}, opened{0}, reads{0};
+    std::atomic<int> bad{0}, opened{0};
+    std::atomic<long long> reads{0};   // a slow run passes two billion
     std::string first_bad;
     std::mutex bad_mutex;
     auto note = [&](const std::string& what) {
@@ -460,7 +461,7 @@ CM_TEST(index_db, open_lookup_close_from_two_threads) {
     }
     done = true;
     worker.join();
-    std::printf("    stress: %d opens, %d worker reads, %d bad%s%s\n", opened.load(), reads.load(), bad.load(),
+    std::printf("    stress: %d opens, %lld worker reads, %d bad%s%s\n", opened.load(), reads.load(), bad.load(),
                 first_bad.empty() ? "" : ", first: ", first_bad.c_str());
     CHECK_EQ(bad.load(), 0);
     CHECK_EQ(opened.load(), kIterations);

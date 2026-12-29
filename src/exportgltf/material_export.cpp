@@ -12,6 +12,7 @@
 
 #include "castlemist/exportgltf/vrchat_maps.h"
 #include "castlemist/extract/material_tint.h"
+#include "castlemist/extract/shader_recipe.h"
 
 #include <algorithm>
 
@@ -26,7 +27,62 @@ json glow_colour_json(const ModelPreview& model, int texIndex) {
     return {c[0], c[1], c[2]};
 }
 
+/// The profile's baseColorRole. Empty for a baked picture (its id has the high bit, bake_model_atlas):
+/// that one is the colour itself, and the layers it was made of are gone.
+std::string colour_role(const ModelPreview& model, const ModelMaterialCPU& mat, const ShaderProfile& profile) {
+    const bool baked = mat.diffuseTex >= 0 && mat.diffuseTex < static_cast<int>(model.textures.size()) &&
+                       (model.textures[static_cast<size_t>(mat.diffuseTex)].fileId & 0x80000000u);
+    return baked ? std::string() : profile.baseColorRole;
+}
+
+/// The layer a profile's base colour is (ShaderProfile::baseColorRole), or null.
+const ModelMaterialCPU::ExtraTexture* colour_layer(const ModelMaterialCPU& mat, const std::string& role) {
+    if (!role.empty())
+        for (const auto& ex : mat.extraTextures)
+            if (ex.role == role) return &ex;
+    return nullptr;
+}
+
+/// The texture a glow or a multiply is baked from (-1: none).
+/// With a baseColorRole the colour is that layer (on its own UV); the diffuse
+/// is not colour (842652: a UV-offset map) and is never baked as glow.
+struct BakeSource {
+    int tex = -1;
+    uint8_t uv = 0;
+};
+BakeSource bake_source(const ModelMaterialCPU& mat, const std::string& colourRole, bool surface) {
+    if (surface) return {mat.recipe && !mat.recipe->lighting.lit ? mat.surfaceTex : -1, mat.surfaceUv};
+    if (const auto* layer = colour_layer(mat, colourRole)) return {layer->texIndex, layer->uvIndex};
+    return {colourRole.empty() ? mat.diffuseTex : -1, 0};
+}
+
+/// A see-through material's baked surface (extract/see_through.h) is its colour and its opacity:
+/// nothing else has a say in the base colour, the blend or a generated glow.
+bool has_surface(const ModelMaterialCPU& mat, const std::vector<int>& texIndices) {
+    return mat.surfaceTex >= 0 && mat.surfaceTex < static_cast<int>(texIndices.size()) &&
+           texIndices[static_cast<size_t>(mat.surfaceTex)] >= 0;
+}
+
+/// The PNGs a material's glTF side needs beside the model's own textures.
+struct MaterialImages {
+    PngBytes metalRough, multiply, glow, blended;
+    uint8_t metalRoughUv = 0;
+};
+
 } // namespace
+
+std::vector<uint8_t> metal_rough_pixels(const ModelTextureCPU& packed) {
+    std::vector<uint8_t> mr = packed.rgba;
+    for (size_t i = 0; i + 3 < mr.size(); i += 4) {
+        const uint8_t metal = packed.rgba[i];
+        const uint8_t smooth = packed.rgba[i + 1];
+        mr[i] = 255;
+        mr[i + 1] = static_cast<uint8_t>(255 - smooth);
+        mr[i + 2] = metal;
+        mr[i + 3] = 255;
+    }
+    return mr;
+}
 
 // Same priority spjinx/t3d's own glTF exporter uses (RenderUtils.ts:
 // `finalMaterial.name = rawMesh.materialName || (mat ? String(mat.filename)
@@ -56,13 +112,96 @@ MaterialShading material_shading(const ModelMaterialCPU& mat) {
     return s;
 }
 
+uint8_t doubled_alpha(uint8_t a) { return static_cast<uint8_t>(a >= 128 ? 255 : 2 * a); }
+
+bool diffuse_alpha_blends(const ModelPreview& model, const ModelMaterialCPU& mat, const BlendInfo& blend,
+                          const ShaderProfile& profile) {
+    if (profile.name == "default" || !profile.baseColorRole.empty() ||
+        blend.preset != BlendPreset::TransClipping || !mat.recipe || mat.diffuseTex < 0 ||
+        mat.diffuseTex >= static_cast<int>(model.textures.size()))
+        return false;
+    const auto& r = *mat.recipe;
+    if (!r.decoded || r.alpha.output != "opacity" || r.effect.depthWrite) return false;
+    auto has = [](const std::vector<std::string>& v, const char* s) { return std::find(v.begin(), v.end(), s) != v.end(); };
+    // The profile's opacity texture must be the one this shader reads: 1261260 reads another, on its own UV.
+    const int mask = profile.opacityTexture;
+    if (mask >= 0 && static_cast<size_t>(mask) < mat.textureFileIds.size() &&
+        std::none_of(r.samplers.begin(), r.samplers.end(), [&](const auto& s) {
+            return s.global.empty() && s.textureIndex == mask && has(s.channels[0].uses, "opacity");
+        }))
+        return false;
+    const uint32_t diffuse = model.textures[static_cast<size_t>(mat.diffuseTex)].fileId;
+    for (const auto& s : r.samplers) {
+        if (!s.global.empty() || s.textureIndex < 0) continue;
+        const auto idx = static_cast<size_t>(s.textureIndex);
+        // By role where the model names it, else by file: the untagged paint has no roles.
+        const bool isDiffuse = !s.role.empty() ? s.role == "diffuse"
+                                               : diffuse != 0 && idx < mat.textureFileIds.size() &&
+                                                     mat.textureFileIds[idx] == diffuse;
+        if (!isDiffuse) continue;
+        const auto& a = s.channels[3];
+        return has(a.uses, "opacity") && has(a.curves, "sat(2a)");
+    }
+    return false;
+}
+
 std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const std::vector<int>& texIndices,
-                                 std::vector<std::map<std::string, std::string>>* slotSources) {
+                                 std::vector<std::map<std::string, std::string>>* slotSources,
+                                 const ExportPngs* pngs, PngCache* cache, const std::atomic<bool>* cancel) {
     std::vector<int> out;
     out.reserve(model.materials.size());
     if (slotSources) slotSources->assign(model.materials.size(), {});
 
+    // The generated maps' PNGs first, on all cores with a cache; else each at its turn below.
+    std::vector<MaterialImages> images(model.materials.size());
+    auto has_metal_rough = [&](const ModelMaterialCPU& mat) {
+        return mat.metalRoughTex >= 0 && mat.metalRoughTex < static_cast<int>(texIndices.size()) &&
+               texIndices[static_cast<size_t>(mat.metalRoughTex)] >= 0;
+    };
+    auto make_images = [&](size_t first, size_t last) {
+        encode_built_images(
+            cache, first, last, [&](size_t i) { return maps_bytes(model, model.materials[i]); },
+            [&](size_t i, std::vector<ImageJob>& jobs) {
+                const ModelMaterialCPU& mat = model.materials[i];
+                MaterialImages& im = images[i];
+                const MaterialShading shading = material_shading(mat);
+                const bool surface = has_surface(mat, texIndices);
+                const int bakeTex = bake_source(mat, colour_role(model, mat, *shading.profile), surface).tex;
+                if (bakeTex >= 0 && bakeTex < static_cast<int>(model.textures.size())) {
+                    const ModelTextureCPU& t = model.textures[static_cast<size_t>(bakeTex)];
+                    if (!surface && multiplies(shading.blend))
+                        jobs.push_back({t.width, t.height, multiply_pixels(t, shading.blend, mat.tint), &im.multiply});
+                    else if (mat.isEffect)
+                        jobs.push_back({t.width, t.height, effect_emissive_pixels(t), &im.glow});
+                }
+                if (!surface && diffuse_alpha_blends(model, mat, shading.blend, *shading.profile)) {
+                    // The Unity side's BaseColor: its alpha is the game's opacity, with the opacity layer in it.
+                    MaterialMaps maps = build_material_maps(model, mat, shading.blend, *shading.profile);
+                    if (maps.baseColor.present)
+                        jobs.push_back({maps.baseColor.tex.width, maps.baseColor.tex.height,
+                                        std::move(maps.baseColor.tex.rgba), &im.blended});
+                }
+                if (!mat.hasRenderState || has_metal_rough(mat)) return;
+                if (pngs && i < pngs->metalRough.size() && pngs->metalRough[i].ready) {
+                    im.metalRough = pngs->metalRough[i].png;
+                    im.metalRoughUv = pngs->metalRough[i].uv;
+                    return;
+                }
+                const MaterialMaps maps = build_material_maps(model, mat, shading.blend, *shading.profile);
+                if (!maps.packed.present) return;
+                im.metalRoughUv = maps.packed.uv;
+                jobs.push_back({maps.packed.tex.width, maps.packed.tex.height, metal_rough_pixels(maps.packed.tex),
+                                &im.metalRough});
+            },
+            cancel);
+    };
+    if (cache) make_images(0, images.size());
+    if (cancel && cancel->load()) return out;
+
     for (const ModelMaterialCPU& mat : model.materials) {
+        const size_t matIndex = out.size();
+        if (!cache) make_images(matIndex, matIndex + 1);
+        const MaterialImages ready = std::move(images[matIndex]);
         // Which model map each glTF slot ends up with (research metadata only).
         std::map<std::string, std::string> from;
         auto extra = [&](const ModelMaterialCPU::ExtraTexture* ex) {
@@ -82,14 +221,18 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             {"roughnessFactor", mat.roughness >= 0.0f ? mat.roughness : (mat.kind == 2 ? 0.1 : 1.0)},
         };
         const MaterialShading shading = material_shading(mat);
+        const bool surface = has_surface(mat, texIndices);
+        if (surface) pbr["baseColorFactor"] = {1.0, 1.0, 1.0, 1.0};
         // A profile whose colour is another layer (842652: "parallax"; the diffuse
         // there is a UV-offset map) points baseColorTexture at that layer instead.
-        const std::string& colourRole = shading.profile->baseColorRole;
-        const ModelMaterialCPU::ExtraTexture* colourLayer = nullptr;
-        if (!colourRole.empty())
-            for (const auto& ex : mat.extraTextures)
-                if (ex.role == colourRole) { colourLayer = &ex; break; }
-        if (colourLayer) {
+        const std::string colourRole = colour_role(model, mat, *shading.profile);
+        const ModelMaterialCPU::ExtraTexture* colourLayer = colour_layer(mat, colourRole);
+        if (surface) {
+            json baseColorTex{{"index", texIndices[static_cast<size_t>(mat.surfaceTex)]}};
+            if (mat.surfaceUv != 0) baseColorTex["texCoord"] = mat.surfaceUv;
+            pbr["baseColorTexture"] = std::move(baseColorTex);
+            from["baseColor"] = "surface";
+        } else if (colourLayer) {
             if (colourLayer->texIndex >= 0 &&
                 colourLayer->texIndex < static_cast<int>(texIndices.size()) &&
                 texIndices[static_cast<size_t>(colourLayer->texIndex)] >= 0) {
@@ -110,8 +253,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             pbr["baseColorTexture"] = std::move(baseColorTex);
             from["baseColor"] = "diffuse";
         }
-        if (mat.metalRoughTex >= 0 && mat.metalRoughTex < static_cast<int>(texIndices.size()) &&
-            texIndices[static_cast<size_t>(mat.metalRoughTex)] >= 0) {
+        if (has_metal_rough(mat)) {
             pbr["metallicRoughnessTexture"] = {{"index", texIndices[static_cast<size_t>(mat.metalRoughTex)]}};
             from["metallicRoughness"] = "metalRough";
             pbr["metallicFactor"] = 1.0;
@@ -193,6 +335,15 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         if (mat.tint[3] < 1.0f && (mat.isEffect || !mat.hasRenderState) && mat.namedConstantVectors.size() == 1 &&
             castlemist::extract::is_fade_constant(mat.namedConstantVectors[0].first))
             alphaMode = GltfAlphaMode::Blend;
+        if (surface) alphaMode = GltfAlphaMode::Blend;
+        if (ready.blended && !ready.blended->empty()) {   // paint: the game's opacity, not a cut
+            // fileId 0: generated per material, never shared.
+            json ref{{"index", w.add_or_reuse_texture(0, *ready.blended, name + "_opacity")}};
+            if (mat.diffuseUv != 0) ref["texCoord"] = mat.diffuseUv;
+            material["pbrMetallicRoughness"]["baseColorTexture"] = std::move(ref);
+            from["baseColor"] = "generated";
+            alphaMode = GltfAlphaMode::Blend;
+        }
         switch (alphaMode) {
             case GltfAlphaMode::Opaque: material["alphaMode"] = "OPAQUE"; break;
             case GltfAlphaMode::Mask:
@@ -201,27 +352,20 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 break;
             case GltfAlphaMode::Blend: material["alphaMode"] = "BLEND"; break;
         }
-        material["doubleSided"] = mat.isEffect; // effect quads (foliage/particle-like) are commonly single-sided planes
+        material["doubleSided"] = mat.isEffect || surface; // effect quads (foliage/particle-like) are commonly single-sided planes
 
         // Additive/glow effect materials get a real emissive texture baked
         // from the diffuse texture's own bright regions -- see
-        // bake_effect_emissive_texture()'s comment for why this (not a
+        // effect_emissive_pixels()'s comment for why this (not a
         // Blender node script) is what actually survives into Poiyomi.
-        // With a baseColorRole the colour is that layer (on its own UV); the diffuse
-        // is not colour (842652: a UV-offset map) and is never baked as glow.
-        int bakeTex = -1;
-        uint8_t bakeUv = 0;
-        if (colourLayer) {
-            bakeTex = colourLayer->texIndex;
-            bakeUv = colourLayer->uvIndex;
-        } else if (colourRole.empty()) {
-            bakeTex = mat.diffuseTex;
-        }
+        // Of a surface, only where its shader has no lighting (a hologram, a flame): gauze does not glow.
+        const auto [bakeTex, bakeUv] = bake_source(mat, colourRole, surface);
         const bool hasBakeTex = bakeTex >= 0 && bakeTex < static_cast<int>(model.textures.size());
         // A multiply only darkens what is behind it: a base colour of its own, and no glow.
-        const bool multiply = multiplies(shading.blend);
+        const bool multiply = !surface && multiplies(shading.blend);
         if (multiply && hasBakeTex) {
-            const int card = bake_multiply_texture(w, model.textures[static_cast<size_t>(bakeTex)], shading.blend, mat.tint);
+            const int card = add_multiply_texture(w, model.textures[static_cast<size_t>(bakeTex)], shading.blend,
+                                                  mat.tint, *ready.multiply);
             if (card >= 0) {
                 json ref{{"index", card}};
                 if (bakeUv != 0) ref["texCoord"] = bakeUv;
@@ -231,7 +375,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             }
         }
         if (mat.isEffect && !multiply && hasBakeTex) {
-            int emissiveTexIdx = bake_effect_emissive_texture(w, model.textures[static_cast<size_t>(bakeTex)]);
+            int emissiveTexIdx = add_effect_emissive_texture(w, model.textures[static_cast<size_t>(bakeTex)], *ready.glow);
             if (emissiveTexIdx >= 0) {
                 json ref{{"index", emissiveTexIdx}};
                 if (bakeUv != 0) ref["texCoord"] = bakeUv;
@@ -270,29 +414,14 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         // Only for game-shader materials: without one (character pieces, map
         // props, baked atlases) the diffuse alpha is coverage, not shine.
         // Added after the emissive bake so earlier image indices stay put.
-        if (mat.hasRenderState && !pbr.contains("metallicRoughnessTexture")) {
-            const MaterialMaps maps = build_material_maps(model, mat, shading.blend, *shading.profile);
-            if (maps.packed.present) {
-                ModelTextureCPU mr = maps.packed.tex;
-                for (size_t i = 0; i + 3 < mr.rgba.size(); i += 4) {
-                    const uint8_t metal = maps.packed.tex.rgba[i];
-                    const uint8_t smooth = maps.packed.tex.rgba[i + 1];
-                    mr.rgba[i] = 255;
-                    mr.rgba[i + 1] = static_cast<uint8_t>(255 - smooth);
-                    mr.rgba[i + 2] = metal;
-                    mr.rgba[i + 3] = 255;
-                }
-                const std::vector<uint8_t> png = encode_png(mr);
-                if (!png.empty()) {
-                    // fileId 0: generated per material, never shared.
-                    json ref{{"index", w.add_or_reuse_texture(0, png, name + "_metalRough")}};
-                    if (maps.packed.uv != 0) ref["texCoord"] = maps.packed.uv;
-                    material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = std::move(ref);
-                    from["metallicRoughness"] = "generated";
-                    material["pbrMetallicRoughness"]["metallicFactor"] = 1.0;
-                    material["pbrMetallicRoughness"]["roughnessFactor"] = 1.0;
-                }
-            }
+        if (ready.metalRough && !ready.metalRough->empty()) {
+            // fileId 0: generated per material, never shared.
+            json ref{{"index", w.add_or_reuse_texture(0, *ready.metalRough, name + "_metalRough")}};
+            if (ready.metalRoughUv != 0) ref["texCoord"] = ready.metalRoughUv;
+            material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = std::move(ref);
+            from["metallicRoughness"] = "generated";
+            material["pbrMetallicRoughness"]["metallicFactor"] = 1.0;
+            material["pbrMetallicRoughness"]["roughnessFactor"] = 1.0;
         }
 
         // Every named MODL material constant this codebase doesn't already

@@ -14,6 +14,7 @@
 #include "castlemist/extract/content_types.h"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/content_text_names.h"
 #include "castlemist/format/portal_manifest.h"
 #include "castlemist/ui/shell_portal.h"
 
@@ -124,8 +125,8 @@ ContentTypeName content_type_label(uint32_t type) {
     default: break;
     }
     if (const char* s = content_type_name(type)) {
-        // These three come from another tool's list; no check of ours backs them.
-        const bool proven = type != 1 && type != 12 && type != 27;
+        // This one comes from another tool's list; no check of ours backs it.
+        const bool proven = type != 12;
         return {s, true, proven};
     }
     return {"Type " + std::to_string(type), false, false};
@@ -150,7 +151,7 @@ ContentTitle content_title(const ContentDb& db, const ContentKey& k, const Conte
     ContentTitle t;
     const cntc::Object* o = db.object(k);
     if (!o) return t;
-    if (names && cmap::content_kind(o->type)) {
+    if (names && cmap::named_kind(o->type)) {
         const std::optional<std::string> n = names(o->type, o->data_id);
         if (n && !n->empty()) return {ContentTitle::From::Game, *n, false};
         t.pending = !n;
@@ -217,7 +218,7 @@ std::vector<ContentKey> content_objects(const ContentDb& db, const ContentQuery&
             h.id = content_id(db, h.key);
             const uint32_t uid = p.u32(o, cs::CONTENT_UID_OFFSET);
             std::optional<std::string> game;
-            const bool can_name = names && cmap::content_kind(o.type);
+            const bool can_name = names && cmap::named_kind(o.type);
             if ((q.by_name || !text.empty()) && can_name) game = names(o.type, o.data_id);
             if (!text.empty()) {
                 bool match = game && contains(*game, text);
@@ -334,8 +335,9 @@ struct SlotLabel {
     std::string text;
     bool proven;
 };
-SlotLabel file_label(uint32_t type, uint32_t field) {
-    const std::string s = cs::asset_ref_label(type, field);
+SlotLabel file_label(uint32_t type, uint32_t field, uint32_t variants) {
+    std::string s = cs::asset_ref_label(type, field);
+    if (s == "model variant" && (field - cs::kSkinVariantFileOffset) / 32 >= variants) s = "file ref";
     if (s == "file ref") return {"Field +" + std::to_string(field), true};
     std::string t = s;
     t[0] = static_cast<char>(t[0] >= 'a' && t[0] <= 'z' ? t[0] - 32 : t[0]);
@@ -446,8 +448,16 @@ std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const Conte
 
     if (!o.files.empty()) {
         head("Files");
-        for (const auto& [field, index] : o.files) {
-            const SlotLabel l = file_label(o.type, field);
+        // The main model and the icon first, then in place order.
+        std::vector<std::pair<uint32_t, uint32_t>> files(o.files.begin(), o.files.end());
+        const auto rank = [&](uint32_t field) {
+            const std::string_view s = cs::asset_ref_label(o.type, field);
+            return s == "model" ? 0 : s == "icon" ? 1 : 2;
+        };
+        std::stable_sort(files.begin(), files.end(), [&](const auto& a, const auto& b) { return rank(a.first) < rank(b.first); });
+        const uint32_t variants = o.type == cs::CONTENT_TYPE_SKINS ? p.u32(o, cs::kSkinVariantCountOffset) : 0;
+        for (const auto& [field, index] : files) {
+            const SlotLabel l = file_label(o.type, field, variants);
             Row r{Row::Kind::File, l.text};
             r.proven = l.proven;
             r.file_id = db.file_of(index);

@@ -53,11 +53,17 @@ struct FoliageRecord {
     UnityTrs unity{};       ///< unity_trs(world, cell.origin)
     float unityYaw = 0;     ///< f = R_unity * (0,0,1); atan2(f.x, f.z)  (sign UNPROVEN, terrainTreeYawSign)
     float tiltDeg = 0;      ///< degrees between normalize(M3 * (0,0,-1)) and (0,0,-1)
+    uint32_t tint = 0;      ///< world::zone_instance_tint; not in the record: foliage_colors
 };
 
 /// Little-endian, at the spec D7 offsets.
 void encode_foliage_record(const FoliageRecord& r, uint8_t out[kFoliageRecordBytes]);
 FoliageRecord decode_foliage_record(const uint8_t* in);
+
+/// @brief The colours of @p recs, 4 bytes each in their order (cells[].foliage.colors): r, g, b, which.
+///        The texture is multiplied by 2 x the colour. which: 0 = no colour, 1 = on the model's
+///        tintMaterials, 3 = on all of its materials. Empty when no record has a colour.
+std::vector<uint8_t> foliage_colors(const std::vector<FoliageRecord>& recs);
 
 /// @brief One cell's records, sorted by (model, placement, collider). `model` is
 ///        the scene.models index here: export_world_folder maps it to the
@@ -76,6 +82,9 @@ std::vector<FoliageRecord> cell_foliage_records(const castlemist::world::WorldSc
 ///        vsUniforms names "VegPara", false when there are ok game materials and
 ///        none does, null when there is no ok game material (not traced).
 nlohmann::json model_wind(const ModelPreview& p);
+
+/// @brief The glTF names of the materials a plant's colour is on (ModelMaterialCPU::placement_tints).
+std::vector<std::string> model_tint_materials(const ModelPreview& p);
 
 /// @brief The manifest's "foliage" block (spec Data formats): scatter,
 ///        recordLayout, recordBytes, every scene.zones layer (its models by slot

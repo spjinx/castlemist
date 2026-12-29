@@ -2,7 +2,9 @@
 #define CASTLEMIST_GW2BGFX_VIEW_H
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
@@ -31,6 +33,8 @@
 /// The model is loaded straight out of the archive by MFT index rather than
 /// from an already-built ModelPreview, deliberately: the whole point of the view
 /// is that nothing between the .dat and the draw call has been reinterpreted.
+namespace castlemist::infusion { struct Effects; }
+
 namespace castlemist::gw2bgfxview {
 
 /// @brief Whether this build has the bgfx surface compiled in.
@@ -46,10 +50,16 @@ bool initialize(HWND target_window);
 
 void shutdown();
 
+/// @brief The graphics device was taken away (driver update, sleep, reset). Until shutdown() and a
+///        new initialize() nothing is drawn or loaded. shutdown() empties every create_view() too.
+bool device_lost();
+
 /// @brief Call from the surface window's WM_SIZE handler.
 /// @return true when the size changed (the next render() resets the back buffer);
 ///         false for a same-size call or a zero size, which change nothing.
 bool on_resize(int width, int height);
+
+struct DecodedTextures;   ///< decode_model_textures()
 
 /// @brief Loads and frames one model.
 /// @param mft_index Index into @p dat 's MFT list -- i.e. `baseId - 1`.
@@ -59,7 +69,20 @@ bool on_resize(int width, int height);
 ///         each call, lowers that budget to n handles, for testing the failure. A pass
 ///         whose shaders, program or buffers bgfx will not make is left out of an
 ///         otherwise good load, and last_status() counts it ("N passes not built").
-bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error);
+/// @param decoded The model's textures, decoded ahead (decode_model_textures); it is emptied.
+///        Such a load is for a bake: it reads no clips.
+bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextures* decoded = nullptr);
+
+/// @brief Decodes the textures of model row @p mft_index on all cores, for set_model(): most of a
+///        load's time. For any thread; it draws nothing. @p cancel (or null) stops it early. A
+///        texture it leaves out is decoded by set_model() as ever.
+std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat& dat, uint32_t mft_index,
+                                                       const std::atomic<bool>* cancel = nullptr);
+/// @brief Gives one more of them to the device, a short piece of work for the window's thread.
+///        False when there is no more to give. set_model() then has little left to do.
+bool upload_decoded(DecodedTextures& decoded);
+/// @brief Frees them (window's thread), where no set_model() came to take them.
+void drop_decoded(DecodedTextures& decoded);
 
 /// @brief Stand-ins for the character armor atlas the game fills at runtime: a
 ///        material `diffuse` / `normal` slot naming fileId 0 samples these
@@ -126,6 +149,8 @@ struct EquipItem {
     std::vector<std::string> extraBones;
     /// Shader values by uniform name for this item only, over its materials' own (its dyes).
     std::map<std::string, std::array<float, 4>> uniforms;
+    /// The infusion on the body, for a piece worn on it; null = none. Not for what hangs from a bone.
+    std::shared_ptr<const castlemist::infusion::Effects> infusion;
 };
 
 /// @brief Puts @p item in its slot. The slot's previous model is replaced only once
@@ -133,6 +158,11 @@ struct EquipItem {
 ///        model, no geometry, no socket, an override naming no bone, ...).
 bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error);
 void unequip(int slot);
+
+/// @brief Draws the piece in @p slot again with @p infusion (null = none), all else as it was.
+///        Nothing is read when the infusion does the same to it as the one before.
+/// @return whether the slot was drawn again; @p error when it had to be and could not.
+bool infuse(Gw2Dat& dat, int slot, std::shared_ptr<const castlemist::infusion::Effects> infusion, std::string& error);
 
 /// @brief Re-uploads a slot's atlas stand-ins in place (a re-tint): no reload.
 bool set_part_atlas(int slot, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal);
@@ -152,16 +182,26 @@ struct PartInfo {
 std::vector<PartInfo> equipped_parts();
 
 /// @brief How a body type or a face setting changes one bone of the character, as 4x4
-///        matrices for row vectors (ripper::body_shape). `local` goes before the bone's
-///        own place on its parent, and carries down to the bones under it; `skin` reshapes
-///        only what the bone itself moves, in the bone's axes.
+///        matrices for row vectors (ripper::body_shape). `place` are factors on the bone's
+///        place on its parent, along the parent's axes; `local` goes before the bone's own
+///        turn on it. Both carry down to the bones under it. `skin` reshapes only what the
+///        bone itself moves, in the bone's axes.
 struct BoneShape {
     std::string bone;
     std::array<float, 16> local, skin;
+    std::array<float, 3> place{1, 1, 1};
 };
 /// @brief Gives the character of load_character_rig() a shape, in every pose; empty = the
 ///        rig's own. A new rig starts without one.
 void set_character_shape(const std::vector<BoneShape>& shape);
+
+/// @brief Puts the character's models' own shapes on at these weights, by their names'
+///        token64 (ripper::face_shape_weights); a shape not listed is off. Parts equipped
+///        later take them too. A new rig starts without. Positions only: the light on a
+///        shaped face is the plain face's.
+void set_character_morphs(const std::vector<std::pair<uint64_t, float>>& weights);
+/// @brief Whether a part the character wears has a shape of this name (token64).
+bool character_has_morph(uint64_t token);
 
 /// @brief Frames the character on this sphere (model space) in place of its rig's bones,
 ///        which leave out what stands past them (a charr's horns). A new rig starts without.
@@ -202,6 +242,11 @@ struct ViewTurn {
 };
 ViewTurn view_turn();
 void set_view_turn(const ViewTurn& turn);
+
+/// @brief Gives this view what set_model() and a bake take from the surface: the main one's atlas
+///        stand-ins, uniform overrides, rotation trim, rig turn and two-sided switch. Before
+///        set_model(). Does nothing on the main surface.
+void copy_main_look();
 
 /// @brief Turns all the lights of this surface together: about the vertical (-180..180 degrees)
 ///        and up or down (-90..90). 0 and 0 is the game's own light. Kept from model to model;
@@ -384,6 +429,17 @@ enum class BakeLight {
     None, ///< the material's own colour, for an engine that lights it itself
 };
 
+/// @brief How bake_model_atlas() runs beside a window that stays alive.
+struct BakeHost {
+    /// Runs the piece on the window's thread, in the ViewScope of the surface that holds the
+    /// model, and returns when it is done. False: it did not run and never will (the surface is
+    /// gone), which ends the bake. Called from several threads.
+    std::function<bool(const std::function<void()>&)> on_window;
+    /// How many of the materials are done. Called from several threads.
+    std::function<void(size_t done, size_t total)> progress;
+    const std::atomic<bool>* cancel = nullptr;   ///< true stops the bake
+};
+
 /// @brief Like bake_model_textures(), but for materials whose own UVs have no
 ///        meaningful "flatten to one texture" reading -- a trim sheet tiled
 ///        far outside [0,1], reused (unwrapped once each) across many
@@ -427,9 +483,14 @@ enum class BakeLight {
 ///        material's emissiveTex.
 ///        A material whose render fails keeps its own textures. A texture that no material uses
 ///        any more after the bake loses its pixels, so an export does not write it.
-/// @return true if at least one material was baked.
+/// @param host Set: called on a thread of its own, it hands only its renders to the window's
+///        thread and does the rest (nearly all the time) itself, on all cores. The result is the
+///        same. Default: everything here, on the window's thread.
+/// @return true if at least one material was baked. False when cancelled: @p model is then as
+///         it was.
 bool bake_model_atlas(ModelPreview& model, uint32_t resolution = 2048,
-                      const std::set<uint32_t>* onlyMaterials = nullptr, BakeLight light = BakeLight::Game);
+                      const std::set<uint32_t>* onlyMaterials = nullptr, BakeLight light = BakeLight::Game,
+                      const BakeHost& host = {});
 
 /// @brief Human-readable summary of the last load ("9 draws from 9 geosets"),
 ///        or the reason it failed. Shown in the UI's status text.

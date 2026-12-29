@@ -78,6 +78,10 @@ struct VrchatFolderOptions {
     /// Per model material, more key input (the world export's dark-decal flag and
     /// uvScroll entry); missing entries count as null.
     std::vector<nlohmann::json> materialKeyExtras;
+    /// Per model material: the material a map placement's look changes (world_looks.h), -1 = the
+    /// model's own (as a missing entry). A look's entry has "look": {"of": that material}, which is
+    /// not part of its key, and that material's cloth and usedByMeshes.
+    std::vector<int> lookOf;
     /// WP07: where the materials' shaderFacts go. Set (the world export): into this shared table, which
     /// the caller writes as one file, named in materials.json as "shaderFactsFile" = @ref shaderFactsFile
     /// (relative to the folder, e.g. "../../shader_facts.json"). Null (the default): a per-model sidecar

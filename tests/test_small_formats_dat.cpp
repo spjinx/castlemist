@@ -131,7 +131,7 @@ CM_TEST(pimg_dat, solid_colour_pages_across_every_atlas) {
     Gw2Dat none;  // composites with no archive: no texture decodes, the canvas and note are the same
     // The canvas composite_pimg makes for a grid of gw x gh pages.
     auto canvas = [](const ex::PimgAtlas& a, long long gw, long long gh) {
-        const long long fw = gw * a.tileW, fh = gh * a.tileH;
+        const long long fw = gw * a.shownLayers() * a.tileW, fh = gh * a.tileH;
         const double scale = std::min(1.0, 2048.0 / double(std::max(fw, fh)));
         return std::make_pair(uint32_t(std::max(1, int(fw * scale))), uint32_t(std::max(1, int(fh * scale))));
     };

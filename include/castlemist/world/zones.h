@@ -34,6 +34,7 @@ struct ZoneLayer {
     std::vector<ZoneLayerModel> models;
     bool hasSubModel = false;       ///< `subModel` is non-null
     ZoneLayerModel subModel;        ///< as stored when hasSubModel (its `model` set like the others)
+    int8_t materialTakesColor = -1; ///< zone_tint.h: 1 / 0 = its own material does / does not take the plants' colour; -1 = none
 };
 
 /// @brief One `zoneArray` entry (spec D2).

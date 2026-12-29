@@ -111,10 +111,14 @@ void world_fog_ramp_off(float& start, float& end) {
     end = 2e30f;
 }
 
-int game_lod(float radiusW, float d2, int lodCount) {
+int game_lod(float radiusW, float d2, int lodCount, const float* switchAt) {
     if (lodCount <= 1 || !std::isfinite(d2) || !std::isfinite(radiusW)) return 0;
-    const float sr = radiusW / std::sqrt(std::max(d2, 1e-4f));   // ~ tan(angular radius)
-    const int lod = (sr > 0.20f) ? 0 : (sr > 0.06f ? 1 : (sr > 0.02f ? 2 : 3));
+    const float dist = std::sqrt(std::max(d2, 1e-4f)), sr = radiusW / dist;   // ~ tan(angular radius)
+    int lod = (sr > 0.20f) ? 0 : (sr > 0.06f ? 1 : (sr > 0.02f ? 2 : 3));
+    if (switchAt && sr > 0.01f) {
+        const float edge = dist - radiusW;
+        lod = std::min(lod, edge < switchAt[0] ? 0 : (edge < switchAt[1] ? 1 : 2));
+    }
     return std::min(lod, lodCount - 1);
 }
 

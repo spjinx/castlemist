@@ -47,6 +47,10 @@ once the collision is ready. If you fall too far, you go back to safe ground.
 | **Materials** | real textures and lighting. Off: plain grey shapes. |
 | **Motion** | plays animated props and moving textures. Off: freezes them. |
 
+Up close, buildings, props and the ground get their full-size textures a
+moment after you arrive. When memory runs short, the ones you
+left behind go back to small.
+
 ## Layers
 
 | Button | Shows |
@@ -54,11 +58,58 @@ once the collision is ready. If you fall too far, you go back to safe ground.
 | **Terrain**, **Props**, **Water** | each part of the map |
 | **Collision** | the walls you bump into (off at first) |
 | **Foliage** | grass, plants and trees. Its arrow picks **Colliders** (trees you bump into) or **All**. |
+| **Homestead** | the decorations of an open homestead layout. Grey without one. |
+
+Pictures on the ground and walls, like snow, dirt and paint, show with the
+ground or the prop they are on.
+
+## Homestead layouts
+
+The game can save the decorations of your homestead to an XML file. Castlemist
+shows that file on its map.
+
+1. Press **Open layout…** in the Map Window and pick the file. Or drop the file
+   on the window, or use **Tools > Open homestead layout...**.
+2. The homestead's map opens with every decoration in its place.
+3. A line under the buttons says how many were placed, and which ones could not
+   be.
+
+- **Frame layout** flies to a spot where you see the whole layout.
+- **Homestead** hides and shows the decorations. The map's own props stay.
+- **Take layout away** shows the map without them.
+- If another map is open, Castlemist changes to the layout's own map and tells
+  you.
+- The open layout goes along when you export this map for Blender or Unity.
+- The file does not say which colors you gave your decorations, so they have
+  their normal colors.
+- You can walk through decorations. Only the map's own walls stop you.
+- Castlemist only reads the file. It never changes it.
+
+## Effects and sounds
+
+| Button | Does |
+| --- | --- |
+| **Effects** | shows the fire, smoke, water, dust and lightning near you, the light of lamps and torches, and rain and snow |
+| **Sounds** | plays the sounds of the props near you, and the map's background sound (off at first) |
+
+- Castlemist remembers both buttons for next time.
+- Far effects fade out, to keep the view fast.
+- Effects need **Materials**, **Shader** or **In-game**, and the **Props** layer. **Motion** off freezes them.
+- Sounds get louder as you get closer, and come from the left or the right.
+  They need the file list.
+- Castlemist looks for a map's sounds when you first press **Sounds**. That
+  takes a few seconds.
+- A grey button means there is nothing to show or play. Point at it to see why.
+- Effects move with a prop that moves. Plants have theirs too, with the **Foliage** layer on.
+- Lamps glow the way they do at night when **Night** is on. They cast no shadows.
+- Rain and snow fall on maps that always have them. They fall indoors too.
+- Trails behind moving things aren't drawn. Weather sounds don't play.
 
 ## Prop list
 
 Press **Prop list** to see every prop on the map, in folders, with a small
-picture. Each row says how many times the prop is placed.
+picture. The picture shows the look that most copies have on this map. Each row
+says how many times the prop is placed.
 
 1. Type a name or a file ID to shorten the list.
 2. Click a prop. The view flies to one copy of it, and every copy turns green.
@@ -85,7 +136,7 @@ The **Warnings** button lists what Castlemist couldn't read, and every value
 that is a guess. **UNPROVEN** means the game data doesn't settle it.
 **castlemist's choice** means Castlemist picked the number.
 
-Not drawn yet: shadows, reflections, glow maps and particles.
+Not drawn yet: shadows, reflections and glow maps.
 
 **See also:** [Maps and skies](../viewers/maps.md),
 [Unity: maps and worlds](../../unity/worlds.md),

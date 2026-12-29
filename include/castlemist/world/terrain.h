@@ -98,6 +98,14 @@ TerrainHeightfield terrain_heightfield(const Terrain& t, int cx0, int cy0, int b
 ///        Both 0 when the terrain has no samples.
 void terrain_up_range(const Terrain& t, float& hMin, float& hMax);
 
+/// @brief A PIMG page's `solidColor` (stored B, G, R, A) as R, G, B, A.
+inline void solid_page_rgba(const uint8_t stored[4], uint8_t rgba[4]) {
+    rgba[0] = stored[2];
+    rgba[1] = stored[1];
+    rgba[2] = stored[0];
+    rgba[3] = stored[3];
+}
+
 /// @brief Fill every chunk's TerrainMaterial from `trn.materials` and the
 ///        terrain's paged image (docs/research/gw2-world-frame.md §4).
 ///

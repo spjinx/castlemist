@@ -12,6 +12,7 @@ A cinematic file is a timeline. The viewer shows:
 | **Tracks** | each track's keys over time |
 | **Dialogue** | the lines spoken, with time, speaker and voice |
 | **Resources** | the files the scene uses. Click one to open it. |
+| **3D** | the scene, played |
 
 ![A cinematic's timeline: track groups and their keys over time](../../assets/v060/cinematics.png)
 
@@ -33,15 +34,8 @@ the group and value ranges suggest it. **Unknown** leaves the type uninterpreted
 - **Hide empty tracks** keeps tracks with any curve, flag or event key.
 - **Keys & properties** lists static values, file references and every timed key.
   Events include both tokens, all four flags and all four values.
-- **Swatches** appears for lights with matching key times on 7, 8 and 9. It treats
-  those channels as red, green and blue in that order. The order and colour space
-  are uncertain.
-
-Curve plots use provisional per-second Hermite tangents. On file 47718,
-sequence 1, group 196 (zero-based), channel 9, the first segment goes from 163
-to 255. At its midpoint the plot gives 591.60, while normalized tangents give
-220.50. Both match the stored endpoints. A matching in-game frame is still needed
-to tell which interpolation the client uses.
+- **Swatches** appears for lights with matching key times on 7, 8 and 9: blue, green
+  and red.
 
 Dialogue times mark text loads, not when a line leaves the screen. The movie
 shows and hides its lines as the scene says: see [Subtitles](#subtitles).
@@ -50,6 +44,30 @@ The reader counts repeated text references toward a scene limit of 65,536 entrie
 and 1,048,576 UTF-16 units. Exceeding either limit drops the text list and leaves
 the timeline available. The dialogue list and the info text each have a
 separate limit of 1,048,576 copied UTF-16 units. After that, lines show `[text truncated]`.
+
+### Play a scene in 3D
+
+Open the **3D** tab. Castlemist loads the scene's models, then its map. You can
+press play as soon as the models are in. **Cancel** stops the loading and keeps
+what is there.
+
+- **Play** or Space starts and stops. Drag the bar to jump.
+- **Scene camera** shows what the scene's cameras see, with their cuts.
+- **Free camera** lets you look around: drag to look, W A S D to move, Q and E for
+  down and up, Shift for faster. The mouse wheel moves you forward and back.
+- Spoken lines play at their time, with their text under the picture.
+
+A line under the picture says what is missing. Some things are never shown:
+
+- your own character, and actors the game picks while it runs (they are counted)
+- pictures, movies and effects laid over the screen
+- music and sound effects
+- leaves and grass, and moving parts of the map
+
+When the scene names no map, or the map is not in your archive, the models stand
+on a plain floor. Without the index Castlemist cannot find the map: build it with
+**File > Build Index DB**. Lights have the scene's colours there, but shine from where you
+look: the direction in the file is not understood yet.
 
 ## Videos (Bink)
 

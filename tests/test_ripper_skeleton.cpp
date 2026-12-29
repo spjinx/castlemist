@@ -4,7 +4,9 @@
 
 #include "test_framework.h"
 
+#include "castlemist/extract/back_item.h"
 #include "castlemist/ripper/skeleton_merge.h"
+#include "castlemist/ripper/vrchat.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "internal.h"
 
@@ -124,6 +126,102 @@ CM_TEST(skeleton, merge_appends_missing_joints_under_their_named_parent) {
     CHECK_EQ(body.meshes.back().vertices[0].bidx[0], 2u);
 }
 
+namespace {
+
+// Where a joint's locals put a point of the model at rest, as an exported skin does: model -> bone
+// by invWorld, then up the chain of locals.
+std::array<double, 3> at_rest(const ModelPreview& m, int joint, std::array<double, 3> p) {
+    const auto through = [&](const float* t) {   // row vectors
+        std::array<double, 3> q{};
+        for (int c = 0; c < 3; ++c) q[c] = p[0] * t[c] + p[1] * t[4 + c] + p[2] * t[8 + c] + t[12 + c];
+        p = q;
+    };
+    through(m.joints[static_cast<size_t>(joint)].invWorld);
+    for (int j = joint; j >= 0; j = m.joints[static_cast<size_t>(j)].parent) {
+        const ModelJoint& b = m.joints[static_cast<size_t>(j)];
+        const double v[3] = {p[0] * b.localScale[0], p[1] * b.localScale[4], p[2] * b.localScale[8]};
+        const double x = b.localQuat[0], y = b.localQuat[1], z = b.localQuat[2], w = b.localQuat[3];
+        const double t[3] = {2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])};
+        p = {v[0] + w * t[0] + y * t[2] - z * t[1] + b.localPos[0], v[1] + w * t[1] + z * t[0] - x * t[2] + b.localPos[1],
+             v[2] + w * t[2] + x * t[1] - y * t[0] + b.localPos[2]};
+    }
+    return p;
+}
+
+// joint() with its place among its parents', and its size in the model.
+ModelJoint sized(const char* name, int parent, std::array<float, 3> world, std::array<float, 3> local, float size,
+                 float local_size) {
+    ModelJoint j = joint(name, parent, world[0], world[1], world[2]);
+    for (int k = 0; k < 16; ++k)
+        if (k % 4 != 3) j.invWorld[k] /= size;
+    for (int k = 0; k < 3; ++k) {
+        j.localPos[k] = local[static_cast<size_t>(k)];
+        j.localScale[k * 4] = local_size;
+    }
+    return j;
+}
+
+} // namespace
+
+CM_TEST(skeleton, a_piece_whose_rig_has_another_size_stands_where_its_geometry_is) {
+    // The Holographic Dragon Wings (skin 2351): their spine is 0.36 of the body's, and their own bones
+    // hang from it. In the export they were 1 / 0.36 too big.
+    const float k = 0.36f;
+    const auto wings = [&](bool own_root) {
+        ModelPreview m = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, k, k), sized("bone:Spine03", 0, {0, 0, 3.6f}, {0, 0, 10}, k, 1),
+                                     sized("bone:wing", 1, {3.6f, 0, 3.6f}, {10, 0, 0}, k, 1),
+                                     sized("bone:tip", 2, {7.2f, 0, 3.6f}, {10, 0, 0}, k, 1),
+                                     sized("CloudSparkle", 2, {3.6f, 3.6f, 3.6f}, {0, 10, 0}, k, 1)},
+                                    {vertex(3, 0, 4, 2), vertex(9, 1, 4, 3), vertex(0, 0, 3, 1)});
+        if (own_root) m.joints[1].name = "other:Spine";
+        return m;
+    };
+    const ModelPreview man = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1),
+                                         sized("bone:Spine03", 0, {0, 0, 9}, {0, 0, 9}, 1, 1)}, {});
+    for (const bool own_root : {false, true}) {
+        ModelPreview body = man;
+        merge_into(body, wings(own_root));
+        for (const GVertex& v : body.meshes.back().vertices) {
+            const std::array<double, 3> p = at_rest(body, static_cast<int>(v.bidx[0]), {v.px, v.py, v.pz});
+            CHECK_NEAR(p[0], double(v.px), 1e-4);
+            CHECK_NEAR(p[1], double(v.py), 1e-4);
+            CHECK_NEAR(p[2], double(v.pz), 1e-4);
+        }
+        for (const ModelJoint& j : body.joints) {
+            // Blender's rest bones have no size, so a skinned bone has none here; one with only an
+            // effect on it keeps its own, for the effect.
+            const bool effect = j.name == "CloudSparkle";
+            CHECK_NEAR(std::fabs(j.invWorld[0]), effect ? 1 / k : 1.0f, 1e-4f);
+            CHECK_NEAR(j.localScale[0], effect ? k : 1.0f, 1e-4f);
+        }
+    }
+}
+
+CM_TEST(skeleton, a_piece_on_the_same_rig_keeps_its_bones_as_the_file_has_them) {
+    ModelPreview body = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1)}, {});
+    ModelPreview piece = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1),
+                                     sized("bone:Cape01", 0, {0, 2, 4}, {0, 2.0004f, 4}, 1, 1)}, {vertex(0, 2, 4, 1)});
+    merge_into(body, piece);
+    CHECK_EQ(body.joints[1].localPos[1], 2.0004f);   // rounding in the file is no reason to touch it
+}
+
+CM_TEST(skeleton, a_bone_with_its_own_size_keeps_it_when_vrchat_folds_its_parent) {
+    ModelPreview m = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1), sized("bone:Pelvis", 0, {0, 0, 9}, {0, 0, 9}, 1, 1),
+                                 sized("bone:tail", 1, {0, 2, 9}, {0, 2, 0}, 0.36f, 0.36f), sized("bone:hip", 1, {1, 0, 9}, {1, 0, 0}, 1, 1)},
+                                {vertex(0, 3, 9, 2), vertex(1, 0, 9, 3)});
+    make_vrchat_ready(m);
+    int tail = -1, hip = -1;
+    for (size_t i = 0; i < m.joints.size(); ++i) {
+        CHECK(m.joints[i].name != "bone:Pelvis");
+        if (m.joints[i].name.find("tail") != std::string::npos) tail = static_cast<int>(i);
+        if (m.joints[i].name.find("hip") != std::string::npos) hip = static_cast<int>(i);
+    }
+    CHECK(tail >= 0 && hip >= 0);
+    if (tail < 0 || hip < 0) return;
+    CHECK_NEAR(m.joints[static_cast<size_t>(tail)].localScale[0], 0.36f, 1e-5f);
+    CHECK_EQ(m.joints[static_cast<size_t>(hip)].localScale[0], 1.0f);
+}
+
 CM_TEST(skeleton, merge_aligned_moves_another_races_cape_onto_this_back) {
     ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("bone:Spine03", 0, 0, 0, 9),
                                     joint("actionpoint:CHolsterBack", 1, 0, 1, 10)}, {});
@@ -236,6 +334,121 @@ CM_TEST(skeleton, attach_skinned_hangs_a_self_rigged_back_item_on_the_holster) {
     CHECK_NEAR(m.vertices[0].pz, 5.0, 1e-4);
     CHECK_EQ(m.vertices[0].bidx[0], 4u);        // still on Wing02
     CHECK_EQ(m.vertices[1].bidx[0], 1u);        // root-weighted -> the holster
+}
+
+CM_TEST(skeleton, a_back_item_goes_on_the_body_only_as_a_cape) {
+    using castlemist::BackPlace;
+    const auto body = [](std::string_view n) { return n == "ArenaExport" || n == "bone:Spine03" || n == "bone:KneeL"; };
+    const auto at = [&](const std::vector<castlemist::BackJoint>& j) { return castlemist::back_place(j, body); };
+    const castlemist::BackJoint root{"ArenaExport", true, true}, spine{"bone:Spine03", false, true}, cog{"bone:COGCape", false, true},
+        stow{"actionpoint:CStowBack"};
+    CHECK(at({root, spine, cog}) == BackPlace::Body);                                // a cape
+    CHECK(at({root, spine, cog, stow}) == BackPlace::Body);                          // a pack with straps (Cuddly Cat)
+    CHECK(at({root, cog, stow}) == BackPlace::Stow);                                 // fairy wings
+    CHECK(at({root, spine, {"bone:KneeL", false, true}, stow}) == BackPlace::Stow);  // a griffon with a spine and knees
+    CHECK(at({root, {"Wing01", false, true}, stow}) == BackPlace::Stow);             // Mawdrey
+    CHECK(at({root, {"polySurface", false, true}}) == BackPlace::Origin);            // the Guild Backpack
+    CHECK(at({root, spine}) == BackPlace::Body);                                     // made on the body, no cape
+}
+
+CM_TEST(skeleton, a_back_item_is_worn_in_its_stowed_loop) {
+    const auto worn = [](const std::vector<std::string>& names) {
+        return castlemist::back_worn_clip(names.size(), [&](size_t i) { return std::string_view(names[i]); });
+    };
+    CHECK_EQ(worn({"zeropose", "glider08", "stoweda04", "stoweda08"}), 3);  // 04 is the way in, 08 the loop
+    CHECK_EQ(worn({"zeropose", "stoweda12", "stoweda08", "drawna08"}), 2);
+    CHECK_EQ(worn({"zeropose", "StowedA", "Glider"}), 1);
+    CHECK_EQ(worn({"zeropose", "StowingA", "glider08"}), -1);
+    CHECK_EQ(worn({}), -1);
+}
+
+CM_TEST(skeleton, a_pose_becomes_the_rest_and_the_bones_go_with_it) {
+    // A wing half the size, turned a quarter about z; its tip follows; a part the pose hides (size 0).
+    ModelPreview m = model_with({sized("root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1), sized("wing", 0, {2, 0, 0}, {2, 0, 0}, 0.5f, 0.5f),
+                                 sized("tip", 1, {4, 0, 0}, {4, 0, 0}, 0.5f, 1), sized("hidden", 0, {0, 0, 3}, {0, 0, 3}, 1, 1),
+                                 sized("still", 0, {0, 5, 0}, {0, 5, 0}, 1, 1)},
+                                {vertex(3, 0, 0, 1), vertex(6, 0, 0, 2), vertex(1, 0, 4, 3), vertex(0, 6, 1, 4)});
+    m.meshes[0].hasSkin = true;
+    for (GVertex& v : m.meshes[0].vertices) v.nx = 1, v.ny = v.nz = 0;
+    m.meshes[0].morphs.push_back({});
+    m.meshes[0].morphs[0].delta.assign(12, 0.0f);
+    m.meshes[0].morphs[0].delta[0] = 1;
+    const auto still = [](std::vector<float> v) {
+        castlemist::granny::Curve c;
+        c.fmt = castlemist::granny::F_Constant32f;
+        c.dim = static_cast<int>(v.size());
+        c.knots = {0};
+        c.controls = std::move(v);
+        return c;
+    };
+    castlemist::granny::Anim clip;
+    clip.duration = 1;
+    clip.tracks.resize(2);
+    clip.tracks[0].name = "wing";
+    clip.tracks[0].ori = still({0, 0, 0.70710678f, 0.70710678f});
+    clip.tracks[1].name = "hidden";
+    clip.tracks[1].sca = still({0, 0, 0, 0, 0, 0, 0, 0, 0});
+    const ModelPreview before = m;
+    CHECK(pose_at_rest(m, clip, 0));
+    const std::vector<GVertex>& v = m.meshes[0].vertices;
+    CHECK_NEAR(v[0].px, 2.0, 1e-4);   // 1 along the wing: now up its y
+    CHECK_NEAR(v[0].py, 1.0, 1e-4);
+    CHECK_NEAR(v[1].px, 2.0, 1e-4);
+    CHECK_NEAR(v[1].py, 4.0, 1e-4);
+    CHECK_NEAR(v[1].ny, 1.0, 1e-4);
+    CHECK_NEAR(m.meshes[0].morphs[0].delta[1], 1.0, 1e-4);
+    CHECK_NEAR(v[2].px, 0.0, 1e-4);   // in its bone's place, with a normal still
+    CHECK_NEAR(v[2].pz, 3.0, 1e-4);
+    CHECK_NEAR(v[2].nx, 1.0, 1e-4);
+    CHECK_EQ(v[3].py, before.meshes[0].vertices[3].py);
+    for (size_t i = 0; i < v.size(); ++i) {
+        CHECK_EQ(v[i].bidx[0], before.meshes[0].vertices[i].bidx[0]);
+        const std::array<double, 3> p = at_rest(m, static_cast<int>(v[i].bidx[0]), {v[i].px, v[i].py, v[i].pz});
+        CHECK_NEAR(p[0], double(v[i].px), 1e-4);
+        CHECK_NEAR(p[1], double(v[i].py), 1e-4);
+        CHECK_NEAR(p[2], double(v[i].pz), 1e-4);
+    }
+    for (size_t i = 0; i < m.joints.size(); ++i)   // each bone at the size it had, the hidden one too
+        for (int k = 0; k < 9; ++k) CHECK_NEAR(m.joints[i].localScale[k], before.joints[i].localScale[k], 1e-4);
+    CHECK_EQ(m.joints[4].invWorld[13], before.joints[4].invWorld[13]);
+
+    clip.tracks.pop_back();   // the pose it has now: nothing to do, not a bit changed
+    const ModelPreview posed = m;
+    CHECK(!pose_at_rest(m, clip, 0));
+    CHECK_EQ(m.meshes[0].vertices[1].py, posed.meshes[0].vertices[1].py);
+}
+
+CM_TEST(skeleton, a_pets_own_spine_does_not_hang_on_the_body) {
+    // The pet's spine is half the size, and stands 5 from its stow point.
+    ModelPreview body = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1), sized("bone:Spine03", 0, {0, 0, 9}, {0, 0, 9}, 1, 1),
+                                    sized("actionpoint:CHolsterBack", 1, {0, 2, 9}, {0, 2, 0}, 1, 1)}, {});
+    const ModelPreview pet = model_with({sized("bone:root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1), sized("actionpoint:CStowBack", 0, {0, 1, 0}, {0, 1, 0}, 1, 1),
+                                         sized("bone:Spine03", 0, {0, 6, 0}, {0, 6, 0}, 0.5f, 0.5f), sized("bone:tail", 2, {0, 8, 0}, {0, 4, 0}, 0.5f, 1)},
+                                        {vertex(0, 7, 0, 2), vertex(1, 9, 0, 3)});
+    CHECK(attach_skinned(body, pet, "actionpoint:CStowBack", "actionpoint:CHolsterBack"));
+    const std::vector<GVertex>& v = body.meshes.back().vertices;
+    CHECK_NEAR(v[0].py, 8.0, 1e-4);   // 6 behind the stow point, now behind the holster
+    CHECK_NEAR(v[0].pz, 9.0, 1e-4);
+    CHECK_EQ(body.joints[v[0].bidx[0]].name, std::string("back:bone:Spine03"));
+    CHECK_EQ(body.joints[v[1].bidx[0]].name, std::string("bone:tail"));
+    for (const GVertex& p : v) {
+        const std::array<double, 3> q = at_rest(body, static_cast<int>(p.bidx[0]), {p.px, p.py, p.pz});
+        CHECK_NEAR(q[0], double(p.px), 1e-4);
+        CHECK_NEAR(q[1], double(p.py), 1e-4);
+        CHECK_NEAR(q[2], double(p.pz), 1e-4);
+        CHECK_NEAR(std::fabs(body.joints[p.bidx[0]].invWorld[0]), 1.0, 1e-4);   // Blender's rest bones have no size
+    }
+}
+
+CM_TEST(skeleton, a_back_item_without_a_stow_point_hangs_by_its_origin) {
+    ModelPreview body = model_with({joint("ArenaExport", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 0, 2, 9)}, {});
+    const ModelPreview bag = model_with({joint("ArenaExport", -1, 0, 0, 0), joint("polySurface", 0, 0, 0, 0)}, {vertex(1, 3, 0, 1)});
+    CHECK(!attach_skinned(body, bag, "actionpoint:CStowBack", "actionpoint:CHolsterBack"));
+    CHECK(attach_skinned(body, bag, "", "actionpoint:CHolsterBack"));
+    const GVertex& v = body.meshes.back().vertices[0];
+    CHECK_NEAR(v.px, 1.0, 1e-4);
+    CHECK_NEAR(v.py, 5.0, 1e-4);
+    CHECK_NEAR(v.pz, 9.0, 1e-4);
 }
 
 CM_TEST(skeleton, local_from_bind_recovers_a_rotated_local) {

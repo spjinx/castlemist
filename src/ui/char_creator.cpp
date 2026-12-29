@@ -3,10 +3,12 @@
 
 #include "castlemist/ui/char_creator.h"
 
+#include "detail/app_state.h"
 #include "detail/tool_worker.h"
 
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/assemble.h"
@@ -19,8 +21,8 @@ namespace castlemist::ui::char_editor {
 namespace rp = castlemist::ripper;
 
 namespace {
-constexpr int kComposeJob = 1, kBuildJob = 2, kSlotJob = 16;   // + the slot
-constexpr UINT_PTR kComposeTimer = 1, kPutTimer = 2;
+constexpr int kComposeJob = 1, kBuildJob = 2, kPhotoJob = 3, kInfuseJob = 4, kSlotJob = 16;   // + the slot
+constexpr UINT_PTR kComposeTimer = 1, kPutTimer = 2, kInfuseTimer = 3;
 constexpr UINT kComposeRestMs = 150;   // a quick run of edits is composed once
 } // namespace
 
@@ -44,11 +46,19 @@ CharCreator::CharCreator(HWND parent, Gw2Dat& dat) : dat_(dat) {
     worker_->on_timer = [this](UINT_PTR id) {
         if (id == kComposeTimer) compose();
         if (id == kPutTimer) put_next();
+        if (id == kInfuseTimer) infuse_next();
     };
     editor_ = std::make_unique<Editor>(dat, game_->view());
+    g_app->on_game_views_emptied[this] = [this] {
+        pose_ = preview::bind_pose();   // no clock runs on
+        game_->changed();
+        if (on_emptied) on_emptied();
+    };
 }
 
-CharCreator::~CharCreator() = default;
+CharCreator::~CharCreator() {
+    if (g_app) g_app->on_game_views_emptied.erase(this);
+}
 
 void CharCreator::edited() {
     stale_ = true;
@@ -87,8 +97,11 @@ bool CharCreator::build(const character::CharacterManifest& manifest, const rp::
 }
 
 void CharCreator::prepare(std::shared_ptr<const Editor::Plan> plan) {
+    if (g_app && g_app->views_down) wake_lost_views();   // the view it goes on
     building_ = true;
     coming_.clear();
+    ++infusion_;
+    infusing_ = false;
     const unsigned build = ++build_;
     worker_->post(kBuildJob, dat_.file_info.file_path, [this, build, plan = std::move(plan)](Gw2Dat* dat) -> ToolWorker::Done {
         std::shared_ptr<Editor::Groundwork> ground = dat ? Editor::prepare(*dat, *plan) : nullptr;
@@ -104,6 +117,9 @@ void CharCreator::prepare(std::shared_ptr<const Editor::Plan> plan) {
             }
             // The character before stays, and one still going on is finished first.
             while (putting_) put_next();
+            // Nobody was told of that one, as this was on its way: the window is told now, still building.
+            if (const std::optional<std::vector<std::string>> notes = std::exchange(untold_, std::nullopt); notes && on_built)
+                on_built({}, *notes);
             building_ = false;
             if (on_built) on_built(error, {});
         };
@@ -121,6 +137,8 @@ void CharCreator::put_next() {
     const bool there = editor_->live();
     if (there) started();
     game_->hold(false);
+    untold_.reset();
+    if (!newest && there) untold_ = done.notes;   // a later build is on its way; when that fails, this is the character shown
     if (newest && on_built) on_built(there ? "" : "the Game 1:1 view is gone", done.notes);
 }
 
@@ -178,6 +196,43 @@ void CharCreator::remove(Slot slot) {
     change(slot, 0, [this, slot] { return editor_->want_remove(slot); }, [slot](Editor& ed, std::string&) { return ed.remove(slot), true; });
 }
 
+void CharCreator::infuse(uint32_t id) {
+    const std::string error = building_ ? "the character is still being built" : live() ? "" : "build a character first";
+    if (!error.empty()) {
+        if (on_infused) on_infused(error);
+        return;
+    }
+    infusing_ = true;
+    infuse_error_.clear();
+    const unsigned mine = ++infusion_;
+    worker_->post(kInfuseJob, dat_.file_info.file_path,
+                  [this, id, mine, race = editor_->races()[static_cast<size_t>(editor_->race())]](Gw2Dat* dat) -> ToolWorker::Done {
+                      auto effects = dat && id ? Editor::read_infusion(*dat, id, race) : nullptr;
+                      return [this, id, mine, effects = std::move(effects)] {
+                          if (mine != infusion_) return;   // another was asked for since
+                          if (id && !effects) {
+                              infusing_ = false;
+                              if (on_infused) on_infused("item " + std::to_string(id) + " is no infusion with a look");
+                              return;
+                          }
+                          editor_->set_infusion(id, effects);
+                          infuse_next();
+                      };
+                  });
+}
+
+// By a timer, as put_next().
+void CharCreator::infuse_next() {
+    if (!infusing_) return;
+    if (editor_->infuse_next(infuse_error_)) {
+        game_->changed();
+        return worker_->set_timer(kInfuseTimer, 1);
+    }
+    infusing_ = false;
+    edited();
+    if (on_infused) on_infused(infuse_error_);
+}
+
 // ---- the pane --------------------------------------------------------------------------
 
 // Until the first composed character is in, Game 1:1 stays on show.
@@ -230,7 +285,8 @@ void CharCreator::reset_view() {
 std::string CharCreator::note() const {
     if (!game_) return "No 3D view: " + error_ + ".";
     if (building_) return "Building the character...";
-    if (!live()) return {};
+    if (!live())
+        return editor_->race() < 0 ? std::string() : "The graphics card was reset. Press Build to see it again.";
     if (changing()) return "Reading the piece...";
     if (mode_ == PaneMode::Game11) return "Drawn with the game's own shaders. Drag to turn, wheel to zoom.";
     if (busy_ || stale_) return "Putting the character together for this view...";
@@ -245,6 +301,43 @@ bool CharCreator::save_frame(const std::string& bmp_path, RECT& screen_rect) {
 
 unsigned long long CharCreator::frames() const {
     return !game_ ? 0 : shows_model() ? model_->frames() : game_->frames();
+}
+
+shell::PhotoSource CharCreator::photo() {
+    shell::PhotoSource src;
+    if (!live() || !model_) return src;
+    src.name = "Character";
+    src.view = [this]() -> ModelSurface* { return shows_model() && !stale_ && !busy_ ? model_.get() : nullptr; };
+    src.stop_load = [this] {
+        if (photo_stop_) *photo_stop_ = true;
+    };
+    src.load = [this](shell::PhotoSource::Loaded done) {
+        if (photo_stop_) *photo_stop_ = true;
+        photo_stop_ = std::make_shared<std::atomic<bool>>(false);
+        character::CharacterManifest manifest;
+        rp::AssemblyOptions opt;
+        editor_->composed(manifest, opt);
+        opt.keep_covered_body = true;   // as compose()
+        opt.game_materials = true;
+        opt.animations = true;
+        worker_->post(kPhotoJob, {}, [done, opt, manifest = std::move(manifest), dat = dat_.file_info.file_path,
+                                      stop = photo_stop_](Gw2Dat*) mutable -> ToolWorker::Done {
+            opt.cancel = stop.get();
+            auto model = std::make_shared<ModelPreview>();
+            std::string error;
+            try {
+                const rp::AssemblyReport report = rp::assemble_character_model(manifest, dat, *model, opt);
+                if (!report.ok) error = report.error.empty() ? "the character could not be put together" : report.error;
+                rp::glow_into_diffuse(*model);
+                fit_model_bounds(*model);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            if (*stop) return nullptr;
+            return [done, model, error] { done(error.empty() ? model : nullptr, error); };
+        });
+    };
+    return src;
 }
 
 void CharCreator::compose() {

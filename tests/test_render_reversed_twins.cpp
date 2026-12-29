@@ -8,8 +8,10 @@
 #include "reversed_twins.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -153,4 +155,53 @@ CM_TEST(reversed_twins, pairs_with_32_bit_indices) {
     };
     CHECK_EQ(r::partitionReversedTwins(idx, pos), size_t(6));
     CHECK_EQ(idx[6], uint32_t(5));  // the lone triangle goes last
+}
+
+// Against a plain look at every pair of triangles, on random triangles over a few points: many
+// duplicates, twins, degenerates, bad coordinates and corners that differ in skinning only.
+CM_TEST(reversed_twins, matches_a_search_over_every_pair) {
+    std::mt19937 rng(94);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float coords[] = {0.0f, -0.0f, 1.0f, 2.5f};
+    size_t pairedEver = 0;
+    for (int round = 0; round < 200; ++round) {
+        struct Vertex { Pos p; uint32_t bone; };
+        std::vector<Vertex> verts(6 + rng() % 40);
+        for (Vertex& v : verts) {
+            v = {{coords[rng() % 4], coords[rng() % 4], coords[rng() % 3]}, static_cast<uint32_t>(rng() % 8 ? 1 : 2)};
+            if (rng() % 40 == 0) v.p[1] = inf;
+        }
+        std::vector<uint16_t> idx(3 * (1 + rng() % 60) + rng() % 3);
+        for (uint16_t& i : idx) i = static_cast<uint16_t>(500 + rng() % verts.size());
+        const auto pos = [&](uint16_t i) { return verts[i - 500].p; };
+        const auto bones = [&](uint16_t i) { return r::CornerInfluence{verts[i - 500].bone, 0, 0, 0}; };
+
+        const size_t tris = idx.size() / 3;
+        auto same = [&](uint16_t a, uint16_t b) { return pos(a) == pos(b) && bones(a) == bones(b); };
+        auto usable = [&](size_t t) {
+            const Pos a = pos(idx[t * 3]), b = pos(idx[t * 3 + 1]), c = pos(idx[t * 3 + 2]);
+            for (const Pos& p : {a, b, c})
+                for (const float x : p)
+                    if (!std::isfinite(x)) return false;
+            return a != b && b != c && a != c;
+        };
+        std::vector<uint16_t> pairs, lone;
+        for (size_t t = 0; t < tris; ++t) {
+            bool twin = false;
+            for (size_t o = 0; o < tris && !twin; ++o)
+                for (size_t turn = 0; turn < 3 && !twin && usable(t) && usable(o); ++turn)
+                    twin = same(idx[t * 3], idx[o * 3 + turn]) && same(idx[t * 3 + 1], idx[o * 3 + (turn + 2) % 3]) &&
+                           same(idx[t * 3 + 2], idx[o * 3 + (turn + 1) % 3]);
+            auto& out = twin ? pairs : lone;
+            out.insert(out.end(), idx.begin() + static_cast<std::ptrdiff_t>(t * 3), idx.begin() + static_cast<std::ptrdiff_t>(t * 3 + 3));
+        }
+        const size_t want = pairs.size();
+        pairs.insert(pairs.end(), lone.begin(), lone.end());
+        pairs.insert(pairs.end(), idx.begin() + static_cast<std::ptrdiff_t>(tris * 3), idx.end());
+
+        CHECK_EQ(r::partitionReversedTwins(idx, pos, bones), want);
+        CHECK(idx == pairs);
+        pairedEver += want;
+    }
+    CHECK(pairedEver > 0);
 }

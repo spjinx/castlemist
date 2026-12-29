@@ -172,6 +172,13 @@ std::shared_ptr<const ShaderRecipe> build_shader_recipe(const castlemist::model:
 /// anything else, or a blob that does not decode, is false. Never throws.
 bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob);
 
+/// True when ModelColor, the colour a map gives a placement, multiplies everything the drawn
+/// shaders take from the material's own textures. False when it is on a part only: the glow
+/// (AMAT 195330), a second texture laid over the first (88452), a masked area (81779). A vertex
+/// shader that reads it hands it on as the vertex colour, which counts as the whole
+/// (the foliage of AMAT 57644). Never throws.
+bool placement_colours_all(const castlemist::model::AmatSet& set, int vsIdx, int psIdx);
+
 /// True when the pixel shader draws the colour of the scene behind the surface (AMAT texture
 /// role 36, the copy refracting glass and heat haze read): one of its r, g, b reaches the
 /// output colour. Reading that texture only for a discard or the alpha does not count.

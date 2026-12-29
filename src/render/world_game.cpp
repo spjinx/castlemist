@@ -14,6 +14,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <map>
@@ -313,6 +314,9 @@ bool WorldGamePass::build_mat(ID3D11Device* dev, const GameMaterial& c, const Mo
         }
     };
     plan(c.vsUniforms, c.vsConstBuf, c.vsConsts, g.vsBase, g.vsDyn);
+    g.colourOff = -1;
+    for (const GameShaderUniform& u : c.vsUniforms)
+        if (u.type != 0 && u.name == "ModelColor") g.colourOff = u.byteOff;
     plan(c.psUniforms, c.psConstBuf, c.psConsts, g.psBase, g.psDyn);
     g.blintOff = -1;
     if (std::any_of(c.psUniforms.begin(), c.psUniforms.end(),
@@ -405,7 +409,16 @@ bool WorldGamePass::build_mat(ID3D11Device* dev, const GameMaterial& c, const Mo
     return true;
 }
 
-void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& preview, const GameVals& vals) {
+/// Takes the parts @p hidden (ascending) out of every LOD.
+static void leave_out(std::vector<std::vector<GameModelWorld::Sub>>& lodSubs, const std::vector<int>& hidden) {
+    for (auto& subs : lodSubs)
+        std::erase_if(subs, [&](const GameModelWorld::Sub& s) {
+            return std::binary_search(hidden.begin(), hidden.end(), s.mesh);
+        });
+}
+
+void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& preview, const GameVals& vals,
+                          const std::vector<int>& hidden) {
     if (m >= models_.size()) return;
     GameModelWorld& gm = models_[m];
     if (gm.built || !gm.game) return;
@@ -505,6 +518,10 @@ void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& pre
         scrolls_ = scrolls_ || !gm.mats[s.mat].vsScroll.empty() || !gm.mats[s.mat].psScroll.empty();
     gm.state = GameModelWorld::State::Waiting;   // until its textures settle (state())
     gm.game.reset();   // the CPU copy is not needed once built (the window keeps its own)
+    if (!hidden.empty()) {
+        gm.wholeSubs = gm.lodSubs;
+        leave_out(gm.lodSubs, hidden);
+    }
     ++built_;
 }
 
@@ -514,6 +531,7 @@ void WorldGamePass::build_swap(uint32_t slot, uint32_t base, const ModelPreview&
     GameModelWorld& gm = models_[slot];
     gm = models_[base];
     if (gm.state == GameModelWorld::State::NoShader) return;
+    if (!gm.wholeSubs.empty()) gm.lodSubs = std::exchange(gm.wholeSubs, {});
     gm.state = GameModelWorld::State::Waiting;
     gm.texturesSettled = false;
     for (size_t i = 0; i < gm.mats.size() && i < preview.materials.size(); ++i) {
@@ -526,6 +544,19 @@ void WorldGamePass::build_swap(uint32_t slot, uint32_t base, const ModelPreview&
             if (to == own) continue;
             g.texFile[k] = to;
             g.ownFile[k] = own;
+        }
+    }
+    leave_out(gm.lodSubs, changes.hidden);
+    if (changes.color != std::array<uint8_t, 4>{}) {
+        const std::array<float, 4> c = castlemist::world::model_color(changes.color);
+        for (GameMatWorld& g : gm.mats) {
+            if (!g.constAt) continue;
+            for (const GameMatWorld::ConstAt& at : *g.constAt) {
+                std::vector<uint8_t>& to = at.in == GameMatWorld::ConstAt::Ps ? g.psBase
+                                           : at.in == GameMatWorld::ConstAt::Vs ? g.vsBase : g.vsSkinBase;
+                if (at.name != "modelcolor" || static_cast<size_t>(at.off) + sizeof c > to.size()) continue;
+                std::memcpy(&to[static_cast<size_t>(at.off)], c.data(), sizeof c);
+            }
         }
     }
     // A value is for one mesh: that mesh gets a material of its own, as others may share it.
@@ -732,7 +763,7 @@ void WorldGamePass::light_prepass(ID3D11DeviceContext* ctx, const std::vector<Pr
     put(2, "shBlue");
     put(3, "shSun");
     put(4, "shSunColor");
-    sh[20] = kLightBufferEncode;
+    sh[20] = light_encode();
     D3D11_MAPPED_SUBRESOURCE lms;
     if (SUCCEEDED(ctx->Map(lightCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lms))) {
         std::memcpy(lms.pData, sh, sizeof sh);
@@ -800,7 +831,8 @@ ID3D11Buffer* WorldGamePass::cbuffer(ID3D11Device* dev, size_t bytes, bool vs) {
 }
 
 void WorldGamePass::write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const std::vector<uint8_t>& base,
-                             const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll) {
+                             const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll,
+                             int colourOff, uint32_t tint) {
     D3D11_MAPPED_SUBRESOURCE ms;
     if (FAILED(ctx->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
     uint8_t* p = static_cast<uint8_t*>(ms.pData);
@@ -809,6 +841,11 @@ void WorldGamePass::write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const st
         const int v = static_cast<int>(d.var);
         const float* src = v <= static_cast<int>(GameDyn::WorldView) ? inst_[v] : frame_.v[v];
         std::memcpy(p + d.off, src, static_cast<size_t>(d.vec4s) * 16);
+    }
+    if (tint && colourOff >= 0 && static_cast<size_t>(colourOff) + 12 <= base.size()) {   // alpha stays the base's
+        const float c[3] = {static_cast<float>(tint & 255) / 255.0f, static_cast<float>((tint >> 8) & 255) / 255.0f,
+                            static_cast<float>((tint >> 16) & 255) / 255.0f};
+        std::memcpy(p + colourOff, c, sizeof c);
     }
     for (const GameUvScroll& s : scroll) {
         if (static_cast<size_t>(s.byteOff) + 16 > base.size()) continue;
@@ -894,7 +931,8 @@ void WorldGamePass::bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& 
 
 int WorldGamePass::draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m,
                                      const std::vector<const Mat4*>& worlds, const TextureCache& tex,
-                                     ID3D11DepthStencilState* dss, size_t& tris, int lod) {
+                                     ID3D11DepthStencilState* dss, size_t& tris, int lod,
+                                     const std::vector<uint32_t>* tints) {
     const std::vector<GameModelWorld::Sub>* subs = subs_at(m, lod);
     if (!subs || worlds.empty()) return 0;
     GameModelWorld& gm = models_[m];
@@ -916,10 +954,11 @@ int WorldGamePass::draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx
         if (!vcb || !pcb) continue;
         bind_material(ctx, g, vcb, pcb, tex);
         ctx->OMSetBlendState(g.opaqueBlend, nullptr, 0xffffffff);
-        const bool vsInst = perInstance(g.vsDyn), psInst = perInstance(g.psDyn);
+        const bool vsInst = perInstance(g.vsDyn) || (tints && g.colourOff >= 0), psInst = perInstance(g.psDyn);
         for (size_t i = 0; i < worlds.size(); ++i) {
             set_instance(*worlds[i]);
-            if (vsInst || i == 0) write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll);
+            if (vsInst || i == 0)
+                write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll, g.colourOff, tints && i < tints->size() ? (*tints)[i] : 0);
             if (psInst || i == 0) write_cb(ctx, pcb, g.psBase, g.psDyn, g.psScroll);
             ctx->DrawIndexed(s.count, s.first, 0);
             tris += s.count / 3;
@@ -931,7 +970,7 @@ int WorldGamePass::draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx
 
 int WorldGamePass::draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const Mat4& world,
                                  bool blendedPass, const TextureCache& tex, ID3D11DepthStencilState* dss,
-                                 ID3D11DepthStencilState* dssNoWrite, size_t& tris, int lod) {
+                                 ID3D11DepthStencilState* dssNoWrite, size_t& tris, int lod, uint32_t tint) {
     const std::vector<GameModelWorld::Sub>* subs = subs_at(m, lod);
     if (!subs) return 0;
     GameModelWorld& gm = models_[m];
@@ -946,7 +985,7 @@ int WorldGamePass::draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, ui
         ID3D11Buffer* vcb = cbuffer(dev, g.vsBase.size(), true);
         ID3D11Buffer* pcb = cbuffer(dev, g.psBase.size(), false);
         if (!vcb || !pcb) continue;
-        write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll);
+        write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll, g.colourOff, tint);
         write_cb(ctx, pcb, g.psBase, g.psDyn, g.psScroll);
         bind_material(ctx, g, vcb, pcb, tex);
         if (blendedPass) {
@@ -1139,5 +1178,7 @@ int WorldGamePass::draw_water(ID3D11Device* dev, ID3D11DeviceContext* ctx, const
     frame_ = keep;
     return 1;
 }
+
+float WorldGamePass::light_encode() { return kLightBufferEncode; }
 
 } // namespace castlemist::render

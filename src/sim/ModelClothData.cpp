@@ -56,7 +56,7 @@ ClothLoadResult loadModelClothData(const ModelClothDataView&  cloth,
         const ModelClothConstraint& c = cPtr[i];
         if (c.relationship == CLOTH_REL_WELD) {
             // Weld: snap vertIndexB onto vertIndexA every relax pass.
-            out.welds.push_back(ClothWeld{ c.vertIndexA, c.vertIndexB });
+            out.welds.push_back(ClothWeld{ c.vertIndexB, c.vertIndexA });
         } else {
             ClothConstraint e;
             e.a          = c.vertIndexA;

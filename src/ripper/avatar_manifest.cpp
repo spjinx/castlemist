@@ -232,6 +232,8 @@ json avatar_manifest_json(const AvatarManifestInput& in) {
                                      {"fileIds", piece.file_ids},
                                      {"dyes", std::move(dyes)}});
         }
+        if (!c.look_slots.empty()) src["dressUp"] = {{"look", c.look}, {"changed", c.look_slots}};
+        if (c.infusion) src["infusion"] = {{"itemId", c.infusion}, {"name", c.infusion_name}};
     }
     j["source"] = std::move(src);
 

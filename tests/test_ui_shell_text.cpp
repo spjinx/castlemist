@@ -9,6 +9,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/core/text.h"
 #include "castlemist/ui/shell_text.h"
 
 #include <windows.h>
@@ -766,7 +767,7 @@ CM_TEST(shell_text, ansi_text_past_the_show_limit_holds_only_what_is_shown) {
     CHECK(doc->truncated());
     // Every byte is one character in a single-byte code page; then the "\r\n" is one.
     CPINFO cp{};
-    if (GetCPInfo(CP_ACP, &cp) && cp.MaxCharSize == 1) CHECK_EQ(doc->total_chars(), s.size() - 1);
+    if (GetCPInfo(castlemist::core::text_code_page(), &cp) && cp.MaxCharSize == 1) CHECK_EQ(doc->total_chars(), s.size() - 1);
     CHECK(!doc->note().empty());
 }
 

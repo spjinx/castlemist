@@ -181,6 +181,45 @@ CM_TEST(model_view, a_camera_is_read_and_put_back) {
     r::destroy_view(view);
 }
 
+// A model loaded before its view has a size is framed again when it gets one, but only while the
+// camera is where the home view left it.
+CM_TEST(model_view, the_home_view_follows_the_window_until_it_is_turned) {
+    if (!view_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    HWND wnd = view_window(300, 300);
+    r::View* view = r::create_view();
+    {
+        r::ViewScope scope(view);
+        CHECK(r::initialize(wnd));
+        CHECK_FALSE(r::refit_home_view(1.0f));   // no home view yet
+        r::set_model(square_model(1.0f));
+        r::home_view(2.0f);
+        const float wide = r::camera().distance;
+        CHECK(r::refit_home_view(0.4f));
+        const float narrow = r::camera().distance;
+        CHECK(narrow > 1.3f * wide);
+        CHECK(r::refit_home_view(2.0f));
+        CHECK_NEAR(r::camera().distance, wide, 1e-5f);
+        // The model drawn again with the camera kept (a collision file's picks): it goes on following.
+        const r::Camera kept = r::camera();
+        r::set_model(square_model(1.0f));
+        r::home_view(2.0f);
+        r::set_camera(kept);
+        CHECK(r::refit_home_view(0.4f));
+        CHECK_NEAR(r::camera().distance, narrow, 1e-5f);
+        r::home_view(2.0f);
+        r::zoom(0.5f);
+        CHECK_FALSE(r::refit_home_view(0.4f));
+        CHECK_NEAR(r::camera().distance, 0.5f * wide, 1e-5f);
+        r::home_view(2.0f);
+        r::orbit(0.3f, 0.0f);
+        CHECK_FALSE(r::refit_home_view(0.4f));
+        r::reset_view();   // not a home view: a map, a scene
+        CHECK_FALSE(r::refit_home_view(0.4f));
+    }
+    r::destroy_view(view);
+    DestroyWindow(wnd);
+}
+
 // Settings: a new view starts from the renderer's defaults whatever the main view was set
 // to, keeps its own between scopes, and leaves the main view's as they were.
 CM_TEST(model_view, settings_belong_to_their_view) {
@@ -295,6 +334,27 @@ CM_TEST(model_view, parts_follow_the_clip_and_the_picks) {
         CHECK(r::animation_has_motion(1));
         CHECK(!r::animation_has_motion(0));
         CHECK_EQ(r::first_motion_animation(), 1);
+        // Play starts with an own clip that moves bones, not with one that only fades the model.
+        castlemist::granny::Anim fade = swap, walk = swap;
+        walk.tracks.emplace_back().pos.dim = 3;
+        walk.tracks[0].pos.fmt = castlemist::granny::F_K32fC32f;
+        walk.tracks[0].pos.degree = 1;
+        walk.tracks[0].pos.knots = {0.0f, 1.0f};
+        walk.tracks[0].pos.controls = {0, 0, 0, 1, 0, 0};
+        fade.tracks = walk.tracks;   // moves too little to see, as 118599's "Invis"
+        fade.tracks[0].pos.controls = {0, 0, 0, 0.05f, 0, 0};
+        ModelMatConstAnimCPU out;
+        out.hasTrack = true;
+        out.curve.dim = 1;
+        out.curve.knots = {0.0f, 1.0f};
+        out.curve.controls = {1, 0};
+        mp.animClips = {rest, fade, walk, walk};
+        mp.animClipVis.clear();
+        mp.animClipConsts = {{}, {out}, {}, {}};
+        r::set_model(mp);
+        CHECK_EQ(r::first_motion_animation(), 1);
+        CHECK_EQ(r::first_motion_animation(3), 2);
+        CHECK_EQ(r::first_motion_animation(2), 1);   // a borrowed clip never goes before an own one
         r::set_playback_speed(2.0f);
         CHECK_NEAR(r::playback_speed(), 2.0f, 1e-6f);
     }
@@ -330,6 +390,9 @@ CM_TEST(model_view, playback_speed_is_the_views_own) {
     };
     start(a, wa, 1.0f);
     start(b, wb, 2.0f);
+    // The first picture is not timed: the driver may still be compiling the shaders for it.
+    (void)time(a);
+    (void)time(b);
     const float a0 = time(a), b0 = time(b);
     for (int i = 0; i < 10; ++i) {
         Sleep(30);

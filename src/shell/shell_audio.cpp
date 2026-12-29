@@ -708,9 +708,11 @@ void AudioViewer::export_row(int row) {
     if (const cm::ScriptSoundAt at = sound_at(r.item);
         at && script_tabs_[static_cast<size_t>(script_tab_)].tab == cm::ScriptTab::Sounds && !at.sound().label.empty())
         stem = at.sound().label + "_" + std::to_string(r.fileId);
+    // The rows, and the session, can be another entry's once the dialog closes.
+    const uint32_t file = r.fileId;
     const auto path = cm::pick_save_file(app_.top, L"Export the sound", filter.c_str(), wext.c_str() + 1,
                                          cm::file_safe_name(to_wide(stem + ext)));
-    if (path) session_->export_file(r.fileId, *path);
+    if (path && session_) session_->export_file(file, *path);
 }
 
 void AudioViewer::open_file_entry(uint32_t fileId) {

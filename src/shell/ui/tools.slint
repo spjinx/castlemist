@@ -60,6 +60,7 @@ export struct PaletteCell {
 
 export struct FaceSlider {
     name: string,
+    heading: string,   // the group that starts here; "" inside one
     value: int,
     note: string,   // why it does nothing on this character; "" when it works
 }
@@ -96,6 +97,88 @@ component ActionButton inherits Rectangle {
     }
 }
 
+// One of the game's face sliders, with its group's name over the first of a group.
+component FaceSliderRow inherits Rectangle {
+    in property <FaceSlider> slider;
+    in property <length> name-w: 200px;
+    callback moved(int, bool);
+    property <length> top: root.slider.heading == "" ? 0px : 28px;
+    height: root.top + 30px;
+    if root.slider.heading != "" : Text { x: 0px; y: 4px; height: 24px; text: root.slider.heading; color: Theme.text; font-weight: 600; font-size: Theme.body; vertical-alignment: center; }
+    Text { x: 0px; y: root.top; width: root.name-w; height: 30px; text: root.slider.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+    if root.slider.note != "" : Text {
+        x: root.name-w + 8px;
+        y: root.top;
+        width: parent.width - root.name-w - 8px;
+        height: 30px;
+        text: root.slider.note;
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Slider {
+        visible: root.slider.note == "";
+        enabled: root.slider.note == "";
+        x: root.name-w + 8px;
+        y: root.top + 4px;
+        width: parent.width - root.name-w - 56px;
+        value: root.slider.value;
+        tip: root.slider.name;
+        moved(v, final) => { root.moved(v, final); }
+    }
+    Text {
+        visible: root.slider.note == "";
+        x: parent.width - 40px;
+        y: root.top;
+        width: 40px;
+        height: 30px;
+        text: root.slider.value + "%";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+// The face sliders in their groups, a button that puts them all back, and the scroll bar.
+component FaceSliderList inherits Rectangle {
+    in property <[FaceSlider]> sliders;
+    in property <string> empty-text;
+    in property <length> name-w: 200px;
+    in property <length> side: 16px;
+    callback moved(int, int, bool);
+    callback reset();
+    view := Flickable {
+        content-width: self.width;
+        content-height: list.preferred-height;
+        list := VerticalLayout {
+            x: root.side;
+            y: 0px;
+            width: parent.width - root.side - 24px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            if root.sliders.length == 0 : Text { text: root.empty-text; color: Theme.muted; wrap: word-wrap; }
+            if root.sliders.length > 0 : HorizontalLayout {
+                alignment: start;
+                ActionButton { text: "Reset face"; clicked => { root.reset(); } }
+            }
+            for s[i] in root.sliders : FaceSliderRow {
+                slider: s;
+                name-w: root.name-w;
+                moved(v, final) => { root.moved(i, v, final); }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> view.content-y;
+        content-height: view.content-height;
+        visible-height: view.height;
+    }
+}
+
 component Check inherits Rectangle {
     in property <string> text;
     in property <bool> checked;
@@ -120,7 +203,7 @@ component Check inherits Rectangle {
                 height: 16px;
                 border-radius: 4px;
                 border-width: 1px;
-                border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(40%);
+                border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.edge(40%);
                 background: root.checked ? Theme.accent : transparent;
                 Text {
                     visible: root.checked;
@@ -149,7 +232,7 @@ component TextField inherits Rectangle {
     border-radius: Theme.radius;
     background: input.has-focus ? Theme.bg : Theme.raised;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.edge(25%) : Theme.hairline;
     animate border-color, background { duration: Theme.fade; }
     hover := TouchArea {
         mouse-cursor: MouseCursor.text;
@@ -326,7 +409,7 @@ component Table inherits Rectangle {
                                     height: 8px;
                                     border-radius: 4px;
                                     border-width: 1px;
-                                    border-color: Theme.hairline.brighter(40%);
+                                    border-color: Theme.edge(40%);
                                     background: dot;
                                 }
                                 Text {
@@ -374,9 +457,12 @@ component PreviewViewButtons inherits HorizontalLayout {
     in property <bool> weapons-shown;
     in property <bool> weapons;
     in property <bool> grid-ok: true;
+    in property <bool> photo-shown;
+    in property <bool> photo-ok;
     callback grid-toggled();
     callback skeleton-toggled();
     callback weapons-toggled();
+    callback photo();
     callback reset();
     spacing: 2px;
     ToolButton { glyph: VGlyph.grid; checked: root.grid; enabled: root.grid-ok; tip: "Grid"; clicked => { root.grid-toggled(); } }
@@ -386,6 +472,13 @@ component PreviewViewButtons inherits HorizontalLayout {
         checked: root.weapons;
         tip: "On: weapons as Export character places them. Off: none, as the VRChat avatar";
         clicked => { root.weapons-toggled(); }
+    }
+    if root.photo-shown : ToolButton {
+        glyph: "\u{E722}";
+        text: "Photo";
+        enabled: root.photo-ok;
+        tip: "Photo mode: pose, light and save a picture";
+        clicked => { root.photo(); }
     }
     Rectangle { horizontal-stretch: 1; }
     ToolButton { glyph: VGlyph.reset; text: "Reset view"; tip: "Reset the view (or double-click it)"; clicked => { root.reset(); } }
@@ -407,13 +500,16 @@ component PreviewPane inherits Rectangle {
     in property <bool> weapons;
     in property <bool> game11-shown;    // Character Creation: "Game 1:1" as mode 4
     in property <bool> grid-ok: true;   // no grid in Game 1:1
+    in property <bool> photo-shown;     // the character windows: photo mode
+    in property <bool> photo-ok;
+    callback photo();
     callback mode-picked(int);
     callback grid-toggled();
     callback skeleton-toggled();
     callback reset();
     callback weapons-toggled();
     // The Ripper gives the pane 340 px in its smallest window; one row of buttons needs 560.
-    property <bool> two-rows: root.width < 560px;
+    property <bool> two-rows: root.width < (root.photo-shown ? 640px : 560px);
     out property <length> host-x: host.absolute-position.x;
     out property <length> host-y: host.absolute-position.y;
     out property <length> host-w: host.width;
@@ -453,6 +549,9 @@ component PreviewPane inherits Rectangle {
                         has-skeleton: root.has-skeleton;
                         weapons-shown: root.weapons-shown;
                         weapons: root.weapons;
+                        photo-shown: root.photo-shown;
+                        photo-ok: root.photo-ok;
+                        photo => { root.photo(); }
                         grid-toggled => { root.grid-toggled(); }
                         skeleton-toggled => { root.skeleton-toggled(); }
                         weapons-toggled => { root.weapons-toggled(); }
@@ -467,6 +566,9 @@ component PreviewPane inherits Rectangle {
                     has-skeleton: root.has-skeleton;
                     weapons-shown: root.weapons-shown;
                     weapons: root.weapons;
+                    photo-shown: root.photo-shown;
+                    photo-ok: root.photo-ok;
+                    photo => { root.photo(); }
                     grid-toggled => { root.grid-toggled(); }
                     skeleton-toggled => { root.skeleton-toggled(); }
                     weapons-toggled => { root.weapons-toggled(); }
@@ -548,12 +650,38 @@ component StatusLine inherits HorizontalLayout {
     }
 }
 
+component PageTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    width: label.preferred-width + 24px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    label := Text {
+        text: root.text;
+        color: root.active ? Theme.text : touch.has-hover ? Theme.text : Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        x: 8px;
+        width: parent.width - 16px;
+        height: 2px;
+        background: root.active ? Theme.accent : transparent;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
 // ------------------------------------------------------------ NPC catalogue --
 
 export component NpcWindow inherits Window {
     title: "NPC catalogue";
-    preferred-width: 1280px;
-    preferred-height: 780px;
+    preferred-width: 1400px;
+    preferred-height: 820px;
     min-width: 960px;
     min-height: 560px;
     background: Theme.bg;
@@ -571,7 +699,20 @@ export component NpcWindow inherits Window {
     out property <length> npcs-visible-height: npc-list.visible-height;
     in property <[TableRow]> clips;
     in-out property <int> current-clip: -1;
-    in-out property <bool> clips-open: true;
+    in-out property <bool> clips-open: true;    // the pane under the list
+    in-out property <int> tab;                  // in it: 0 clips, 1 what the NPC uses, 2 its voice lines
+    in property <[TableRow]> uses;
+    in-out property <int> use: -1;
+    in-out property <length> uses-scroll-y;
+    in property <[TableRow]> lines;
+    in-out property <int> line: -1;
+    in-out property <length> lines-scroll-y;
+    in property <int> lines-count;
+    in property <string> lines-note;
+    in property <bool> named-only;
+    in property <string> language-name;
+    in property <bool> has-languages;
+    in property <bool> reading;                 // the names and voice lines are being read
     in property <bool> whole-body: true;
     in property <string> status;
     in property <bool> busy;
@@ -600,6 +741,10 @@ export component NpcWindow inherits Window {
     callback npc-picked(int, bool);
     callback clip-picked(int);
     callback clips-toggled(bool);
+    callback named-only-toggled(bool);
+    callback language-open(length, length);
+    callback use-picked(int);
+    callback line-picked(int);
     callback open-model();
     callback whole-body-toggled(bool);
     callback export-npc();
@@ -625,11 +770,26 @@ export component NpcWindow inherits Window {
                 spacing: 12px;
                 VerticalLayout {
                     alignment: center;
-                    width: 420px;
+                    width: 360px;
                     search := SearchBox {
                         text <=> root.filter-text;
-                        placeholder: "Filter by id, codename, race, model or skill name";
+                        placeholder: "Name, number or words they say";
                         edited(t) => { root.filter-edited(t); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Check { text: "Named only"; checked: root.named-only; toggled(on) => { root.named-only-toggled(on); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    width: 128px;
+                    ChoiceButton {
+                        text: root.language-name;
+                        placeholder: "Language";
+                        enabled: root.has-languages;
+                        tip: "Language of the names and lines";
+                        open(x, y) => { root.language-open(x, y); }
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -649,7 +809,7 @@ export component NpcWindow inherits Window {
                 fixed-sum: 64px;
                 rows: root.groups;
                 current <=> root.group;
-                empty-text: root.busy ? "Loading the catalogue\u{2026}" : "No creature matches the filter";
+                empty-text: root.busy ? "Loading the catalogue\u{2026}" : "No NPC found";
                 activated(i, now) => { root.group-picked(i); }
             }
             VLine { }
@@ -659,23 +819,61 @@ export component NpcWindow inherits Window {
                     vertical-stretch: 1;
                     label: "NPCs";
                     cols: [
-                        { title: "Id", width: 72px, right: true },
-                        { title: "Name", flex: 2 },
-                        { title: "Codename", flex: 3 },
-                        { title: "Race", width: 96px },
+                        { title: "Name", flex: 1 },
+                        { title: "Race", width: 120px },
+                        { title: "Lines", width: 56px, right: true },
                         { title: "Weapons", width: 72px, right: true },
-                        { title: "Skills", width: 60px, right: true },
+                        { title: "Skills", width: 56px, right: true },
+                        { title: "Id", width: 68px, right: true },
                     ];
-                    fixed-sum: 300px;
-                    flex-sum: 5;
+                    fixed-sum: 372px;
                     rows: root.npcs;
                     current <=> root.npc;
-                    empty-text: "Select a creature";
+                    empty-text: root.busy ? "" : "No NPC found";
                     activated(i, now) => { root.npc-picked(i, now); }
                     opened(i) => { root.open-model(); }
                 }
                 if root.clips-open : HLine { }
-                if root.clips-open : Table {
+                if root.clips-open : Rectangle {
+                    height: 34px;
+                    background: Theme.panel;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        alignment: start;
+                        PageTab { text: "Clips"; active: root.tab == 0; clicked => { root.tab = 0; } }
+                        PageTab { text: "What it uses"; active: root.tab == 1; clicked => { root.tab = 1; } }
+                        PageTab {
+                            text: root.lines-count > 0 ? "Voice lines (" + root.lines-count + ")" : "Voice lines";
+                            active: root.tab == 2;
+                            clicked => { root.tab = 2; }
+                        }
+                    }
+                }
+                if root.clips-open && root.tab == 1 : Table {
+                    height: 208px;
+                    label: "What it uses";
+                    cols: [{ title: "What", width: 112px }, { title: "Details", flex: 1 }, { title: "File (click to open)", width: 128px, right: true }];
+                    fixed-sum: 240px;
+                    rows: root.uses;
+                    current <=> root.use;
+                    scroll-y <=> root.uses-scroll-y;
+                    empty-text: "Pick an NPC to see what it uses";
+                    activated(i, now) => { if now { root.use-picked(i); } }
+                    opened(i) => { root.use-picked(i); }
+                }
+                if root.clips-open && root.tab == 2 : Table {
+                    height: 208px;
+                    label: "Voice lines";
+                    cols: [{ title: "Sound", width: 88px }, { title: "Line (click to play)", flex: 1 }, { title: "From", width: 128px }];
+                    fixed-sum: 216px;
+                    rows: root.lines;
+                    current <=> root.line;
+                    scroll-y <=> root.lines-scroll-y;
+                    empty-text: root.lines-note;
+                    activated(i, now) => { if now { root.line-picked(i); } }
+                    opened(i) => { root.line-picked(i); }
+                }
+                if root.clips-open && root.tab == 0 : Table {
                     height: 208px;
                     label: "Clips";
                     cols: [{ title: "Clip", flex: 3 }, { title: "Group", flex: 2 }, { title: "Length", width: 80px, right: true }];
@@ -723,9 +921,9 @@ export component NpcWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         ToolButton {
-                            text: "Show clips";
+                            text: "Show details";
                             checked: root.clips-open;
-                            tip: "Show or hide the clips of the body on show";
+                            tip: "Show or hide the clips, what the NPC uses and its voice lines";
                             clicked => { root.clips-open = !root.clips-open; root.clips-toggled(root.clips-open); }
                         }
                         ActionButton { text: "Open model"; enabled: root.has-npc; clicked => { root.open-model(); } }
@@ -735,7 +933,7 @@ export component NpcWindow inherits Window {
                     }
                 }
                 Rectangle { width: 4px; }
-                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy && root.export-jobs.length == 0; }
+                StatusLine { horizontal-stretch: 1; text: root.status; busy: (root.busy && root.export-jobs.length == 0) || root.reading; }
                 VerticalLayout {
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
@@ -748,6 +946,7 @@ export component NpcWindow inherits Window {
 // --------------------------------------------------------------- Armor sets --
 
 export struct ArmorPieceRow {
+    picture: image,    // the game's icon
     slot: string,
     name: string,
     note: string,      // why it is not on, or ""
@@ -763,6 +962,118 @@ export struct ArmorDye {
     set: bool,         // false: the pieces keep their own dyes
     used: bool,        // a piece that is on has the channel
     picked: bool,      // the palette below dyes it
+}
+
+// The dye channels as boxes: the color, and its name under it. With "All" behind the four.
+component DyeBoxes inherits HorizontalLayout {
+    in property <[ArmorDye]> dyes;
+    callback picked(int);
+    height: 50px;
+    spacing: 6px;
+    for d[i] in root.dyes : Rectangle {
+        horizontal-stretch: 1;
+        opacity: d.used || d.picked ? 1 : 0.5;
+        accessible-role: button;
+        accessible-label: i == 4 ? "Every dye" : "Dye " + (i + 1) + ": " + d.name;
+        accessible-action-default => { root.picked(i); }
+        Rectangle {
+            height: 30px;
+            y: 0;
+            border-radius: 5px;
+            border-width: d.picked ? 2px : 1px;
+            border-color: d.picked ? Theme.accent : dye-touch.has-hover ? Theme.muted : Theme.edge(30%);
+            background: d.set ? d.swatch : Theme.raised;
+            Text {
+                visible: !d.set;
+                text: i == 4 ? "All" : i + 1;
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            y: 33px;
+            width: parent.width;
+            height: 16px;
+            text: d.name;
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        dye-touch := TouchArea { clicked => { root.picked(i); } }
+    }
+}
+
+// The game's dyes as a grid of colors; the one under the pointer is named.
+component DyeGrid inherits Rectangle {
+    in property <[PaletteCell]> palette;
+    in property <int> current: -1;
+    callback picked(int);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.bg;
+    clip: true;
+    property <int> columns: 18;
+    property <length> cell: max(8px, floor((self.width - 16px) / self.columns / 1px) * 1px);
+    property <int> hover: cells-touch.has-hover && cells-touch.mouse-x >= 0 && cells-touch.mouse-x < self.cell * self.columns
+        ? floor(cells-touch.mouse-y / self.cell) * self.columns + floor(cells-touch.mouse-x / self.cell) : -1;
+    PScroll {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-height: ceil(root.palette.length / root.columns) * root.cell + 8px;
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: root.cell * root.columns;
+            height: ceil(root.palette.length / root.columns) * root.cell;
+            for c[i] in root.palette : Rectangle {
+                property <bool> on: i == root.current;
+                x: Math.mod(i, root.columns) * root.cell + (self.on ? 0px : 1px);
+                y: floor(i / root.columns) * root.cell + (self.on ? 0px : 1px);
+                width: root.cell - (self.on ? 0px : 2px);
+                height: root.cell - (self.on ? 0px : 2px);
+                background: c.swatch;
+                border-radius: 2px;
+                border-width: self.on ? 2px : i == root.hover ? 1px : 0px;
+                border-color: Theme.text;
+            }
+            cells-touch := TouchArea {
+                clicked => {
+                    if root.hover >= 0 && root.hover < root.palette.length {
+                        root.picked(root.hover);
+                    }
+                }
+            }
+        }
+    }
+    // The dye under the pointer, by name.
+    if root.hover >= 0 && root.hover < root.palette.length : Rectangle {
+        x: 1px;
+        y: parent.height - self.height - 1px;
+        width: parent.width - 12px;
+        height: 20px;
+        background: Theme.panel;
+        Text {
+            x: 6px;
+            width: parent.width - 12px;
+            text: root.palette[root.hover].name;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    if root.palette.length == 0 : Text {
+        text: "No dye has this name.";
+        color: Theme.muted;
+        font-size: Theme.small;
+    }
 }
 
 export component ArmorSetsWindow inherits Window {
@@ -956,7 +1267,7 @@ export component ArmorSetsWindow inherits Window {
                     Caption { height: 16px; text: "PIECES"; }
                     VerticalLayout {
                         for p[i] in root.pieces : Rectangle {
-                            height: 34px;
+                            height: 38px;
                             border-radius: Theme.radius;
                             background: row-touch.has-hover && p.fits ? Theme.hover : transparent;
                             accessible-role: checkbox;
@@ -970,37 +1281,47 @@ export component ArmorSetsWindow inherits Window {
                             }
                             Check {
                                 x: 0;
-                                y: 3px;
+                                y: 5px;
                                 checked: p.on;
                                 enabled: p.fits;
                                 toggled(on) => { root.piece-toggled(i, on); }
                             }
-                            Text {
+                            Rectangle {
                                 x: 30px;
-                                width: 82px;
-                                height: parent.height;
-                                text: p.slot;
-                                color: Theme.muted;
-                                font-size: Theme.small;
-                                vertical-alignment: center;
+                                y: 2px;
+                                width: 34px;
+                                height: 34px;
+                                border-radius: Theme.radius;
+                                background: Theme.raised;
+                                clip: true;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: p.picture;
+                                    image-fit: contain;
+                                    opacity: p.on ? 100% : 45%;
+                                }
                             }
+                            // The name (or why there is none), then the slot and the note.
                             Text {
-                                x: 114px;
-                                y: p.note != "" && p.name != "" ? 1px : 0px;
-                                width: parent.width - 114px - 62px;
-                                height: p.note != "" && p.name != "" ? 18px : parent.height;
-                                text: p.name != "" ? p.name : p.note;
+                                x: 72px;
+                                y: 2px;
+                                width: parent.width - 72px - 62px;
+                                height: 19px;
+                                text: p.name != "" ? p.name : p.note != "" ? p.note : p.slot;
                                 color: p.on ? Theme.text : Theme.muted;
-                                font-size: Theme.body;
+                                font-size: full-name.preferred-width > self.width ? Theme.small : Theme.body;
                                 vertical-alignment: center;
                                 overflow: elide;
+                                full-name := Text { visible: false; text: p.name; font-size: Theme.body; }
                             }
-                            if p.note != "" && p.name != "" : Text {
-                                x: 114px;
-                                y: 18px;
-                                width: parent.width - 114px - 62px;
+                            Text {
+                                visible: p.name != "" || p.note != "";
+                                x: 72px;
+                                y: 21px;
+                                width: parent.width - 72px - 62px;
                                 height: 14px;
-                                text: p.note;
+                                text: p.slot + (p.name != "" && p.note != "" ? " \u{B7} " + p.note : "");
                                 color: Theme.muted;
                                 font-size: 11px;
                                 vertical-alignment: center;
@@ -1008,14 +1329,14 @@ export component ArmorSetsWindow inherits Window {
                             }
                             if p.more : ToolButton {
                                 x: parent.width - 60px;
-                                y: 3px;
+                                y: 5px;
                                 glyph: Glyph.chevron-down;
                                 tip: "Pick another " + p.slot;
                                 clicked => { root.piece-more(i, self.absolute-position.x, self.absolute-position.y + self.height); }
                             }
                             if p.fits : ToolButton {
                                 x: parent.width - 30px;
-                                y: 3px;
+                                y: 5px;
                                 glyph: "\u{E8A7}";
                                 tip: "Open the model in the main window";
                                 clicked => { root.piece-opened(i); }
@@ -1027,45 +1348,7 @@ export component ArmorSetsWindow inherits Window {
                         Caption { text: "DYES FOR THE WHOLE SET"; horizontal-stretch: 1; }
                         ToolButton { text: "Clear all"; enabled: root.dyed; clicked => { root.dyes-cleared(); } }
                     }
-                    HorizontalLayout {
-                        height: 50px;
-                        spacing: 6px;
-                        for d[i] in root.dyes : Rectangle {
-                            horizontal-stretch: 1;
-                            opacity: d.used || d.picked ? 1 : 0.5;
-                            accessible-role: button;
-                            accessible-label: "Dye " + (i + 1) + ": " + d.name;
-                            accessible-action-default => { root.dye-picked(i); }
-                            Rectangle {
-                                height: 30px;
-                                y: 0;
-                                border-radius: 5px;
-                                border-width: d.picked ? 2px : 1px;
-                                border-color: d.picked ? Theme.accent : dye-touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
-                                background: d.set ? d.swatch : Theme.raised;
-                                Text {
-                                    visible: !d.set;
-                                    text: i + 1;
-                                    color: Theme.muted;
-                                    font-size: Theme.small;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            Text {
-                                y: 33px;
-                                width: parent.width;
-                                height: 16px;
-                                text: d.name;
-                                color: Theme.muted;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            dye-touch := TouchArea { clicked => { root.dye-picked(i); } }
-                        }
-                    }
+                    DyeBoxes { dyes: root.dyes; picked(i) => { root.dye-picked(i); } }
                     if root.dye-channel < 0 : Text {
                         vertical-stretch: 1;
                         text: "Click a box to pick its color.";
@@ -1085,71 +1368,12 @@ export component ArmorSetsWindow inherits Window {
                         }
                         VerticalLayout { alignment: center; ActionButton { text: "Own color"; clicked => { root.dye-own(); } } }
                     }
-                    if root.dye-channel >= 0 : dye-grid := Rectangle {
+                    if root.dye-channel >= 0 : DyeGrid {
                         vertical-stretch: 1;
                         min-height: 40px;
-                        border-radius: Theme.radius;
-                        border-width: 1px;
-                        border-color: Theme.hairline;
-                        background: Theme.bg;
-                        clip: true;
-                        property <int> columns: 18;
-                        property <length> cell: max(8px, floor((self.width - 16px) / self.columns / 1px) * 1px);
-                        property <int> hover: cells-touch.has-hover && cells-touch.mouse-x >= 0 && cells-touch.mouse-x < self.cell * self.columns
-                            ? floor(cells-touch.mouse-y / self.cell) * self.columns + floor(cells-touch.mouse-x / self.cell) : -1;
-                        PScroll {
-                            x: 1px;
-                            y: 1px;
-                            width: parent.width - 2px;
-                            height: parent.height - 2px;
-                            content-height: ceil(root.palette.length / dye-grid.columns) * dye-grid.cell + 8px;
-                            Rectangle {
-                                x: 4px;
-                                y: 4px;
-                                width: dye-grid.cell * dye-grid.columns;
-                                height: ceil(root.palette.length / dye-grid.columns) * dye-grid.cell;
-                                for c[i] in root.palette : Rectangle {
-                                    property <bool> current: i == root.palette-current;
-                                    x: Math.mod(i, dye-grid.columns) * dye-grid.cell + (self.current ? 0px : 1px);
-                                    y: floor(i / dye-grid.columns) * dye-grid.cell + (self.current ? 0px : 1px);
-                                    width: dye-grid.cell - (self.current ? 0px : 2px);
-                                    height: dye-grid.cell - (self.current ? 0px : 2px);
-                                    background: c.swatch;
-                                    border-radius: 2px;
-                                    border-width: self.current ? 2px : i == dye-grid.hover ? 1px : 0px;
-                                    border-color: Theme.text;
-                                }
-                                cells-touch := TouchArea {
-                                    clicked => {
-                                        if dye-grid.hover >= 0 && dye-grid.hover < root.palette.length {
-                                            root.palette-picked(dye-grid.hover);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // The dye under the pointer, by name.
-                        if dye-grid.hover >= 0 && dye-grid.hover < root.palette.length : Rectangle {
-                            x: 1px;
-                            y: parent.height - self.height - 1px;
-                            width: parent.width - 12px;
-                            height: 20px;
-                            background: Theme.panel;
-                            Text {
-                                x: 6px;
-                                width: parent.width - 12px;
-                                text: root.palette[dye-grid.hover].name;
-                                color: Theme.text;
-                                font-size: Theme.small;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                        if root.palette.length == 0 : Text {
-                            text: "No dye has this name.";
-                            color: Theme.muted;
-                            font-size: Theme.small;
-                        }
+                        palette: root.palette;
+                        current: root.palette-current;
+                        picked(i) => { root.palette-picked(i); }
                     }
                 }
             }
@@ -1217,37 +1441,139 @@ export component ArmorSetsWindow inherits Window {
 
 // --------------------------------------------------------- Character Ripper --
 
-component PageTab inherits Rectangle {
-    in property <string> text;
-    in property <bool> active;
-    callback clicked;
-    height: 34px;
-    width: label.preferred-width + 24px;
-    accessible-role: tab;
-    accessible-label: root.text;
-    accessible-action-default => { root.clicked(); }
-    label := Text {
-        text: root.text;
-        color: root.active ? Theme.text : touch.has-hover ? Theme.text : Theme.muted;
+export struct SkinRow {
+    picture: image,
+    name: string,
+    detail: string,
+    dim: bool,         // the race cannot wear it
+    worn: bool,
+    head: bool,        // no skin: the line over a group
+}
+
+// The wardrobe's list: an icon, a name and a line under it. A click wears it.
+component SkinList inherits Rectangle {
+    in property <[SkinRow]> rows;
+    in property <string> empty-text;
+    callback picked(int);
+    property <length> row-h: 44px;
+    property <int> at: -1;             // where the keys are
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; root.at = -1; }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.at = clamp(row, 0, root.rows.length - 1);
+        if root.at * root.row-h < -list.content-y {
+            list.content-y = -root.at * root.row-h;
+        } else if (root.at + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((root.at + 1) * root.row-h - list.visible-height);
+        }
+    }
+
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    clip: true;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.at - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.at + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.at - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.at + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            if e.text == Key.Return || e.text == " " {
+                if root.at >= 0 && root.at < root.rows.length && !root.rows[root.at].head { root.picked(root.at); }
+                return accept;
+            }
+            reject
+        }
+        list := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Skins";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: row.head ? Theme.raised : row.worn ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                border-width: keys.has-focus && root.at == i ? 1px : 0px;
+                border-color: Theme.accent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.detail;
+                accessible-item-selected: row.worn;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { enabled: !row.head; clicked => { keys.focus(); root.at = i; root.picked(i); } }
+                Rectangle {
+                    visible: !row.head;
+                    x: 6px;
+                    y: 4px;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: Theme.radius;
+                    background: Theme.raised;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: row.picture;
+                        image-fit: contain;
+                        opacity: row.dim ? 45% : 100%;
+                    }
+                }
+                Text {
+                    x: row.head ? 12px : 50px;
+                    y: 4px;
+                    width: parent.width - 62px;
+                    height: 19px;
+                    text: row.name;
+                    color: row.dim ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: row.head ? 12px : 50px;
+                    y: 22px;
+                    width: parent.width - 62px;
+                    height: 17px;
+                    text: row.detail;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    Text {
+        visible: root.rows.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.empty-text;
+        color: Theme.muted;
         font-size: Theme.body;
         horizontal-alignment: center;
         vertical-alignment: center;
+        wrap: word-wrap;
     }
-    Rectangle {
-        y: parent.height - 2px;
-        x: 8px;
-        width: parent.width - 16px;
-        height: 2px;
-        background: root.active ? Theme.accent : transparent;
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
 }
 
 export component RipperWindow inherits Window {
     title: "Character Ripper";
     preferred-width: 1400px;
     preferred-height: 840px;
-    min-width: 1080px;
+    min-width: 1000px;
     min-height: 600px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -1261,7 +1587,7 @@ export component RipperWindow inherits Window {
     in property <[TableRow]> pieces;
     in-out property <int> piece: -1;
     in property <[TableRow]> parts;
-    in-out property <int> page: 0;      // 0 pieces, 1 composition, 2 look, 3 view
+    in-out property <int> page: 0;      // 0 pieces, 1 composition, 2 look, 3 view, 4 dress up
     in property <string> status;
     in property <bool> busy;
     in property <[ExportJobRow]> export-jobs;   // this window's exports that run now
@@ -1314,6 +1640,30 @@ export component RipperWindow inherits Window {
     in property <bool> clip-playing;
     in property <int> frame;
     in property <int> frame-count: 1;
+    // Dress up
+    in property <[TableRow]> dress-slots;
+    in-out property <int> dress-slot: 2;
+    in property <string> dress-label;          // the slot on show
+    in property <bool> dress-changed;          // something is not as the character has it
+    in property <bool> dress-slot-changed;
+    in property <bool> dress-slot-worn;
+    in property <[SkinRow]> dress-skins;
+    in property <string> dress-empty;
+    in property <string> dress-count;
+    in property <bool> dress-need-names;
+    in-out property <string> dress-filter;
+    in property <bool> dress-owned;
+    in property <bool> dress-owned-busy;
+    in property <[ArmorDye]> dress-dyes;
+    in property <int> dress-channel: -1;       // 4: every channel
+    in property <bool> dress-every-piece;
+    in property <[PaletteCell]> dress-palette;
+    in property <int> dress-palette-current: -1;
+    in-out property <string> dress-dye-filter;
+    in property <string> dress-look;           // the look loaded, "" for none
+    in property <bool> dress-look-dirty;
+    in-out property <string> dress-look-name;
+    in property <string> dress-note;
     out property <length> host-x: preview.host-x;
     out property <length> host-y: preview.host-y;
     out property <length> host-w: preview.host-w;
@@ -1346,12 +1696,14 @@ export component RipperWindow inherits Window {
     callback glow-moved(int, bool);
     callback physique-open(length, length);
     callback face-slider-moved(int, int, bool);
+    callback face-reset();
     callback save-look();
     callback view-mode-picked(int);
     callback view-grid-toggled();
     callback view-skeleton-toggled();
     callback view-reset();
     callback preview-weapons-toggled();
+    callback photo-mode();
     callback armor-toggled(int, bool);
     callback armor-all(bool);
     callback outfit-open(length, length);
@@ -1365,7 +1717,26 @@ export component RipperWindow inherits Window {
     callback play-toggled();
     callback frame-moved(int, bool);
     callback open-game11();
+    callback dress-opened();
+    callback dress-slot-picked(int);
+    callback dress-take-off();
+    callback dress-reset-slot();
+    callback dress-reset-all();
+    callback dress-skin-picked(int);
+    callback dress-filter-edited(string);
+    callback dress-get-names();
+    callback dress-owned-toggled(bool);
+    callback dress-dye-picked(int);
+    callback dress-every-toggled(bool);
+    callback dress-dye-filter-edited(string);
+    callback dress-own-color();
+    callback dress-palette-picked(int);
+    callback dress-look-open(length, length);
+    callback dress-look-save();
+    callback dress-look-rename();
+    callback dress-look-delete();
 
+    changed page => { if root.page == 4 { root.dress-opened(); } }
     function show-page(p: int) {
         if (root.page == 2) != (p == 2) { root.look-toggled(p == 2); }
         root.page = p;
@@ -1446,6 +1817,7 @@ export component RipperWindow inherits Window {
                         padding-right: 12px;
                         PageTab { text: "Pieces"; active: root.page == 0; clicked => { root.show-page(0); } }
                         PageTab { text: "Composition"; active: root.page == 1; clicked => { root.show-page(1); } }
+                        PageTab { text: root.dress-changed ? "Dress up \u{2022}" : "Dress up"; active: root.page == 4; clicked => { root.show-page(4); } }
                         PageTab { text: root.look-dirty ? "Edit look \u{2022}" : "Edit look"; active: root.page == 2; clicked => { root.show-page(2); } }
                         PageTab { text: "View"; active: root.page == 3; clicked => { root.show-page(3); } }
                         Rectangle { horizontal-stretch: 1; }
@@ -1484,6 +1856,128 @@ export component RipperWindow inherits Window {
                     fixed-sum: 272px;
                     rows: root.parts;
                     empty-text: root.preview-busy ? "Composing\u{2026}" : "What the one-file export keeps or leaves out shows here once the preview is composed";
+                }
+                if root.page == 4 : HorizontalLayout {
+                    vertical-stretch: 1;
+                    // Left: the slots, and the saved looks.
+                    VerticalLayout {
+                        width: clamp(root.width * 0.2, 236px, 320px);
+                        Table {
+                            vertical-stretch: 1;
+                            label: "Slots";
+                            cols: [{ title: "Slot", width: 104px }, { title: "Wears", flex: 1 }];
+                            fixed-sum: 104px;
+                            dots-col: 1;
+                            rows: root.dress-slots;
+                            current <=> root.dress-slot;
+                            empty-text: "Pick a character first";
+                            activated(i, now) => { root.dress-slot-picked(i); }
+                        }
+                        HLine { }
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                ActionButton { text: "Take off"; enabled: root.dress-slot-worn; clicked => { root.dress-take-off(); } }
+                                ActionButton { text: "Reset"; enabled: root.dress-slot-changed; clicked => { root.dress-reset-slot(); } }
+                                ActionButton { text: "Reset all"; enabled: root.dress-changed; clicked => { root.dress-reset-all(); } }
+                            }
+                            Caption { height: 18px; text: root.dress-look != "" && root.dress-look-dirty ? "LOOK \u{2022}" : "LOOK"; }
+                            ChoiceButton {
+                                text: root.dress-look;
+                                placeholder: "Pick a saved look";
+                                enabled: root.has-character;
+                                tip: "Saved looks of this character";
+                                open(x, y) => { root.dress-look-open(x, y); }
+                            }
+                            TextField { text <=> root.dress-look-name; placeholder: "Name of the look"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                ActionButton { text: "Save"; primary: root.dress-look-dirty; enabled: root.dress-changed; clicked => { root.dress-look-save(); } }
+                                ActionButton { text: "Rename"; enabled: root.dress-look != ""; clicked => { root.dress-look-rename(); } }
+                                ActionButton { text: "Delete"; enabled: root.dress-look != ""; clicked => { root.dress-look-delete(); } }
+                            }
+                        }
+                    }
+                    VLine { }
+                    // Right: the skins for the slot, or the dyes while a box is open.
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Caption { horizontal-stretch: 1; height: 18px; text: root.dress-label; overflow: elide; }
+                            Text { text: root.dress-channel >= 0 ? "" : root.dress-count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        }
+                        if root.dress-channel < 0 : SearchBox {
+                            text <=> root.dress-filter;
+                            placeholder: "Search by name or number";
+                            edited(t) => { root.dress-filter-edited(t); skin-list.to-top(); }
+                        }
+                        if root.dress-channel < 0 : HorizontalLayout {
+                            alignment: start;
+                            Check {
+                                text: "Only skins I own";
+                                checked: root.dress-owned;
+                                enabled: root.has-character && !root.dress-owned-busy;
+                                toggled(on) => { root.dress-owned-toggled(on); }
+                            }
+                        }
+                        if root.dress-channel < 0 && root.dress-need-names : HorizontalLayout {
+                            alignment: start;
+                            ActionButton { text: "Download names"; clicked => { root.dress-get-names(); } }
+                        }
+                        if root.dress-channel < 0 && root.dress-slot == 13 && root.dress-slot-worn : HorizontalLayout {
+                            alignment: start;
+                            Check {
+                                text: "With its headgear";
+                                checked: root.outfit-helm;
+                                toggled(on) => { root.outfit-helm-toggled(on); }
+                            }
+                        }
+                        skin-list := SkinList {
+                            visible: root.dress-channel < 0;
+                            vertical-stretch: root.dress-channel < 0 ? 1 : 0;
+                            max-height: root.dress-channel < 0 ? 100000px : 0px;
+                            rows: root.dress-skins;
+                            empty-text: root.dress-empty;
+                            picked(i) => { root.dress-skin-picked(i); }
+                        }
+                        if root.dress-channel >= 0 : HorizontalLayout {
+                            spacing: 6px;
+                            TextField {
+                                horizontal-stretch: 1;
+                                text <=> root.dress-dye-filter;
+                                placeholder: "Find a dye by name";
+                                edited(t) => { root.dress-dye-filter-edited(t); }
+                            }
+                            VerticalLayout { alignment: center; ActionButton { text: "Own color"; clicked => { root.dress-own-color(); } } }
+                            VerticalLayout { alignment: center; ActionButton { text: "Done"; clicked => { root.dress-dye-picked(root.dress-channel); } } }
+                        }
+                        if root.dress-channel >= 0 : DyeGrid {
+                            vertical-stretch: 1;
+                            min-height: 40px;
+                            palette: root.dress-palette;
+                            current: root.dress-palette-current;
+                            picked(i) => { root.dress-palette-picked(i); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Caption { horizontal-stretch: 1; text: "DYES"; }
+                            Check {
+                                text: "On every piece";
+                                checked: root.dress-every-piece;
+                                enabled: root.has-character;
+                                toggled(on) => { root.dress-every-toggled(on); }
+                            }
+                        }
+                        DyeBoxes { dyes: root.dress-dyes; picked(i) => { root.dress-dye-picked(i); } }
+                        if root.dress-note != "" : Text { text: root.dress-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
                 }
                 if root.page == 3 : HorizontalLayout {
                     vertical-stretch: 1;
@@ -1644,7 +2138,7 @@ export component RipperWindow inherits Window {
                                     height: root.cell-h - 8px;
                                     border-radius: Theme.radius;
                                     border-width: i == root.look-option ? 2px : 1px;
-                                    border-color: i == root.look-option ? Theme.accent : pick.has-hover ? Theme.hairline.brighter(40%) : Theme.hairline;
+                                    border-color: i == root.look-option ? Theme.accent : pick.has-hover ? Theme.edge(40%) : Theme.hairline;
                                     background: i == root.look-option ? Theme.selected : Theme.panel;
                                     clip: true;
                                     accessible-role: button;
@@ -1698,55 +2192,12 @@ export component RipperWindow inherits Window {
                                 visible-height: grid.height;
                             }
                         }
-                        if root.look-tab == 4 : Rectangle {
+                        if root.look-tab == 4 : FaceSliderList {
                             vertical-stretch: 1;
-                            sliders := Flickable {
-                                content-width: self.width;
-                                content-height: 16px + root.face-sliders.length * 30px;
-                                for s[i] in root.face-sliders : Rectangle {
-                                    x: 16px;
-                                    y: 8px + i * 30px;
-                                    width: parent.width - 40px;
-                                    height: 30px;
-                                    Text { x: 0px; width: 200px; text: s.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
-                                    if s.note != "" : Text {
-                                        x: 208px;
-                                        width: parent.width - 208px;
-                                        text: s.note;
-                                        color: Theme.muted;
-                                        font-size: Theme.small;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Slider {
-                                        visible: s.note == "";
-                                        enabled: s.note == "";
-                                        x: 208px;
-                                        y: 4px;
-                                        width: parent.width - 208px - 48px;
-                                        value: s.value;
-                                        tip: s.name;
-                                        moved(v, final) => { root.face-slider-moved(i, v, final); }
-                                    }
-                                    Text {
-                                        visible: s.note == "";
-                                        x: parent.width - 40px;
-                                        width: 40px;
-                                        text: s.value + "%";
-                                        color: Theme.muted;
-                                        font-size: Theme.small;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                            ScrollThumb {
-                                x: parent.width - self.width - 1px;
-                                height: parent.height;
-                                content-y <=> sliders.content-y;
-                                content-height: sliders.content-height;
-                                visible-height: sliders.height;
-                            }
+                            sliders: root.face-sliders;
+                            empty-text: !root.has-character ? "Pick a character first" : "The sliders show once the character's preview is made.";
+                            moved(i, v, final) => { root.face-slider-moved(i, v, final); }
+                            reset => { root.face-reset(); }
                         }
                     }
                     VLine { }
@@ -1775,7 +2226,7 @@ export component RipperWindow inherits Window {
                                         height: 20px;
                                         border-radius: 4px;
                                         border-width: 1px;
-                                        border-color: Theme.hairline.brighter(40%);
+                                        border-color: Theme.edge(40%);
                                         background: c.set ? c.swatch : transparent;
                                         Text {
                                             visible: !c.set;
@@ -1895,6 +2346,9 @@ export component RipperWindow inherits Window {
                 busy: root.preview-busy;
                 note: root.preview-note;
                 weapons-shown: true;
+                photo-shown: true;
+                photo-ok: root.has-model;
+                photo => { root.photo-mode(); }
                 weapons: root.preview-weapons;
                 mode-picked(m) => { root.view-mode-picked(m); }
                 grid-toggled => { root.view-grid-toggled(); }
@@ -1934,7 +2388,7 @@ export component RipperWindow inherits Window {
                 }
                 Rectangle { width: 4px; }
                 StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy && root.export-jobs.length == 0; }
-                VerticalLayout {
+                if root.width >= 1080px : VerticalLayout {   // else the title bar has it
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
                 }
@@ -1994,7 +2448,7 @@ export component KeysWindow inherits Window {
                 Caption { height: 18px; text: "NAME"; }
                 TextField {
                     text <=> root.name;
-                    placeholder: "A name of your choice, such as Main account";
+                    placeholder: "A name, such as Main account";
                     edited(t) => { root.name-edited(t); }
                 }
                 Rectangle { height: 4px; }
@@ -2050,95 +2504,152 @@ export component KeysWindow inherits Window {
     }
 }
 
-// ------------------------------------------------------- Character Creation --
+// --------------------------------------------------------------- What's new --
 
-// The Character Creation editor (castlemist/ui/char_creator.h): a playable race and its
-// 13 equipment slots on the left, the character in a 3D pane of its own with its clips
-// under it, and on the right the slot on show or the meshes.
-export struct SkinRow {
+// What a game update brought (castlemist/ui/shell_whats_new.h): the updates and the
+// change filter on top, the categories with their counts, the list, and the entry picked
+// with its picture before and now.
+export struct NewsRow {
     picture: image,
+    pictured: bool,    // else the category's glyph stands there
+    glyph: string,
     name: string,
     detail: string,
-    dim: bool,         // the race cannot wear it
-    worn: bool,
-    head: bool,        // no skin: the line over a group
+    change: int,       // 0 new, 1 changed, 2 gone
 }
 
-// The wardrobe's list: an icon, a name and a line under it. A click wears it.
-component SkinList inherits Rectangle {
-    in property <[SkinRow]> rows;
+export struct NewsSide {
+    state: int,        // 0 none, 1 loading, 2 there, 3 no picture
+    picture: image,
+    caption: string,
+}
+
+component ChangeTag inherits Rectangle {
+    in property <int> change;
+    property <color> tint: root.change == 0 ? (Theme.dark ? #6fce8f : #1f7a42)
+        : root.change == 1 ? (Theme.dark ? #f0b45a : #8a5a00) : (Theme.dark ? #f08a8a : #b03030);
+    width: 62px;
+    height: 20px;
+    border-radius: Theme.badge-radius;
+    background: root.tint.with-alpha(0.14);
+    Text {
+        text: root.change == 0 ? "New" : root.change == 1 ? "Changed" : "Gone";
+        color: root.tint;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component NewsList inherits Rectangle {
+    in property <[NewsRow]> rows;
+    in property <int> current: -1;
     in property <string> empty-text;
     callback picked(int);
+    callback opened(int);
     property <length> row-h: 44px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
 
     public function to-top() { list.content-y = 0; }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
 
     background: Theme.bg;
-    border-width: 1px;
-    border-color: Theme.hairline;
     clip: true;
-    list := ListView {
-        x: 1px;
-        y: 1px;
-        width: parent.width - 2px;
-        height: parent.height - 2px;
-        vertical-scrollbar-policy: always-off;
-        horizontal-scrollbar-policy: always-off;
-        accessible-label: "Skins";
-        for row[i] in root.rows : Rectangle {
-            height: root.row-h;
-            background: row.head ? Theme.raised : row.worn ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
-            accessible-role: list-item;
-            accessible-label: row.name + ", " + row.detail;
-            accessible-item-selected: row.worn;
-            accessible-item-index: i;
-            accessible-action-default => { touch.clicked(); }
-            touch := TouchArea { enabled: !row.head; clicked => { root.picked(i); } }
-            Rectangle {
-                visible: !row.head;
-                x: 6px;
-                y: 4px;
-                width: 36px;
-                height: 36px;
-                border-radius: Theme.radius;
-                background: Theme.raised;
-                clip: true;
-                Image {
-                    width: 100%;
-                    height: 100%;
-                    source: row.picture;
-                    image-fit: contain;
-                    opacity: row.dim ? 45% : 100%;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            if e.text == Key.Return { if root.current >= 0 { root.opened(root.current); } return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "What the update brought";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.detail;
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => { keys.focus(); root.picked(i); }
+                    double-clicked => { root.opened(i); }
                 }
-            }
-            Text {
-                x: row.head ? 12px : 50px;
-                y: 4px;
-                width: parent.width - 62px;
-                height: 19px;
-                text: row.name;
-                color: row.dim ? Theme.muted : Theme.text;
-                font-size: Theme.body;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            Text {
-                x: row.head ? 12px : 50px;
-                y: 22px;
-                width: parent.width - 62px;
-                height: 17px;
-                text: row.detail;
-                color: Theme.muted;
-                font-size: Theme.small;
-                vertical-alignment: center;
-                overflow: elide;
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                Rectangle {
+                    x: 8px;
+                    y: 4px;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: Theme.radius;
+                    background: Theme.raised;
+                    clip: true;
+                    Text {
+                        visible: !row.pictured;
+                        text: row.glyph;
+                        font-family: Theme.icons;
+                        font-size: 16px;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        visible: row.pictured;
+                        width: 100%;
+                        height: 100%;
+                        source: row.picture;
+                        image-fit: contain;
+                    }
+                }
+                Text {
+                    x: 54px;
+                    y: row.detail == "" ? 0px : 4px;
+                    width: parent.width - 146px;
+                    height: row.detail == "" ? parent.height : 19px;
+                    text: row.name;
+                    color: row.change == 2 ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: 54px;
+                    y: 22px;
+                    width: parent.width - 146px;
+                    height: 17px;
+                    text: row.detail;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ChangeTag { x: parent.width - 82px; y: 12px; change: row.change; }
             }
         }
     }
     Text {
         visible: root.rows.length == 0;
-        x: 16px;
-        width: parent.width - 32px;
+        x: 24px;
+        width: parent.width - 48px;
         text: root.empty-text;
         color: Theme.muted;
         font-size: Theme.body;
@@ -2155,6 +2666,201 @@ component SkinList inherits Rectangle {
     }
 }
 
+component NewsPicture inherits VerticalLayout {
+    in property <string> title;
+    in property <NewsSide> side;
+    in property <length> box;
+    spacing: 4px;
+    Caption { height: 16px; text: root.title; }
+    if root.side.state != 0 : Rectangle {
+        height: root.box;
+        border-radius: Theme.radius;
+        background: Theme.raised;
+        clip: true;
+        Image {
+            visible: root.side.state == 2;
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+            source: root.side.picture;
+            image-fit: contain;
+        }
+        Spinner { active: root.side.state == 1; }
+        Text {
+            visible: root.side.state == 3;
+            text: "No picture";
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text { text: root.side.caption; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+}
+
+export component WhatsNewWindow inherits Window {
+    title: "What's new";
+    preferred-width: 1080px;
+    preferred-height: 700px;
+    min-width: 860px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> update-name;
+    in property <bool> has-updates;
+    in property <int> change: -1;          // -1 all
+    in property <[string]> changes;        // "All 12", "New 3", ...
+    in property <int> category: -1;        // -1 all
+    in property <[TableRow]> categories;   // the first row is all of them
+    in property <[NewsRow]> rows;
+    in property <int> row-at: -1;
+    in property <string> empty-text;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> picked;
+    in property <bool> can-open;
+    in property <string> picked-name;
+    in property <string> picked-line;
+    in property <string> picked-note;
+    in property <bool> has-before;
+    in property <bool> has-now;
+    in property <NewsSide> before;
+    in property <NewsSide> now;
+
+    callback update-open(length, length);
+    callback change-picked(int);
+    callback category-picked(int);
+    callback row-picked(int);
+    callback open-row(int);
+    callback close-window();
+    public function list-to-top() { list.to-top(); }
+
+    property <bool> both: root.has-before && root.has-now;
+
+    VerticalLayout {
+        Rectangle {
+            height: 44px;
+            background: Theme.panel;
+            HLine { y: parent.height - 1px; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text { text: "Update of"; color: Theme.muted; font-size: Theme.body; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    ChoiceButton {
+                        width: 130px;
+                        text: root.update-name;
+                        placeholder: "None yet";
+                        tip: "Game update";
+                        enabled: root.has-updates;
+                        open(x, y) => { root.update-open(x, y); }
+                    }
+                }
+                Rectangle { width: 8px; }
+                for name[i] in root.changes : VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        text: name;
+                        checked: root.change == i - 1;
+                        enabled: root.has-updates;
+                        clicked => { root.change-picked(i - 1); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            if root.has-updates : Table {
+                width: 176px;
+                label: "Kinds";
+                cols: [{ title: "Kind", flex: 1 }, { title: "Entries", width: 64px, right: true }];
+                fixed-sum: 64px;
+                rows: root.categories;
+                current: root.category + 1;
+                activated(i, now) => { root.category-picked(i - 1); }
+            }
+            if root.has-updates : VLine { }
+            list := NewsList {
+                horizontal-stretch: 1;
+                rows: root.rows;
+                current: root.row-at;
+                empty-text: root.empty-text;
+                picked(i) => { root.row-picked(i); }
+                opened(i) => { root.open-row(i); }
+            }
+            if root.has-updates : VLine { }
+            if root.has-updates : Rectangle {
+                width: clamp(root.width * 0.34, 290px, 460px);
+                background: Theme.panel;
+                if !root.picked : Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    text: "Pick an entry to see it here.";
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.picked : side := VerticalLayout {
+                    property <length> inner: parent.width - 32px;
+                    padding: 16px;
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: root.picked-name; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                    Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        if root.has-before : NewsPicture {
+                            title: "BEFORE";
+                            width: root.both ? (side.inner - 10px) / 2 : side.inner;
+                            box: root.both ? (side.inner - 10px) / 2 : min(side.inner, 280px);
+                            side: root.before;
+                        }
+                        if root.has-now : NewsPicture {
+                            title: "NOW";
+                            width: root.both ? (side.inner - 10px) / 2 : side.inner;
+                            box: root.both ? (side.inner - 10px) / 2 : min(side.inner, 280px);
+                            side: root.now;
+                        }
+                    }
+                    if root.picked-note != "" : Text { text: root.picked-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                    if root.can-open : HorizontalLayout {
+                        alignment: start;
+                        ActionButton { text: "Open in the viewer"; primary: true; clicked => { root.open-row(root.row-at); } }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 44px;
+            background: Theme.panel;
+            HLine { y: 0; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy; }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton { text: "Close"; clicked => { root.close-window(); } }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- Character Creation --
+
+// The Character Creation editor (castlemist/ui/char_creator.h): a playable race and its
+// 13 equipment slots on the left, the character in a 3D pane of its own with its clips
+// under it, and on the right the slot on show or the meshes.
 export component CharEditorWindow inherits Window {
     title: "Character Creation";
     preferred-width: 1360px;
@@ -2187,7 +2893,7 @@ export component CharEditorWindow inherits Window {
     out property <length> host-w: preview.host-w;
     out property <length> host-h: preview.host-h;
     // Slots
-    in-out property <int> page: 2;         // 0 the slot, 1 the meshes, 2 the wardrobe
+    in-out property <int> page: 2;         // 0 the slot, 1 the meshes, 2 the wardrobe, 3 the face
     in property <[TableRow]> slots;
     in-out property <int> slot: -1;
     in property <string> slot-name;
@@ -2208,6 +2914,8 @@ export component CharEditorWindow inherits Window {
     in property <string> skins-count;
     in property <bool> outfit-headgear;    // the Outfit slot, and the outfit worn has a hat or helm
     in property <bool> outfit-headgear-on: true;
+    // The face
+    in property <[FaceSlider]> face-sliders;
     // Colours
     in property <color> piece-swatch;
     in property <bool> piece-set;
@@ -2227,6 +2935,7 @@ export component CharEditorWindow inherits Window {
     callback view-mode-picked(int);
     callback view-grid-toggled();
     callback view-skeleton-toggled();
+    callback photo-mode();
     callback view-reset();
     callback slot-picked(int);
     callback kind-open(length, length);
@@ -2246,6 +2955,8 @@ export component CharEditorWindow inherits Window {
     callback piece-reset();
     callback skin-colour();
     callback skin-reset();
+    callback face-slider-moved(int, int, bool);
+    callback face-reset();
     callback draw-toggled(int);
     callback show-all();
     callback flip();
@@ -2311,6 +3022,9 @@ export component CharEditorWindow inherits Window {
                     grid-toggled => { root.view-grid-toggled(); }
                     skeleton-toggled => { root.view-skeleton-toggled(); }
                     reset => { root.view-reset(); }
+                    photo-shown: true;
+                    photo-ok: root.live;
+                    photo => { root.photo-mode(); }
                 }
                 HLine { }
                 VerticalLayout {
@@ -2371,6 +3085,7 @@ export component CharEditorWindow inherits Window {
                     padding-left: 8px;
                     PageTab { text: "Wardrobe"; active: root.page == 2; clicked => { root.page = 2; } }
                     PageTab { text: "Slot"; active: root.page == 0; clicked => { root.page = 0; } }
+                    PageTab { text: "Face"; active: root.page == 3; clicked => { root.page = 3; } }
                     PageTab { text: "Meshes"; active: root.page == 1; clicked => { root.page = 1; } }
                 }
                 HLine { }
@@ -2454,6 +3169,15 @@ export component CharEditorWindow inherits Window {
                         empty-text: root.skins-empty;
                         picked(i) => { root.skin-picked(i); }
                     }
+                }
+                if root.page == 3 : FaceSliderList {
+                    vertical-stretch: 1;
+                    sliders: root.face-sliders;
+                    name-w: 132px;
+                    side: 12px;
+                    empty-text: root.live ? "This archive has no face sliders for this race." : "Build a race first.";
+                    moved(i, v, final) => { root.face-slider-moved(i, v, final); }
+                    reset => { root.face-reset(); }
                 }
                 if root.page == 1 : VerticalLayout {
                     vertical-stretch: 1;

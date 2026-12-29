@@ -184,8 +184,12 @@ for o in pieces:
             log("joint", j, "scale", tuple(round(x / a, 3) for x in k), "det", round(Mj.to_3x3().determinant() / a ** 3, 3), "-> left out")
         me.transform(C @ Mj.inverted())
     if mirror:
+        # Mirroring turns custom normals the wrong way: kept per face and vertex, and set again after it.
+        own = {(f.index, me.loops[i].vertex_index): me.corner_normals[i].vector.copy() for f in me.polygons for i in f.loop_indices}
         me.transform(Matrix.Translation((her_x, 0, 0)) @ Matrix.Diagonal((-1, 1, 1, 1)) @ Matrix.Translation((-her_x, 0, 0)))
         me.flip_normals()
+        own = [own[f.index, me.loops[i].vertex_index] for f in me.polygons for i in f.loop_indices]
+        me.normals_split_custom_set([(-n.x, n.y, n.z) for n in own])
     nob = bpy.data.objects.new(o['cm_piece'] + '|' + o.name, me)
     scene.collection.objects.link(nob)
     nob.vertex_groups.clear()

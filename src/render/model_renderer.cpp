@@ -27,6 +27,11 @@ namespace {
 // the frames.
 constexpr UINT kPresentSync = 0;
 
+// The reconstruction shaders' vertex layout, with the UV set the material's picture is on.
+ID3D11InputLayout* layout_of(const MaterialGPU* m) {
+    return m && m->uvSet > 0 && m->uvSet < 8 ? g_ilUv.set[m->uvSet - 1].Get() : g_il.Get();
+}
+
 // Full: a material whose constants a clip animates (its fades, its colours, `opacity`) takes the
 // selected clip's values at the playhead, or the rest values with no clip
 // (clip_material_anim.h); re-read only when the clip or the playhead changed. The haunted door
@@ -66,7 +71,9 @@ void zoom(float factor) { g_dist = std::clamp(g_dist * factor, 0.2f, 20.0f); }
 
 void reset_view() {
     g_rot = identity();
+    reset_focus();
     g_dist = g_home_dist = kDefaultViewDist;
+    g_home_fitted = false;
 }
 
 void home_view(float aspect) {
@@ -77,6 +84,8 @@ void home_view(float aspect) {
     const float down = g_has_model ? home_look_down(2.0f * x, 2.0f * y, 2.0f * up) : 0.0f;
     orbit(kHomeTurn + (side_on ? 1.5707963f : 0.0f), 0.0f);
     orbit(0.0f, -down);
+    g_home_rot = g_rot;
+    g_home_fitted = true;
     const float side = std::sqrt(x * x + y * y);   // to any side once turned
     if (!g_has_model || up + side <= 1e-3f) return;
     // Far enough that the nearest part of it still fits the frame's height and width.
@@ -86,6 +95,12 @@ void home_view(float aspect) {
     // too (a dragon's wings are wider than it is tall).
     if (g_subs.empty()) need = g_radius / std::sin(std::atan(t * std::clamp(aspect, 0.1f, 1.0f)));
     g_dist = g_home_dist = std::clamp(1.06f * need / g_radius, 0.2f, 20.0f);   // zoom()'s own range
+}
+
+bool refit_home_view(float aspect) {
+    if (!at_home_view()) return false;
+    home_view(aspect);
+    return true;
 }
 
 // Draws every scene instance at its world transform. Orbit camera around the
@@ -259,6 +274,7 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
                 ID3D11ShaderResourceView* rsrv[2] = {mat ? mat->srv.Get() : nullptr,
                                                      mat ? mat->srvNormal.Get() : nullptr};
                 g_ctx->PSSetShaderResources(0, 2, rsrv);
+                g_ctx->IASetInputLayout(layout_of(mat));
                 g_ctx->DrawIndexed(s->indexCount, s->indexStart, 0);
             }
         }
@@ -381,7 +397,7 @@ void render_game_normals(ID3D11Buffer* vbUse) {
 // screen-space light buffer (gSs14) covers the whole map. Fills g_lightTex.
 
 void render() {
-    if (!g_ctx || !g_rtv) return;
+    if (!g_ctx || !g_rtv || device_lost()) return;
 
     // Advance playback (real time via QPC, so it's frame-rate independent) and
     // re-pose the rig. A WM_TIMER in the host keeps invalidating us while playing.
@@ -414,8 +430,7 @@ void render() {
         update_particles(fdt);
     }
 
-    const float clear[4] = {0.10f, 0.11f, 0.13f, 1.0f};
-    g_ctx->ClearRenderTargetView(g_rtv.Get(), clear);
+    clear_to_backdrop(g_rtv.Get());
     if (g_dsv) g_ctx->ClearDepthStencilView(g_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     ID3D11RenderTargetView* rtvs[] = {g_rtv.Get()};
     g_ctx->OMSetRenderTargets(1, rtvs, g_dsv.Get());
@@ -432,7 +447,7 @@ void render() {
         else
             render_scene();
         render_focus_inset(); // small preview of the picked prop (no-op if none)
-        g_swap->Present(kPresentSync, 0);
+        if (g_swap) g_swap->Present(kPresentSync, 0);
         return;
     }
 
@@ -440,7 +455,7 @@ void render() {
     // mesh -- g_vb/g_ib stay null, so there's nothing for the mesh-draw block
     // below to touch, but the skeleton overlay further down doesn't need them.
     if (!g_has_model) {
-        g_swap->Present(kPresentSync, 0);
+        if (g_swap) g_swap->Present(kPresentSync, 0);
         return;
     }
     bool hasMesh = g_vb && g_ib;
@@ -463,7 +478,7 @@ void render() {
     // the model additionally with its editable object transform on top.
     Mat4 vt = mul(translate({-g_center.x, -g_center.y, -g_center.z}), mul(g_rot, translate(g_center)));
     Mat4 gizMVP = mul(vt, mul(view, proj));
-    // `model` is the copy the single-copy overlays (particles, cloth proxy) belong to:
+    // `model` is the copy the single-copy overlays (particles) belong to:
     // side by side the middle copy's (lod_primary_copy), otherwise the model's own. The skeleton is drawn
     // on every copy. Each
     // level's mesh draw takes its own (for_each_lod_copy, model_matrix).
@@ -499,8 +514,7 @@ void render() {
         // Game shaders render correct-but-dark (no offline deferred light buffer):
         // draw them into the offscreen HDR target, then relight onto the backbuffer.
         if (g_post_ready && g_sceneRTV && g_sceneSRV) {
-            const float sclr[4] = {0.10f, 0.11f, 0.13f, 1.0f};
-            g_ctx->ClearRenderTargetView(g_sceneRTV.Get(), sclr);
+            clear_to_backdrop(g_sceneRTV.Get());
             if (g_dsv) g_ctx->ClearDepthStencilView(g_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             ID3D11RenderTargetView* srt[] = {g_sceneRTV.Get()};
             g_ctx->OMSetRenderTargets(1, srt, g_dsv.Get());
@@ -510,8 +524,7 @@ void render() {
         } else {
             // No post target: the prepass left its own RT/depth bound -- restore the
             // backbuffer (and re-clear the depth the prepass overwrote) before drawing.
-            const float sclr[4] = {0.10f, 0.11f, 0.13f, 1.0f};
-            g_ctx->ClearRenderTargetView(g_rtv.Get(), sclr);
+            clear_to_backdrop(g_rtv.Get());
             if (g_dsv) g_ctx->ClearDepthStencilView(g_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             ID3D11RenderTargetView* brt[] = {g_rtv.Get()};
             g_ctx->OMSetRenderTargets(1, brt, g_dsv.Get());
@@ -523,10 +536,7 @@ void render() {
     // Live cloth: step the sim + stream deformed verts, and draw those instead of
     // the static rest mesh (falls back to g_vb if the sim isn't running).
     ID3D11Buffer* vbRecon = g_vb.Get();
-    // Demo cloth (whole-mesh auto-pin) streams into g_vb_cloth and replaces the
-    // render mesh. File-driven cloth instead keeps the render mesh and draws its
-    // proxy separately (see render_cloth_proxy), so don't replace the VB here.
-    if (g_cloth_enabled && !g_cloth_file_active) { ID3D11Buffer* c = cloth_step_and_upload(); if (c) vbRecon = c; }
+    if (g_cloth_enabled) { ID3D11Buffer* c = cloth_step_and_upload(); if (c) vbRecon = c; }
     ID3D11Buffer* vbs[] = {vbRecon};
     g_ctx->IASetInputLayout(g_il.Get());
     g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
@@ -563,6 +573,10 @@ void render() {
     for_each_lod_copy([&](int copy) {
         const Mat4 model = model_matrix();
         const Mat4 mvp = mul(model, mul(view, proj));
+        // The file's cloth moves on one copy; side by side, the others show it at rest.
+        const bool moving = g_cloth_file_active && copy == clothCopy;
+        ID3D11Buffer* vb = g_cloth_file_active && !moving ? g_vb.Get() : vbRecon;
+        g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &off);
         for (int pass = 0; pass < passes; ++pass) {
             bool effectPass = textured && (pass == 1);
             g_ctx->OMSetDepthStencilState(effectPass ? g_dssNoWrite.Get() : g_dss.Get(), 0);
@@ -575,10 +589,7 @@ void render() {
             glassDraws.clear();
             for (const auto& s : g_subs) {
                 if (!s.drawn()) continue;   // not at the LOD view's level, or a hidden part
-                // File-driven cloth: hide the static submesh a cloth piece replaces
-                // (its animated proxy is drawn by render_cloth_proxy instead) -- on the copy the
-                // proxy is drawn on; side by side, the other copies keep their static piece.
-                if (g_cloth_file_active && copy == clothCopy && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
+                if (moving && s.underCloth) continue;
                 const MaterialGPU* mat = (s.matIndex < g_mats.size()) ? &g_mats[s.matIndex] : nullptr;
                 // What draws, and when. Solid submeshes in file order; then glass the game draws among
                 // its solids, far ones first (depth on); then, sorted far to near with no depth write,
@@ -693,6 +704,7 @@ void render() {
                 auto nrm = mat ? (d.sub->texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
                 ID3D11ShaderResourceView* srvs[2] = {diff, nrm};
                 g_ctx->PSSetShaderResources(0, 2, srvs);
+                g_ctx->IASetInputLayout(layout_of(mat));
                 // Two-pass draw: far (back) facets first, then near (front) facets on
                 // top -> the near side layers over the far side instead of both smearing
                 // together (fixes "depan-belakang jadi satu"). Same triangles total as
@@ -703,11 +715,9 @@ void render() {
                 g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
             }
             g_ctx->RSSetState(g_rsSolid.Get()); // restore two-sided for later passes
+            g_ctx->IASetInputLayout(g_il.Get());
         }
     });
-    // File-driven cloth: draw the simulated proxy cape(s) last, using the
-    // reconstruction VS/PS/input-layout still bound above.
-    render_cloth_proxy(model, mvp, L);
     } // end reconstruction path (!useGame)
     } // end hasMesh
 
@@ -727,11 +737,13 @@ void render() {
     // that draws it. A submesh the LOD view hides (a stand-in at LOD 0) is not outlined
     // over the meshes that are -- pick its level to see it.
     if (g_highlight_submesh >= 0 && g_highlight_submesh < static_cast<int>(g_subs.size()) && g_hiVs && g_hiPs)
-        for_each_lod_copy([&](int) {
+        for_each_lod_copy([&](int copy) {
             const SubMesh& hs = g_subs[static_cast<size_t>(g_highlight_submesh)];
             if (!hs.drawn()) return;
+            // Cloth that moves is outlined where it is now.
+            const bool moving = g_cloth_file_active && !useGame && g_color_by == ColorBy::Off && copy == lod_primary_copy();
             UINT hstride = sizeof(GVertex), hoff = 0;
-            ID3D11Buffer* hvbs[] = {g_vb.Get()};
+            ID3D11Buffer* hvbs[] = {moving ? g_vb_cloth.Get() : g_vb.Get()};
             g_ctx->IASetInputLayout(g_il.Get());
             g_ctx->IASetVertexBuffers(0, 1, hvbs, &hstride, &hoff);
             g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
@@ -805,7 +817,7 @@ void render() {
         draw_gizmo(gizMVP);
     }
 
-    g_swap->Present(kPresentSync, 0);
+    if (g_swap) g_swap->Present(kPresentSync, 0);
 }
 
 void save_screenshot(const char* path) {

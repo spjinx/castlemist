@@ -344,13 +344,16 @@ std::vector<uint8_t> anim_read_base(Gw2Dat& dat, uint32_t baseId) {
 std::shared_ptr<ModelPreview> build_anim_host(const std::vector<uint8_t>& modl, Gw2Dat& dat, const nlohmann::json& tpl) {
     ModelLoadOptions opts;
     opts.resolveAnimImports = false;
+    opts.clothMeshes = true;
     std::shared_ptr<ModelPreview> host = build_model_preview(modl, dat, tpl, opts);
     if (host) set_preview_clips(*host, {});
     return host;
 }
 
 std::shared_ptr<ModelPreview> build_anim_model_full(const std::vector<uint8_t>& modl, Gw2Dat& dat, const nlohmann::json& tpl) {
-    return build_model_preview(modl, dat, tpl, ModelLoadOptions{});
+    ModelLoadOptions opts;
+    opts.clothMeshes = true;
+    return build_model_preview(modl, dat, tpl, opts);
 }
 
 namespace {

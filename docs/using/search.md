@@ -7,11 +7,14 @@ The search box is at the top. Press Ctrl+F to jump to it.
 | Type | Finds |
 | --- | --- |
 | a name, or part of one (`astralaria`, `20 slot`) | every file used by something with that name |
+| a label inside a model (`bookshelf`) | models with a `~` [guess](names.md#guessed-names), after the real names |
+| a profession (`mesmer`, `mesmer dueling`) | the pictures of its skills, traits and specializations |
 | a number (`477426`) | that base ID or file ID |
 
 Text that is only numbers searches by ID. Add a word to search by name.
 
-Name search needs the game names. See [Game names](names.md).
+Name search works at once for about 49,000 files. More names can be downloaded.
+See [Game names](names.md).
 
 ## The command palette
 

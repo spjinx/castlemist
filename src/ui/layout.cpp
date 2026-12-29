@@ -5,7 +5,9 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/ui/shell_controls.h"
+#include "castlemist/ui/shell_model_collision.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/render/model_view.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -493,7 +495,14 @@ void layout_children(int client_w, int client_h) {
                 if (castlemist::gw2bgfxview::on_resize(pane_w, surf_h)) castlemist::gw2bgfxview::render();
             } else {
                 place(g_app->hwnd_model, pane_x, surf_y, pane_w, surf_h, TRUE);
-                if (castlemist::render::on_resize(pane_w, surf_h)) castlemist::render::render();
+                if (castlemist::render::on_resize(pane_w, surf_h)) {
+                    // The first model of a session is loaded before the view has its size.
+                    if (pane_w > 0 && surf_h > 0) {
+                        const float aspect = static_cast<float>(pane_w) / static_cast<float>(surf_h);
+                        castlemist::render::refit_home_view(shell::model_collision_doc_kind() ? std::min(aspect, 1.0f) : aspect);
+                    }
+                    castlemist::render::render();
+                }
             }
         } else if (show_audio) {
             // Audio: Play, Stop, a sound selector (banks with more than one sound), a seek bar

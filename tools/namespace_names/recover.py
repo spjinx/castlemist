@@ -40,7 +40,7 @@ import subprocess
 import sys
 
 SPACE = 2.0 ** 30
-TABLE_HEAD = """// Written by tools/namespace_names/recover.py: do not edit by hand.
+TABLE_HEAD = """// Written by tools/namespace_names/recover.py and tools/object_names/grow.py: do not edit by hand.
 // Recovered content namespace names, one per line, sorted. Each is only a claim until
 // verify_namespace_names() finds a row whose stored code is its hash under a verified parent
 // (docs/research/gw2-content-namespaces.md).
@@ -49,11 +49,11 @@ TABLE_HEAD = """// Written by tools/namespace_names/recover.py: do not edit by h
 namespace castlemist::cschema {
 
 std::string_view known_namespace_table() {
-    static constexpr std::string_view table = R"cmns(
+    static constexpr char table[] = R"cmns(
 """
 TABLE_TAIL = """
 )cmns";
-    return table;
+    return {table, sizeof table - 1};
 }
 
 } // namespace castlemist::cschema

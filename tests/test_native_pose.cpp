@@ -14,8 +14,11 @@
 #include "test_framework.h"
 
 #include "castlemist/native/granny_pose.hpp"
+#include "castlemist/native/gw2model.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -282,4 +285,31 @@ CM_TEST(pose, an_empty_rig_composes_to_an_empty_pose) {
     std::vector<PoseXform> out(4); // deliberately non-empty going in
     composePose(none, nullptr, 0.0f, out);
     CHECK(out.empty());
+}
+
+// The "Invalid" bone nearly half of the archive's models are bound to: an all-zero LocalTransform
+// beside an InverseWorld that shifts by one. Its mesh must rest where it is stored, not in a point.
+CM_TEST(pose, an_unset_bone_transform_rests_where_the_bind_puts_it) {
+    castlemist::model::Bone b;
+    b.name = "Invalid";
+    std::fill(std::begin(b.localQuat), std::end(b.localQuat), 0.0f);
+    std::fill(std::begin(b.scaleShear), std::end(b.scaleShear), 0.0f);
+    b.invWorld[14] = 1;
+    b.worldPos[2] = -1;
+    castlemist::model::fillUnsetTransform(b);
+    CHECK_EQ(b.localQuat[3], 1.0f);
+    std::vector<PoseXform> world;
+    const std::vector<PoseBone> pb = {{b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld}};
+    composePose(pb, nullptr, 0.0f, world);
+    float m[16];
+    skinMatrix(pb[0], world[0], m);
+    for (int k = 0; k < 16; ++k) CHECK_EQ(m[k], k % 5 == 0 ? 1.0f : 0.0f);
+
+    // A bone that only leaves its position at zero is set, and stays as it is.
+    castlemist::model::Bone set;
+    set.worldPos[0] = 5;
+    set.scaleShear[0] = 2;
+    castlemist::model::fillUnsetTransform(set);
+    CHECK_EQ(set.localPos[0], 0.0f);
+    CHECK_EQ(set.scaleShear[0], 2.0f);
 }

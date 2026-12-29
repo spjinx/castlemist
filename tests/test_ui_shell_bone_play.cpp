@@ -86,10 +86,10 @@ CM_TEST(shell_bone_play, a_bone_starts_at_its_share_of_the_region) {
                         0.8f));
     CHECK_EQ(e.bones().size(), size_t(3));
     CHECK_EQ(e.bones()[0].name, std::string("spine"));
-    CHECK(near(e.bones()[0].amount, 0.8f) && near(e.bones()[1].amount, 0.5f));
+    CHECK(near(e.bones()[0].amount, 0.8f) && near(e.bones()[1].amount, 0.4f));
     CHECK(!e.changed());
     e.set_region(0, -0.7f);
-    CHECK(near(e.bones()[0].amount, -0.7f) && near(e.bones()[1].amount, -0.7f) && near(e.bones()[2].amount, -0.2f));
+    CHECK(near(e.bones()[0].amount, -0.7f) && near(e.bones()[1].amount, -0.7f) && near(e.bones()[2].amount, -0.14f));
     CHECK(e.changed());
     e.set_region(0, 50);  // the slider's end
     CHECK(near(e.regions()[0].value, 1.0f));
@@ -169,16 +169,18 @@ CM_TEST(shell_bone_play, both_kinds_of_scale_on_one_chain) {
     CHECK(near(w[4].pos[0], 60));
 }
 
-CM_TEST(shell_bone_play, turn_and_move_carry_and_the_right_side_follows) {
+CM_TEST(shell_bone_play, turn_and_place_carry_and_the_right_side_follows) {
     const ModelPreview body = rig();
     BoneScaleEdit turn(doc({bone("spine", 1, {}, {0, 0, 90})}));
     const auto w = compose(body, bone_scale_pose(body, turn).carrier.get());
     CHECK(near(w[2].pos[0], 5) && near(w[2].pos[1], 10));  // (10, 5) about the spine at x 10, a quarter turn
-    BoneScaleEdit twin(doc({bone("arml", kBoneScaleBothSides, {1, 0, 0}, {}, {0, 0, 4})}));
+    BoneScaleEdit twin(doc({bone("arml", kBoneScaleBothSides, {1, 0, 0}, {}, {0, 0.5f, 4})}));
     const BonePose p = bone_scale_pose(body, twin);
     CHECK_EQ(p.moved, size_t(2));
     const auto t = compose(body, p.carrier.get());
-    CHECK(near(t[2].pos[2], 4) && near(t[3].pos[2], 4) && near(t[3].lin[0], 2) && near(t[4].pos[2], 4));
+    // Half as far again from the spine, each on its own side; z was 0 and stays 0.
+    CHECK(near(t[2].pos[1], 7.5f) && near(t[3].pos[1], -7.5f) && near(t[4].pos[1], 7.5f) && near(t[3].lin[0], 2));
+    CHECK(near(t[2].pos[2], 0) && near(t[3].pos[2], 0));
     BoneScaleEdit left(doc({bone("arml", 0, {1, 0, 0})}));
     CHECK_EQ(bone_scale_pose(body, left).moved, size_t(1));
 }

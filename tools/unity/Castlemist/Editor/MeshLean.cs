@@ -38,12 +38,14 @@ namespace Castlemist
             if (On(m, "_UseParallax")) { sel.Add(F(m, "_OffsetUV")); sel.Add(F(m, "_ParallaxUV")); }
             if (On(m, "_UseInterior")) { sel.Add(F(m, "_InteriorUV")); sel.Add(F(m, "_InteriorAddUV")); if (maskTex) sel.Add(F(m, "_MaskUV")); }
             if (On(m, "_UseScreenLayer")) { sel.Add(F(m, "_ScreenUV")); if (maskTex) sel.Add(F(m, "_MaskUV")); }
+            if (On(m, "_UseColorLayers"))
+                for (int k = 0, n = Mathf.RoundToInt(F(m, "_UseLayerTex")); k < n; ++k) sel.Add(m.GetVector(k < 4 ? "_LayerUVA" : "_LayerUVB")[k & 3]);
             if (On(m, "_UseMask") && maskTex) sel.Add(F(m, "_MaskUV"));
             if (On(m, "_UseEmission")) { sel.Add(F(m, "_EmissionMapUV")); sel.Add(F(m, "_EmissionMaskUV")); }
             if (On(m, "_UseCutout")) sel.Add(F(m, "_CutoutUV"));
             if (Mathf.Abs(F(m, "_BasePtrb")) > 1e-6f || Mathf.Abs(F(m, "_MskPtrb")) > 1e-6f || Mathf.Abs(F(m, "_ModPtrb")) > 1e-6f || Mathf.Abs(F(m, "_EmissionPtrb")) > 1e-6f)
                 sel.Add(F(m, "_PerturbUV"));
-            int need = 1 | 2;   // position, normal
+            int need = 1 | 2 | 1 << 10;   // position, normal, and uv6 where the mesh has it (a patch's plant colours, an outfit's pieces)
             bool from4 = On(m, "_UV1FromUV4");
             foreach (float s in sel)
             {

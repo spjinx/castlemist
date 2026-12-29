@@ -22,10 +22,10 @@ public:
     explicit ModelFactsPanel(App& app);
     /// Ten times a second while a model is on show; pushes only what changed.
     void refresh();
+    uint32_t shown_base() const;  ///< the model on show: the entry, or an animation's host
 
 private:
     void rebuild_share();
-    uint32_t shown_base() const;  ///< the model on show: the entry, or an animation's host
     void push_share();
 
     App& app_;

@@ -23,7 +23,12 @@ struct TabSummary {
 struct FetchResult {
     CharacterManifest manifest;
     std::vector<TabSummary> tabs;
+    std::vector<uint32_t> infusions;   ///< worn_infusions() of the tab: ripper::show_worn_infusion() puts one on
 };
+
+/// The infusions in the gear that shows on land: not the second weapons, not what is worn under water.
+/// Item ids, in the order of the tab, each once.
+std::vector<uint32_t> worn_infusions(const EquipmentTab& tab);
 
 /// core -> equipment tabs -> the requested tab (default: the active one) ->
 /// items -> skins -> colors -> resolve_character(). Throws ApiError, including

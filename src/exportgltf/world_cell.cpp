@@ -59,56 +59,6 @@ void push_quad(std::vector<uint32_t>& idx, uint32_t a, uint32_t b, uint32_t c, u
 
 } // namespace
 
-CellMesh build_decal_mesh(const castlemist::model::Extractor::MapDecals::Decal& d, const cw::Cell& c, bool* stored) {
-    CellMesh m;
-    if (stored) *stored = false;
-    auto finite = [](const float* v, size_t n) {
-        for (size_t k = 0; k < n; ++k)
-            if (!std::isfinite(v[k])) return false;
-        return true;
-    };
-    if (!finite(d.position, 3) || !finite(d.extents, 3) || !finite(d.rotation, 3) || !finite(d.uvScale0, 2) ||
-        !finite(d.uvOffset0, 2))
-        return m;
-    const size_t nv = d.positions.size() / 3;
-    bool okStored = nv >= 3 && d.indices.size() >= 3 && finite(d.positions.data(), d.positions.size());
-    for (uint16_t i : d.indices) okStored = okStored && i < nv;
-    if (okStored) {   // the stored mesh, map space (UNPROVEN)
-        for (size_t i = 0; i < nv; ++i)
-            for (int k = 0; k < 3; ++k) m.pos.push_back(d.positions[i * 3 + k] - c.origin[k]);
-        if (d.normals.size() == d.positions.size() && finite(d.normals.data(), d.normals.size())) m.nrm = d.normals;
-        m.idx.assign(d.indices.begin(), d.indices.end());
-        if (stored) *stored = true;
-        return m;
-    }
-    // A box of +-extents, as a prop transform (UNPROVEN). 24 vertices: four per face, normals outward.
-    float W[16];
-    cw::client_world_matrix(d.position, d.rotation, 1.0f, W);
-    static const int kFace[6][4][3] = {
-        {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1}},   // -Z (up in map space)
-        {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}},       // +Z
-        {{-1, -1, -1}, {-1, -1, 1}, {1, -1, 1}, {1, -1, -1}},   // -Y
-        {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}},       // +Y
-        {{-1, -1, -1}, {-1, 1, -1}, {-1, 1, 1}, {-1, -1, 1}},   // -X
-        {{1, -1, -1}, {1, -1, 1}, {1, 1, 1}, {1, 1, -1}}};      // +X
-    static const float kNormal[6][3] = {{0, 0, -1}, {0, 0, 1}, {0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {1, 0, 0}};
-    for (int f = 0; f < 6; ++f) {
-        const uint32_t base = uint32_t(m.vertices());
-        float n[3];
-        for (int r = 0; r < 3; ++r) n[r] = W[0 * 4 + r] * kNormal[f][0] + W[1 * 4 + r] * kNormal[f][1] + W[2 * 4 + r] * kNormal[f][2];
-        for (int v = 0; v < 4; ++v) {
-            const float l[3] = {kFace[f][v][0] * d.extents[0], kFace[f][v][1] * d.extents[1], kFace[f][v][2] * d.extents[2]};
-            for (int r = 0; r < 3; ++r)
-                m.pos.push_back(W[0 * 4 + r] * l[0] + W[1 * 4 + r] * l[1] + W[2 * 4 + r] * l[2] + W[12 + r] - c.origin[r]);
-            m.nrm.insert(m.nrm.end(), {n[0], n[1], n[2]});
-            m.uv.push_back((kFace[f][v][0] * 0.5f + 0.5f) * d.uvScale0[0] + d.uvOffset0[0]);
-            m.uv.push_back((kFace[f][v][1] * 0.5f + 0.5f) * d.uvScale0[1] + d.uvOffset0[1]);
-        }
-        m.idx.insert(m.idx.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
-    }
-    return m;
-}
-
 CellMesh build_cell_terrain(const cw::Terrain& t, const cw::Cell& c, std::vector<std::string>* warnings) {
     CellMesh m;
     const int n = cell_samples(t, c);
@@ -368,16 +318,22 @@ bool write_cell_gltf(const std::string& glbPathUtf8, const cw::Cell& c, const Ce
             children.push_back(w.add_node(json{{"name", name}, {"mesh", write_cell_mesh(w, mesh, name, collisionMat)}}));
         }
 
-    // WP13: the map's decals (dcal), one node each; one material per (name, image).
+    // The map's decals (dcal), one node each; one material per (name, image).
     if (decals) {
         std::map<std::pair<std::string, std::string>, int> decalMats;
         for (const CellDecal& d : *decals) {
             if (d.mesh.vertices() == 0 || d.mesh.idx.empty()) continue;
             auto [it, added] = decalMats.try_emplace({d.material, d.textureUri}, -1);
             if (added) {
-                const int tex = d.textureUri.empty() ? -1 : w.add_texture_uri(0, d.textureUri, d.material);
-                it->second = w.add_material(json{{"name", d.material}, {"pbrMetallicRoughness", textured_pbr(tex)},
-                                                 {"alphaMode", "BLEND"}, {"doubleSided", true}});
+                const int tex = d.textureUri.empty() ? -1 : w.add_texture_uri(0, d.textureUri, d.material, d.clamp);
+                json mat = {{"name", d.material}, {"pbrMetallicRoughness", textured_pbr(tex)},
+                            {"alphaMode", d.cutout ? "MASK" : "BLEND"}, {"doubleSided", true}};
+                if (d.additive) mat["extras"] = {{"blend", "additive"}};
+                if (d.unlit) {
+                    mat["extensions"]["KHR_materials_unlit"] = json::object();
+                    w.use_extension("KHR_materials_unlit");
+                }
+                it->second = w.add_material(std::move(mat));
             }
             children.push_back(w.add_node(json{{"name", d.node}, {"mesh", write_cell_mesh(w, d.mesh, d.node, it->second)}}));
         }
@@ -396,7 +352,12 @@ bool write_cell_gltf(const std::string& glbPathUtf8, const cw::Cell& c, const Ce
     const fs::path outPath = fs::path(std::u8string(glbPathUtf8.begin(), glbPathUtf8.end()));
     std::error_code ec;
     if (outPath.has_parent_path()) make_dirs(outPath.parent_path(), ec);
-    const std::vector<uint8_t> glb = w.finish();
+    std::vector<uint8_t> glb;
+    try {
+        glb = w.finish();
+    } catch (const std::exception& e) {   // too big for one .glb
+        return fail("Could not build '" + glbPathUtf8 + "': " + e.what());
+    }
     std::ofstream out(long_path(outPath), std::ios::binary);
     if (!out) return fail("Could not open '" + glbPathUtf8 + "' for writing.");
     out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));

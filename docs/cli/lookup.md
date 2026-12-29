@@ -36,6 +36,34 @@ and which images are font glyphs. `notChecked` in the answer tells you.
     Base IDs move with every patch. File IDs don't. If an old ID opens the
     wrong file, it was probably a base ID. Use `resolve` to check.
 
+## Which files does the game load together?
+
+`manifests` reads the game's own load lists from its `Local.dat`. Only the
+lists are read, nothing about your account.
+
+```powershell
+.\gw2dat_cli.exe manifests                              # every group
+.\gw2dat_cli.exe manifests --dat $dat --group Global    # one group's files
+.\gw2dat_cli.exe manifests --file-id 2892432            # the groups that have this file
+```
+
+With `--dat` the answer also says which files your archive has. `--missing`
+lists only the others. See [Manifests](../using/tools/manifests.md) for the
+same in the app.
+
+## Which models are like this one?
+
+`similar` lists the models like one model, closest first. Give it a base ID.
+It needs only the index.
+
+```powershell
+.\gw2dat_cli.exe similar 36479 --max 20
+```
+
+`kind` is `same-model`, `recolour`, `same-mesh`, `shares-meshes`, `nearly-same`,
+`alike` or `same-skeleton`. `found` counts all of each kind. See
+[Similar models](../using/viewers/models.md#similar-models) for what they mean.
+
 ## What uses a file?
 
 `users` lists the items, skins, maps and skills that use a file, with chat

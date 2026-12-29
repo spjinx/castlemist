@@ -20,6 +20,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -53,11 +54,14 @@ void parallel_for(size_t n, F&& fn) {
     std::atomic<size_t> next{0};
     std::vector<std::thread> pool;
     pool.reserve(nt);
+    auto work = [&] {
+        for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) fn(i);
+    };
+    // Windows may refuse a thread when it is short of memory: go on with those that started.
     for (unsigned t = 0; t < nt; ++t) {
-        pool.emplace_back([&] {
-            for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) fn(i);
-        });
+        try { pool.emplace_back(work); } catch (const std::system_error&) { break; }
     }
+    if (pool.empty()) work();
     for (auto& th : pool) th.join();
 }
 
@@ -267,7 +271,8 @@ bool peek_texture_by_fileid(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU& out);
 /// @brief Overload that opens its own archive handle, for background threads with no shared Gw2Dat.
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes,
                                                   const std::string& dat_path,
-                                                  const nlohmann::json& tpl, bool want_game = false);
+                                                  const nlohmann::json& tpl, bool want_game = false,
+                                                  const std::function<bool()>& stop = {});
 
 /// @brief Text fallback for a MODL build_model_preview() turned down (no mesh
 /// AND no skeleton anywhere in the file). Empty when there is nothing to
@@ -300,6 +305,11 @@ std::set<uint32_t> layer_only_files(const std::vector<MaterialTextureSlot>& slot
 void assign_texture_slots(ModelMaterialCPU& mat, const std::vector<MaterialTextureSlot>& slots,
                           const std::set<uint32_t>& layerOnly,
                           const std::function<int(uint32_t)>& texIndexOf);
+
+/// @brief Fills ModelMaterialCPU::colorLayers: @p rules with the textures and constants of @p m.
+///        Leaves it empty when a texture is missing or the bottom layer is not the diffuse.
+void fill_color_layers(ModelMaterialCPU& mat, const castlemist::model::Material& m, const ColorLayerRules& rules,
+                       const std::function<int(uint32_t)>& texIndexOf);
 
 // -------------------------------------------------------------- PIMG atlases --
 // pimg_atlas.cpp
@@ -335,6 +345,19 @@ struct PimgAtlas {
     };
     std::vector<Layer> layers;   ///< As stored; tileW/tileH/format above are layers[0]'s.
     uint32_t rawPageCount = 0;   ///< Entries of the table's rawPages array (not read further).
+
+    /// @brief How many pictures the preview shows side by side: one for each layer.
+    ///
+    /// Every two-layer PIMG of the game is a terrain control image, not a picture: layer
+    /// 0's four channels are blend weights (alpha is the fourth), layer 1's are colour
+    /// changes. Drawn over each other, layer 1 hides layer 0 and the fourth weight fades
+    /// the other three. So the layers are drawn apart, and their channels as stored.
+    int shownLayers() const { return layers.empty() ? 1 : (int)layers.size(); }
+    bool isData() const { return layers.size() > 1; }
+    /// The picture @p pg is drawn in: its layer, 0 for an index the file does not have.
+    int shownLayer(const Page& pg) const { return pg.layer > 0 && pg.layer < shownLayers() ? pg.layer : 0; }
+    /// "DXT5", or "DXT5 + DXT1, layers side by side" (a character below space is '?').
+    std::string formatLabel() const;
 };
 
 /// @brief Parse a PIMG packfile's `PGTB` chunk into a PimgAtlas.
@@ -366,6 +389,8 @@ std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer
 /// Downscales to fit a 2048-pixel bound and decodes at most a few hundred textured
 /// tiles (subsampling beyond), so a 67x104-tile world map still previews in seconds.
 /// Solid-colour pages inside the canvas are all painted, first, under the textured ones.
+/// An atlas with several layers draws them side by side, layer 0 first, each channel as
+/// stored (PimgAtlas::isData).
 ///
 /// @return A human-readable format label, or an empty string on failure.
 std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas = false);
@@ -552,8 +577,12 @@ void build_map_shadow_preview(ExtractedEntry& result, const std::string& dat_pat
 ///                         (get_by_file_id on its open archive), else null. A
 ///                         preview that only needs them then does not open the
 ///                         archive again to look them up.
+/// @param stop             ModelLoadOptions::stop, for a model.
+/// @param framed           MftData::framed: the bytes carry CRC32C words to check
+///                         (ExtractedEntry::damage).
 ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t compression_flag,
                                     const std::string& dat_path, bool already_plain = false,
-                                    uint32_t base_id = 0, const std::vector<uint32_t>* file_ids = nullptr);
+                                    uint32_t base_id = 0, const std::vector<uint32_t>* file_ids = nullptr,
+                                    const std::function<bool()>& stop = {}, bool framed = true);
 
 } // namespace castlemist::extract

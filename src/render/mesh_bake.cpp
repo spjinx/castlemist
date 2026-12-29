@@ -222,7 +222,7 @@ void flatten(const ModelPreview& mp, std::vector<MapVtx>& verts, std::vector<uin
                 if (i < m.vertices.size()) indices.push_back(base[mi] + i);
             }
             const uint32_t n = static_cast<uint32_t>(indices.size()) - meshStart;
-            if (subs && n) subs->push_back({meshStart, n, m.materialIndex});
+            if (subs && n) subs->push_back({meshStart, n, m.materialIndex, m.sourceIndex});
         }
         lodRanges.emplace_back(start, static_cast<uint32_t>(indices.size()) - start);
     }

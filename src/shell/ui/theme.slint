@@ -20,6 +20,11 @@ export global Theme {
     in-out property <color> warning: #f0b45a;
     out property <color> hover: root.dark ? #ffffff0d : #0000000d;   // a 5 % wash over any surface
     out property <color> selected: root.accent.with-alpha(0.18);
+    // A line that must show on any surface: a check box, a field under the mouse, a dimmed icon.
+    // (hairline.brighter() is white in the light theme.)
+    public pure function edge(by: float) -> color {
+        return root.dark ? root.hairline.brighter(by) : root.hairline.darker(by);
+    }
     out property <color> thumb: root.dark ? #3a4050 : #c4c8d0;
     out property <color> thumb-hover: root.dark ? #5a6275 : #a0a6b2;
     out property <color> scrim: root.dark ? #00000088 : #00000044;

@@ -122,22 +122,30 @@ void build_collision_entry(ExtractedEntry& result) {
 // background thread. `dat_path` is used to resolve model textures.
 ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t compression_flag,
                                     const std::string& dat_path, bool already_plain, uint32_t base_id,
-                                    const std::vector<uint32_t>* file_ids) {
+                                    const std::vector<uint32_t>* file_ids, const std::function<bool()>& stop,
+                                    bool framed) {
+    namespace cmp = castlemist::cmp;
     ExtractedEntry result;
-    result.compressed = raw_bytes;
-
-    std::vector<uint8_t> file_bytes;
     if (already_plain) {
         // A loose file off disk is the finished asset already: it carries no MFT
         // CRC32C framing and no Method0 header, so stripping or inflating it here
         // would corrupt it. Only the unwrapping is skipped -- every format sniffer
         // below reads `decompressed` and neither knows nor cares where it came from.
-        file_bytes = std::move(raw_bytes);
+        result.compressed = raw_bytes;
+        result.decompressed = std::move(raw_bytes);
     } else {
-        file_bytes = castlemist::cmp::decode_entry(raw_bytes, compression_flag != 0);
+        result.compressed = std::move(raw_bytes);   // moved: a movie is 100 MB
+        const std::vector<uint8_t>& raw = result.compressed;
+        if (const size_t bad = framed && !raw.empty() ? cmp::first_bad_block(raw) : cmp::no_bad_block;
+            bad != cmp::no_bad_block)
+            result.damage = cmp::entry_damaged(bad, (raw.size() + 0xFFFF) / 0x10000).what();
+        try {
+            result.decompressed = cmp::decode_entry(raw, compression_flag != 0);
+        } catch (const cmp::decode_error&) {
+            if (!result.damage.empty()) throw std::runtime_error(result.damage);   // the cause, not the symptom
+            throw;
+        }
     }
-
-    result.decompressed = std::move(file_bytes);
 
     // A model's collision file (hvkC): read here, on the extraction's thread, and drawn
     // by the model viewer. Checked by its own container, before any routing: a map
@@ -190,7 +198,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                     result.kind = PreviewKind::Model;
                     auto tpl = castlemist::tpl::get_or_auto_load();
                     if (tpl && !dat_path.empty()) {
-                        result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true);
+                        result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true, stop);
                     }
                     return result;
                 }
@@ -540,7 +548,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         if (tpl && !dat_path.empty()) {
             // want_game=true: also extract the real game (bgfx DXBC) shaders per
             // material for the "Shader" render mode (single-model path only).
-            result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true);
+            result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true, stop);
         }
         return result;
     }
@@ -606,7 +614,8 @@ ExtractedEntry extract_entry(Gw2Dat& data_gw2, uint32_t mft_index) {
     // The archive is open here: its fileIds go along, so no preview opens it again for them.
     const std::vector<uint32_t> file_ids = get_by_file_id(data_gw2, mft_index + 1);
     return decompress_raw_entry(std::move(raw), data_gw2.mft_data_list[mft_index].compression_flag,
-                                data_gw2.file_info.file_path, /*already_plain=*/false, mft_index + 1, &file_ids);
+                                data_gw2.file_info.file_path, /*already_plain=*/false, mft_index + 1, &file_ids, {},
+                                data_gw2.mft_data_list[mft_index].framed);
 }
 
 ExtractedEntry extract_entry(const std::string& file_path, const MftData& entry) {
@@ -616,13 +625,14 @@ ExtractedEntry extract_entry(const std::string& file_path, const MftData& entry)
     // through MftData itself, so this path can't offer the DB-first lookup and
     // always uses the sniffer fallback. See the Gw2Dat& overload above, and
     // extract_entry_indexed() below, for the DB-aware path.
-    return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path);
+    return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path, /*already_plain=*/false, 0, nullptr, {},
+                                entry.framed);
 }
 
 ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData& entry, uint32_t mft_index) {
     std::vector<uint8_t> raw = read_entry_bytes(file_path, entry);
     return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path, /*already_plain=*/false,
-                                mft_index + 1);
+                                mft_index + 1, nullptr, {}, entry.framed);
 }
 
 std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path, const MftData& entry,
@@ -631,7 +641,7 @@ std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path
     std::vector<uint8_t> raw = read_entry_bytes(file_path, entry);
     if (cancelled && cancelled()) return std::nullopt;
     return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path, /*already_plain=*/false,
-                                mft_index + 1, file_ids);
+                                mft_index + 1, file_ids, cancelled, entry.framed);
 }
 
 ExtractedEntry extract_loose_file(std::vector<uint8_t> bytes, const std::string& source_path) {

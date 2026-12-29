@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -404,4 +405,57 @@ CM_TEST(shell_font_dat, a_cut_off_glyph_file_or_font_gives_a_reason) {
     }
     std::printf("[font] base %u cut every 7 bytes: %zu cuts refused with a reason\n", found[0], refused);
     CHECK(refused > 0);
+}
+
+CM_TEST(shell_font_dat, every_bitmap_font_draws_typed_text) {
+    Gw2Dat& dat = shared_dat();
+    TestIndex index(dat);
+    const std::vector<uint32_t> tables = db::packfiles_with_chunk("AFNT", 0);
+    CHECK(!tables.empty());
+    if (tables.empty()) return;
+    const std::vector<uint8_t> table_bytes = base_bytes(dat, tables[0]);
+    const font::AfntTable table = font::read_afnt(table_bytes.data(), table_bytes.size());
+    CHECK(table.ok);
+    const std::u32string latin = U"The quick brown fox jumps over the lazy dog, \"0123456789\"!\nWAVE Tyrol (Illinois) 2.50";
+    const std::u32string mixed = U"H\u00E9llo Stra\u00DFe \u010Desk\u00FD \u0395\u03BB\u03BB\u03AC\u03B4\u03B1 \u041F\u0440\u0438\u0432\u0435\u0442\n"
+                                 U"\u3053\u3093\u306B\u3061\u306F \u4F60\u597D \uD55C\uAD6D\uC5B4 \u201Cok\u201D \U0001F600";
+    std::map<uint32_t, std::shared_ptr<const BitmapRange>> read;
+    std::map<int, int> gaps;
+    std::map<size_t, int> missing;
+    size_t glyphs = 0, unread = 0;
+    for (size_t i = 0; i < table.fonts.size(); ++i) {
+        BitmapFont f;
+        f.height = table.fonts[i].height;
+        for (int s = 0; s < font::kAfntSlots; ++s) {
+            const uint32_t id = table.fonts[i].files[static_cast<size_t>(s)];
+            if (!id) continue;
+            auto& range = read[id];
+            if (!range) {
+                const std::vector<uint32_t> found = db::query_base_ids("", "", id, true, true, 1);
+                range = bitmap_range(found.empty() ? std::vector<uint8_t>{} : base_bytes(dat, found[0]));
+                if (range->glyphs.ok) glyphs += range->glyphs.glyphs.size();
+                else {
+                    ++unread;
+                    std::printf("[font]   file %u: %s\n", id, range->glyphs.error.c_str());
+                    CHECK(!range->glyphs.error.empty());
+                }
+            }
+            f.ranges[static_cast<size_t>(s)] = range;
+        }
+        ++gaps[bitmap_font_gap(f)];
+        BitmapText t;
+        CHECK(bitmap_text_draw(f, latin, t));
+        CHECK_EQ(t.missing, size_t(0));   // every font has all of Basic Latin
+        CHECK_FALSE(t.cut);
+        if (i == 35 || i == 91) save_shot(t.image, i == 35 ? "text-font35.png" : "text-font91.png");
+        CHECK(bitmap_text_draw(f, mixed, t));
+        CHECK(t.missing >= 1);            // the last character is in no range
+        ++missing[t.missing];
+        if (i == 35 || i == 91) save_shot(t.image, i == 35 ? "text-font35-mixed.png" : "text-font91-mixed.png");
+    }
+    std::printf("[font] %zu fonts drew typed text; %zu glyph files, %zu read, %zu glyphs\n", table.fonts.size(), read.size(),
+                read.size() - unread, glyphs);
+    for (const auto& [gap, n] : gaps) std::printf("[font]   letter gap %d: %d fonts\n", gap, n);
+    for (const auto& [m, n] : missing) std::printf("[font]   mixed text, %zu missing: %d fonts\n", m, n);
+    CHECK(unread * 20 <= read.size());
 }

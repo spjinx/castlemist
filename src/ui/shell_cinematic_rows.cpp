@@ -324,8 +324,7 @@ CineStrip cine_paint_track(const ex::CinematicTrackView& t, float from, float to
         }
         for (int x = 0; x < width; ++x) {
             const float time = from + (to - from) * (x + 0.5f) / width;
-            // Provisional. No client frame distinguishes the two tangent units yet.
-            vs[static_cast<size_t>(x)] = ex::cinematic_curve_at(keys, time, ex::CinematicTangents::PerSecond);
+            vs[static_cast<size_t>(x)] = ex::cinematic_curve_at(keys, time);
             lo = std::min(lo, vs[static_cast<size_t>(x)]);
             hi = std::max(hi, vs[static_cast<size_t>(x)]);
         }
@@ -437,14 +436,14 @@ std::vector<CineRecordRow> cine_light_swatches(const ex::CinematicGroupView& g) 
     std::vector<CineRecordRow> rows;
     for (size_t i = 0; i < curves->front().size(); ++i) {
         uint32_t rgb = 0;
-        std::string values = "7 / 8 / 9";
-        for (const auto curve : *curves) {
-            const auto& k = curve[i];
+        std::string values = "Red, green, blue";
+        for (size_t c = curves->size(); c-- > 0;) {  // tracks 9, 8, 7
+            const auto& k = (*curves)[c][i];
             rgb = (rgb << 8) | static_cast<uint32_t>(std::lround(k.value));
             values += fmt("  %.9g", k.value);
         }
         rows.push_back({fmt("Light colour at %.9g s", curves->front()[i].time), values,
-                        "RGB component order uncertain", 0xFF000000u | rgb});
+                        "Tracks 9, 8 and 7", 0xFF000000u | rgb});
     }
     return rows;
 }

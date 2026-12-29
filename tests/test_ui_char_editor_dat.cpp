@@ -601,6 +601,53 @@ CM_TEST(char_editor_dat, the_rippers_view_page_and_its_character_on_game11) {
         composed([&] { t.set_outfit(0); });
         CHECK_EQ(changed(dressed, preview_frame(s, "t80-view-off")), size_t{0});
 
+        // 3c. Dress up: a light coat over heavy legs, a dye, saved, reset, loaded again.
+        {
+            shell::DressTool& d = t.dress();
+            d.open();
+            CHECK(pump_until([&] { return !d.rows().empty(); }, 120000));
+            d.select_slot(2);
+            CHECK(!d.found().empty());
+            const auto pick = [&](uint32_t skin) {
+                for (size_t i = 0; i < d.found().size(); ++i)
+                    if (d.found()[i] < d.rows().size() && d.rows()[d.found()[i]].skin == skin) return d.pick(static_cast<int>(i));
+                CHECK(false);
+            };
+            const auto timed = [&](const char* what, const std::function<void()>& change) {
+                const DWORD start = GetTickCount();
+                composed(change);
+                std::printf("  %s: on show after %lu ms\n", what, GetTickCount() - start);
+            };
+            timed("another coat", [&] { pick(1314); });
+            CHECK(d.slot_changed());
+            const auto coat = preview_frame(s, "t110-coat");
+            CHECK(changed(dressed, coat) > 1000);
+            d.open_channel(shell::DressTool::kAllChannels);
+            CHECK(d.palette().size() > 100);
+            timed("a dye", [&] { d.pick_dye(5); });
+            const auto dyed = preview_frame(s, "t110-dyed");
+            CHECK(changed(coat, dyed) > 500);
+            size_t light = 0;   // what every export is given
+            for (const auto& p : t.dressed_manifest().pieces) light += p.slot == "Coat" && p.skin_id == 1314;
+            CHECK_EQ(light, size_t{1});
+            timed("its own color", [&] { d.own_color(); });
+            CHECK_EQ(changed(coat, preview_frame(s, "t110-own-color")), size_t{0});
+            composed([&] { d.pick_dye(5); });
+            d.save_look("Test");
+            composed([&] { d.reset_all(); });
+            CHECK(!t.dress().changed());
+            CHECK_EQ(changed(dressed, preview_frame(s, "t110-reset")), size_t{0});
+            timed("a look", [&] { d.load_look("Test"); });
+            CHECK_EQ(changed(dyed, preview_frame(s, "t110-loaded")), size_t{0});
+            // Two picks at once: the last one stays.
+            composed([&] { pick(694); pick(1314); });
+            CHECK(pump_until([&] { return !t.preview_busy(); }, 60000));
+            CHECK_EQ(d.dressed().manifest.pieces.size(), t.dressed_manifest().pieces.size());
+            composed([&] { d.reset_all(); });
+            CHECK_EQ(changed(dressed, preview_frame(s, "t110-reset-again")), size_t{0});
+            CHECK_EQ(row("Coat"), std::string("used"));
+        }
+
         // 5. The idle from nothing loaded, a held frame of it, kept through an armor change, then at rest.
         composed([&] { t.idle_pose(); });
         CHECK(t.pose().kind == pv::Pose::Kind::Playing);
@@ -728,7 +775,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }
 
 /// The head of @p model close up, its blend shapes at @p values, kept as <name>.bmp.
-void face_shot(castlemist::ui::ModelSurface& close, const ModelPreview& model, const std::map<std::string, float>& values,
+void face_shot(castlemist::ui::ModelSurface& close, const ModelPreview& model, const castlemist::ripper::FaceRig& rig, const std::map<std::string, float>& values,
                const std::string& name) {
     auto m = std::make_shared<ModelPreview>(model);
     float head[3] = {0, 0, 0};
@@ -751,7 +798,7 @@ void face_shot(castlemist::ui::ModelSurface& close, const ModelPreview& model, c
     close.set_model(m);
     std::vector<castlemist::ui::ModelSurface::MeshVertices> meshes;
     for (size_t i = 0; i < m->meshes.size(); ++i) {
-        const std::vector<float> w = castlemist::ripper::face_morph_weights(m->meshes[i], values);
+        const std::vector<float> w = castlemist::ripper::face_morph_weights(m->meshes[i], rig, values);
         meshes.push_back({i, shaped_vertices(m->meshes[i], &w)});
     }
     CHECK(close.update_vertices(meshes));
@@ -759,6 +806,112 @@ void face_shot(castlemist::ui::ModelSurface& close, const ModelPreview& model, c
 }
 
 } // namespace
+
+// The game's face sliders in Game 1:1: each end draws another face, Reset draws the first one
+// again, another face keeps the settings, and the exports are given them.
+CM_TEST(char_editor_dat, the_face_sliders_show_in_the_game_view) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface surface;
+    surface.start();
+    ce::Editor ed(dat);
+    const auto comp = castlemist::ripper::load_composite(dat);
+    CHECK(comp.has_value());
+    const std::vector<std::string> races = ed.races();
+    const std::pair<const char*, std::vector<std::string>> all[] = {
+        {"HumanFemale", {"Eye Angle", "Nose Length", "Jaw Width", "Lower Jaw", "Head Size"}},
+        {"AsuraFemale", {"Ear Length", "Eye Size", "Jaw Width", "Nose Placement", "Head Size"}},
+        {"CharrMale", {"Horn Length", "Ear Length", "Tilt of Muzzle", "Eye Size", "Head Size"}},
+        {"NornMale", {"Chin Length", "Nose Width at Base", "Jaw Width", "Mouth Width", "Head Size"}},
+        {"SylvariMale", {"Ear Length", "Ear Tips", "Nose Length", "Jaw Width", "Head Size"}}};
+    for (const auto& [name, shown] : all) {
+        const auto at = std::find(races.begin(), races.end(), name);
+        CHECK(at != races.end());
+        std::string err;
+        if (!ed.set_race(static_cast<int>(at - races.begin()), err)) ::castlemist::test::fail(__FILE__, __LINE__, err);
+        const castlemist::face::SliderSet* set = ed.face_sliders();
+        CHECK(set != nullptr);
+        if (!set) continue;
+        ed.set_clip(-1);
+        const auto bones = load_model_by_fileid(dat, comp->race(name)->skeleton_file, false);
+        CHECK(bones != nullptr);
+        for (const ModelJoint& j : bones->joints)   // the head fills the picture
+            if (j.name == "bone:Head") bv::set_character_bounds(j.pos, std::string(name) == "CharrMale" ? 9.0f : 6.0f);
+        bv::orbit(0.5f, 0.0f);
+        const std::string stem = std::string("t123-") + name + "-";
+        const auto first = frame((stem + "middle").c_str());
+        CHECK(drawn(first) > 5000);
+        // The ears and horns are there: their sliders would do nothing else (asura had none).
+        std::vector<bool> hidden;
+        for (int i = 0; i < bv::draw_count(); ++i) {
+            hidden.push_back(bv::draw_user_hidden(i));
+            bv::set_draw_user_hidden(i, bv::draw_slot(i) != bv::kBaseSlot + 4);
+        }
+        CHECK(drawn(frame("t123-other-ears")) > 500);
+        for (int i = 0; i < bv::draw_count(); ++i) bv::set_draw_user_hidden(i, hidden[(size_t)i]);
+        CHECK(differ(first, frame("t123-other-back")) <= 4);
+        int noise = 0;   // the same picture, nothing changed
+        for (int i = 0; i < 40; ++i) noise = std::max(noise, differ(first, frame("t123-other-back")));
+        std::printf("  %s: %d pixels differ with nothing changed\n", name, noise);
+        int back = 0;
+        for (const castlemist::face::Slider& s : set->sliders) {
+            const bool keep = std::find(shown.begin(), shown.end(), s.name) != shown.end();
+            for (const float end : {0.0f, 1.0f}) {
+                ed.set_face_slider(s.name, end);
+                CHECK_EQ(ed.face_slider(s.name), end);
+                const auto now = frame(((keep ? stem + s.name : std::string("t123-other")) + (end > 0 ? "-high" : "-low")).c_str());
+                std::printf("  %s %s at %g: %d pixels\n", name, s.name.c_str(), end, differ(first, now));
+                // Asura jaws only grow, from the middle too: every end differs from the middle.
+                CHECK(differ(first, now) > 20);
+            }
+            CHECK(ed.face_slider_works(s));
+            ed.reset_face();
+            back = std::max(back, differ(first, frame("t123-other-back")));
+        }
+        std::printf("  %s: %d pixels differ after a reset\n", name, back);
+        CHECK(back <= 4);   // a slider at its end moves hundreds
+        // The settings go with the character: to another face, and to the exports.
+        ed.set_face_slider("Head Size", 0.0f);
+        const auto small = frame("t123-other-small");
+        CHECK(ed.step(Slot::Face, 1, err));
+        const auto other = frame("t123-other-face");
+        CHECK(differ(small, other) > 0);
+        CHECK_EQ(ed.face_slider("Head Size"), 0.0f);
+        castlemist::character::CharacterManifest manifest;
+        castlemist::ripper::AssemblyOptions look;
+        ed.composed(manifest, look);
+        CHECK_EQ(look.face_sliders.at("Head Size"), 0.0f);
+        CHECK_EQ(look.face_sliders.size(), size_t{1});
+        CHECK(look.face_morphs);
+        // A look with an older name: the same slider, and what the race does not have is said.
+        look.face_sliders = {{"Eye Openness", 1.0f}, {"Cheeks", 1.0f}, {"Iris Size", 0.0f}};
+        std::vector<std::string> notes;
+        if (!ed.load_manifest(manifest, look, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, err);
+        CHECK_EQ(ed.face_slider("Iris Size"), 0.0f);
+        const bool cheeks = std::string(name) == "HumanFemale" || std::string(name) == "AsuraFemale";
+        CHECK_EQ(std::count(notes.begin(), notes.end(), "the face setting Cheeks"), cheeks ? 0 : 1);
+        ed.reset_face();
+    }
+    // A named character's face: no slider moves it, and each one says so.
+    const auto man = std::find(races.begin(), races.end(), "HumanMale");
+    CHECK(man != races.end());
+    std::string err;
+    if (!ed.set_race(static_cast<int>(man - races.begin()), err)) ::castlemist::test::fail(__FILE__, __LINE__, err);
+    castlemist::character::CharacterManifest manifest;
+    castlemist::ripper::AssemblyOptions look;
+    ed.composed(manifest, look);
+    look.face = 5;
+    std::vector<std::string> notes;
+    if (!ed.load_manifest(manifest, look, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, err);
+    CHECK(ed.face_sliders() != nullptr);
+    if (!ed.face_sliders()) return;
+    ed.set_clip(-1);
+    const auto rest = frame("t123-other-named");
+    for (const castlemist::face::Slider& s : ed.face_sliders()->sliders) {
+        CHECK(!ed.face_slider_works(s));
+        ed.set_face_slider(s.name, 1.0f);
+    }
+    CHECK(differ(rest, frame("t123-other-named")) <= 4);
+}
 
 CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file) {
     Gw2Dat& dat = dat_or_skip();
@@ -832,7 +985,7 @@ CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file)
             step(what, works);
         };
         CHECK(!t.glow_note().empty());   // no glow colour: the slider says why it does nothing
-        pick(0, 4, "Face");
+        pick(0, 8, "Face");   // one the creator offers: the sliders do nothing on a named character's
         pick(1, 3, "Hair");
         pick(2, 1, "Ears");
         colour(0, "Skin colour");
@@ -910,16 +1063,16 @@ CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file)
             CHECK(changed(middle, dragged) > 0);
         };
         const unsigned before = t.faces_posed();
-        for (int p = 50; p <= 95; ++p) t.set_face_slider(index("Head Width"), p, p == 95);
+        for (int p = 50; p <= 95; ++p) t.set_face_slider(index("Jaw Width"), p, p == 95);
         CHECK(pump_until([&] { return !t.face_busy(); }, 20000));
         CHECK(t.faces_posed() - before < 45);   // steps were skipped, not queued
-        CHECK_EQ(t.face_sliders()[static_cast<size_t>(index("Head Width"))].percent, 95);
+        CHECK_EQ(t.face_sliders()[static_cast<size_t>(index("Jaw Width"))].percent, 95);
         same_as_composed("a fast drag");
 
         // A slider moved while the character is being composed: the composed one takes it.
         composed([&] {
             t.set_preview_weapons(!t.preview_weapons());
-            t.set_face_slider(index("Head Width"), 10);
+            t.set_face_slider(index("Jaw Width"), 10);
             t.set_face_slider(index("Nose Length"), 100);
         });
         same_as_composed("moved while composing");
@@ -947,12 +1100,16 @@ CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file)
             close->place(RECT{0, 0, 560, 560});
             close->set_grid(false);
             const std::string stem = std::string("t16-") + race + "-";
-            face_shot(*close, *s.model(), {}, stem + "0-before");
+            const auto comp = castlemist::ripper::load_composite(dat);
+            CHECK(comp.has_value());
+            const auto rig = castlemist::ripper::load_face_rig(dat, *comp->race(std::string(race) + gender), 4);
+            CHECK(rig != nullptr);
+            face_shot(*close, *s.model(), *rig, {}, stem + "0-before");
             for (const auto& row : rows) {
                 std::string file_name = row.name;
                 std::replace(file_name.begin(), file_name.end(), ' ', '-');
-                face_shot(*close, *s.model(), {{row.name, 1.0f}}, stem + file_name + "-100");
-                face_shot(*close, *s.model(), {{row.name, 0.0f}}, stem + file_name + "-0");
+                face_shot(*close, *s.model(), *rig, {{row.name, 1.0f}}, stem + file_name + "-100");
+                face_shot(*close, *s.model(), *rig, {{row.name, 0.0f}}, stem + file_name + "-0");
             }
         }
     }
@@ -1397,6 +1554,32 @@ CM_TEST(char_editor_dat, the_wardrobe_lists_what_the_race_can_wear) {
             if (p.slot == static_cast<int>(Slot::Back)) CHECK_EQ(p.socket, std::string("actionpoint:CHolsterBack"));
     }
 
+    // So do a pet, a rucksack and a bag whose bones are named like the body's, or that have no stow point:
+    // the Ripper's rule (extract/back_item.h). They stood at the feet.
+    for (const char* skin : {"7996", "2350", "7755", "2375"}) {
+        ce::SlotRequest pack;
+        pack.kind = SourceKind::Skin;
+        pack.text = skin;
+        CHECK(ed.apply(Slot::Back, pack, err));
+        for (const bv::PartInfo& p : bv::equipped_parts())
+            if (p.slot == static_cast<int>(Slot::Back)) CHECK_EQ(p.socket, std::string("actionpoint:CHolsterBack"));
+    }
+    // In the pose they are worn in, and the model made for her: wings whose clips have no capital letter stood
+    // spread out, the pet was the one of the glider, whose file comes first, and 2335 has its clips in another file.
+    struct Worn { const char* skin; uint32_t file; const char* pose; };
+    for (const Worn& want : {Worn{"13040", 3629340, "stoweda08"}, Worn{"7996", 1925453, "StowedA"},
+                             Worn{"2335", 0, "stoweda08"}}) {
+        ce::SlotRequest wings;
+        wings.kind = SourceKind::Skin;
+        wings.text = want.skin;
+        CHECK(ed.apply(Slot::Back, wings, err));
+        for (const bv::PartInfo& p : bv::equipped_parts())
+            if (p.slot == static_cast<int>(Slot::Back)) {
+                CHECK_EQ(p.pose, std::string(want.pose));
+                if (want.file) CHECK_EQ(p.fileId, want.file);
+            }
+    }
+
     // Icons: asked for by the rows on show, there after a moment.
     const std::vector<uint32_t> found = ce::find_in_wardrobe(w.rows(), Slot::Chest, "");
     const auto drawn_rows = [&](size_t from) {
@@ -1772,8 +1955,19 @@ CM_TEST(char_editor_dat, character_creation_draws_in_a_pane_of_its_own) {
     bv::shutdown();
     main.up = false;
     CHECK_FALSE(last.live());
+    // A reset of the graphics card looks the same to it: it says so, and Build brings the character back.
+    int emptied = 0;
+    last.on_emptied = [&] { ++emptied; };
+    for (const auto& [owner, tell] : app.state->on_game_views_emptied) tell();
+    CHECK_EQ(emptied, 1);
+    CHECK_EQ(last.note(), std::string("The graphics card was reset. Press Build to see it again."));
     CHECK_FALSE(build(last, 0));
     pump_until([] { return false; }, 50);
+    CHECK(bv::initialize(main.wnd));
+    main.up = true;
+    CHECK(build(last, race_named(last.editor(), "HumanFemale")));
+    CHECK(last.live());
+    CHECK(drawn(pane(last, "p9_pane_again")) > 1000);
 }
 
 namespace {
@@ -1990,6 +2184,43 @@ CM_TEST(char_editor_dat, gloves_and_boots_leave_nothing_of_the_last_pair) {
     CHECK_EQ(stale, 0);
 }
 
+// A coat whose hideFlags take the gloves' cuffs, and leggings that take the boots', keep their own paint there, as
+// on a ripped character: the gloves and boots were painted after them (3,328 of 8,976 pixels, 7,335 of 19,953).
+CM_TEST(char_editor_dat, gloves_and_boots_leave_the_cuffs_other_pieces_take) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    std::string err;
+    CHECK(ed.set_race(race_named(ed, "HumanMale"), err));
+    ed.set_clip(-1);
+    const auto wear = [&](Slot slot, uint32_t model) {
+        ce::SlotRequest rq;
+        rq.kind = SourceKind::ModelFile;
+        rq.text = std::to_string(model);
+        CHECK(ed.apply(slot, rq, err));
+    };
+    const auto only = [&](Slot slot, const char* name) {
+        for (int i = 0; i < bv::draw_count(); ++i) bv::set_draw_user_hidden(i, bv::draw_slot(i) != (int)slot);
+        return frame(name);
+    };
+    struct Pair {
+        Slot taker, giver;
+        uint32_t model, with;
+    };
+    for (const Pair& p : {Pair{Slot::Chest, Slot::Gloves, 36042, 2021795}, Pair{Slot::Legs, Slot::Boots, 36224, 2021792}}) {
+        wear(p.taker, p.model);
+        const auto alone = only(p.taker, "t91-cuffs-alone");
+        wear(p.giver, p.with);
+        const int off = differ(alone, only(p.taker, "t91-cuffs-both"));
+        std::printf("  model %u under %u: %d of %d pixels changed\n", p.model, p.with, off, drawn(alone));
+        CHECK(drawn(alone) > 5000);
+        CHECK(off < 50);   // a few at the edge of the rects, by filtering
+        ed.remove(p.giver);
+    }
+}
+
 // Builds and changes of a slot read their models on the worker: the window goes on. The newest change of a
 // slot wins, and closing the pane, or putting another archive in place, is safe at any moment.
 CM_TEST(char_editor_dat, building_and_dressing_leave_the_window_free) {
@@ -2203,6 +2434,24 @@ CM_TEST(char_editor_dat, building_and_dressing_leave_the_window_free) {
     longest([&] { return !c->building(); });
     CHECK_FALSE(why.empty());
     CHECK(c->live());
+    // That one fails while the build before it is still going on: that character comes, and the window
+    // hears of it before it hears of the failure.
+    dat.file_info.file_path = path;
+    std::vector<std::string> heard;
+    c->on_built = [&](const std::string& error, const std::vector<std::string>&) {
+        heard.push_back(error.empty() ? "built" + std::to_string(c->editor().race()) + (c->building() ? "" : " alone") : "error");
+    };
+    const int draws = c->editor().draw_count(), norn = race_named(c->editor(), "NornMale");
+    CHECK(c->build(norn, err));
+    CHECK(pump_until([&] { return c->editor().draw_count() != draws; }, 180000));
+    dat.file_info.file_path = "C:/no/such/Gw2.dat";
+    CHECK(c->build(human, err));
+    longest([&] { return !c->building(); });
+    CHECK_EQ(heard.size(), size_t{2});
+    CHECK_EQ(heard.front(), "built" + std::to_string(norn));
+    CHECK_EQ(heard.back(), std::string("error"));
+    CHECK(c->live());
+    CHECK_EQ(c->editor().race(), norn);
     c->step(Slot::Chest, 1);
     longest([&] { return !c->changing(); });
     CHECK_EQ(said.size(), size_t{1});
@@ -2213,4 +2462,57 @@ CM_TEST(char_editor_dat, building_and_dressing_leave_the_window_free) {
     c.reset();
     pump_until([] { return false; }, 100);
     CHECK_EQ(bv::view_count(), 0);
+}
+
+// An infusion on the game's own shaders: it changes the picture, goes on what is put on later, and
+// taking it off gives the first picture back to the pixel.
+CM_TEST(char_editor_dat, an_infusion_shows_and_comes_off_without_a_trace) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface surface;
+    surface.start();
+    ContentMap cmap(dat);
+    ce::Editor ed(dat);
+    const auto wear = [&](uint32_t id, const char* race) {
+        std::string why;
+        ed.set_infusion(id, ce::Editor::read_infusion(dat, id, race));
+        int drawn_again = 0;
+        const auto from = std::chrono::steady_clock::now();
+        while (ed.infuse_next(why)) ++drawn_again;
+        CHECK_EQ(why, std::string());
+        std::printf("  %u on %s: %d parts drawn again, %lld ms\n", id, race, drawn_again,
+                    (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count());
+        return drawn_again;
+    };
+    for (const char* race : {"HumanFemale", "CharrMale"}) {
+        std::string err;
+        if (!ed.set_race(race_named(ed, race), err)) ::castlemist::test::fail(__FILE__, __LINE__, "set_race: " + err);
+        bv::zoom(0.8f);
+        ed.set_clip(-1);
+        const std::string at = std::string("inf_") + race + "_";
+        const auto bare = frame((at + "none").c_str());
+        CHECK_EQ(ed.infusion(), 0u);
+        for (const uint32_t id : {79639u, 81612u, 89005u, 88522u, 81761u, 89010u, 94481u, 86401u, 89382u, 91897u, 93720u, 97993u, 99869u,
+                                  101124u, 101199u, 109921u}) {
+            CHECK(wear(id, race) > 0);
+            CHECK_EQ(ed.infusion(), id);
+            CHECK(differ(bare, frame((at + std::to_string(id)).c_str())) > 3000);
+        }
+        // Only an effect around the body: nothing here to draw.
+        wear(77274, race);
+        CHECK_EQ(differ(bare, frame((at + "77274").c_str())), 0);
+        wear(79639, race);
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions look;
+        ed.composed(m, look);
+        CHECK_EQ(m.infusion, 79639u);
+        wear(0, race);
+        CHECK_EQ(ed.infusion(), 0u);
+        CHECK_EQ(differ(bare, frame((at + "off").c_str())), 0);
+
+        // A character that comes with one has it from the start.
+        std::vector<std::string> notes;
+        if (!ed.load_manifest(m, look, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+        CHECK_EQ(ed.infusion(), 79639u);
+        CHECK(differ(bare, frame((at + "sent").c_str())) > 3000);
+    }
 }

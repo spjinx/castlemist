@@ -64,7 +64,7 @@ json manifest_to_json(const CharacterManifest& m) {
                           {"status", to_string(p.status)},
                           {"dyes", dyes}});
     }
-    return {{"version", 1},
+    json out = {{"version", 1},
             {"name", m.name},
             {"race", m.race},
             {"gender", m.gender},
@@ -72,6 +72,9 @@ json manifest_to_json(const CharacterManifest& m) {
             {"level", m.level},
             {"tab", {{"id", m.tab_id}, {"name", m.tab_name}}},
             {"pieces", pieces}};
+    if (!m.look_slots.empty()) out["dress_up"] = {{"look", m.look}, {"changed", m.look_slots}};
+    if (m.infusion) out["infusion"] = {{"item_id", m.infusion}, {"name", m.infusion_name}};
+    return out;
 }
 
 CharacterManifest manifest_from_json(const json& j) {
@@ -116,6 +119,14 @@ CharacterManifest manifest_from_json(const json& j) {
                 p.dyes.push_back(std::move(d));
             }
             m.pieces.push_back(std::move(p));
+        }
+        if (j.contains("dress_up")) {
+            m.look = j["dress_up"].value("look", std::string());
+            m.look_slots = j["dress_up"].at("changed").get<std::vector<std::string>>();
+        }
+        if (j.contains("infusion")) {
+            m.infusion = j["infusion"].at("item_id").get<uint32_t>();
+            m.infusion_name = j["infusion"].value("name", std::string());
         }
         return m;
     } catch (const json::exception& e) {

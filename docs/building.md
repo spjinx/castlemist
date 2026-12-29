@@ -196,7 +196,7 @@ from `docs/`, the release notes, `tools/structs/` (the struct-template scripts),
 exports run them through Blender, found next to the exe), and empty
 `dumps/packfile/`, `dumps/index/` and `dumps/binaries/` folders. It never holds
 anything made from a `Gw2.dat` (`content_map.bin`, `content_names.tsv`,
-`npc_catalogue.json`, `data_stamps.json`, an index or a template), API keys or
+`npc_catalogue.json`, `npc_facts.bin`, `data_stamps.json`, an index or a template), API keys or
 saved looks, `bink2w64.dll`, test programs or debug symbols.
 
 Configure the package build with `-DCASTLEMIST_SOURCE_TREE_TWINS=OFF`, and add

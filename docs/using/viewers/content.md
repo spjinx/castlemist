@@ -28,7 +28,8 @@ leave. Links between files need an index: use **File > Build Index DB from .dat.
 You can also show the database as XML, and save it with **Save the content
 database as XML...** (in the [command palette](../search.md#the-command-palette)).
 
-Names need the [game names](../names.md) download.
+Most names come from the game file. The optional [names download](../names.md)
+adds more.
 
 ### The object tree
 

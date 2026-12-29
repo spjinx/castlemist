@@ -88,6 +88,16 @@ namespace Castlemist
             Rows.Add(new MaterialRow { Tag = tag, Kind = kind, Amat = e.Amat, Profile = e.Profile ?? "", Route = (e.TwinOf != 0 ? "twin " + e.TwinOf + "->" + e.Amat + " " : "") + RouteOf(mat), Unread = e.Unread() });
         }
 
+        /// The materials drawn with the game's colour layers, and why the others that have some are not (CastlemistColorLayers.cs).
+        public int ColorLayers;
+        public readonly SortedDictionary<string, int> LayersKept = new SortedDictionary<string, int>(System.StringComparer.Ordinal);
+        public void CountLayers(string kept)
+        {
+            if (kept == null) { ++ColorLayers; return; }
+            LayersKept.TryGetValue(kept, out int n);
+            LayersKept[kept] = n + 1;
+        }
+
         public Shader Shader;
         public bool Poiyomi;
         /// ShaderMode.Castlemist: Shader is Castlemist/GW2, ParticleShader Castlemist/GW2 Particle
@@ -342,6 +352,12 @@ namespace Castlemist
             return m.Success ? m.Groups[1].Value : null;
         }
 
+        /// The preset an entry gets. Standard cannot cut and blend at once: thin paint blends, or it is solid (map 969663).
+        public static int ModeOf(MaterialContext ctx, MaterialsFile.MaterialEntry e, bool darkDecal)
+        {
+            return darkDecal || (e.ThinPaint && !ctx.Poiyomi && !ctx.Castlemist) ? Fade : e.Mode;
+        }
+
         /// One model material from its materials.json entry, created or updated
         /// at assetPath. darkDecal switches it to Fade (spec D3, darkDecalRule).
         public static Material BuildModelMaterial(MaterialContext ctx, MaterialsFile.MaterialEntry e, string modelFolder,
@@ -365,7 +381,7 @@ namespace Castlemist
             if (ctx.Castlemist) return CastlemistMaterials.BuildModelMaterial(ctx, e, modelFolder, darkDecal, scroll, assetPath);
             string tag = Path.GetFileName(modelFolder) + "/" + e.Name;
             Material mat = GetOrCreate(ctx, assetPath);
-            int mode = darkDecal ? Fade : e.Mode;
+            int mode = ModeOf(ctx, e, darkDecal);
             ApplyPreset(ctx, mat, mode);
             if (!darkDecal && !e.Exact && e.Blend != null) ApplyRawBlend(ctx, mat, e.Blend);
             if (mode == Cutout || mode == TransClipping) SetF(mat, "_Cutoff", (float)e.AlphaCutoff);

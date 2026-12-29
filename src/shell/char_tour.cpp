@@ -190,6 +190,16 @@ private:
                 shot("02-built.png", then);
             });
         });
+        // The Face page, one slider moved.
+        steps.push_back([this](Then then) {
+            char_tool()->editor().set_face_slider("Jaw Width", 1.0f);
+            char_show(3, -1);
+            shot("30-face-page.png", [this, then] {
+                char_tool()->editor().reset_face();
+                char_show(0, -1);
+                then();
+            });
+        });
         steps.push_back([this](Then then) {
             ce::CharCreator* t = char_tool();
             std::vector<std::string> names;
@@ -287,6 +297,14 @@ private:
         steps.push_back([this](Then then) { mode(ce::PaneMode::Full, "24-outfit-full.png", then); });
         steps.push_back([this](Then then) { mode(ce::PaneMode::Shader, "25-outfit-shader.png", then); });
         steps.push_back([this](Then then) { mode(ce::PaneMode::Wireframe, "26-outfit-wire.png", then); });
+        // The Slot page: each slot shows its own model number, not the last slot's.
+        steps.push_back([this](Then then) {
+            char_show(0, static_cast<int>(Slot::Outfit));
+            shot("28-slot-outfit.png", [this, then] {
+                char_show(0, static_cast<int>(Slot::Hair));
+                shot("29-slot-hair.png", then);
+            });
+        });
         steps.push_back([this](Then then) {
             char_tool()->set_mode(ce::PaneMode::Game11);
             char_tool()->remove(Slot::Outfit);
@@ -313,6 +331,26 @@ private:
             }, 20000);
         });
         steps.push_back([this](Then then) { mode(ce::PaneMode::Full, "10-charr-full.png", then); });
+        // The infusions, and one on in each view.
+        steps.push_back([this](Then then) {
+            char_tool()->set_mode(ce::PaneMode::Game11);
+            char_show(2, castlemist::render::character::kSlotCount);
+            wait_until([] { return char_wardrobe() && char_wardrobe()->state() == ce::CharWardrobe::State::Ready; }, [this, then] {
+                char_find("");
+                log << "infusions: " << char_found() << "\n";
+                shot("31-infusions.png", [this, then] {
+                    char_find("crystal");
+                    char_wear(0);
+                    wait_free([] { return !char_tool() || (char_tool()->editor().infusion() && !char_tool()->changing()); }, [this, then] {
+                        log << "  infusion " << char_tool()->editor().infusion() << " on after "
+                            << std::chrono::duration_cast<milliseconds>(Clock::now() - from).count() << " ms, longest stop " << still_ms << " ms\n";
+                        shot("32-infusion-game11.png", then);
+                    });
+                });
+            }, 180000);
+        });
+        steps.push_back([this](Then then) { mode(ce::PaneMode::Full, "33-infusion-full.png", then); });
+        steps.push_back([this](Then then) { mode(ce::PaneMode::Shader, "34-infusion-shader.png", then); });
         // A set with no piece for a charr: dimmed, and a click says so.
         steps.push_back([this](Then then) {
             find(castlemist::render::character::Slot::Chest, "protector", [this, then] {

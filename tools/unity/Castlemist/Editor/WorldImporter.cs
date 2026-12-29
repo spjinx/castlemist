@@ -185,10 +185,12 @@ namespace Castlemist
             }
             // 2026-10-26: unanimated skinned meshes as plain ones (needs the saved scene's folder).
             b.Timed("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert()));
+            b.Timed("propLooks", () => sum.warnings.Add(PropLooks.Apply()));   // 2026-12-22: the placements' textures and shader values
+            b.Timed("propParts", () => HideParts(m, sum));
             b.Timed("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
             if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), scenePath))
             {
-                sum.errors.Add("scene: Unity did not save the final " + scenePath + "; the file there is the import before staticSkinned / propColours (not stamped as generated)");
+                sum.errors.Add("scene: Unity did not save the final " + scenePath + "; the file there is the import before staticSkinned / propLooks / propColours (not stamped as generated)");
                 Debug.LogError("CASTLEMIST import: could not save the final " + scenePath);
                 return sum;
             }
@@ -238,6 +240,8 @@ namespace Castlemist
             // 2026-11-11 (the user: homestead decorations "should be importing their lights"): a layer had no lights
             // step, so no decoration ever got its effect lights.
             b.Timed("lights", () => b.Lights(b.MapRootObject, unityScale));
+            b.Timed("propLooks", () => { if (b.MapRootObject != null) sum.warnings.Add(PropLooks.ApplyTo(b.MapRootObject, m, root)); });
+            b.Timed("propParts", () => HideParts(m, sum, b.MapRootObject));
             // WP14 (2026-11-20): a layer's placements carry ModelColor too; the layer import never applied it
             b.Timed("propColours", () => { if (b.MapRootObject != null) sum.warnings.Add(PropColors.ApplyTo(b.MapRootObject, m)); });
             GameObject go = b.MapRootObject;
@@ -428,6 +432,8 @@ namespace Castlemist
             // 2026-10-26: the prefabs were rebuilt skinned: unanimated ones back to plain meshes (R15-1: the
             // placements under the cells only on Apply).
             Step("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert(gate == RefreshChoice.ApplyAll)));
+            Step("propLooks", () => sum.warnings.Add(PropLooks.Apply()));   // 2026-12-22: the placements' textures and shader values
+            Step("propParts", () => HideParts(m, sum));
             Step("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
             Step("occlusion", () => sum.report.Section("occlusion").AddRange(Occlusion.ImportStep()));   // WP12: last before the save
             // R15-5 / R15-6: the record of where the cells are placed, only when the cells were made the plan's.
@@ -477,6 +483,8 @@ namespace Castlemist
             // 2026-10-27: after the instances, which put the manifest clip's controller back on the doors
             b.Timed("doorClips", () => b.RelinkDoors(mapRoot));   // their clips' material and UV curves
             b.Timed("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert()));
+            b.Timed("propLooks", () => sum.warnings.Add(PropLooks.Apply()));
+            b.Timed("propParts", () => HideParts(m, sum));
             b.Timed("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
             EditorSceneManager.MarkSceneDirty(scene);
             AssetDatabase.SaveAssets();
@@ -739,11 +747,41 @@ namespace Castlemist
                     bool dark = m.DarkDecalRule && e.DarkDecalMaterials.Contains(me.Name);
                     WorldManifest.UvScroll sc = e.UvScroll.FirstOrDefault(u => u.Material == me.Name);
                     string variant = SharedMaterialVariant(me.Key, dark, sc);
-                    if (!stems.ContainsKey(variant)) stems[variant] = Build.Safe(e.FileId + "_" + me.FileName);
+                    if (!stems.ContainsKey(variant)) stems[variant] = Build.Safe(e.AssetId + "_" + me.FileName);
                 }
             }
             return stems;
         }
+
+        /// The .mat of @p e's materials.json entry @p me in the export folder @p folder (@p stems: SharedMaterialStems);
+        /// null for one no mesh uses, which has none.
+        public static string MaterialPath(string folder, WorldManifest m, WorldManifest.ModelEntry e, MaterialsFile.MaterialEntry me, Dictionary<string, string> stems)
+        {
+            if (!me.UsedByMeshes) return null;
+            if (me.Key == null) return folder + "/Materials/" + e.AssetId + "/" + Build.Safe(me.FileName) + ".mat";
+            bool dark = m.DarkDecalRule && e.DarkDecalMaterials.Contains(me.Name);
+            WorldManifest.UvScroll sc = e.UvScroll.FirstOrDefault(u => u.Material == me.Name);
+            return stems.TryGetValue(SharedMaterialVariant(me.Key, dark, sc), out string stem) ? folder + "/Materials/Shared/" + stem + ".mat" : null;
+        }
+
+        /// PropParts on @p mapRoot, or on the open scene's root of @p m.
+        static void HideParts(WorldManifest m, ImportSummary sum, GameObject mapRoot = null)
+        {
+            if (mapRoot == null) mapRoot = MapRoots.All(EditorSceneManager.GetActiveScene()).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            string line = mapRoot != null ? PropParts.ApplyTo(mapRoot, m) : null;
+            if (line != null) sum.warnings.Add(line);
+        }
+
+        /// True when every mesh material of @p e is one the game never draws (Build.UndrawnAmats: the import drops those meshes).
+        internal static bool NeverDrawn(string folder, WorldManifest.ModelEntry e)
+        {
+            string path = folder + "/" + e.Materials;
+            if (e.Materials == null || !File.Exists(path)) return false;
+            List<MaterialsFile.MaterialEntry> used = MaterialsFile.Parse(File.ReadAllText(path), path).Materials.Where(x => x.UsedByMeshes).ToList();
+            return used.Count > 0 && used.All(x => Build.UndrawnAmats.Contains(x.Amat));
+        }
+
+        internal static Dictionary<string, List<int>> GlbNodeMaterials(string glbPath) { return Build.GlbNodeMaterials(glbPath); }
 
         /// Writes the summary to the log: warnings, errors, PLAN and PROBE lines.
         public static void Log(ImportSummary sum)
@@ -758,8 +796,10 @@ namespace Castlemist
             if (sum.envLine != null) Debug.Log(sum.envLine);
             if (sum.particleSystems > 0) Debug.Log("CASTLEMIST particleSystems=" + sum.particleSystems);
             if (sum.particleFields > 0) Debug.Log("CASTLEMIST particleFields=" + sum.particleFields);
+            if (sum.decals > 0) Debug.Log("CASTLEMIST decals=" + sum.decals);
             if (sum.clouds > 0) Debug.Log("CASTLEMIST clouds=" + sum.clouds);
             if (sum.skyCards > 0) Debug.Log("CASTLEMIST skyCards=" + sum.skyCards);
+            if (sum.stars > 0) Debug.Log("CASTLEMIST stars=" + sum.stars);
             if (sum.demolishables > 0) Debug.Log("CASTLEMIST demolishables=" + sum.demolishables);
             if (sum.soundProps > 0) Debug.Log("CASTLEMIST soundProps=" + sum.soundProps);
             if (sum.doors > 0) Debug.Log("CASTLEMIST doors=" + sum.doors);
@@ -1006,7 +1046,7 @@ namespace Castlemist
             /// GW2 materials the client never draws (2026-10-25): AMAT 46230 ("PlacementDiffuse", the
             /// placement shells of fish schools and emitters, 81370 / 343537) has 40 pixel shaders, no
             /// vertex shader, and its technique selects none (`amat` psIndex -1).
-            static readonly HashSet<long> UndrawnAmats = new HashSet<long> { 46230 };
+            internal static readonly HashSet<long> UndrawnAmats = new HashSet<long> { 46230 };
 
             /// Each renderer's materials from the glb it came from (2026-10-25): the node of its name lists a
             /// material index per primitive (= Blender's material slots, in order). Name remapping cannot
@@ -1040,7 +1080,7 @@ namespace Castlemist
 
             /// The glb's node name -> the material index of each primitive of its mesh (-1: none); null
             /// when the file does not read.
-            static Dictionary<string, List<int>> GlbNodeMaterials(string glbPath)
+            public static Dictionary<string, List<int>> GlbNodeMaterials(string glbPath)
             {
                 try
                 {
@@ -1136,7 +1176,7 @@ namespace Castlemist
                     AnimationClip open = FindClip(P(e.Fbx), ProximityDoors.OpenClip), close = FindClip(P(e.Fbx), ProximityDoors.CloseClip);
                     if (open == null || close == null) { sum.warnings.Add("doors: model " + e.FileId + ": no Open / Close clip in its FBX"); continue; }
                     EnsureFolder(root + "/Controllers");
-                    models[k] = ProximityDoors.BuildController(root + "/Controllers/" + e.FileId + "_Door.controller",
+                    models[k] = ProximityDoors.BuildController(root + "/Controllers/" + e.AssetId + "_Door.controller",
                                                                WithConstants(k, e, open, ProximityDoors.OpenClip),
                                                                WithConstants(k, e, close, ProximityDoors.CloseClip));
                     // 2026-10-27: a haunted door's Lurk / Unlurk too (Controllers/<fileId>_<clip>.anim, which

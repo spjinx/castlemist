@@ -58,6 +58,10 @@ public:
     virtual ~ModelSource() = default;
     /// Model `scene.models[index]`, textures header-only or decoded; null = failed. Thread-safe.
     virtual std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) = 0;
+    /// The same with another named set of its materials (world::PropModel::permutation, never 0).
+    virtual std::shared_ptr<ModelPreview> load_permutation(uint32_t index, uint32_t fileId, uint64_t /*permutation*/) {
+        return load(index, fileId);
+    }
     /// decode_texture_capped result; null or empty mips = failed. Thread-safe.
     virtual std::shared_ptr<const CappedTexture> texture(uint32_t fileId, int maxSize) = 0;
     virtual extract::MissingTextureReason texture_failure(uint32_t) {

@@ -330,7 +330,7 @@ inline castlemist::world::WorldScene synthetic_world() {
     cw::ZoneLayer trees;
     trees.defToken = 17382; trees.indexInDef = 0; trees.type = 3; trees.width = 4; trees.height = 6;
     trees.radiusGround = 2; trees.fadeRange[0] = 7400; trees.fadeRange[1] = 7500;
-    trees.scaleRange[0] = 0.5f; trees.scaleRange[1] = 1.5f; trees.rotRange[2][1] = 360; trees.layerFlags = 142;
+    trees.scaleRange[0] = 0.5f; trees.scaleRange[1] = 1.5f; trees.rotRange[2][1] = 360; trees.layerFlags = 142; trees.hslRanges[2][0] = trees.hslRanges[2][1] = 0.5f;
     trees.models.push_back(cw::ZoneLayerModel{101, 0});
     cw::ZoneLayer grass;
     grass.defToken = 17382; grass.indexInDef = 1; grass.type = 1; grass.width = 1; grass.height = 1;

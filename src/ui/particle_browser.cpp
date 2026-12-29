@@ -125,8 +125,7 @@ pb::ScanSource model_source() {
         if (!tpl) return std::nullopt;
         try {
             const MftData& e = (*entries)[i];
-            std::vector<uint8_t> data = read_entry_bytes(datPath, e);
-            if (e.compression_flag) data = castlemist::cmp::decompress_entry(data);
+            const std::vector<uint8_t> data = read_entry(datPath, e);
             if (data.size() < 16 || data[0] != 'P' || data[1] != 'F' || std::memcmp(data.data() + 8, "MODL", 4) != 0)
                 return std::nullopt;
             const castlemist::model::Model m = castlemist::model::Extractor(data, *tpl).extractEffects();
@@ -184,9 +183,9 @@ std::function<std::shared_ptr<cntc::PackSet>()> effect_packs_job() {
 
 // Files are classified on the UI thread: the index DB belongs to it.
 std::vector<skillfx::EffectRow> classified_effect_rows(const cntc::PackSet& set) {
-    auto container_of = [](uint32_t fid) {
+    auto container_of = [containers = castlemist::db::load_containers()](uint32_t fid) {
         const uint32_t b = get_by_base_id(g_app->data_gw2, fid);
-        return b ? castlemist::db::lookup(b).container : std::string();
+        return b ? containers[b] : std::string();
     };
     return skillfx::effect_rows(set, container_of);
 }

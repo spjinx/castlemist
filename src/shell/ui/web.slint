@@ -201,7 +201,7 @@ component HexCheck inherits Rectangle {
             height: 14px;
             border-radius: 3px;
             border-width: 1px;
-            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.edge(30%);
             background: root.checked ? Theme.accent : transparent;
             Text {
                 visible: root.checked;
@@ -658,7 +658,7 @@ component Stage inherits Rectangle {
                 x: 0;
                 width: min(parent.width, parent.height * WebView.stage-aspect);
                 border-width: 1px;
-                border-color: Theme.hairline.brighter(30%);
+                border-color: Theme.edge(30%);
                 background: WebView.stage-known ? WebView.stage-color : Theme.raised;
                 Text {
                     text: WebView.stage-label;

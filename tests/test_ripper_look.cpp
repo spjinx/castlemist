@@ -1382,6 +1382,32 @@ std::vector<std::string> files_in(const std::filesystem::path& dir) {
     return out;
 }
 
+/// Where a .glb has a node, in its own (+Y up) space; every turn on the way applied.
+std::array<double, 3> glb_node_at(const nlohmann::json& doc, const std::string& name) {
+    const auto& nodes = doc["nodes"];
+    size_t at = 0;
+    while (at < nodes.size() && nodes[at].value("name", std::string()) != name) ++at;
+    std::array<double, 3> p{};
+    for (bool more = at < nodes.size(); more;) {
+        const auto& n = nodes[at];
+        const auto t = n.value("translation", std::vector<double>{0, 0, 0}), q = n.value("rotation", std::vector<double>{0, 0, 0, 1});
+        const auto s = n.value("scale", std::vector<double>{1, 1, 1});
+        for (size_t k = 0; k < 3; ++k) p[k] *= s[k];
+        const double c[3] = {2 * (q[1] * p[2] - q[2] * p[1]), 2 * (q[2] * p[0] - q[0] * p[2]), 2 * (q[0] * p[1] - q[1] * p[0])};
+        p = {p[0] + q[3] * c[0] + q[1] * c[2] - q[2] * c[1] + t[0], p[1] + q[3] * c[1] + q[2] * c[0] - q[0] * c[2] + t[1],
+             p[2] + q[3] * c[2] + q[0] * c[1] - q[1] * c[0] + t[2]};
+        more = false;
+        for (size_t i = 0; i < nodes.size() && !more; ++i)
+            for (const auto& ch : nodes[i].value("children", nlohmann::json::array()))
+                if (ch.get<size_t>() == at) {
+                    at = i;
+                    more = true;
+                    break;
+                }
+    }
+    return p;
+}
+
 } // namespace
 
 CM_TEST(humanoid_export, the_ripper_table_is_the_shared_one) {
@@ -1508,11 +1534,25 @@ CM_TEST(humanoid_export, the_model_folder_export_writes_it_only_for_a_humanoid) 
         for (ModelMeshCPU& me : m.meshes) me.materialIndex = 0;
         return m;
     };
-    const VrchatModelReport h = export_vrchat_model(with_material(body_rig()), parent.string(), "Human", 1, vrc);
+    ModelPreview person = with_material(body_rig());
+    for (ModelJoint& j : person.joints)
+        for (int k = 0; k < 3; ++k)
+            j.localPos[k] = j.pos[k] - (j.parent < 0 ? 0.0f : person.joints[static_cast<size_t>(j.parent)].pos[k]);
+    const VrchatModelReport h = export_vrchat_model(person, parent.string(), "Human", 1, vrc);
     CHECK(h.ok);
     CHECK_EQ(fs::path(h.avatarManifest).filename().string(), std::string("Human.avatar.json"));
     CHECK(fs::exists(fs::path(h.avatarManifest)));
     CHECK(h.humanoidNote.rfind("Humanoid rig: wrote the bone map Human.avatar.json", 0) == 0);
+    {   // The model is no mirror image: its left eye is on its own left (it looks along +Z, so +X), and
+        // the map says where the .glb has it.
+        const nlohmann::json doc = glb_json(h.glb), map = nlohmann::json::parse(read_text(h.avatarManifest), nullptr, false);
+        for (const char* side : {"left", "right"}) {
+            const nlohmann::json& eye = map["eyes"][side];
+            const std::array<double, 3> at = glb_node_at(doc, eye["bone"].get<std::string>());
+            for (size_t k = 0; k < 3; ++k) CHECK_NEAR(at[k], eye["position"][k].get<double>(), 1e-3);
+            CHECK((at[0] > 0) == (side[0] == 'l'));
+        }
+    }
 
     const VrchatModelReport n = export_vrchat_model(with_material(avatar_rig()), parent.string(), "Head", 2, vrc);
     CHECK(n.ok);

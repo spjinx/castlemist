@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <unordered_set>
 
 #include <glm/vec3.hpp>
 #include <glm/vec2.hpp>
@@ -48,7 +50,7 @@ bool ClothSim::buildReordered(const ModelMeshCPU& mesh, const std::vector<char>&
     // Distance constraints from unique triangle edges (structural springs).
     // Symmetric relationship (flags bit0 set) for both ends unless one is locked.
     std::vector<ClothConstraint> cons;
-    std::vector<uint64_t> seen;
+    std::unordered_set<uint64_t> seen;
     seen.reserve(idx.size());
     auto edgeKey = [](uint32_t a, uint32_t b) -> uint64_t {
         if (a > b) std::swap(a, b);
@@ -60,11 +62,9 @@ bool ClothSim::buildReordered(const ModelMeshCPU& mesh, const std::vector<char>&
         for (int e = 0; e < 3; ++e) {
             uint32_t a = tri[e], b = tri[(e + 1) % 3];
             if (a == b) continue;
-            uint64_t k = edgeKey(a, b);
-            if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
-            seen.push_back(k);
+            if (!seen.insert(edgeKey(a, b)).second) continue;
             ClothConstraint c;
-            c.a = (uint16_t)a; c.b = (uint16_t)b;
+            c.a = a; c.b = b;
             c.flags = 1;                              // symmetric
             c.restLength = glm::length(rest[a] - rest[b]);
             cons.push_back(c);
@@ -100,11 +100,11 @@ bool ClothSim::buildFromMesh(const ModelMeshCPU& mesh, int pinAxis, float pinFra
     for (const GVertex& v : mesh.vertices) { float a = axis(v); mn = std::min(mn, a); mx = std::max(mx, a); }
     if (mx - mn < 1e-6f) return false;                // degenerate / flat along axis
 
-    // Pin the top band: verts within pinFraction of the max extent.
-    const float thresh = mx - (mx - mn) * pinFraction;
+    // Pin the top band: verts within pinFraction of the min extent (up is -Z).
+    const float thresh = mn + (mx - mn) * pinFraction;
     std::vector<char> pinned(n, 0);
     uint32_t nPinned = 0;
-    for (uint32_t i = 0; i < n; ++i) if (axis(mesh.vertices[i]) >= thresh) { pinned[i] = 1; ++nPinned; }
+    for (uint32_t i = 0; i < n; ++i) if (axis(mesh.vertices[i]) <= thresh) { pinned[i] = 1; ++nPinned; }
     if (nPinned == 0 || nPinned == n) return false;   // nothing to hang, or all pinned
 
     return buildReordered(mesh, pinned);
@@ -139,6 +139,25 @@ bool ClothSim::buildFromClothData(const std::vector<GVertex>&       meshVerts,
     m_numLocked = numLocked;
     m_active    = true;
     return true;
+}
+
+// Relax passes for this cloth. One pass carries a held edge's pull only a few rows down, so ten let a
+// cloth of twenty rows sag to several times its length: more rows, more passes.
+static int relax_passes(const std::vector<ClothConstraint>& cons, const std::vector<ClothWeld>& welds,
+                        uint32_t locked, uint32_t total)
+{
+    std::vector<std::vector<uint32_t>> near(total);
+    auto join = [&](uint32_t a, uint32_t b) { near[a].push_back(b); near[b].push_back(a); };
+    for (const auto& c : cons) join(c.a, c.b);
+    for (const auto& w : welds) join(w.src, w.dst);
+    std::vector<uint32_t> queue(locked);
+    std::vector<int> row(total, -1);
+    for (uint32_t i = 0; i < locked; ++i) { queue[i] = i; row[i] = 0; }
+    int rows = 0;
+    for (size_t at = 0; at < queue.size(); ++at)
+        for (uint32_t n : near[queue[at]])
+            if (row[n] < 0) { rows = row[n] = row[queue[at]] + 1; queue.push_back(n); }
+    return std::clamp(rows * 4, 10, 80);
 }
 
 // Combine authored cloth pieces into one solver. GW2 stores each piece with its
@@ -189,21 +208,28 @@ bool ClothSim::buildFromPieces(const std::vector<ClothPieceCPU>& pieces)
     // File constraints (remapped to solver order); relationship 2 = weld.
     std::vector<castlemist::cloth::ClothConstraint> cons;
     std::vector<castlemist::cloth::ClothWeld> welds;
-    float maxGravity = 0.0f;
+    std::map<uint32_t, uint32_t> twin;
+    float maxGravity = pieces.empty() ? 1.0f : pieces[0].gravity;   // 0 in some files: it keeps its shape
     for (size_t i = 0; i < pieces.size(); ++i) {
         maxGravity = std::max(maxGravity, pieces[i].gravity);
         for (const auto& e : pieces[i].edges) {
             if (e.a >= pieces[i].vertices.size() || e.b >= pieces[i].vertices.size()) continue;
             uint32_t na = gToNew[base[i] + e.a], nb = gToNew[base[i] + e.b];
-            if (e.rel == 2) welds.push_back(castlemist::cloth::ClothWeld{(uint16_t)na, (uint16_t)nb});
+            if (e.rel == 2) { if (na >= numLocked && na != nb) twin[na] = nb; }
             else {
                 castlemist::cloth::ClothConstraint c;
-                c.a = (uint16_t)na; c.b = (uint16_t)nb; c.flags = 1; c.restLength = e.rest;
+                c.a = na; c.b = nb; c.flags = 1; c.restLength = e.rest;
                 cons.push_back(c);
             }
         }
     }
     if (cons.empty()) { clear(); return false; }
+    // A weld's first vertex is the second one's double along a seam: it has no link of its own, so it
+    // goes where the other goes, or where that one's twin goes.
+    for (auto [to, from] : twin) {
+        for (size_t steps = 0; steps < twin.size() && twin.count(from); ++steps) from = twin[from];
+        if (from != to) welds.push_back(castlemist::cloth::ClothWeld{from, to});
+    }
 
     // Proxy triangle index buffer (solver order) + per-piece material draw ranges.
     m_proxyIdx.clear();
@@ -220,9 +246,9 @@ bool ClothSim::buildFromPieces(const std::vector<ClothPieceCPU>& pieces)
     }
 
     ClothParams params;
-    params.iterations       = 10;
+    params.iterations       = relax_passes(cons, welds, numLocked, total);
     params.windResistance   = 0.35f;
-    params.gravityScale     = maxGravity > 0.01f ? maxGravity : 1.0f;
+    params.gravityScale     = std::clamp(maxGravity, -2.0f, 2.0f);
     params.stretchStiffness = 1.0f;
     params.compressStiffness= 0.6f;
 

@@ -1,5 +1,7 @@
 #include "castlemist/ripper/shader_dye.h"
 
+#include "castlemist/extract/see_through.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -117,21 +119,28 @@ ShaderUniforms shader_dye_uniforms(const std::array<std::optional<ColorMatrix>, 
     return u;
 }
 
-int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const ShaderUniforms& uniforms) {
+int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const ShaderUniforms& uniforms,
+                    std::vector<uint32_t>* later) {
+    if (later) later->clear();
     model.textures = pristine.textures;
     model.materials = pristine.materials;
     model.gameMaterials = pristine.gameMaterials;
 
     // Shader mode: rewrite (or add) the constant at each dye uniform's offset.
-    for (GameMaterial& g : model.gameMaterials)
+    const auto dye = [&uniforms](GameMaterial& g) {
+        bool any = false;
         for (const GameShaderUniform& un : g.psUniforms) {
             auto it = uniforms.find(un.name);
             if (it == uniforms.end()) continue;
+            any = true;
             auto c = std::find_if(g.psConsts.begin(), g.psConsts.end(),
                                   [&](const GameConstOverride& o) { return o.byteOff == un.byteOff; });
             if (c == g.psConsts.end()) c = g.psConsts.insert(g.psConsts.end(), GameConstOverride{un.byteOff, {}});
             std::memcpy(c->value, it->second.data(), sizeof c->value);
         }
+        return any;
+    };
+    for (GameMaterial& g : model.gameMaterials) dye(g);
 
     // Full mode: a dyed copy of each (diffuse, dyemask) pair, shared by the
     // materials that use the same pair. As authored needs no copy.
@@ -162,6 +171,17 @@ int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const Sha
         m.diffuseTex = it->second;
         m.namedConstants.emplace_back("dyebaked", 1.0f);
     }
+    // A see-through surface is a picture of what those shaders draw: made again with the dyes.
+    if (!authored)
+        for (size_t i = 0; i < model.materials.size(); ++i) {
+            ModelMaterialCPU& m = model.materials[i];
+            if (m.surfaceTex < 0 || !m.seeThrough) continue;
+            auto dyed = std::make_shared<GameMaterial>(*m.seeThrough);
+            if (!dye(*dyed)) continue;
+            m.seeThrough = std::move(dyed);
+            if (later) later->push_back(static_cast<uint32_t>(i));
+            else castlemist::extract::bake_surface(model, i);
+        }
     return changed;
 }
 

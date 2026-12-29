@@ -21,6 +21,7 @@ import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 
@@ -38,7 +39,7 @@ def _conn(db: Optional[str]) -> sqlite3.Connection:
         raise FileNotFoundError(
             f"index db not found: {path}. Build it with gw2index.exe or set GW2_INDEX_DB / pass db=."
         )
-    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    c = sqlite3.connect("file:" + quote(str(path), safe="/\\:") + "?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
     return c
 

@@ -282,12 +282,36 @@ void SpeakerIndex::add(uint32_t ordinal, const cntc::Pack& pack) {
         } else if (o.type == 67 || o.type == 199) {
             for (const auto& ref : o.refs) {
                 const auto target = key(ref.external ? ref.target_file_index : ordinal, ref.target_offset);
+                if (keep_creatures_ && o.type == 67) creature_refs_.emplace_back(target, self);
                 auto [it, inserted] = owners_.emplace(target, self);
                 // More than one creature can use a voice. Do not pick one arbitrarily.
                 if (!inserted && it->second != self) it->second = 0;
             }
         }
     }
+}
+
+std::vector<SpeakerIndex::CreatureLine> SpeakerIndex::creature_lines() const {
+    std::vector<CreatureLine> out;
+    if (!keep_creatures_) return out;
+    // Only what points at a line group: most of a creature's references are something else.
+    std::unordered_map<uint64_t, std::vector<uint32_t>> owners;
+    for (const auto& [target, creature] : creature_refs_) {
+        const auto t = objects_.find(target);
+        const auto c = objects_.find(creature);
+        if (t != objects_.end() && t->second.type == 140 && c != objects_.end() && c->second.id)
+            owners[target].push_back(c->second.id);
+    }
+    for (const auto& [text, link] : lines_) {
+        for (const uint64_t group : link.groups)
+            if (const auto it = owners.find(group); it != owners.end())
+                for (const uint32_t id : it->second) out.push_back({id, text});
+        if (const auto c = objects_.find(link.character); c != objects_.end() && c->second.type == 67 && c->second.id)
+            out.push_back({c->second.id, text});
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
 }
 
 PackSpeaker SpeakerIndex::find(uint32_t text) const {

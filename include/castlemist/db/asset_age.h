@@ -17,6 +17,7 @@
 /// the ages; the browser columns, filters and "new this update" view live in src/ui.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -71,8 +72,53 @@ struct FileEvent {
     uint32_t prev_base_id = 0;     ///< 0 when none (Added).
     uint32_t new_base_id = 0;      ///< 0 when none (Removed).
     /// Added/Retargeted only: the new payload's (size, crc, flag) existed somewhere in the
-    /// previous revision -- a likely reuse of existing bytes, not new content.
+    /// previous revision -- a likely reuse of existing bytes, not new content. A file stored
+    /// in one 64 KiB block has the same crc as every other one (kOneBlockCrc), so for those
+    /// only the same row at the same place counts.
     bool suspected_reuse = false;
+};
+
+/// The MFT crc is the CRC-32C over the stored bytes, their block checksums included. Over one
+/// block with its own checksum that is always this number, whatever the file holds (584,250
+/// of the live game's 823,656 rows): it says the block is whole, not which file it is.
+inline constexpr uint32_t kOneBlockCrc = 0x48674BC7;
+
+/// @brief What the store kept about the two sides of a FileEvent (not for a plain Relocated).
+///        Everything is 0 or empty where it is not known: an event recorded before the store
+///        kept these, or a side the event does not have.
+struct ChangeFacts {
+    uint32_t file_id = 0;
+    std::string old_type, new_type;  ///< "type|container|magic" of the index's entry
+    uint64_t old_size = 0, new_size = 0;  ///< unpacked bytes
+    /// Where the old bytes were in the archive (its MFT row). The game may write over them.
+    uint64_t old_offset = 0;
+    uint32_t old_stored = 0, old_crc = 0;
+    uint16_t old_flag = 0;
+    bool base_alive = false;  ///< Removed only: the old entry kept another file id, so it is not gone
+};
+
+/// @brief One item, skin, ... of the game's content, as a snapshot keeps it.
+struct ContentRow {
+    uint32_t type = 0, id = 0;            ///< content type and API id
+    std::array<uint32_t, 3> files{};      ///< its first files (icon, model, ...); 0 = none
+    std::string name;                     ///< in the game's own text; empty when that is locked
+    bool operator==(const ContentRow&) const = default;
+};
+struct ContentSnapshot {
+    std::string revision;  ///< the archive revision it was read from
+    int reader = 0;        ///< version of the code that read it: two readers are not compared
+    std::vector<ContentRow> rows;
+};
+struct ContentEvent {
+    FileEventKind kind = FileEventKind::Added;  ///< Added, Removed, or PayloadChanged (name or files)
+    ContentRow now, before;                     ///< the side an event lacks has no name and no files
+};
+/// What the store knows of the content of one revision.
+struct ContentChanges {
+    bool recorded = false;    ///< a snapshot of this revision was taken
+    bool compared = false;    ///< ... and compared with an older one
+    std::string since;        ///< compared: the older one's archive revision
+    std::vector<ContentEvent> events;  ///< by type, then id
 };
 
 /// @brief The answer for one asset (one base_id), for the list's columns, sorting and filters.
@@ -130,7 +176,21 @@ public:
         return events_since(after_revision, error);
     }
     virtual std::vector<FileEvent> events_since(int after_revision, std::string& error) const = 0;
+    /// What was kept about the events of @p revision, by fileId.
+    virtual std::vector<ChangeFacts> facts_of(int revision, std::string& error) const = 0;
+
+    /// Records the game's items and skins at one archive revision, with what changed since the
+    /// snapshot before it; only the newest snapshot is kept whole. Idempotent per revision.
+    /// The first snapshot, or the first of another reader, is only a start: it has no events.
+    /// Refuses a snapshot with less than half the rows of the last one (a failed read).
+    virtual bool record_content(ContentSnapshot snapshot, std::string& error) = 0;
+    /// The archive revision of the newest snapshot; empty without one.
+    virtual std::string content_revision(std::string& error) const = 0;
+    virtual ContentChanges content_changes(const std::string& archive_revision, std::string& error) const = 0;
 };
+
+/// meta.archive_revision of the complete index at @p index_db; empty and @p error when it has none.
+std::string index_archive_revision(const std::filesystem::path& index_db, std::string& error);
 
 /// @brief Every base's AssetAge, materialised once for list sorting and filtering.
 ///        Built off the UI thread; immutable and thread-safe to read once built.

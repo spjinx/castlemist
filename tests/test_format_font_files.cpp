@@ -561,3 +561,16 @@ CM_TEST(font_files, an_eot_header_gives_names_and_where_the_font_is) {
     CHECK(n2.ok);
     CHECK(n2.family.empty());
 }
+
+CM_TEST(font_files, a_character_finds_its_range) {
+    CHECK_EQ(font::afnt_slot_of_char('!'), 0);
+    CHECK_EQ(font::afnt_slot_of_char('~'), 0);
+    CHECK_EQ(font::afnt_slot_of_char(' '), -1);
+    CHECK_EQ(font::afnt_slot_of_char(0xA0), -1);
+    CHECK_EQ(font::afnt_slot_of_char(0xE9), 1);
+    CHECK_EQ(font::afnt_slot_of_char(0xFF), -1);   // no file holds it
+    CHECK_EQ(font::afnt_slot_of_char(0x4E00), 10);
+    CHECK_EQ(font::afnt_slot_of_char(0x9FA6), -1);
+    CHECK_EQ(font::afnt_slot_of_char(0x1F600), -1);
+    CHECK_EQ(font::afnt_slot_of_char(0xFFFFFFFF), -1);
+}

@@ -147,6 +147,41 @@ Shader "Castlemist/GW2 Tessellated"
         _FireColorH ("colorh (raw GW2 value)", Vector) = (1, 1, 1, 1)
         _FireDye ("Dye palette colour, raw GW2 value (1171331 dyedot)", Vector) = (1, 1, 1, 1)
 
+        [Header(Colour layers of a map object GW2ColorLayers.cginc)]
+        _UseColorLayers ("Colour layers (0 = off)", Float) = 0
+        _UseLayerTex ("Layer textures bound (Interior, Mod, Parallax, Screen, Interior add, Void noise, Tar mask, Tar ramp)", Float) = 0
+        _LayerUVA ("UV set of textures 1-4", Vector) = (0, 0, 0, 0)
+        _LayerUVB ("UV set of textures 5-8", Vector) = (0, 0, 0, 0)
+        _LayerScaleA ("UV scale of textures 1-4", Vector) = (1, 1, 1, 1)
+        _LayerScaleB ("UV scale of textures 5-8", Vector) = (1, 1, 1, 1)
+        _LayerSrgbA ("Imported as sRGB, textures 1-4", Vector) = (0, 0, 0, 0)
+        _LayerSrgbB ("Imported as sRGB, textures 5-8", Vector) = (0, 0, 0, 0)
+        _Layer0A ("Layer 0: texture, strength, faces up, placement colour", Vector) = (0, 1, 0, 0)
+        _Layer0B ("Layer 0: up fall from, to, weights, mods", Vector) = (0, 1, 0, 0)
+        _Layer0W ("Layer 0: weights (texture + 16 channel + 64 curve)", Vector) = (0, 0, 0, 0)
+        _Layer0M ("Layer 0: mod texture, fade, mod texture, fade", Vector) = (0, 1, 0, 1)
+        _Layer0C ("Layer 0: colour; w shine", Vector) = (1, 1, 1, 0)
+        _Layer1A ("Layer 1: texture, strength, faces up, placement colour", Vector) = (0, 1, 0, 0)
+        _Layer1B ("Layer 1: up fall from, to, weights, mods", Vector) = (0, 1, 0, 0)
+        _Layer1W ("Layer 1: weights (texture + 16 channel + 64 curve)", Vector) = (0, 0, 0, 0)
+        _Layer1M ("Layer 1: mod texture, fade, mod texture, fade", Vector) = (0, 1, 0, 1)
+        _Layer1C ("Layer 1: colour; w shine", Vector) = (1, 1, 1, 0)
+        _Layer2A ("Layer 2: texture, strength, faces up, placement colour", Vector) = (0, 1, 0, 0)
+        _Layer2B ("Layer 2: up fall from, to, weights, mods", Vector) = (0, 1, 0, 0)
+        _Layer2W ("Layer 2: weights (texture + 16 channel + 64 curve)", Vector) = (0, 0, 0, 0)
+        _Layer2M ("Layer 2: mod texture, fade, mod texture, fade", Vector) = (0, 1, 0, 1)
+        _Layer2C ("Layer 2: colour; w shine", Vector) = (1, 1, 1, 0)
+        _Layer3A ("Layer 3: texture, strength, faces up, placement colour", Vector) = (0, 1, 0, 0)
+        _Layer3B ("Layer 3: up fall from, to, weights, mods", Vector) = (0, 1, 0, 0)
+        _Layer3W ("Layer 3: weights (texture + 16 channel + 64 curve)", Vector) = (0, 0, 0, 0)
+        _Layer3M ("Layer 3: mod texture, fade, mod texture, fade", Vector) = (0, 1, 0, 1)
+        _Layer3C ("Layer 3: colour; w shine", Vector) = (1, 1, 1, 0)
+        _LayerShine ("Shine mask (1 + texture, blue)", Vector) = (0, 0, 0, 0)
+        [NoScaleOffset] _InteriorAddTex ("Mix 6 (GW2 74575 trickle): add layer (RGB) over the decal", 2D) = "black" {}
+        [NoScaleOffset] _VoidNoise ("noise (G, linear)", 2D) = "black" {}
+        [NoScaleOffset] _TarMask ("mask (G, linear)", 2D) = "black" {}
+        [NoScaleOffset] _TarRamp ("ramp (RGB; u = N.V, v = mask + voffset)", 2D) = "black" {}
+
         [Header(GW2 vegetation wind VegPara Wind WindGust)]
         [Enum(Off, 0, Grass 77876, 1, Tree 56795, 2)] _VegMode ("Vegetation wind", Float) = 0
         _VegPara ("VegPara (grvegp: edge amp, branch amp, edge freq, branch freq)", Vector) = (0, 0, 0, 0)

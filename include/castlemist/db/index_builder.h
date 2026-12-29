@@ -107,7 +107,9 @@ struct EntryClues {
     ///     imported), c a non-zeropose clip in this bank, i an imports-only bank, f fallback tokens,
     ///     r Granny animation data of its own, s skeleton bones of its own, x a rig
     ///     reference instead of bones, m materials; "-" for none of them
-    ///     (castlemist::extract::ModelParts);
+    ///     (castlemist::extract::ModelParts). A space and the artist's own words for the
+    ///     model follow when it has any: "gbsm skullpile". load_entry_facts() gives the
+    ///     parts, load_model_words() the words;
     ///   - ASND: the codec of the whole audio file it holds and the struct's format
     ///     byte, "mp3:1" / "ogg:2"; "?:<format>" when the data is not a whole file;
     ///   - text: its kind (catalog_facts.h text_kind()).
@@ -118,6 +120,9 @@ struct EntryClues {
     /// text-pack manifest's string tables (txtm; tag 1 + the GameLanguage it lists them
     /// under, core/packfile.h language_name()).
     std::vector<ClueLink> links;
+    /// MODL: the fingerprint similar models are found by (model_shapes;
+    /// castlemist::extract::pack_model_print()). Empty: no row.
+    std::vector<uint8_t> shape;
 };
 
 /// @brief Reads the clue rows of one decompressed packfile.
@@ -131,6 +136,8 @@ struct EntryClues {
 ///   - map_models(base_id, model_file_id, placements): the models each map places;
 ///   - manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path):
 ///     the paths and collision links from each manifest;
+///   - model_shapes(base_id, shape): the fingerprint of each model with meshes
+///     (EntryClues::shape), from clue revision 8;
 ///   - entry_facts(base_id, kind, width, height): what the browser's category tree files
 ///     an entry by (EntryClues::kind), for the entries is_clue_entry() names;
 ///   - entry_links(base_id, file_id, tag): the files an entry lists (EntryClues::links):
@@ -161,7 +168,8 @@ inline constexpr size_t kMaxCluePlacements = 65536;
 inline constexpr size_t kMaxClueManifestModels = 32768;
 inline constexpr size_t kMaxClueManifestPathBytes = 4u << 20;
 inline constexpr size_t kMaxClueLinks = 65536;
-inline constexpr size_t kMaxClueKindBytes = 32;
+inline constexpr size_t kMaxClueKindBytes = 96;
+inline constexpr size_t kMaxClueShapeBytes = 65536;
 
 /// @brief What to index and how hard to work at it.
 struct BuildOptions {
@@ -171,7 +179,7 @@ struct BuildOptions {
     /// runs in working_index_path(db_path) and replaces this file only when complete.
     std::string db_path;
     std::string template_path;  ///< gw2_packfile.json; empty = index without struct variants.
-    int threads = 0;            ///< 0 = hardware_concurrency.
+    int threads = 0;            ///< 0 = all but an eighth of the processor's threads.
     /// Re-index every entry instead of skipping ones whose fingerprint is unchanged.
     /// A normal re-run after a game patch only touches what actually moved.
     bool full = false;

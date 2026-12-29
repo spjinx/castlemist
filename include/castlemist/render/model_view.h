@@ -60,6 +60,7 @@ View* current_view();
 struct Camera {
     float rotation[16];
     float distance;
+    float focus[3];   ///< the point looked at, off the model's middle (photo.h move_view)
 };
 Camera camera();
 void set_camera(const Camera& camera);
@@ -78,6 +79,9 @@ bool grid_under_feet();
 /// its head; this stands the model up, turns it a little and steps back until all of it is in a
 /// frame of @p aspect (width / height). Without a model only the angle is set.
 void home_view(float aspect);
+/// The home view again for a frame of a new shape, while nobody has turned or zoomed since; else
+/// the camera stays (false). For a view that got its size after its model.
+bool refit_home_view(float aspect);
 
 /// The home view's turn about the screen's vertical, radians.
 inline constexpr float kHomeTurn = 0.45f;

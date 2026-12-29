@@ -263,6 +263,7 @@ void append_model_info(std::wstring& text, const ExtractedEntry& entry) {
     if (!m.textures.empty()) {
         text += L"\r\n  Textures:\r\n";
         for (const ModelTextureCPU& t : m.textures) {
+            if (!t.fileId) continue;   // made here (a see-through surface), not a file
             std::wstring fmtw(t.fmt.begin(), t.fmt.end());
             swprintf(buf, 512, L"    fileId %u: %d x %d  %ls  [%ls]\r\n", t.fileId, t.width, t.height, fmtw.c_str(),
                      t.isNormal ? L"normal" : L"diffuse");
@@ -386,6 +387,9 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
 
     std::wstring text(buf, static_cast<size_t>(written > 0 ? written : 0));
 
+    if (!entry.damage.empty())
+        text += L"Damaged: " + std::wstring(entry.damage.begin(), entry.damage.end()) + L"\r\n";   // ASCII
+
     append_video_info(text, entry);
 
     // Pre-computed truth from the gw2index DB (baseId == mft_index + 1), when an
@@ -448,21 +452,9 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
     set_panel_text(panel, text, texture);
 }
 
-void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring& path, uint64_t file_bytes) {
-    if (get_state(panel) == nullptr) return;
-    // Only what the file itself says: no archive header, MFT fields, index row or
-    // texture metadata, which belong to archive entries.
-    const size_t slash = path.find_last_of(L"\\/");
-    const std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
-    std::wstring text = L"=== Loose file ===\r\n";
-    text += L"File: " + name + L"\r\n";
-    text += L"Path: " + path + L"\r\n";
-    text += L"Size: " + std::to_wstring(file_bytes) + L" bytes\r\n";
-    text += std::wstring(L"Detected type: ") + detected_type(entry.kind) + L"\r\n";
-    if (entry.decompressed.size() != file_bytes)
-        text += L"Decompressed bytes: " + std::to_wstring(entry.decompressed.size()) + L"\r\n";
-    // The format's facts go under the same heading: an archive entry's "--- Image ---"
-    // (and the blank line before it) would make a section of their own.
+// The format's facts go under the heading there is: an archive entry's "--- Image ---"
+// (and the blank line before it) would make a section of their own.
+static void append_facts(std::wstring& text, const ExtractedEntry& entry) {
     std::wstring facts;
     append_video_info(facts, entry);
     if (entry.kind == PreviewKind::Image) append_image_info(facts, entry);
@@ -480,6 +472,31 @@ void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring
         if (bare.empty() || heading) continue;
         text += line;
     }
+}
+
+void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring& path, uint64_t file_bytes) {
+    if (get_state(panel) == nullptr) return;
+    // Only what the file itself says: no archive header, MFT fields, index row or
+    // texture metadata, which belong to archive entries.
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    std::wstring text = L"=== Loose file ===\r\n";
+    text += L"File: " + name + L"\r\n";
+    text += L"Path: " + path + L"\r\n";
+    text += L"Size: " + std::to_wstring(file_bytes) + L" bytes\r\n";
+    text += std::wstring(L"Detected type: ") + detected_type(entry.kind) + L"\r\n";
+    if (entry.decompressed.size() != file_bytes)
+        text += L"Decompressed bytes: " + std::to_wstring(entry.decompressed.size()) + L"\r\n";
+    append_facts(text, entry);
+    SetWindowTextW(panel, text.c_str());
+}
+
+void show_made_info(HWND panel, const ExtractedEntry& entry, const std::wstring& title, const std::wstring& note) {
+    if (get_state(panel) == nullptr) return;
+    std::wstring text = L"=== Made by Castlemist ===\r\n";
+    text += L"Name: " + title + L"\r\n";
+    text += L"What: " + note + L"\r\n";
+    append_facts(text, entry);
     SetWindowTextW(panel, text.c_str());
 }
 

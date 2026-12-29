@@ -122,6 +122,8 @@ CM_TEST(shell_content, types_have_honest_names_and_counts) {
     CHECK_FALSE(all[4].name.known);
     CHECK_EQ(sh::content_type_rows(db, 1).size(), size_t(2));   // one file: only its types
     CHECK(sh::content_type_label(66).proven);
+    CHECK(sh::content_type_label(1).proven);
+    CHECK(sh::content_type_label(27).proven);
     CHECK(sh::content_type_label(12).known);
     CHECK_FALSE(sh::content_type_label(12).proven);   // from another tool's list
 }

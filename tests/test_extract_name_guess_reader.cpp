@@ -1304,6 +1304,24 @@ CM_TEST(name_guess_reader, model_parts_spell_their_kind) {
     CHECK_EQ(p.kind(), std::string("gbacfrsm"));  // the order db::EntryClues::kind documents
 }
 
+CM_TEST(name_guess_reader, the_index_keeps_the_artists_words_and_no_other_guess) {
+    castlemist::db::EntryClues e;
+    ex::read_index_clues("packfile", "MODL", ModlBuilder::build(tombstone()), mini_template(), e);
+    CHECK(e.status == castlemist::db::ClueRead::Ok);
+    CHECK_EQ(e.kind.substr(0, e.kind.find(' ')), std::string("gs"));
+    CHECK_EQ(e.kind.substr(e.kind.find(' ') + 1), std::string("tombstone"));
+    // No label: the shape would be a guess, but it is not a word to search for.
+    ModelSpec m = tombstone();
+    m.meshes = {mesh("polysurface", "", 0, 60)};
+    ex::read_index_clues("packfile", "MODL", ModlBuilder::build(m), mini_template(), e);
+    CHECK_EQ(e.kind, std::string("gs"));
+    // The parts stay, and the words go, when they do not fit.
+    m.meshes = {mesh("a_shield_door_with_teeth_whiskers_and_a_very_long_lantern_on_a_barrel_of_sandstone_bricks_brokentree", "", 0, 60)};
+    ex::read_index_clues("packfile", "MODL", ModlBuilder::build(m), mini_template(), e);
+    CHECK(e.kind.size() <= castlemist::db::kMaxClueKindBytes);
+    CHECK_EQ(e.kind.substr(0, 2), std::string("gs"));
+}
+
 CM_TEST(name_guess_reader, model_parts_distinguish_zeropose_from_own_clips_and_index_the_rig) {
     namespace db = castlemist::db;
     const auto anim = nlohmann::json::parse(R"({

@@ -69,6 +69,9 @@ struct AfntTable {
     std::vector<AfntFont> fonts;
 };
 
+/// The slot whose range holds the character @p c; -1 when no range does.
+int afnt_slot_of_char(uint32_t c);
+
 /// True when @p d is a packfile of type AFNT.
 bool is_afnt(const uint8_t* d, size_t n);
 AfntTable read_afnt(const uint8_t* d, size_t n);

@@ -18,19 +18,24 @@ description: Every unported mount-skin AMAT (147 from the census) decompiled, gr
 
 # GW2 mount-skin shader families (phase 1)
 
-This is research only: no shader, C#, C++ or Unity asset was changed. Inputs:
+Research only: a reading of the shaders, made on 2026-11-07. Inputs:
 
 - `docs/research/gw2-mount-shader-census.md`: 213 mount AMATs, 147 of them unported (100 mesh, 47 particle).
-- `docs/research/gw2-mount-shaders.md`: the worked example (the nian warclaw), whose method and engine-input
-  table this doc reuses. Its sections 1-6 (1875310, 2344197, 2069382, 2109997, 1913772, 2069688) are not
-  repeated here; the family sections point to them.
-- The über-shader as it stands in a working Unity project's `Assets\Castlemist\Shaders\` (ahead
-  of the repo copy): `GW2.shader` + `GW2Core.cginc` (meshes, **55 of 64** texture properties used),
-  `GW2 Particle.shader` + `GW2Particle.cginc` (particles, 10 texture properties), `GW2 Distort.shader` (7).
+- `docs/research/gw2-mount-shaders.md`: the worked example (the nian warclaw), with the method and the engine-input
+  table. Its sections 1-6 cover 1875310, 2344197, 2069382, 2109997, 1913772 and 2069688; they are not repeated here.
+- The über-shader of a working Unity project (`Assets\Castlemist\Shaders\`, ahead of the repo copy on that date):
+  `GW2.shader` + `GW2Core.cginc` (meshes, **55 of 64** texture properties used), `GW2 Particle.shader` +
+  `GW2Particle.cginc` (particles, 10), `GW2 Distort.shader` (7).
 
-**Nothing below is checked against the game's look.** Each formula is a reading of the DXBC. "Covered"
-means the existing switches compute the same terms; it does not mean the result has been compared with the
-client. Readings that rest on an assumption are marked UNPROVEN in their sections.
+**Nothing below is checked against the game's look.** Each formula is a reading of the DXBC. "Covered" means the
+switches of that project compute the same terms, not that the result was compared with the client.
+
+**What the repository has (checked 2026-12-29):** none of the proposed mesh modes (`_GlowMode`, `_DyeMode`,
+`_UseSss`, `_UseFur`, ...) is in `tools/unity/Castlemist/Shaders`, not even `_GlowMode 1`. Several of these AMATs
+were ported later under other names in the census rounds (`CastlemistCensus*.cs`, `GW2CensusR*.cginc`), and the
+particle dye exists as `_PtcDye` / `_PtcDyeLum` / `_PtcDyeMask` with its own meaning. Search there for the AMAT id
+first. The proposals below keep only what the formulas do not say already: the mode, the reused texture slots, the
+stand-ins.
 
 ## Method
 
@@ -51,10 +56,8 @@ client. Readings that rest on an assumption are marked UNPROVEN in their section
 4. **Map** each part of each family onto the existing Castlemist switches, and propose a precise new mode
    for each missing part.
 
-Scratch (session scratchpad `amatfam/`): `d/<amat>/{amat.json, ps_N.bgfxsh{,.asm,.uni}, vs_N…}`,
-`records.json` (per AMAT: selection, samplers, renderState, material instances with texture roles and decoded
-constants), `feat.txt` (the per-AMAT signature listing used for grouping), `families2.json` (final
-membership), `sections/` (the family reads below), `p916/dyemasks.txt` (placeholder dyemask measurements).
+Scratch files of the survey (session scratchpad `amatfam/`, not kept in the repository): `d/<amat>/`, `records.json`,
+`feat.txt`, `families2.json`, `sections/`, `p916/dyemasks.txt`.
 
 ## Results in brief
 
@@ -62,30 +65,32 @@ membership), `sections/` (the family reads below), `p916/dyemasks.txt` (placehol
   (psIndex -1 of 40 shaders). Its material has no textures and only a `dcolor` constant (0.43, 0.60, 0.71),
   so it is probably a flat-colour pass that the tool's selection does not handle. Not read.
 - **43 families**: 15 lit mesh (M01-M15), 11 unlit mesh FX (X01-X11), 17 particle (P01-P17).
-- **17 AMATs are covered by the existing switches** (with the export's baked dye). **129 need at least one new
-  mode or option.** Most of these are small additions to an existing block, not new shaders.
+- **17 AMATs are covered by the existing switches** (with the export's baked dye; the family table names them).
+  **129 need at least one new mode or option.** Most of these are small additions to an existing block.
 - **No family needs a new shader.** M12 (jade) is the only one where a separate shader would be cleaner.
 - **Texture budget:** the proposals add **1** texture property to `GW2.shader` (`_SssTex`, 55 → 56), or at
   worst 63 if no slot is reused for M10, M12 and X01. They add 1 to `GW2 Particle` (`_DyeMask`, 10 → 11) and 1
   to `GW2 Distort` (`_DyeMask`, 7 → 8).
 
-Covered AMATs: 1749831, 2015391, 1983561, 2123482 (M01, once the exporter gives them the legacy-spec
-profile); 3023060, 2344197 (M02, plain emission; 2344197 only while undyed); 1875310, 2665504 (M03,
-`_GlowMode 1`); 2281194 (M15); 2010220 (X01, `_FireMode 0` with the colours folded on import); 2329258 (X06);
-2323863 (X07); 2069688, 2332253 (P03, family 32 + `_PtcDye4`); 1821458 (P06, GW2 Distort); 1875571 (P10,
-family 62 + `_PtcDye4`, drawn opaque, cut 0.5); 1862573 (P11, family 16 `_PtcLitMode 2` + `_PtcDye4` with
-the selected channel's rows).
-
 ## Findings that apply to many families
 
 1. **Two dye forms.** Two layouts of the 12 hsmnt rows appear, and each has its own formula:
-   - **Per channel** (hsmnta..c = ch1 R, G, B, …): the **sequential** chain. ch1 and ch2 dye the undyed colour;
-     ch3 and ch4 dye the colour after ch2. This is the fur's chain (gw2-mount-shaders.md section 1). Checked by
-     instruction on 1749831, 1983561, 1996486, 2075813 and others.
-   - **Per output row** (R rows of ch1-4, then G, then B): the **averaged** form, `CM_Dye`'s k / sum. Examples:
-     2163247, 2261384, 2665504, 2237384.
+   - **Per channel** (hsmnta..c = ch1 R, G, B, …): the **sequential** chain `dyeSeq`. ch1 and ch2 dye the undyed
+     colour; ch3 and ch4 dye the colour after ch2. This is the fur's chain (gw2-mount-shaders.md section 1).
+     Checked by instruction on 1749831, 1983561, 1996486, 2075813 and others.
+   - **Per output row** (R rows of ch1-4 = a,d,g,l, then G = b,e,h,m, then B = c,f,i,n): the **averaged** form
+     `dyeAvg`, `CM_Dye`'s k / sum. Examples: 2163247, 2261384, 2665504, 2237384.
 
-   `CM_Dye` today is the averaged form only. Every section names its members' form.
+   All sections use these three names (K = the dyemask, RGBA = ch1-4; all in gamma):
+
+   ```hlsl
+   rows_n(c)   = (dot(hsmntR_n, (c,1)), dot(hsmntG_n, (c,1)), dot(hsmntB_n, (c,1)));        // channel n
+   dyeSeq(c,K) : c1 = lerp(c,  rows1(c),  K.r); c2 = lerp(c1, rows2(c),  K.g);
+                 c3 = lerp(c2, rows3(c2), K.b); return lerp(c3, rows4(c2), K.a);
+   dyeAvg(c,K) : s = dot(K,1); return lerp(sum_n (K_n / s) rows_n(c), c, 1 - min(s,1));
+   ```
+
+   `CM_Dye` is the averaged form only. Every section names its members' form.
 2. **The glow is mostly dyed through channel 4.** That covers 152 skin-uses in M02 alone, plus M04, M09 and
    M11: `rows4(G)` on the whole glow RGB, not `rows4(k, 0, 0)` as in 1875310. Some glows are dyed by the
    dyemask instead (1862457; 2344197 when dyed).
@@ -107,6 +112,7 @@ the selected channel's rows).
 4. **Dye rows must be supplied.** The export bakes the body dye into BaseColor but writes identity hsmnt rows
    to materials.json. Every live dye (glows, particles, ramps, the X-family colours) needs the skin's rows
    (`dye_shader_rows(dye_matrix(...))`) per channel. Several stored rows are red placeholders, not identity.
+   This holds for every section; the "constants" lists below only name rows that are stored differently.
 5. **Constant names are lossy.** In the Token alphabet `a` is digit 0, and j, q and z are missing. So a name
    ending in `a` decodes without it: `uva` → `uv`, `rima` → `rim`, `colora` → `color`, `ptrbsca` → `ptrbsc`,
    `glowsca` → `glowsc`, `diffa` → `diff`, `hsmnta` → `hsmnt`. Names with a z (zotile, zodpert) cannot round-trip
@@ -122,8 +128,8 @@ the selected channel's rows).
    folded spelling in `gw2` and `gw2Vectors`. This is a matching rule, not a bug in `constant_token_name`
    itself, which reproduces the client's `Token::Decode`.
 6. **Blend states.** The renderState blend sits in bits 12-15 (source) and 16-19 (destination), with bgfx
-   factor codes (2 One, 4 InvSrcColor, 5 SrcAlpha, 6 InvSrcAlpha). This gives:
-
+6. **Blend states.** The renderState blend sits in bits 12-15 (source) and 16-19 (destination), with bgfx
+   factor codes (2 One, 4 InvSrcColor, 5 SrcAlpha, 6 InvSrcAlpha). The sections use this table without repeating it:
    | renderState | blend |
    |---|---|
    | 69476352 (0x4242000) | One / InvSrcColor |
@@ -213,55 +219,55 @@ Membership changes made after the reads (the sections still describe these AMATs
 ## Proposed modes (unified names)
 
 The sections were read in parallel, and some readers chose the same number for different modes. **This table
-is the binding numbering.** Where a section uses another name, the "section name" column gives it.
+is the binding numbering.** Where a section uses another name, the last column gives it.
 
-| mode / option | shader | families (skin-uses) | new textures | section name, if different |
-|---|---|---|---|---|
-| `_DyeMode 1` sequential dye (`CM_DyeSeq`) | GW2 | M01 178, M06 77, M09 46, X01 36, X03 17, X02 9, X08 7 (live dye only; the bake stands in until then) | 0 | |
-| `_GlowMode 2` glow dyed, `_GlowDye` 0 none / 1 ch4 / 2 averaged / 3 sequential, + gloover and the mask-G perturb gate | GW2 | M02 187, M09 46, M04 19, M11 8 | 0 | |
-| `_UseSss` 1 grazing subsurface / 2 back-scatter, + `_SssTex` | GW2 | M05 108, M06 77, M09 46, M07 45 | **1** (`_SssTex`) | |
-| `_SelfLitAlpha` (the colour added unlit where alpha > 0.5) | GW2 | M05 108, M07 45 | 0 | `_SelfIllumAlpha` (M05) |
-| `_InteriorMode 4` fresnel decal | GW2 | M06 77, M02 (2197952) 17 | 0 | |
-| `_InteriorDye` (dye the interior/decal layer by channel 3 or 4) | GW2 | M09 46 | 0 | |
-| `_UseSurfFlow` two-phase flow of the UV0 maps (gated by mask.B where present) | GW2 | M03 (2237384, 1964311) 28, M04 19 | 0 (`_FlowTex`) | `_FlowWarp` / `_GlowFlow` (M03) |
-| `_GlowColMode` glocol tint on `_GlowMode 1` | GW2 | M03 (2237384) 27 | 0 | |
-| `_UseFur` 8-step fur-height march (shared march helper with `_UseJade`) | GW2 | M07 45 | 0 (`_OffsetTex`, `_MaskTex`) | |
-| `_GlowMode 4` pulse glow (`_GlwDye`, `_BlndCol`, `_FadeGlo`, `CM_GW2Pulse`) | GW2 | M08 42 | 0 (`_RampTex`) | |
-| `_GlowMode 3` zodiac (screen starfield, dyed ch2/ch3/ch4) | GW2 | M10 28 | 0 by reuse (else 2) | |
-| `_UseScreenBg` zodiac screen background (family 8 on a mesh) | GW2 | X05 16 | 0 (`_ScreenTex`) | |
-| `_GlowMode 5` pulsed mask pair | GW2 | M03 (2075813) 1 | 0 | `_GlowMode 3` (M03) |
-| `_SpecMode 1` metal reflect (reflamt / reflclr / spcblnd / spcamt) | GW2 | M01 (2015524, 2127817) 8, M04 (ps105) 4 | 0 | |
-| `_CutoutStep` (stepmin..stepfad on the diffuse alpha × cutout) | GW2 | M11 8 | 0 | |
-| `_CutoutMode 1` fur dither | GW2 | M05 (3365873) 8 | 0 | |
-| `_UseParallaxMul`, `_AlphaFresnel` | GW2 | M04 19 | 0 | |
-| `_UseJade` (or a separate shader) | GW2 | M12 20 | 0 by heavy reuse (else up to 4) | |
-| `_UseIriRamp` contrast ramp | GW2 | M14 4 | 0 (`_TarRamp`) | |
-| `_UseClearCoat` | GW2 | M13 2 | 0 (`_PerturbTex`, `_MaskTex`) | |
-| `_EmberNoise`, `_UseStorm`, `_UseProjFlow 1` noise opacity | GW2 | M15 singletons, 1-3 each | 0 | |
-| `_FireMode 6` dyed luminance flame; `_FireMode 4` extension (inner rim, dye, contact fade) | GW2 | X01 36 | 0 (1 if 2700400's dyemaskb gets its own slot) | "4b" (X01) |
-| `_HoloMode` / `_HoloColScale` | GW2 | X02 9 | 0 | |
-| `_VoidMode 1` dyed noise stack / 2 parallax noise shell / 3 molten layers | GW2 | X03 17, M15 (1876595) 2 | 0 | M15 calls molten layers `_VoidMode 1` |
-| `_UseTriLayer` three tinted layers | GW2 | X04 18 | 0 | |
-| `_DyeLumGate` (× saturate(4·lum)) | GW2 | X06 1, X07 2 | 0 | |
-| `_FrMode 5` ramp colour, `_FrMode 6` noise two-colour, `_FrMode 3` extension | GW2 | X06 17 | 0 | |
-| `_UsePulseBand` | GW2 | X08 7 | 0 | |
-| `_UseBlendPalette` (`_BpMode` 0 rim / 1 noise glow / 2 band) | GW2 | X09 50 | 0 | |
-| `_UseRippleMask` | GW2 | X10 4 | 0 | |
-| `_UseSpectral` | GW2 | X11 16 | 0 (`_HoloScan`, `_HoloFlow`) | |
-| `_PtcDye` 0 off / 1 ch4 exact / 2 sequential / 3 averaged, + `_PtcDyeLum`, + `_DyeMask` | Particle | P01 253, P04 105, P02 54, P08 44, P09 25, P05 20, P10 18, P13 2, P14-P16 3 | **1** (`_DyeMask`) | `_PtcDye4 2` (P10-P16), `_PtcDyeMask` / `_PtcDyeTex` (P13) |
-| `_PtcRampTint` + `_PtcBlend` | Particle | P07 56 | 0 (`_RampTex`) | |
-| `_PtcStepDye` (where the step value enters the dye) | Particle | P02 54 | 0 | |
-| `_FireMode 7` dyed noise fire | Particle | P08 44 | 0 | `_FireMode 6` (P08) |
-| `_DistDye` + chromatic split mode | Distort | P06 38 | **1** (`_DyeMask`) | "mode 27" (P06): use the next free Distort mode |
-| `_PtcFlowCol`, `_PtcTod` | Particle | P04 21 | 0 | |
-| `_PtcShader 57` macro flow screen | Particle | P09 25 | 0 | "new family" (P09) |
-| `_PtcLitMode 20` parallax subsurface | Particle | P10 (2127753) 18 | 0 | |
-| `_PtcLitMode 21` two-tone | Particle | P11 (866174) 1 | 0 | |
-| family 81 option "sheen surface" | Particle | P12 3 | 0 (`_EnvCube`) | |
-| family 8 option "nebula step" (`_PtcStepLum 2`) | Particle | P14 1 | 0 (`_AddTex`) | |
-| `_PtcShader 56` age flipbook | Particle | P17 1 | 0 | `_PtcShader 56` (P04) |
-| `_PtcShader 58` triple scroll | Particle | P15 1 | 0 | "new family" (P15) |
-| `_PtcShader 59` eroded smoke | Particle | P16 1 | 0 | "new family" (P16) |
+| step | mode / option | shader | families (skin-uses) | new textures | section name, if different |
+|---|---|---|---|---|---|
+| 2 | `_DyeMode 1` sequential dye (`CM_DyeSeq`) | GW2 | M01 178, M06 77, M09 46, X01 36, X03 17, X02 9, X08 7 (live dye only; the bake stands in until then) | 0 | |
+| 2 | `_GlowMode 2` glow dyed, `_GlowDye` 0 none / 1 ch4 / 2 averaged / 3 sequential, + gloover and the mask-G perturb gate | GW2 | M02 187, M09 46, M04 19, M11 8 | 0 | |
+| 3 | `_UseSss` 1 grazing subsurface / 2 back-scatter, + `_SssTex` | GW2 | M05 108, M06 77, M09 46, M07 45 | **1** (`_SssTex`) | |
+| 3 | `_SelfLitAlpha` (the colour added unlit where alpha > 0.5) | GW2 | M05 108, M07 45 | 0 | `_SelfIllumAlpha` (M05) |
+| 4 | `_InteriorMode 4` fresnel decal | GW2 | M06 77, M02 (2197952) 17 | 0 | |
+| 4 | `_InteriorDye` (dye the interior/decal layer by channel 3 or 4) | GW2 | M09 46 | 0 | |
+| 11 | `_UseSurfFlow` two-phase flow of the UV0 maps (gated by mask.B where present) | GW2 | M03 (2237384, 1964311) 28, M04 19 | 0 (`_FlowTex`) | `_FlowWarp` / `_GlowFlow` (M03) |
+| 11 | `_GlowColMode` glocol tint on `_GlowMode 1` | GW2 | M03 (2237384) 27 | 0 | |
+| 7 | `_UseFur` 8-step fur-height march (shared march helper with `_UseJade`) | GW2 | M07 45 | 0 (`_OffsetTex`, `_MaskTex`) | |
+| 8 | `_GlowMode 4` pulse glow (`_GlwDye`, `_BlndCol`, `_FadeGlo`, `CM_GW2Pulse`) | GW2 | M08 42 | 0 (`_RampTex`) | |
+| 12 | `_GlowMode 3` zodiac (screen starfield, dyed ch2/ch3/ch4) | GW2 | M10 28 | 0 by reuse (else 2) | |
+| 12 | `_UseScreenBg` zodiac screen background (family 8 on a mesh) | GW2 | X05 16 | 0 (`_ScreenTex`) | |
+| - | `_GlowMode 5` pulsed mask pair | GW2 | M03 (2075813) 1 | 0 | `_GlowMode 3` (M03) |
+| 11 | `_SpecMode 1` metal reflect (reflamt / reflclr / spcblnd / spcamt) | GW2 | M01 (2015524, 2127817) 8, M04 (ps105) 4 | 0 | |
+| 16 | `_CutoutStep` (stepmin..stepfad on the diffuse alpha × cutout) | GW2 | M11 8 | 0 | |
+| 16 | `_CutoutMode 1` fur dither | GW2 | M05 (3365873) 8 | 0 | |
+| 11 | `_UseParallaxMul`, `_AlphaFresnel` | GW2 | M04 19 | 0 | |
+| 14 | `_UseJade` (or a separate shader) | GW2 | M12 20 | 0 by heavy reuse (else up to 4) | |
+| 16 | `_UseIriRamp` contrast ramp | GW2 | M14 4 | 0 (`_TarRamp`) | |
+| 16 | `_UseClearCoat` | GW2 | M13 2 | 0 (`_PerturbTex`, `_MaskTex`) | |
+| 16 | `_EmberNoise`, `_UseStorm`, `_UseProjFlow 1` noise opacity | GW2 | M15 singletons, 1-3 each | 0 | |
+| 10 | `_FireMode 6` dyed luminance flame; `_FireMode 4` extension (inner rim, dye, contact fade) | GW2 | X01 36 | 0 (1 if 2700400's dyemaskb gets its own slot) | "4b" (X01) |
+| 16 | `_HoloMode` / `_HoloColScale` | GW2 | X02 9 | 0 | |
+| 15 | `_VoidMode 1` dyed noise stack / 2 parallax noise shell / 3 molten layers | GW2 | X03 17, M15 (1876595) 2 | 0 | M15 calls molten layers `_VoidMode 1` |
+| 15 | `_UseTriLayer` three tinted layers | GW2 | X04 18 | 0 | |
+| 15 | `_DyeLumGate` (× saturate(4·lum)) | GW2 | X06 1, X07 2 | 0 | |
+| 15 | `_FrMode 5` ramp colour, `_FrMode 6` noise two-colour, `_FrMode 3` extension | GW2 | X06 17 | 0 | |
+| 16 | `_UsePulseBand` | GW2 | X08 7 | 0 | |
+| 6 | `_UseBlendPalette` (`_BpMode` 0 rim / 1 noise glow / 2 band) | GW2 | X09 50 | 0 | |
+| 16 | `_UseRippleMask` | GW2 | X10 4 | 0 | |
+| 15 | `_UseSpectral` | GW2 | X11 16 | 0 (`_HoloScan`, `_HoloFlow`) | |
+| 1 | `_PtcDye` 0 off / 1 ch4 exact / 2 sequential / 3 averaged, + `_PtcDyeLum`, + `_DyeMask` | Particle | P01 253, P04 105, P02 54, P08 44, P09 25, P05 20, P10 18, P13 2, P14-P16 3 | **1** (`_DyeMask`) | `_PtcDye4 2` (P10-P16), `_PtcDyeMask` / `_PtcDyeTex` (P13) |
+| 5 | `_PtcRampTint` + `_PtcBlend` | Particle | P07 56 | 0 (`_RampTex`) | |
+| 5 | `_PtcStepDye` (where the step value enters the dye) | Particle | P02 54 | 0 | |
+| 5 | `_FireMode 7` dyed noise fire | Particle | P08 44 | 0 | `_FireMode 6` (P08) |
+| 9 | `_DistDye` + chromatic split mode | Distort | P06 38 | **1** (`_DyeMask`) | "mode 27" (P06): use the next free Distort mode |
+| 5 | `_PtcFlowCol`, `_PtcTod` | Particle | P04 21 | 0 | |
+| 13 | `_PtcShader 57` macro flow screen | Particle | P09 25 | 0 | "new family" (P09) |
+| 13 | `_PtcLitMode 20` parallax subsurface | Particle | P10 (2127753) 18 | 0 | |
+| 17 | `_PtcLitMode 21` two-tone | Particle | P11 (866174) 1 | 0 | |
+| 17 | family 81 option "sheen surface" | Particle | P12 3 | 0 (`_EnvCube`) | |
+| 17 | family 8 option "nebula step" (`_PtcStepLum 2`) | Particle | P14 1 | 0 (`_AddTex`) | |
+| 17 | `_PtcShader 56` age flipbook | Particle | P17 1 | 0 | `_PtcShader 56` (P04) |
+| 17 | `_PtcShader 58` triple scroll | Particle | P15 1 | 0 | "new family" (P15) |
+| 17 | `_PtcShader 59` eroded smoke | Particle | P16 1 | 0 | "new family" (P16) |
 
 Free numbers were checked against the AV2024 shaders on 2026-11-07:
 
@@ -274,7 +280,9 @@ Free numbers were checked against the AV2024 shaders on 2026-11-07:
 
 ## Implementation plan
 
-Ordered by the skin-uses each step unlocks. The texture cap shapes the grouping:
+The "step" column above orders the work by the skin-uses each step unlocks. Skin-uses per step (approx.): 1 ~525,
+2 260 (+ live dye), 3 276, 4 140, 5 175, 6 50, 7 45, 8 42, 9 38, 10 36, 11 ~55, 12 44, 13 43, 14 20, 15 ~70, 16 ~45,
+17 ~8. The texture cap shapes the grouping:
 
 - **GW2.shader** (55/64) gets one new map, `_SssTex`. Every other new mode reuses an existing sampler. Ideally a
   family's maps share slots that the family itself never uses: emission, interior, screen, holo, void and fire
@@ -289,26 +297,6 @@ Ordered by the skin-uses each step unlocks. The texture cap shapes the grouping:
 - constants are matched by token (finding 5);
 - the exporter adds the M01 / M02 lit bodies to the legacy-spec profile in `shader_profiles.cpp`, as it
   already does for 2069382; the profile also needs `fadeglo` (dropped today, M08).
-
-| step | shader | adds | families | skin-uses (approx.) | textures |
-|---|---|---|---|---|---|
-| 1 | Particle | `_PtcDye` / `_PtcDyeLum` / `_DyeMask` (moving the dye before coverage) | P01, P02, P04, P05, P08, P09, P10, P13-P16 | ~525 | Particle +1 |
-| 2 | GW2 | `_GlowMode 2` glow dyed (+ gloover, mask-G gate), `_DyeMode 1` sequential | M02, M09, M04, M11; then live dye for M01, M06, M09, X01-X03, X08 | 260 (+ live dye) | 0 |
-| 3 | GW2 | `_UseSss` 1 / 2 + `_SssTex`, `_SelfLitAlpha` | M05, M06, M09, M07 | 276 | GW2 +1 (56/64) |
-| 4 | GW2 | `_InteriorMode 4` fresnel decal, `_InteriorDye` | M06, M02 (2197952), M09 | 140 | 0 |
-| 5 | Particle | `_PtcRampTint`, `_PtcStepDye`, `_FireMode 7`, `_PtcFlowCol` / `_PtcTod` | P07, P02, P08, P04 | 175 | 0 |
-| 6 | GW2 | `_UseBlendPalette` | X09 | 50 | 0 |
-| 7 | GW2 | `_UseFur` (+ the shared 8-step march helper) | M07 | 45 | 0 |
-| 8 | GW2 | `_GlowMode 4` pulse glow | M08 | 42 | 0 |
-| 9 | Distort | `_DistDye`, chromatic split | P06 | 38 | Distort +1 |
-| 10 | GW2 | `_FireMode 6`, `_FireMode 4` extension | X01 | 36 | 0 (maybe 1) |
-| 11 | GW2 | `_UseSurfFlow`, `_GlowColMode`, `_UseParallaxMul`, `_AlphaFresnel`, `_SpecMode 1` | M03, M04, M01 (metal) | ~55 | 0 |
-| 12 | GW2 | `_GlowMode 3` zodiac + `_UseScreenBg` (one shared starfield slot) | M10, X05 | 44 | 0 (worst 2) |
-| 13 | Particle | `_PtcShader 57`, `_PtcLitMode 20` | P09, P10 | 43 | 0 |
-| 14 | GW2 | `_UseJade` (march helper from step 7) | M12 | 20 | 0 (worst 4) |
-| 15 | GW2 | `_UseTriLayer`, `_VoidMode 1-3`, `_FrMode 3/5/6`, `_DyeLumGate`, `_UseSpectral` | X04, X03, X06, X07, X11, M15 | ~70 | 0 |
-| 16 | GW2 | `_CutoutStep`, `_CutoutMode 1`, `_HoloMode`, `_UsePulseBand`, `_UseRippleMask`, `_UseIriRamp`, `_UseClearCoat`, `_EmberNoise`, `_UseStorm`, `_UseProjFlow 1` | M11, M05, X02, X08, X10, M14, M13, M15 | ~45 | 0 |
-| 17 | Particle | `_PtcLitMode 21`, family 81 / 8 options, `_PtcShader 56` / 58 / 59 | P11, P12, P14-P17 | ~8 | 0 |
 
 **Worst-case GW2.shader texture count:** 55 + `_SssTex` + X01's dyemaskb + M10's two maps + M12's four maps
 = 63 of 64, if none of those maps reuse a slot. The reuse plans in the sections keep it at 56.
@@ -325,7 +313,6 @@ Verification per step, the same as the worked example: the viewer's dyed Shader 
 - The v sign of the scrolls in Unity's flipped UVs.
 - Runtime-bound textures, such as 2261384's fileId-0 decal.
 - Runtime-driven constants (blndcol is 0 as stored in X09 / P07, probably clip-animated).
-- The renderState blend decoding (finding 6).
 - 46230: why no colour pass is selected.
 
 # Families
@@ -405,17 +392,8 @@ out.rgb = col*(1-fog.w) + fog.rgb;
 | 2015524 / 2127817 metal reflection | approximated: `_ReflectionStrength` = reflamt, `_Metallic` ≈ spcblnd, `_Glossiness` from `S.a*spcamt` |
 | 2261384 runtime decal / night glow | not covered |
 
-**MISSING: `_DyeMode` 1 "sequential" (no new textures).** It is needed only for live dyeing (dye swaps
-without a re-export) and for the exact ch3/ch4 chain:
-
-```hlsl
-// CM_Dye, _DyeMode 1 (GW2 ps 68 / 96 per-channel layout), in gamma:
-half3 c0 = c;
-half3 c1 = lerp(c0, CM_DyeRows(c0, _Dye1R, _Dye1G, _Dye1B), k.r);
-half3 c2 = lerp(c1, CM_DyeRows(c0, _Dye2R, _Dye2G, _Dye2B), k.g);
-half3 c3 = lerp(c2, CM_DyeRows(c2, _Dye3R, _Dye3G, _Dye3B), k.b);
-c = saturate(lerp(c3, CM_DyeRows(c2, _Dye4R, _Dye4G, _Dye4B), k.a));
-```
+**MISSING: `_DyeMode` 1 "sequential"** = `saturate(dyeSeq)` with the `_Dye1R`..`_Dye4B` rows (no new textures). It
+is needed only for live dyeing (dye swaps without a re-export) and for the exact ch3/ch4 chain.
 
 Optional, low priority (8 skins): **`_SpecMode` 1 "metal reflect"** for 2015524 / 2127817 (no textures). In
 the forward-base pass: `refl = probe(R)`; `C' = lerp(C*diffuseLight, lerp(C, refl, reflclr), reflamt)`;
@@ -425,7 +403,6 @@ specular colour `lerp(C, S.rgb, spcblnd)`, power `S.a*spcamt`. Floats: `_ReflClr
 
 | uniform | source | example |
 |---|---|---|
-| hsmnt* | the dye rows of the skin's chosen dyes (`dye_shader_rows`); materials.json carries identity | identity |
 | envcp | gw2Vectors | (1,1,1,1) on 1749831; 1983561 one material has w = 0 (no reflection); 2123482 w = 0.25 |
 | blint | gw2Vectors | 1.3 (1983561 mat 6: 1.0) |
 | spcblnd, spcamt, reflclr, reflamt (2015524 / 2127817) | gw2Vectors | 2015524 mat 5: 0.979, 16, 0.074, 0.917; 2127817: 0, 32, 0.2, 1.1 |
@@ -476,14 +453,14 @@ blint 27. The per-channel members (1862458, 1876608, 1862457, 3023060) have a,b,
 
 ```hlsl
 float4 D = t0(uv0);  clip(saturate(2*D.a) - 0.5);
-float4 K = t7(uv0); float s = dot(K,1); float4 w = K / s;
-float3 C = lerp(dyeAvg(D.rgb, w), D.rgb, 1 - min(s,1));   // AVERAGED diffuse dye (2163247, 2083619, 2344197, 2197952)
-                                                          // sequential chain (as M01) for 1862458, 1876608, 1862457, 3023060
+float4 K = t7(uv0);
+float3 C = dyeAvg(D.rgb, K);                              // 2163247, 2083619, 2344197, 2197952
+                                                          // dyeSeq for 1862458, 1876608, 1862457, 3023060
 // ... engine lit core, as 1875310 (light buffer, envcp reflection x gloss, VSM-shadowed sun spec, backlight) ...
 float2 p  = t5(uv1).xy*2 - 1;
 float2 M  = saturate(t4(uv0).rg + gloover);
 float3 G  = t3(uv0 + p * M.g * gloptrb).rgb;              // the glow map's own colour, perturbed
-float3 Gd = float3(dot(float4(G,1), hsmntl), dot(float4(G,1), hsmntm), dot(float4(G,1), hsmntn));  // dye CHANNEL 4 on G (affine)
+float3 Gd = rows4(G);                                     // dye CHANNEL 4 on G (affine)
 col += Gd * 2 * glofade * M.r;                            // no saturate; added before fog
 out.rgb = col*(1-fog.w) + fog.rgb;
 ```
@@ -525,24 +502,13 @@ the **whole glow RGB** through ch4. It does not scroll, and it reads the glow on
 | dyemask-dyed glow (2344197 dyed, 1862457) | **MISSING** |
 | 2197952 fresnel colour + sun subsurface | **MISSING** (the proposed M06 fresnel-decal mode; subsurface: see M05/M06) |
 
-**Proposed `_GlowMode 2` "glow dyed" (no new textures).** It extends CM_Emission next to mode 1:
-
-```hlsl
-// _GlowMode 2: GW2 ps 96 glow-mask (2163247 family). GW2 space; _GlowDye 0 none, 1 ch4, 2 dyemask averaged, 3 dyemask sequential
-half4 m  = CM_TEX(_EmissionMask, CM_PickUV(uv01, uv23, _EmissionMaskUV));
-half2 M  = saturate(m.rg + _GloOver);
-float2 u = CM_PickUV(uv01, uv23, _EmissionMapUV);
-if (_EmissionPtrb != 0) u += CM_Perturb(uv01, uv23) * M.g * _EmissionPtrb;     // the perturb gated by mask G
-half3 G  = LinearToGammaSpace(max(CM_TEX(_EmissionMap, u).rgb, 0));           // gamma, as GW2
-half3 Gd = G;
-if (_GlowDye == 1) Gd = CM_DyeRows(G, _Dye4R, _Dye4G, _Dye4B);
-else if (_GlowDye >= 2) Gd = CM_DyeGamma(G, CM_TEX(_DyeMask, CM_PickUV(uv01, uv23, _DyeMaskUV)), _GlowDye == 3);  // CM_Dye's core on a gamma colour
-r += GammaToLinearSpace(max(Gd * 2 * _GloFade * M.r, 0)) * _EmissionColor.rgb * _EmissionStrength;   // _EmissionStrength 1 = GW2
-```
+**Proposed `_GlowMode 2` "glow dyed" (no new textures).** It extends CM_Emission next to mode 1: the glow lines
+above in gamma, then to linear × `_EmissionColor` × `_EmissionStrength` (1 = GW2). `_GlowDye`: 0 none, 1 ch4,
+2 dyemask averaged, 3 dyemask sequential.
 
 - `_Dye4R/G/B` and `_DyeMask` already exist. The glow reads them even when `_UseDye` is 0 (the diffuse dye is
   baked).
-- New floats: `_GlowDye`. `_GloOver` and `_GloFade` already exist (mode 1).
+- The only new float is `_GlowDye`; `_GloOver` and `_GloFade` exist (mode 1).
 - Factor `CM_Dye`'s body into `CM_DyeGamma(c, k, sequential)` so the glow and the diffuse share it.
 
 ### Per-material constants
@@ -554,8 +520,6 @@ r += GammaToLinearSpace(max(Gd * 2 * _GloFade * M.r, 0)) * _EmissionColor.rgb * 
 | glofade | `_GloFade` | gw2Vectors | 1, 0.5, 0.64 |
 | envcp | reflection tint / amount | gw2Vectors | 2163247 (0.635, 0.557, 0.741, 1.0); 2344197 w = 0 |
 | blint | ambient/backlight scale | gw2Vectors | 1.3 (1862458 one material 0.48) |
-| hsmntl/m/n (ch4) | `_Dye4R/G/B` | dye rows of the skin's 4th dye | |
-| hsmnt* all (2344197, 1862457) | `_Dye1..4` | dye rows | |
 | frespow (2197952) | M06's fresnel power | gw2Vectors | 0.7 / 1.0 |
 
 ### UNPROVEN
@@ -654,30 +618,16 @@ float3 glow = saturate(saturate(M.r + gloover) * 4*glofade * G * tint);
 
 Proposed additions (no new texture properties):
 
-1. **`_GlowFlow` (float) and `CM_FlowPhases`.** The flow map is the existing `_FlowTex`, unused on lit
-   bodies.
-
-   ```hlsl
-   // two-phase flow (GW2 flowspd): returns the two offset UVs and the blend
-   void CM_FlowPhases(float2 uv, float gate, out float2 uA, out float2 uB, out float w) {
-       float2 f = (CM_TEX(_FlowTex, uv).xy*2 - 1) * gate * 0.15;
-       float p0 = frac(_Time.y*_FlowSpd), p1 = frac(_Time.y*_FlowSpd - 0.5);
-       uA = uv + f*p1; uB = uv + f*p0; w = abs(2*p0 - 1);
-   }
-   ```
-
+1. **`_GlowFlow` (float) and `CM_FlowPhases`**: the two-phase flow above (uA, uB, w, literal 0.15, `_FlowSpd`). The
+   flow map is the existing `_FlowTex`, unused on lit bodies.
    - `_FlowWarp 1` (2237384): the colour, dyemask, packed, normal and emission-mask samples become
      `lerp(T(uB), T(uA), w)`, with gate = mask.b. That costs two taps per map. GW2 does the same.
    - `_GlowFlow 1` (1964311): only the emission UV goes through it (gate 1), and it replaces the UV2 scroll.
    - In GW2 space (v down), as mode 1.
-2. **`_GlowMode 1` + `_GlowColMode 1` "glocol"** (2237384): `G = glow(g).r; k = pow(G, _GlowPow); glow =
-   saturate(2 * m.r * _GloFade * rows4(2*k*_GloCol.rgb))`. New property `_GloCol` (Vector).
-3. **2075813 (1 skin): `_GlowMode 3` "pulsed mask pair"**.
-   - Mask B is `_MaskTex` (free on lit bodies).
-   - Floats `_MskA` (scl, xsp, ysp), `_MskB` and `_GlwRange` (high, low).
-   - The pulse uses Time.zw as sin/cos, as the existing rim-glow and volume-decal ports read them (UNPROVEN).
-   - ch4 without the offset: `(dot(G,_Dye4R.xyz), dot(G,_Dye4G.xyz), dot(G,_Dye4B.xyz))`.
-   - Defer this one.
+2. **`_GlowMode 1` + `_GlowColMode 1` "glocol"** (2237384): the glow lines above. New property `_GloCol` (Vector).
+3. **2075813 (1 skin): `_GlowMode 3` "pulsed mask pair"**. Mask B is `_MaskTex` (free on lit bodies); floats `_MskA`
+   (scl, xsp, ysp), `_MskB`, `_GlwRange` (high, low). The pulse uses Time.zw as sin/cos, as the existing rim-glow
+   and volume-decal ports read them (UNPROVEN). ch4 uses the rows' xyz only (no offset). Defer this one.
 
 ### Per-material constants
 
@@ -687,14 +637,13 @@ Proposed additions (no new texture properties):
 | flowspd | `_FlowSpd` (new) | gw2Vectors | 0.5 (2237384, 1964311) |
 | glocol | `_GloCol` (new) | gw2Vectors | (1, 0, 0, 1) |
 | mskascl…mskbysp, glwhigh, glwlow (2075813) | new | gw2Vectors | 1, -0.03, 0.03; 0.3, 0.01, -0.05; 0.3, 0.29 |
-| hsmntl/m/n | `_Dye4R/G/B` | dye rows | |
 | envcp, blint | lit | gw2Vectors | 2665504 envcp w 0.5 |
 
 ### UNPROVEN
 
 - The flow-phase direction and v sign in Unity UVs. 0.15 is a literal in the shader.
-- `glowsc` versus `glowsca`: the records decode the constant token as "glowsc", while the bgfx uniform is
-  "glowsca". The importer must map one to the other (the token name is truncated, UNPROVEN as the same value).
+- `glowsc` (the constant token) versus `glowsca` (the bgfx uniform): the importer must map one to the other
+  (finding 5; UNPROVEN as the same value).
 - Whether the export routes 2665504's slot 4 (mask, UV3) correctly. Its roles say "normal @uv3".
 
 ## M04 flow glow (flowspd)
@@ -784,20 +733,10 @@ lit += 2*glofade.x * rows4(G) * t7(uv0).r;          // rows4(G) = (hsmntl·(G,1)
 
 **Proposed (no new textures):**
 
-```hlsl
-// _UseSurfFlow 1 (GW2 2069558 / 2329403 / 2191779): _FlowTex at _MainTexUV, _SurfFlowSpeed = flowspd.x
-float2 f  = (CM_TEX(_FlowTex, uv).xy*2-1) * 0.15;
-float  p1 = frac(_Time.y*_SurfFlowSpeed), p0 = frac(_Time.y*_SurfFlowSpeed - 0.5), w = abs(2*p1 - 1);
-// every map on that UV (base, normal, packed) = lerp(T(uv + f*p1), T(uv + f*p0), w)   (3 extra taps of each)
-
-// _GlowMode 2 (GW2 2069558 / 1947434 / 2329403 glow): in the emission block
-float2 p = CM_Perturb(uv) * saturate(m.g + _GloOver) * _EmissionPtrb;      // m = _EmissionMask at its UV
-half3 G  = CM_TEX(_EmissionMap, euv + p).rgb;                              // gamma
-half3 e  = CM_DyeRows(G, _Dye4R, _Dye4G, _Dye4B) * 2 * _GloFade * saturate(m.r + _GloOver);
-emission += e * _EmissionStrength;                                          // to linear in a linear project
-
-// _UseParallaxMul 1 (M04b): D = T(uv - viewTS*_ParDistB) * T(uv - viewTS*_ParDist), each optionally surf-flowed
-```
+- `_UseSurfFlow 1` (2069558 / 2329403 / 2191779): `_FlowTex` at `_MainTexUV`, `_SurfFlowSpeed` = flowspd.x; every map
+  on that UV (base, normal, packed) becomes `FLOW(T)`, 3 extra taps of each.
+- `_GlowMode 2` as in M02 (2069558 / 1947434 / 2329403).
+- `_UseParallaxMul 1` (M04b): `D = T(uv - viewTS*_ParDistB) * T(uv - viewTS*_ParDist)`, each optionally surf-flowed.
 
 ### Per-material constants (gw2Vectors)
 
@@ -814,7 +753,6 @@ emission += e * _EmissionStrength;                                          // t
 | ssstint (M04b) | `_SssColor` | (0.75,0.75,0.75), (0.908,0.922,0.615) |
 | specmin, spcblnd, spcamt, spcpow, reflclr, refblnd, reflamt, rimcol (ps 105) | approximations only | (0.3, 0.5, 4, 512, 0.3, 1, 1.2, 1) |
 | fresnel, opacity, depfade (2069557) | `_AlphaFresnel` (new), `_AlphaScale`, `_DepDist` | 1, 1, 1 |
-| hsmntl/m/n | `_Dye4R/G/B` (glow) | dye rows |
 
 ### UNPROVEN
 
@@ -850,9 +788,8 @@ ssscol 25, blint 26**.
 ```hlsl
 float4 D = t0(uv0);
 clip(saturate(2*D.a) - 0.5);                         // cut at a = 0.25
-float4 K = t4(uv1); float s = dot(K,1);
-float3 d = float3(dot(rowsR·(D.rgb,1), K/s), dot(rowsG·(D.rgb,1), K/s), dot(rowsB·(D.rgb,1), K/s));
-float3 C = lerp(d, D.rgb, 1 - min(s,1));             // AVERAGED dye (CM_Dye form)
+float4 K = t4(uv1);
+float3 C = dyeAvg(D.rgb, K);                         // the CM_Dye form
 float  gl = saturate(2*D.a - 1);                     // "gloss" = alpha above one half
 C = 2 * C * t5(uv1).rgb;                             // modtwox at UV1, after the dye
 float sh = max(VSM(t15), 0.5);                        // engine shadow, floored at 0.5
@@ -908,20 +845,14 @@ No environment reflection term (no envcp) in this variant: the alpha-above-half 
 
 **Proposed new mesh options (GW2.shader, no new textures):**
 
-```hlsl
-// _UseSss 1 (GW2 mount "ssscol" grazing subsurface; 2123481 / 1750285 forms):
-//   _SssColor = ssscol.rgb; _SssAlbedo 1 = x 2 albedo (M05), 0 = plain (M06)
-float wrap = sq(0.5*dot(N, _WorldSpaceLightPos0.xyz) + 0.5);          // shSun stand-in: main light, w = 0 (UNPROVEN)
-float3 sss = _SssColor.rgb * (_SssAlbedo > 0.5 ? 2*albedo : 1) * wrap * sq(1 - saturate(dot(N,V))) * shadowAtten;
-c.rgb += sss * _LightColor0.rgb;                                    // GW2 has no light colour here; UNPROVEN scaling
-
-// _SelfIllumAlpha 1: emission += albedo * saturate(2*baseAlpha - 1)   (needs the raw base alpha, which the
-//   alpha test keeps in s.baseAlpha)
-
-// _CutoutMode 1 (3365873 fur): discard where _CutoutTex.r(at _CutoutUV) < _MaskTex.r(at _MaskUV)
-//   (fur at UV1 in _CutoutTex, gradient at UV2 in _MaskTex), then a screen-space dither of saturate(2a):
-//   clip(saturate(2*a) - CM_Bayer4x4(screenPos))   // the engine dither texture is not exported: a Bayer matrix stands in
-```
+- `_UseSss 1` (grazing subsurface; 2123481 / 1750285 forms): the `sss` line above, `_SssColor` = ssscol.rgb,
+  `_SssAlbedo` 1 = × 2 albedo (M05), 0 = plain (M06). shSun's stand-in is the main light `_WorldSpaceLightPos0`
+  with w = 0 (UNPROVEN). × `_LightColor0`: GW2 has no light colour here (UNPROVEN scaling).
+- `_SelfIllumAlpha 1`: emission += albedo × saturate(2·baseAlpha − 1). It needs the raw base alpha, which the alpha
+  test keeps in `s.baseAlpha`.
+- `_CutoutMode 1` (3365873 fur): discard where `_CutoutTex.r` (fur, UV1) < `_MaskTex.r` (gradient, UV2), then a
+  screen-space dither of saturate(2a). The engine's dither texture is not exported: a Bayer matrix (`CM_Bayer4x4`)
+  stands in.
 
 ### Per-material constants (materials.json gw2Vectors)
 
@@ -930,7 +861,6 @@ c.rgb += sss * _LightColor0.rgb;                                    // GW2 has n
 | rimcp | `_RimColor` rgb, `_RimPower` w | (0.106,0.106,0.110,4), (0.353,0.353,0.353,4) |
 | ssscol | `_SssColor` | (0.514,0.443,0.443,1), (0.608,0.475,0.475,1) |
 | blint | ambient scale x (no Castlemist equivalent; Unity's ambient) | 0.167, 1.3 |
-| hsmnt* | `_Dye1-4R/G/B` from the skin's dyes (`dye_shader_rows`); materials.json has identity rows | |
 
 ### UNPROVEN
 
@@ -969,9 +899,7 @@ float  fr = max(1 - 1.7*pow(abs(dot(N,V)), frespow.x), 0);   // grazing-angle we
 float4 Dc = t1(uv1);
 float3 c  = lerp(D.rgb, Dc.rgb, saturate(fr + Dc.a));        // the DECAL colour at its coverage AND at grazing angles
 float  gl = saturate(2*D.a - 1);
-float4 K = t5(uv0);                                          // SEQUENTIAL dye (the fur's chain)
-float3 c1 = lerp(c, rows1(c), K.r); float3 c2 = lerp(c1, rows2(c), K.g);
-float3 c3 = lerp(c2, rows3(c2), K.b); float3 C = lerp(c3, rows4(c2), K.a);
+float3 C  = dyeSeq(c, t5(uv0));                              // SEQUENTIAL dye (the fur's chain)
 float sh = max(VSM(t15), 0.5);
 float3 sss = ssscol.rgb * sq(0.5*dot(float4(N,1),shSun)+0.5) * sq(1-saturate(dot(N,V))) * sh;   // no albedo
 float4 L = LightBuffer*LightBuffer.y;
@@ -1026,18 +954,11 @@ gloss reflection; the grazing subsurface tint; the spec-gated rim.
 
 **Proposed (no new textures):**
 
-```hlsl
-// _InteriorMode 4 "fresnel decal" (GW2 1750285 family): the decal at its UV, no parallax (_ParDist 0)
-float fr = max(1 - 1.7*pow(abs(ndv), _DecalFresPow), 0);    // ndv = dot(N mapped, V); _DecalFresPow = frespow.x
-c.rgb = lerp(c.rgb, interior.rgb, saturate(fr + interior.a));
-
-// _InteriorMode 5 "ramp layer" (2156028): r = _TarRamp at (dot(N,V), _TarMask.r(_TarMaskUV) + _TarVOffset);
-c.rgb = lerp(c.rgb, r.rgb, _TarMask.g)                       // before mode-4's decal (two layers: needs both
-                                                             // modes at once: a separate float _UseRampLayer is cleaner)
-
-// _DyeMode 1 "sequential" (1750285, 1875310, 1947434): K = dyemask;
-c1 = lerp(c, rows1(c), K.r); c2 = lerp(c1, rows2(c), K.g); c3 = lerp(c2, rows3(c2), K.b); C = lerp(c3, rows4(c2), K.a);
-```
+- `_InteriorMode 4` "fresnel decal": the `fr` and `c` lines above on the decal at its UV, no parallax (`_ParDist` 0);
+  `_DecalFresPow` = frespow.x.
+- `_InteriorMode 5` "ramp layer" (2156028): `_TarRamp` at (dot(N,V), `_TarMask`.r + `_TarVOffset`), lerped in by
+  `_TarMask`.g before mode 4's decal. It needs both modes at once: a separate float `_UseRampLayer` is cleaner.
+- `_DyeMode 1` "sequential" (also 1875310, 1947434).
 
 ### Per-material constants (gw2Vectors)
 
@@ -1051,7 +972,6 @@ c1 = lerp(c, rows1(c), K.r); c2 = lerp(c1, rows2(c), K.g); c3 = lerp(c2, rows3(c
 | voffset (2156028) | `_TarVOffset` | 0 |
 | envcr (2329310) | `_ReflectionTint` rgb, `_ReflectionStrength` w | (1,1,1,1) |
 | blint.x | none (Unity ambient) | 1.3, 0.4, 0.2 |
-| hsmnt* | `_Dye1-4R/G/B` from dye rows | identity in materials.json |
 
 ### UNPROVEN
 
@@ -1141,27 +1061,9 @@ Castlemist coverage:
 | subsurface (ssscol) | MISSING (the subsurface wrap term proposed for M05) |
 | **fur march** | MISSING |
 
-Proposed new mode **`_UseFur` ("GW2 fur parallax")**, in the colour block before every sample that uses the base UV. **0 new textures**: the fur height reuses `_OffsetTex`, the furmask reuses `_MaskTex` (neither block is used by these materials).
+Proposed new mode **`_UseFur` ("GW2 fur parallax")**, in the colour block before every sample that uses the base UV: the march and fur colour above. **0 new textures**: the fur height reuses `_OffsetTex`, the furmask reuses `_MaskTex` (neither block is used by these materials). The normal, dye mask and packed/spec maps are read at `lerp(uv0, gd, m)`; the spec mask is × `lerp(1, 2 s, m)`. GW2 is v down: flip the tangent view's y in Unity's UV space (UNPROVEN sign). Cost: 9 taps of `_OffsetTex`.
 
-```hlsl
-// props: _FurDensity, _FurLength (lengtha), _FurLow, _FurHigh (rgba), _FurBalance (balance, stepmin, stepmax),
-//        _FurRim (furrmbs, furrmpw), _FurRimTint, _FurSpec (spcblnc, spstpmn, spstpmx)
-float3 vT = normalize(viewDirTangent);          // GW2 v down: flip vT.y in Unity's UV space (UNPROVEN sign)
-float  m  = SAMPLE(_MaskTex, uv0).r;
-float2 g  = uv0 * _FurDensity;  float k = m * _FurLength * 0.1;
-[unroll] for (int i = 0; i < 8; i++) g += (SAMPLE(_OffsetTex, g).r - 0.5) * k * vT.xy;
-float  h  = abs(SAMPLE(_OffsetTex, g).r);  float2 gd = g / _FurDensity;
-float  y  = smoothstep01(saturate((pow(h,_FurBalance.x) - _FurBalance.y) / (_FurBalance.z - _FurBalance.y)));
-float4 D  = SAMPLE(_MainTex, gd);
-float4 F  = float4(2*D.rgb*lerp(_FurLow.rgb,_FurHigh.rgb,y), lerp(D.a,_FurHigh.a,y));
-float3 nT = UnpackNormal(SAMPLE(_BumpMap, gd));
-float  r  = _FurRim.x + (1-_FurRim.x) * pow(1 - saturate(dot(nT, vT)), _FurRim.y);
-F.rgb    *= F.rgb * (1 + r * (4 * r * pow(h,_FurBalance.x) * _FurRimTint.rgb - 1));
-base      = lerp(SAMPLE(_MainTex, uv0), F, m);  // normal, dye mask and packed/spec read at lerp(uv0, gd, m)
-specMask *= lerp(1, 2*smoothstep01(saturate((pow(h,_FurSpec.x)-_FurSpec.y)/(_FurSpec.z-_FurSpec.y))), m);
-```
-
-Plus two small shared options: **`_SelfLitAlpha`** (emission += `saturate(2a - 1) x albedo x _SelfLitStrength`: GW2's `gloss x C`; 1 for 2179689, `2 fadeglo` for 2237342, together with the dyed glowmask in `_EmissionMap`) and the **subsurface wrap** term (M05). Cost: 9 taps of `_OffsetTex`.
+Plus two small shared options: **`_SelfLitAlpha`** (emission += `saturate(2a - 1) x albedo x _SelfLitStrength`: GW2's `gloss x C`; 1 for 2179689, `2 fadeglo` for 2237342, together with the dyed glowmask in `_EmissionMap`) and the **subsurface wrap** term (M05).
 
 Per-material constants (materials.json gw2Vectors): density, length (`lengtha` in the shader), furlow, furhigh, balance, stepmin, stepmax, furrmbs, furrmpw, rimtint, rimcp, spcblnc, spstpmn, spstpmx, ssscol, blint; 2237342 also fadeglo, envcp. Examples:
 - 2179689 mat 3 (model 2179730): density 9, length 0.25, furlow 0.514, furhigh 0.506, balance 0.528, stepmin 0.025, stepmax 1, furrmbs 0.25, furrmpw 0.361, rimtint 0.639, rimcp (0.278, 0.278, 0.278, 1), spcblnc 0.5, spstpmn 0.5, spstpmx 0.86, ssscol 0, blint 0.5.
@@ -1243,25 +1145,12 @@ out.rgb = col*(1-fog.w) + fog.rgb;
 | ch4 dye on the glow by glwdye | **MISSING** (M02's `_GlowMode 2` / `_GlowDye 1`, here lerped by glwdye) |
 | blend ramp + brightness weight | **MISSING** |
 
-**Proposed `_GlowMode 4` "pulse glow" (no new textures).** The blend ramp goes in `_RampTex`, which is free on
-lit bodies (it is the unlit view-angle ramp).
-
-```hlsl
-// _GlowMode 4: GW2 1996486 / 2323964 / 2127693 / 14603 (ps 68 / 83 fadeglo). Gamma.
-float pulse = saturate(1 - 0.45 * ((cos(_Time.y) + 1)/2) * (sin(_Time.y) + 1));   // Time.zw as sin / cos: UNPROVEN
-half4 G  = CM_TEX(_EmissionMap, CM_PickUV(uv01, uv23, _EmissionMapUV));  G.rgb = LinearToGammaSpace(G.rgb);
-half3 Gd = lerp(G.rgb, CM_DyeRows(G.rgb, _Dye4R, _Dye4G, _Dye4B), _GlwDye);
-half  wgt = 1;
-if (_GlowBlend > 0.5) {
-    Gd += 2 * CM_TEX(_RampTex, float2(_BlndCol, 0)).rgb * G.a;     // GW2 (blndcol, 1) in v-down = Unity v 0
-    wgt = dot(G.rgb, half3(0.3, 0.59, 0.11)) + G.r + G.a;
-}
-r += GammaToLinearSpace(max(2 * Gd * pulse * _FadeGlo * wgt, 0)) * _EmissionStrength;
-```
-
-New floats: `_GlwDye`, `_GlowBlend`, `_BlndCol`, `_FadeGlo` (or reuse `_GloFade`). Use one shared pulse helper,
-`CM_GW2Pulse(k)` = `saturate(1 - k ((Time.w+1)/2)(Time.z+1))`. The rim glow (0.3) and the volume decal (0.6) can
-use it too.
+**Proposed `_GlowMode 4` "pulse glow" (no new textures):** the pulse and glow lines above, in gamma, `_EmissionMap` =
+glow. The blend ramp goes in `_RampTex`, which is free on lit bodies (it is the unlit view-angle ramp); GW2's
+(blndcol, 1) in v-down is Unity v 0. New floats: `_GlwDye`, `_GlowBlend` (0 for the members without ramp and weight),
+`_BlndCol`, `_FadeGlo` (or reuse `_GloFade`). Time.zw stands as sin / cos of `_Time.y` (UNPROVEN). Use one shared pulse
+helper, `CM_GW2Pulse(k)` = `saturate(1 - k ((Time.w+1)/2)(Time.z+1))`: the rim glow (0.3) and the volume decal (0.6)
+can use it too.
 
 ### Per-material constants
 
@@ -1270,7 +1159,6 @@ use it too.
 | fadeglo | `_FadeGlo` / `_GloFade` | gw2Vectors | 0.5 / 1 (1996486), 0.78 (2127693, 14603) |
 | glwdye | `_GlwDye` | gw2Vectors | 0 (1996486), 1 (2323964 mat 15, 2127693) |
 | blndcol | `_BlndCol` | gw2Vectors | 0 (all read) |
-| hsmntl/m/n | `_Dye4R/G/B` | dye rows | |
 | envcp, blint | lit | gw2Vectors | 1996486 envcp (1,1,1,0.26), blint 0.12. 14603 envcp (0.792, 0.094, 0.969, 0.66): a purple reflection tint |
 | repcolr (1190410) | `_Color` = 2 repcolr | gw2Vectors | 0.502 grey → ×1 |
 
@@ -1363,12 +1251,8 @@ under a dyed lit shell, with a perturbed ch4-dyed glow and a sun back-scatter.
 | modtwox (3107176) | `_UseDetailMod` | |
 | backlight shadow map | Unity shadows | engine |
 
-```hlsl
-// _UseSss 2 "back-scatter" (1947434, 2156028, 1875572): SS = _SssTex (or white), L = main light dir
-float k = saturate(0.5*(dot(L, V) + 1) * (dot(Nvertex, L) + 1) / 2);     // GW2 uses -sunDir and V (UNPROVEN sign)
-c.rgb += saturate(albedo*SS + shadow) * albedo*SS * k * _LightColor0.rgb;
-specular *= (1 - k);
-```
+**`_UseSss 2` "back-scatter"** (1947434, 2156028, 1875572): the k, spec-fade and sss lines above with L = the main
+light's direction, SS = `_SssTex` (or white). GW2 uses -sunDir and V (UNPROVEN sign).
 
 Texture budget: `_SssTex` = **1 new texture** (the subsurface map, 3 families use it: M06's 2156028, M09, M04b via
 ssstint without a map). Everything else reuses existing samplers.
@@ -1384,7 +1268,6 @@ ssstint without a map). Everything else reuses existing samplers.
 | flowspd (2329375) | `_SurfFlowSpeed` | 0.5, 0 |
 | speccp (1876850) | `_SpecularTint` | (1,1,1,16) |
 | blint.x | none | 1.3, 1.0, 0.3 |
-| hsmntg..i / hsmntl..n | `_InteriorDye` channel rows | dye rows |
 
 ### UNPROVEN
 
@@ -1422,11 +1305,7 @@ What it computes (1875166):
 float4 D = t0(uv0);  clip(saturate(2*D.a) - 0.5);
 float3 M = saturate(t4(uv0).rgb);
 // --- body: diffuse x mask.B, SEQUENTIAL dye (the fur form) ---
-float3 c = D.rgb * M.b;  float4 K = t9(uv0);
-float3 c1 = lerp(c,  rows1(c),  K.r);
-float3 c2 = lerp(c1, rows2(c),  K.g);
-float3 c3 = lerp(c2, rows3(c2), K.b);
-float3 C  = lerp(c3, rows4(c2), K.a);
+float3 c = D.rgb * M.b;  float3 C = dyeSeq(c, t9(uv0));
 float gloss = saturate(2*D.a - 1);
 // engine lit core (as 1875310): C x LightBuffer, env reflection lerp(.., (cube(R)/a)^2 envcp.rgb, gloss envcp.w),
 // sun spec, cube ambient x blint x backlight.g, the ambient also x M.b
@@ -1467,24 +1346,7 @@ Castlemist coverage:
 | zodiac screen layer | MISSING |
 | rim toward a dyed rim map | MISSING (`_UseRim` is a lit colour x power, not a lerp of the emission toward a map) |
 
-Proposed new mode **`_GlowMode 3` "GW2 zodiac"** (emission block; the `_GlowMode 2` slot is left for M02's "ch4 dyed glow RGB" if that fork proposes it):
-
-```hlsl
-// props: _ZodiacUVSS (uvsst: scroll xy, perturb uv scale z, screen tiles w), _ZodiacPtrb (perturb.x), _ZodiacPar (0.1 or pardist),
-//        _RimPowMul (rimpow.x); dye rows _Dye2*, _Dye3*, _Dye4* (exist)
-float3 M   = saturate(SAMPLE(_EmissionMask, uv0).rgb);
-albedo    *= M.b;                                            // the body window (also on the ambient)
-float2 p   = CM_Perturb(uv1) * M.g;
-float3 G   = SAMPLE(_EmissionMap, uv0 + p*_EmissionPtrb).rgb;
-float3 e   = Dye4Affine(G) * 2 * _GloFade * M.r;
-float2 q   = frac(_Time.y * _ZodiacUVSS.xy) + _ZodiacUVSS.z * uv1;
-float2 s   = screenUV;                                       // ComputeScreenPos / w; per eye in VR (UNPROVEN look)
-float2 z   = s * _ZodiacUVSS.w + CM_PerturbAt(q) * _ZodiacPtrb - viewTS.xy * _ZodiacPar;
-e         += Dye2Affine(SAMPLE(_ScreenTex, z).rgb) * (1 - M.b);
-float4 Rm  = SAMPLE(_InteriorTex, uv0);
-e          = lerp(e, Dye3Affine(Rm.rgb), pow(1 - saturate(dot(N, V)), max(_RimPowMul * Rm.a, 1)));
-emission  += e * _EmissionStrength;
-```
+Proposed new mode **`_GlowMode 3` "GW2 zodiac"** (emission block): the glow, zodiac and rim lines above; `albedo *= M.b` (the body window, also on the ambient). Dye rows `_Dye2*`, `_Dye3*`, `_Dye4*` exist. The screen uv is ComputeScreenPos / w.
 
 Textures: **0 new** by reuse: zodiac in `_ScreenTex` (the screen-layer block's texture, unused here), rim map in `_InteriorTex` (unused here); otherwise 2 new. Unity's `screenUV` in single-pass stereo is per eye: the starfield tiles per eye (UNPROVEN as a VR look).
 
@@ -1555,15 +1417,7 @@ Castlemist coverage:
 | glow x mask R, perturb x mask G, gloover | emission block (`_EmissionMask`, `_PerturbTex`, `_EmissionPtrb`, `_GloOver`, G gate as `_GlowMode 1`) |
 | ch4 affine dye on the glow RGB | MISSING (the same need as M10 / M02: a `_GlowMode` that runs `_Dye4R/G/B` on the glow RGB) |
 
-Proposed: one small option on the cutout block, **`_CutoutStep`** (0 new textures):
-
-```hlsl
-// props: _CutoutStepRange (stepmin, stepfad)
-float a = smoothstep01(saturate((saturate(2*baseAlpha) - _CutoutStepRange.x) / (_CutoutStepRange.y - _CutoutStepRange.x)));
-clip(SAMPLE(_CutoutTex, uvC)[_CutoutChannel] * a - 0.5);     // every pass, as _UseCutout
-```
-
-and the shared **ch4-dyed glow** emission mode (`emission += Dye4Affine(G.rgb) * 2 * _GloFade * saturate(mask.r + _GloOver)`), which the glow-mask family needs as well. The ps 79 env read along `normalize(0.545 N + V)` is an engine detail: the reflection probe stands in.
+Proposed: one small option on the cutout block, **`_CutoutStep`** (0 new textures): the A and clip lines above with `_CutoutStepRange` = (stepmin, stepfad), in every pass as `_UseCutout`; and the shared **ch4-dyed glow** mode (M02's `_GlowMode 2`). The ps 79 env read along `normalize(0.545 N + V)` is an engine detail: the reflection probe stands in.
 
 Per-material constants (gw2Vectors): gloover, gloptrb, glofade, stepmin, stepfad, envcp, (blint); ch4 dye rows (hsmntl/m/n) from the player's dyes. Examples: 2677853 mat 10: gloover 0.14, gloptrb 0.015, glofade 1, stepmin 0, stepfad 1, envcp (1, 1, 1, 1); mats 12 / 13 envcp w 0. 3188517 mat 7: gloover 0.306, gloptrb 0.04, glofade 0.444, stepmin 0, stepfad 1, envcp (0.867, 0.867, 0.867, 1), blint 0.3. 2449464: gloptrb 0.165, glofade 0.5, stepmin 0.1, stepfad 1, envcp 0, blint 0.1. Note the stored hsmntm / hsmntn on 2677853 are (0,0,0,0): ch4 G and B rows zero, so undyed the glow is red only (as the nian particles).
 
@@ -1656,22 +1510,7 @@ Proposed new block **`_UseJade`** ("GW2 jade interior", 2472137 / 2672262). 0 ne
 | envmask | `_PackedMap` (as the reflection mask) or `_CutoutTex` |
 | spec | `_DetailMod`-free slot: `_InteriorTex` |
 
-```hlsl
-// props: _JadeFlow (intflsc, intflsp, intflow, intscle), _JadeScroll (intscru, intscrv), _JadeHeight (inthght),
-//        _JadeRamp (inrmpmn, inrmpmx, intltst), _JadeGlow (glowstr, intfrpw, sssstr, sssmult), _JadeModx, _JadeFrcl,
-//        _JadeEnv (mtlness, envstr, specpwr, specstr), _JadeDye (0 ramp texture 2472137, 1 dyed 2672262), _JadeColL/_JadeColH (inrmcol/inrmcoh), _JadeColDye (coldye)
-float3 pos = objectPosGW2;                                   // GW2 inches (x _HoloD.z-style scale), z down
-float2 f   = TriplanarRG(_FlowTex, pos, nObj, _JadeFlow.x*0.01, float2(0, _Time.y*_JadeFlow.y)) * _JadeFlow.z * 2 - 1;
-float2 g   = (f + uv1 + _Time.y*_JadeScroll.xy) * _JadeFlow.w;
-g = ReliefMarch8(_OffsetTex, g, viewTS, _JadeHeight * 0.1);  // shared with _UseFur
-float  x   = smoothstep01(saturate((h - _JadeRamp.x) / (_JadeRamp.y - _JadeRamp.x)));
-float3 P   = _JadeDye ? lerp(1.5*lum(_JadeColL)*J, 1.5*lum(_JadeColH)*J, x) : SAMPLE(_RampTex, float2(x, 0.5)).rgb;
-float  fr  = min(pow(saturate(dot(viewTS, N)), _JadeGlow.y), 1);
-float3 I   = Screen(P * _JadeGlow.x * Modx * 2 * fr, Frcl * (1 - fr));
-float3 sss = P * _JadeGlow.z * pow(saturate(dot(N, L + 0.3*N)) * saturate(dot(V, -(L + 0.3*N))), 2) * thickness;
-emission  += (I * D.a + sss) * D.a;                          // unlit, as GW2 adds it after the light buffer
-albedo     = lerp(D.rgb, stepRamp(x) * transmissionK, D.a);  // the lit part
-```
+The formula is the one above; notes for the port: positions in GW2 inches, z down (a scale like `_HoloD.z`); the 8-step march is shared with `_UseFur`; the interior light goes to emission (unlit, as GW2 adds it after the light buffer), the lit part `lerp(D.rgb, ramp step x transmission, D.a)` to albedo. `_JadeDye` 0 = the ramp texture (2472137), 1 = the dyed procedural ramp (2672262).
 
 Status: needs a new block (heavy: ~330-370 GW2 instructions). It fits `Castlemist/GW2` only with the slot reuse above; a separate `Castlemist/GW2 Jade` shader is the cleaner alternative if the reuse becomes unreadable.
 
@@ -1729,21 +1568,11 @@ all masked by the clear-coat mask's (levels-remapped) luminance x clrct.
 
 ### Castlemist coverage
 
-| part | covered by | notes |
-|---|---|---|
-| base lit dyed body | `_MainTex`, `_UseNormalMap`, `_UseDye`, lit path | |
-| clear coat | **MISSING** | `_UseClearCoat` (below) |
-
-```hlsl
-// _UseClearCoat 1 (GW2 3123752). Maps reuse existing samplers: _PerturbTex = clearcoatnor (RG signed, _PerturbSigned),
-// _MaskTex = clearcoatmas (_MaskUV 0). 0 new textures (as long as the material uses neither perturb nor mask).
-float3 ncc = CM_RawNormal(CM_TEX(_PerturbTex, uv0).xy);  float3 Nw = TBN(ncc);
-float  F   = 0.2 + 0.8*pow(1 - saturate(dot(V, Nw)), 4);
-float  g   = pow(max((pow(saturate(dot(L, Nw)), 128) - 0.115741)*1.13089, 0), 2.206998);
-half3  env = UnityGI_IndirectSpecular(..., smoothness 1, Nw);                // the probe stands in for the engine cube
-half   m   = pow(saturate((Luminance(CM_TEX(_MaskTex, uv0).rgb) - 0.107143)*2.073037), 0.646545) * _ClearCoat.y;
-c.rgb += m * (10 * _LightColor0.rgb * F * g * shadow + F * env * _ClearCoat.x);   // _ClearCoat = (clctenv, clrct)
-```
+The base lit dyed body is covered (`_MainTex`, `_UseNormalMap`, `_UseDye`, lit path). The clear coat is **MISSING**:
+`_UseClearCoat 1` = the cc and m lines above, with `_ClearCoat` = (clctenv, clrct). Maps reuse existing samplers:
+`_PerturbTex` = clearcoatnor (RG signed, `_PerturbSigned`), `_MaskTex` = clearcoatmas (`_MaskUV 0`): 0 new textures as
+long as the material uses neither perturb nor mask. The probe (indirect specular at smoothness 1 along Ncc) stands
+in for the engine cube; × `_LightColor0` and the shadow on the sun glint.
 
 ### Per-material constants (gw2Vectors)
 
@@ -1753,7 +1582,6 @@ c.rgb += m * (10 * _LightColor0.rgb * F * g * shadow + F * env * _ClearCoat.x); 
 | clrct.x | `_ClearCoat.y` | 1.0, 0.2 |
 | envcp | `_ReflectionTint` / `_ReflectionStrength` | (0,0,0,0) (no base reflection), (1,1,1,1) |
 | blint.x | none | 0, 1.3 |
-| hsmnt* | `_Dye1-4R/G/B` | dye rows |
 
 ### UNPROVEN
 
@@ -1815,17 +1643,7 @@ Castlemist coverage:
 | ch3 / ch4 on the ramp | rows exist (`_Dye3*`, `_Dye4*`); not applied to a ramp anywhere: MISSING |
 | contrast-tinted reflection / spec | `_ReflectionTint` / `_SpecularTint` are constants: MISSING per-pixel tint |
 
-Proposed new mode **`_UseIriRamp`** ("GW2 iridescent ramp", 0 new textures: the ramp reuses `_TarRamp`, the mask reuses `_TarMask` with its own UV, or `_MaskTex` at `_MaskUV` 1):
-
-```hlsl
-// props: _IriVOffset (voffset), _IriContrast (conmin, conmax), _IriDyeMode (0: ch1/2 body + ch3/4 ramp, 1: averaged on the mix)
-float3 M = SAMPLE(_MaskTex, uvMask).rgb;
-float3 R = SAMPLE(_TarRamp, float2(dot(V, N), M.r + _IriVOffset)).rgb;     // GW2's signed N.V (u < 0 clamps by the sampler)
-R = _IriDyeMode == 0 ? lerp(lerp(R, Dye3Affine(R), K.b), Dye4Affine(R), K.a) : R;
-albedo = lerp(albedo, R, M.g);                       // (mode 1: then CM_Dye averaged on the result)
-float3 tint = lerp(0.5, _IriContrast.x + (_IriContrast.y - _IriContrast.x) * albedo, M.b);
-reflectionTint *= 2 * tint;  specularTint *= 4 * tint;     // GW2's x2 / x4 against Unity's BRDF: scale UNPROVEN
-```
+Proposed new mode **`_UseIriRamp`** ("GW2 iridescent ramp"): the R, r, C and tint lines above. 0 new textures: the ramp reuses `_TarRamp`, the mask `_TarMask` with its own UV, or `_MaskTex` at `_MaskUV` 1. `_IriDyeMode` 0: ch1/2 body + ch3/4 ramp (1996485), 1: averaged on the mix (2191595). GW2's signed N.V: u < 0 clamps by the sampler. Reflection tint × `2 tint`, specular tint × `4 tint`: GW2's x2 / x4 against Unity's BRDF, scale UNPROVEN.
 
 Per-material constants (gw2Vectors): voffset, conmin, conmax, envcp, blint; dye rows ch1-4 from the player's dyes (identity stored). Examples: 1996485 mats 10 / 11 (model 1996517): voffset 0, conmin 0.3, conmax 0.5, envcp (1, 1, 1, 1), blint 1; (model 2156081): blint 1.3. 2191595 mat 10 (model 2191606): voffset 0, the same ramp file 1996503.
 
@@ -1977,7 +1795,7 @@ Coverage: lit transparent, dye, alpha test: existing (`_Mode` transparent + `_Al
 
 ## X01 fire mesh
 
-Representative **1875134** (ps 2 / vs 7, 117 instr). Members: 1875134, 2213110, 2213111, 2306901, 2700400, 2010220, 2109951, 2344196. Kind: mesh (unlit flame shells). Skins: 36. renderState 103161856 for all but 2344196 (1099617947648). The output is premultiplied (rgb and alpha both × the coverage), which fits the fire port's One / InvSrcAlpha. Blend PROVEN 2026-12-22, see "Render state words" above.
+Representative **1875134** (ps 2 / vs 7, 117 instr). Members: 1875134, 2213110, 2213111, 2306901, 2700400, 2010220, 2109951, 2344196. Kind: mesh (unlit flame shells). Skins: 36. renderState 103161856 for all but 2344196 (1099617947648). The output is premultiplied (rgb and alpha both × the coverage), which fits the fire port's One / InvSrcAlpha.
 
 The family splits into three sub-forms. All share GW2's flow-flame core: two flow maps on UV1, two time phases and a detail lerp.
 
@@ -2018,11 +1836,7 @@ float  fire = lerp(t1(b + d*p0).g, t1(b + d*p1).g, w);
 float  K  = smooth01(saturate((fire + 0.05) * 2.03593));
 float3 col = K * lerp(colorl.rgb, colorh.rgb, pow(abs(fire), colorb.x));   // NEW: colorb power; K folded into the colour
 float  L  = dot(col, float3(0.3, 0.59, 0.11));                              // luminance of the UNDYED colour
-float4 M  = t5(uv0);                                                         // dyemask
-float3 c1 = lerp(col, rows1(col), M.r);                                      // sequential dye, as the fur (gw2-mount-shaders 1)
-float3 c2 = lerp(c1, rows2(col), M.g);
-float3 c3 = lerp(c2, rows3(c2), M.b);
-float3 C  = lerp(c3, rows4(c2), M.a);
+float3 C  = dyeSeq(col, t5(uv0));                                            // as the fur (gw2-mount-shaders 1)
 float2 ds = flow * lerp(ramprmp.x, ramprmp.y, t4(uv0).r) * firesfl.x;
 float  shape = lerp(t0(uv0 + ds*p0).g, t0(uv0 + ds*p1).g, w);
 float  a  = 4.6 * shape * L;                                                 // NEW: alpha from the luminance, x 4.6
@@ -2079,39 +1893,14 @@ float4 o  = float4(a * C, a) * soft * edge * opacity.x * (1 - fog);           //
 
 MISSING, as proposed modes (no new texture properties):
 
-1. `_FireMode 6` "dyed luminance flame" (1875134, 2109951). `_FireParams` = (flowspd, firedfl, firesfl, opacity), `_FireParams2` = (ramprmp.x, ramprmp.y, colorb, fresnel), `_FireParams3` = (edge, edgepow, inglow, variant):
-
-   ```hlsl
-   half fire = ...; half K = smooth01(saturate((fire + 0.05) * 2.03593));
-   half3 col = K * lerp(_FireColorL.rgb, _FireColorH.rgb, pow(abs(fire), _FireParams2.z));
-   half L = dot(col, half3(0.3, 0.59, 0.11));
-   half3 C = CM_DyeSeq(col, CM_TEX(_DyeMask, g0));          // NEW helper: the sequential chain (fur form), raw gamma
-   half shape = ...;
-   half a = (_FireParams3.w > 0.5 ? 5.0 : 4.6) * shape * L;
-   if (_FireParams3.w > 0.5) { half e = pow(a, _FireParams3.x); C *= a; C = max(C, e * _FireParams3.y.. inglow); a = lerp(e, wDye, 2 * shape * L * edgepow); }
-   else C *= a;
-   half edge = saturate(1 - _FireParams2.w * (1 - nz) * (1 - nz));   // Unity nz sign as in mode 0
-   return half4(CM_FireColour(C), a) * edge * _FireParams.w;     // x soft outside
-   ```
-
-   C# picks it by the AMAT's uniforms: `colorb` + `firesfl` + the dyemask extra (or `fresnel` with `firesfl`).
-2. `_FireMode 4` extension "4b, inner rim + dye" (2213110, 2213111, 2306901, 2700400, 2344196). Add `_FireParams3.zw` = (fresnel, depffir in Unity units) and a float `_FireVariant` (0 2351649, 1 2213110, 2 2213111, 3 2306901, 4 2700400, 5 2344196) plus `_FireParams4` = (sscl, ssch, ssdm, ssdmb):
-
-   ```hlsl
-   float f = 1 - cm_FireNV;  float s = CM_SoftFadeRaw(_FireParams3.w);   // smooth01 of the depth gap; 1 without depth
-   float inr = pow(f, _FireParams3.z) + max(1 - s, 0);
-   half fi = saturate(fire - inr);                                      // 2700400: smooth over (sscl, ssch)
-   half3 c = lerp(_FireColorL.rgb, _FireColorH.rgb, fi);
-   c = variant 1/2 ? CM_DyeRows(c, _Dye4R, _Dye4G, _Dye4B)
-     : CM_DyeAvg(c, dyemask (variant 4: lerp(_DyeMask, dyemaskb, smooth(ssdm..ssdmb))));
-   half sh = saturate(shape + inr) * (variant 2 ? saturate(shape + 1 - s) : saturate(shape));
-   half contact = 1 - pow(max(1 - s, 0), variant 2 ? 20 : 30);
-   half cover = K * _FireParams2.z * sh * contact * edge * _FireParams.w * mask(g2).r;
-   variant 5: return half4(CM_FireColour(c * ovbrtb * ovbrt), cover), straight alpha, discard < _Cutoff
-   else      return half4(CM_FireColour(1.8 * c) * cover, cover);
-   ```
-
-   With variant 1/2/3 the C# must stop setting `_SoftFade 1` (the contact term replaces it). dyemaskb (2700400 only) is **1 texture**, or 0 if it reuses an unused slot under fire (for example `_ParallaxTex` or `_InteriorTex`, which the fire path never reads). Prefer the reuse: GW2.shader is at 55 / 64.
+1. `_FireMode 6` "dyed luminance flame" (1875134, 2109951): sub-form C above, with 4.6 → 5 and the edge / edgepow /
+   inglow lines for 2109951 (`_FireParams3` = (edge, edgepow, inglow, variant)). Unity's nz sign as in mode 0. C# picks
+   it by the AMAT's uniforms: `colorb` + `firesfl` + the dyemask extra (or `fresnel` with `firesfl`).
+2. `_FireMode 4` extension "4b, inner rim + dye" (2213110, 2213111, 2306901, 2700400, 2344196): the sub-form B lines
+   with a float `_FireVariant` (0 2351649, 1 2213110, 2 2213111, 3 2306901, 4 2700400, 5 2344196). s = 1 without a depth
+   texture. Variant 5 is straight alpha with a discard. With variant 1/2/3 the C# must stop setting `_SoftFade 1` (the
+   contact term replaces it). dyemaskb (2700400 only) is **1 texture**, or 0 if it reuses a slot the fire path never
+   reads (`_ParallaxTex` or `_InteriorTex`). Prefer the reuse: GW2.shader is at 55 / 64.
 3. 2010220: no shader change. In C#, fold `2 × blend(blndcol.x, 1)` into `_FireColorL/H` (needs the "blend" texel read on import). UNPROVEN: that the blend map decodes CPU-side.
 
 ### Per-material constants (materials.json gw2Vectors; hsmnt = dye rows)
@@ -2127,14 +1916,8 @@ MISSING, as proposed modes (no new texture properties):
 | 2109951 | (0.663,0.471,0) | (0.831,0.620,0.086) | 1 | 0.2 | 0.3 | (0.18, 1) | colorb 1, edge 2, edgepow 2, inglow 0, fresnel 4, depfade 16 |
 | 2344196 | (0.331,0.056,0.056) | (0.742,0.125,0.125) | 1 | 0.2 | 0.4 | (0, 1) | depffir 10, fresnou 1, froutpo 1, ovbrt 1, ovbrtb 1, firefad 0.7 |
 
-Notes:
-
-- Names decode quirk: the base-23 token decoder has no j / q / z and drops a trailing "a", so `hsmnta` arrives as `hsmnt` and `diffa` as `diff`. materials.json carries the same names; the C# must look up both.
-- The hsmnt rows: the stored values are the material's defaults. The skin's dyes presumably replace them at runtime, as for the fur. UNPROVEN: that the client overwrites them, and with which channel mapping.
-
 ### UNPROVEN
 
-- (Settled: renderState 103161856 = One / InvSrcAlpha. PROVEN 2026-12-22, see "Render state words" above.)
 - The sign of GW2's view-space nz (`1 + nz` in ps 2 vs `1 - nz` in Castlemist's mode 0): taken to be the same left-handed flip as mode 0.
 - `inglow` / `edgepow` intent in 2109951.
 - Whether mode 4's source 2351649 also had the `(1-s)^30` contact term (it was ported with CM_SoftFade instead).
@@ -2142,7 +1925,7 @@ Notes:
 
 ## X02 holo-like
 
-Representative **1977922** (ps 22 / vs 17, 191 instr). Members: 1977922 (7 skins), 2281193 (ps 17 / vs 15, 113 instr, 2 skins). Kind: mesh (unlit holographic overlay). Skins: 9. renderState 69476352 for both. The output is premultiplied (`rgb × a, a`), the blend is One / InvSrcColor. Blend PROVEN 2026-12-22, see "Render state words" above.
+Representative **1977922** (ps 22 / vs 17, 191 instr). Members: 1977922 (7 skins), 2281193 (ps 17 / vs 15, 113 instr, 2 skins). Kind: mesh (unlit holographic overlay). Skins: 9. renderState 69476352 for both. The output is premultiplied (`rgb × a, a`), the blend is One / InvSrcColor.
 
 Both are the **holograph shader of 1709900** (ported: `_UseHolo`, `CM_Holo`): the same triplanar cloud and scanlines, the same `k = 1 - (0.2 + 0.8 f^4)`, `0.027897 + 0.972103 f^0.892704`, the same `cv` contrast curve, view-space flow, detail and hex, the same `lerp((dye² k 0.55, 0), (colour, a), a) × dye × addopct`. They differ only in where the dye colour comes from and in which terms are present.
 
@@ -2236,9 +2019,7 @@ MISSING (one option, 0 or 1 texture):
 
 ### UNPROVEN
 
-- (Settled: renderState 69476352 = One / InvSrcColor. PROVEN 2026-12-22, see "Render state words" above.)
 - The z-plane texture choice.
-- Whether the client overwrites hsmnt with the skin's dye rows.
 - 2117019 palette decode.
 - `modlpos` is 0 as stored (the engine supplies the model position): the existing `CM_ObjOrigin` stands in.
 
@@ -2355,7 +2136,7 @@ The averaged dye of a **constant** colour by a per-pixel mask is just `CM_Dye(di
 | 2485853 | 1, 0.02, 0.3, 0.15, 0, 0.2, 1.5 | 0.5, 0.05, 0.15, 0.5, 0, 0.1, 1 | 1, 0.05, -0.05, 0.3, 0, -0.05, 1 | diffa (1,0,0), diffab (0.607,0.103,0.103), diffb (0.231,0,0), diffbb (0.494,0,0) |
 | 2286748 | bptscal 1, btptspd 0.05, botdist 0 / 0.2, btptstr 0.5, botscal 1, botscru 0.1, botmult 1.6 | midscal 2, midscru 0.2, midssmn 0.04, midssmx 1, midmult 2 | topscal 2, tpptspd 0.2, topdist -0.15, tpptstr 0.6, topscru 0.2, topmult 3 | adpthst 1.4, aptsp 0.3, aptstr 0.6, abmpstr 1.2, amskptb 0.25, alssmin -0.05, alssmax 1.3, alstmlt 1, frsnpwr 1, alpower 2, dfade 3; colora / colorb (1,1,1), colorc (0,0,0) |
 
-The hsmnt rows as stored are not identity: for example 2286749 hsmntd .x 0.976, hsmntb .x 0.604. They are the material's defaults; the skin's dyes presumably replace them (UNPROVEN).
+The hsmnt rows as stored are not identity: for example 2286749 hsmntd .x 0.976, hsmntb .x 0.604.
 
 ### UNPROVEN
 
@@ -2366,7 +2147,7 @@ The hsmnt rows as stored are not identity: for example 2286749 hsmntd .x 0.976, 
 
 ## X04 three-diffuse ramp (difacol)
 
-Representative **2563815** (ps 30 / vs 3, 24 instr). Members: 2563815 (17 skins, all siege turtle), 2660326 (ps 30 / vs 3, 50 instr, 1 skin). Kind: mesh (unlit, transparent). Skins: 18. renderState 1099550576640 for both. That is the state the census lists for 1913772 (additive sprites): SrcAlpha / One, PROVEN 2026-12-22. Both discard below AlphaRef.
+Representative **2563815** (ps 30 / vs 3, 24 instr). Members: 2563815 (17 skins, all siege turtle), 2660326 (ps 30 / vs 3, 50 instr, 1 skin). Kind: mesh (unlit, transparent). Skins: 18. renderState 1099550576640 for both. That is the state the census lists for 1913772 (additive sprites). Both discard below AlphaRef.
 
 ### Textures (model 2563852 mat 4)
 
@@ -2413,17 +2194,7 @@ out = float4(rgb * (1 - fog), a);
 
 MISSING:
 
-- The B and C layers and the alpha layering. Proposed `_UseTriLayer` "three tinted layers" (GW2 2563815). It reuses existing UV-selectable textures that this unlit material never needs: B → `_InteriorTex` (`_InteriorUV 1`), C → `_ScreenTex` (`_ScreenUV 2`). **0 new texture properties**. Two new colours: `_TriColB`, `_TriColC`.
-
-  ```hlsl
-  half4 A = base;                                   // _MainTex x _Color (= 2 difacol)
-  half4 B = CM_TEX(_InteriorTex, uvB), C = CM_TEX(_ScreenTex, uvC);
-  rgb = A.rgb + 2*B.rgb*_TriColB.rgb + 2*C.rgb*_TriColC.rgb;   // gamma; to linear after
-  a   = lerp(C.a, lerp(B.a, A.a, A.a), B.a);         // then x ramp (_UseRamp), clip (_AlphaTest)
-  if (_TriLum > 0.5) rgb = CM_Dye(rgb) * saturate(4*dot(rgb_undyed, half3(0.3,0.59,0.11)));   // 2660326
-  ```
-
-- The blend: straight SrcAlpha with additive destination (1099550576640 = SrcAlpha / One, PROVEN 2026-12-22, see "Render state words" above). Set by the preset; no shader change.
+- The B and C layers and the alpha layering. Proposed `_UseTriLayer` "three tinted layers" (GW2 2563815). It reuses existing UV-selectable textures that this unlit material never needs: B → `_InteriorTex` (`_InteriorUV 1`), C → `_ScreenTex` (`_ScreenUV 2`). **0 new texture properties**. Two new colours, `_TriColB`, `_TriColC`, and `_TriLum` for 2660326's `sat(4 lum)` gate. Ramp by `_UseRamp`, clip by `_AlphaTest`, blend (SrcAlpha / One) by the preset.
 
 ### Per-material constants (gw2Vectors)
 
@@ -2434,7 +2205,6 @@ MISSING:
 
 ### UNPROVEN
 
-- (Settled: 1099550576640 = SrcAlpha / One.)
 - Whether the MODL texTransforms animate these layers (records.json does not carry them; check the export's `texTransforms[]`).
 - That this is the turtle shell's glow (by skin count only).
 
@@ -2444,8 +2214,6 @@ Representative **2563814** (ps 11 / vs 0, 35 instr). Members: 2563814 (11 skins)
 
 - 2563814: renderState 103161856 (premultiplied output: rgb and alpha both × the mask; fits One / InvSrcAlpha).
 - 2576522: renderState 69476352 (the "soft additive" state of 2069688; output rgb × a).
-
-Both PROVEN 2026-12-22: One / InvSrcAlpha and One / InvSrcColor.
 
 The **zodiac / starfield** look: a screen-space "background" (a star / nebula field) seen through a UV1 mask, perturbed. It is GW2 particle family 8 "nebula" (728777) on a **mesh**, with a view ramp in place of the vertex colour. The same textures (1601645 background, 1764080 mask) appear in the lit zodiac family M10.
 
@@ -2495,22 +2263,11 @@ out = float4(MR * B, MR.r) * (1 - fog);                           // premultipli
   - unlit: `_Unlit`.
 - **No screen-space background on meshes.** `_UseScreenLayer` is a UV-space "screen" blend, not screen-space.
 
-MISSING: `_UseScreenBg` "zodiac screen background" (GW2 2563814 / 2576522). It reuses `_ScreenTex` as the background sampler (its UV-space screen blend is off here): **0 new texture properties**. New floats or vectors: `_ScreenBg` = (zotile, screenu, screenv, zodpert), `_ScreenBgGlow` = (color.rgb × 2 × glow, color.w), `_PerturbScale` = uvss.z (or fold uvss.z into `_PerturbTex_ST`), `_ScreenBgMode` (0 2563814, 1 2576522).
-
-```hlsl
-float2 p  = (CM_TEX(_PerturbTex, uv0 * uvss.z + frac(_Time.y * uvss.xy)).xy * 2 - 1);   // existing perturb with a scale
-half3  M  = CM_TEX(_MaskTex, uv1 + p * _MskPtrb).rgb * _ScreenBgGlow.w * soft;
-half3  R  = CM_TEX(_RampTex, abs(dot(n, v)).xx).rgb;
-float2 s  = CM_GW2ScreenUV(screenPos) + _Time.y * _ScreenBg.yz;                          // v down as GW2
-half3  B  = CM_TEX(_ScreenTex, s * _ScreenBg.x + p * _ScreenBg.w).rgb * _ScreenBgGlow.rgb;
-half4  o  = half4(M * R * B, M.r * R.r);
-if (_ScreenBgMode > 0.5) { o *= 1.5; o.rgb *= o.a; }
-return o;   // gamma: colour to linear after; fog to black (premultiplied)
-```
+MISSING: `_UseScreenBg` "zodiac screen background" (GW2 2563814 / 2576522): the formula above, plus 2576522's × 1.5 and rgb × alpha. It reuses `_ScreenTex` as the background sampler (its UV-space screen blend is off here): **0 new texture properties**. New vectors `_ScreenBg` = (zotile, screenu, screenv, zodpert) and `_ScreenBgGlow` = (color.rgb × 2 × glow, color.w), `_PerturbScale` = uvss.z (or fold it into `_PerturbTex_ST`), `_ScreenBgMode` (0 2563814, 1 2576522). The screen uv is v down as GW2. Colour to linear after, fog to black (premultiplied).
 
 The Mists-vault fx-cubemap / nebula ports are the nearest precedents.
 
-Note the token-decode quirk: materials.json carries these as **`xotile`** and **`xodpert`**. The base-23 alphabet has no z; the importer already falls back from `zotile` to `xotile` for the nebula family.
+materials.json carries the constants as **`xotile`** and **`xodpert`** (finding 5: no z); the importer already falls back from `zotile` to `xotile` for the nebula family.
 
 ### Per-material constants (gw2Vectors, all instances identical)
 
@@ -2518,7 +2275,6 @@ glow 2, screenu 0, screenv 0.02, zotile (`xotile`) 3, uvss (0.02, 0.1, 1, 0), zo
 
 ### UNPROVEN
 
-- The renderStates.
 - Screen uv orientation (GW2 v down vs Unity's) and how the tiling reads in VR (each eye gets its own screen uv: the field will not be stereo-consistent, as the particle nebula already is not).
 - The ramp is RGB (the ramp texture's channels used separately).
 
@@ -2527,7 +2283,7 @@ glow 2, screenu 0, screenv 0.02, zotile (`xotile`) 3, uvss (0.02, 0.1, 1, 0), zo
 Representative **2329258** (ps 30 / vs 3, 57 instr). Members 2329258, 2419094, 1634261, 2038683, 2789610,
 2485852, 2332256. Kind: unlit transparent mesh FX. Skins: 18 (8 + 3 + 2 + 2 + 1 + 1 + 1). renderState
 69476352 on the representative (the state the export maps to "Soft Additive" for 2069688; output is
-premultiplied `(rgb·a, a)`; the factors are One / InvSrcColor, PROVEN 2026-12-22, see "Render state words" above).
+premultiplied `(rgb·a, a)`).
 
 The family is not one shader: it is one *shape* ("base × ramp(|N.V|) × base.a × diffade × soft fade",
 optionally perturbed and dyed) in three sub-groups:
@@ -2559,8 +2315,7 @@ hsmntb/e/h/m 8-11 (G rows), hsmntc/f/i/n 12-15 (B rows), diffade 16, depdist 17.
 ```hlsl
 float2 p  = t1(uv1).xy * 2 - 1;                          // signed perturb
 float4 T  = t0(uv0 + p * perturb.x);
-float4 K  = t3(uv0); float s = dot(K, 1);
-float3 C  = lerp(dyeAvg(T.rgb, K / s), T.rgb, 1 - min(s, 1));   // averaged dye (the saddle / eye form)
+float3 C  = dyeAvg(T.rgb, t3(uv0));                      // averaged dye (the saddle / eye form)
 float  a  = T.a * t2(|dot(N, V)|.xx).r * diffade.x;      // view ramp
 a *= smooth01(saturate((sceneDepth - depth) / depdist.x));
 out = float4(C * a * (1 - fog.w), a);                    // premultiplied, fog to black
@@ -2642,16 +2397,7 @@ Proposed (all floats/vectors, **0 new texture properties**):
 2. Extend `_FrMode 3` (574526) with: `_FrTint` (vector, default white: difcol·modxcol), `_FrSoft`
    (= `_FrDepdist` > 0 turns on the soft fade), `_FrSwap` (float: 1 = colour perturbed, alpha plain),
    `_FrPerturbAmt.z` (mskptrb: the mask UV offset), `_FrAngler` (float, 0 = off: `a *= pow(|N.V|, angler)`).
-   ```hlsl
-   float2 p = pt.rg * 2 - 1; float2 pg = float2(p.x, -p.y);
-   half4 Tp = tex(_MainTex, ub + pg * difptrb), T0 = tex(_MainTex, ub);
-   half  Ta = _FrSwap ? T0.a : Tp.a;  half3 Tc = (_FrSwap ? Tp.rgb : T0.rgb);
-   half2 K  = tex(_FrMask, uvM + pg * _FrPerturbAmt.z).rg;
-   half3 M  = tex(_DetailMod, uvMod + pg * K.r * modptrb).rgb;
-   half  a  = Ta * ramp.r * diffade * K.g * (_FrDepdist > 0 ? soft(_FrDepdist) : 1)
-            * (_FrAngler > 0 ? pow(|N.V|, _FrAngler) : 1);
-   out = (2 * M * Tc * _FrTint.rgb * a, a);
-   ```
+   The perturb is applied as `(p.x, -p.y)`.
 3. `_FrMode 5` "ramp colour" for 2419094 / 2485852 (extends mode 4, 2261284's form, which already does
    `w = ramp.rgb × T.a × diffade × soft`, `rgb = w T.rgb`): + `T.rgb` dyed (call CM_Dye), `× mask.rgb`
    (`_FrMask` at `_FrMaskUV` + scroll), the perturb × `perturbmask.rg` (`_MaskTex` at `_MaskUV`, as a 2-channel
@@ -2675,25 +2421,21 @@ Proposed (all floats/vectors, **0 new texture properties**):
 | 2038683 | difptrb 1, modptrb 1, difcol white, modxcol (0.561, 0.922, 1), diffade 2.5, depdist 3 |
 | 2332256 | difptrb 0.165, difptr 0.1, ptrbscl 1, ptrbu 0, ptrbv 0.2, ptrbamt 0.0855, noiseu 0.0614, noisev 0.1047, colmin 0, colmax 1, colora (1,0,0) (key `color`), colorb (0.843, 0.137, 0.137), mskptrb 0.079, nseamt 0.1, depfade 8, diffade 0.611 |
 
-The hsmnt rows in the materials are defaults (identity, or ch4 G/B rows zero in 2419128): the dyed look
-needs the skin's ch4 rows, as for the nian (gw2-mount-shaders.md).
+The hsmnt rows in the materials are defaults (identity, or ch4 G/B rows zero in 2419128).
 
 ### UNPROVEN
 
-- (Settled: the blend factors of renderStates 69476352, 0, 1099550576640, 103161856. PROVEN 2026-12-22, see "Render state words" above.)
 - 2419094 writes alpha 0 under renderState 0: read as additive, not checked.
 - The generic path's perturb has no GW2 v flip (`_FrMode` uses `(p.x, -p.y)`); which is right for these
   meshes is unchecked.
 - 2485852's t6 as a normal map and its `shSunData.xyz` as a light direction.
 - `depdist 0` (2485852) gives `div_sat(x, 0)`: no fade when in front; kept as "no fade".
-- Keys with a trailing `a` lose it in the decoded constant names (`color` for colora): see the family
-  report.
 
 ## X07 repcolr ramp
 
 Representative **2323863** (ps 30 / vs 3, 15 instr). Members 2323863, 2660226. Kind: unlit additive mesh FX.
-Skins: 13 (11 + 2). renderState 1099550576640 (the export's "Additive" for 1913772; SrcAlpha / One,
-PROVEN 2026-12-22, see "Render state words" above: the shader writes straight colour and alpha).
+Skins: 13 (11 + 2). renderState 1099550576640 (the export's "Additive" for 1913772; the shader writes straight
+colour and alpha).
 
 ### Textures (2323863, model 2563852 mat 15)
 
@@ -2748,7 +2490,6 @@ properties.**
 
 ### UNPROVEN
 
-- (Settled: 1099550576640 = SrcAlpha / One, alpha ref 1. PROVEN 2026-12-22, see "Render state words" above.)
 - AlphaRef's runtime value.
 - Whether `_Color` × 2 should be fed as a gamma colour (Unity linearises a Color property) or a raw vector:
   GW2 multiplies in gamma; the product matches either way only if both factors convert the same way.
@@ -2756,8 +2497,8 @@ properties.**
 ## X08 pulse (esize)
 
 Representative **1875309** (ps 11 / vs 0, 62 instr). Members 1875309, 2485759. Kind: unlit transparent mesh
-FX (a travelling energy band). Skins: 7 (6 + 1). renderState 103161856 (One / InvSrcAlpha, premultiplied:
-the export's "Transparent" preset for 2109997; PROVEN 2026-12-22, see "Render state words" above).
+FX (a travelling energy band). Skins: 7 (6 + 1). renderState 103161856 (premultiplied: the export's "Transparent"
+preset for 2109997).
 
 ### Textures (1875309, model 1875325 mat 3)
 
@@ -2786,11 +2527,7 @@ float band = saturate(2 * e * (1 - f) - 0.4);              // the leading edge
 float tail = saturate(f * floor(1 - v * f));
 float k  = band + tail;
 float3 c0 = float3(k, 0, 0);                               // red data (2485759: k * difcol.rgb)
-float4 K  = t2(uv0);                                       // sequential dye, as the fur
-float3 c1 = lerp(c0, rows1(c0), K.r);
-float3 c2 = lerp(c1, rows2(c0), K.g);
-float3 c3 = lerp(c2, rows3(c2), K.b);
-float3 C  = lerp(c3, rows4(c2), K.a);
+float3 C  = dyeSeq(c0, t2(uv0));                           // as the fur
 float3 R  = t1(|N.V|.xx).rgb;
 out = float4(k * C * R, 0.5 * k * R.r) * (1 - fog.w);
 ```
@@ -2805,23 +2542,10 @@ out = float4(k * C * R, 0.5 * k * R.r) * (1 - fog.w);
 Nothing covers it: no existing block makes a procedural band from `frac(Time·pulse) + v`. The dye is the
 **sequential** chain (CM_Dye is the averaged one); with a real dyemask the two differ where channels overlap.
 
-Proposed new mode `_UsePulseBand` (GW2.shader, unlit, SrcAlpha / InvSrcAlpha), **0 new texture properties**:
-`_MainTex` = noise (t0, read .g), `_RampTex` = ramp, `_DyeMask` = dyemask, `_Dye1..4R/G/B` rows. Two vectors:
-`_PbA` = (fscollu, fscollv, pscale, perturb), `_PbB` = (pulse, esize, 0, 0); `_PbColor` = difcol (default
-(1,0,0)).
-
-```hlsl
-float2 g  = CM_FireG(uv0);                                 // GW2 UV space (v down)
-float  n  = CM_FIRE_TEX(_MainTex, g * _PbA.z + _Time.y * _PbA.xy).g;
-float  v  = g.y + (n - 0.5) * _PbA.w;
-float  y  = frac(_Time.y * _PbB.x) + v, f = floor(y);
-float  k  = saturate(2 * clamp(pow(abs(y), _PbB.y), 0.2, 1) * (1 - f) - 0.4) + saturate(f * floor(1 - v * f));
-half3  C  = CM_DyeSeq(k * _PbColor.rgb, uv0);              // new helper: the sequential chain (fur form)
-half3  R  = CM_TEX_CLAMP(_RampTex, float2(f_nv, 1 - f_nv)).rgb;
-o = half4(k * C * R, 0.5 * k * R.r);                       // gamma -> linear for rgb in a linear project
-```
-
-`CM_DyeSeq` is shared with the fur port (gw2-mount-shaders.md section 1 notes the chain is needed).
+Proposed new mode `_UsePulseBand` (GW2.shader, unlit, SrcAlpha / InvSrcAlpha): the formula above in GW2 UV space.
+**0 new texture properties**: `_MainTex` = noise (t0, read .g), `_RampTex` = ramp, `_DyeMask` = dyemask,
+`_Dye1..4R/G/B` rows. Two vectors: `_PbA` = (fscollu, fscollv, pscale, perturb), `_PbB` = (pulse, esize, 0, 0);
+`_PbColor` = difcol (default (1,0,0)). The sequential helper `CM_DyeSeq` is shared with the fur port.
 
 ### Per-material constants
 
@@ -2831,14 +2555,12 @@ o = half4(k * C * R, 0.5 * k * R.r);                       // gamma -> linear fo
 | 1875309 (1964330 m4) | 0.1 | -0.16 | 1 | 0.38 | 1.2 | 25 | -- |
 | 2485759 (2485770 m3) | 0.15 | -0.13 | 1 | 0.3 | 1.35 | 110 | (1, 0.349, 0.349) |
 
-`esize` appears in the decoded constants as `esixe` (the token decoder's alphabet has no `z`): the importer
-must look up that key. Dye rows: all four channels from the skin (a real dyemask).
+`esize` appears in the decoded constants as `esixe` (finding 5: no `z`): the importer must look up that key.
 
 ### UNPROVEN
 
 - `Time` units and the v direction (GW2 v down assumed, so the band runs toward v = 1).
 - The meaning of `tail` (`saturate(f·floor(1 - v·f))`): read literally; it is 0 for f = 0.
-- (Settled: 103161856 = One / InvSrcAlpha. PROVEN 2026-12-22, see "Render state words" above.)
 
 ## X09 blend / fresnel FX (a bag)
 
@@ -2853,8 +2575,7 @@ Shared new mode proposed for 1996480 + 2508322 + 1996481: `_UseBlendPalette` wit
 
 ### X09.1 1996480 (23 skins): scrolled taps over a fresnel-blended palette rim
 
-ps 11 / vs 0, 50 instr. renderState 1099617947648 (SrcAlpha / InvSrcAlpha, the flow particles' state;
-PROVEN 2026-12-22, see "Render state words" above). AlphaRef discard.
+ps 11 / vs 0, 50 instr. renderState 1099617947648 (the flow particles' state). AlphaRef discard.
 
 | slot | role | UV | fileId (1996517 mat 0 / mat 2) |
 |---|---|---|---|
@@ -2878,18 +2599,12 @@ clip(o.a - AlphaRef);
 out = float4(o.rgb * (1 - fog.w) + fog.rgb, o.a);                       // fogged to the fog colour
 ```
 
-Proposed `_BpMode 0` (GW2 UV space for the scrolls, as the fire ports):
-
-```hlsl
-half4 B = float4(CM_TEX_CLAMP(_TwirlRamp, float2(_BpBlend, 0)).rgb * _BpTexmod, _BpTexmod);   // palette; GW2 v 1 = Unity 0
-half4 C = lerp(_BpRim, B, CM_TEX_CLAMP(_SlFresnel, float2(nv, 1 - nv)).r) + band(s) * _BpRim; C.a *= s;
-half  m = tex(_MainTex, uvA).a + tex(_MainTex, uvB).a;   // uvA/B = g * _SlUvA.xy + frac(t * _SlUvA.zw) ... (reuse _SlUvA / _SlUvB)
-half4 o = m * B * s + C;  clip(o.a - _Cutoff);
-```
+Proposed `_BpMode 0`: the formula above, scrolls in GW2 UV space as the fire ports. Palette in `_TwirlRamp` (GW2 v 1 =
+Unity 0), fresnel in `_SlFresnel`, uva / uvb in `_SlUvA` / `_SlUvB`, `_BpTexmod` = texmod, `_BpRim` = rima.
 
 Constants (1996517 mat 0): texmod 0.5, blndcol 0, uva (2, 1, 0.1, -0.75), uvb (3, 2, -0.5, -1), depth.x 0,
 rima (0.68, 0.68, 0.68, 1). Mat 2: texmod 1, uva (0.75, 0.375, 0, -0.05), uvb (0.5, 0.5, 0, 0.05), rima white.
-The decoded keys are **`uv`** (uva) and **`rim`** (rima): the decoder drops a trailing `a`.
+The decoded keys are **`uv`** (uva) and **`rim`** (rima), see finding 5.
 
 ### X09.2 2508322 (1 skin): the same rim, textureless (move into `_BpMode 0`)
 
@@ -2959,15 +2674,9 @@ vanishes, as 1913772's does.
 
 ### Castlemist coverage summary
 
-| member | status |
-|---|---|
-| 1996480 | needs new mode `_UseBlendPalette` `_BpMode 0` |
-| 2508322 | same mode, constant colour + `_UseDye` |
-| 1996481 | needs `_BpMode 1` |
-| 2069377 | reassign to P07; on a mesh `_BpMode 2` |
-
-New properties: `_UseBlendPalette`, `_BpMode`, `_BpBlend`, `_BpTexmod`, `_BpRim` (vector), `_BpConst`
-(vector), `_BpNoise` (vector), `_BpDepth` (depth.x / deptest, depthe, glwover). **0 new textures.**
+Nothing covers them; the modes are above. New properties: `_UseBlendPalette`, `_BpMode`, `_BpBlend`, `_BpTexmod`,
+`_BpRim` (vector), `_BpConst` (vector), `_BpNoise` (vector), `_BpDepth` (depth.x / deptest, depthe, glwover).
+**0 new textures.**
 
 ### UNPROVEN
 
@@ -2975,14 +2684,13 @@ New properties: `_UseBlendPalette`, `_BpMode`, `_BpBlend`, `_BpTexmod`, `_BpRim`
 - The palette lookup v: GW2 samples v = 1; Unity's flipped import makes that v = 0 (assumed).
 - 1996480's `depth.x` = 0 as stored: the fade is a step (1 in front of geometry); the band then never
   shows. Possibly a runtime value.
-- (Settled: 1099617947648 = SrcAlpha / InvSrcAlpha, alpha ref 1. PROVEN 2026-12-22, see "Render state words" above.)
 
 ## X10 ripple
 
 Representative **2508306** (ps 40 / vs 1, 121 instr). Members 2508306, 2508307 (ps 23 / vs 0: the same
 instruction stream, other register layout). Kind: unlit alpha-blended mesh FX, AlphaRef discard.
-Skins: 4 (3 + 1). renderState 1099617947648 (fogged to the fog colour, straight alpha: SrcAlpha /
-InvSrcAlpha, PROVEN 2026-12-22, see "Render state words" above). Not the existing `_UseRipple` (3670906, a different formula).
+Skins: 4 (3 + 1). renderState 1099617947648 (fogged to the fog colour, straight alpha). Not the existing
+`_UseRipple` (3670906, a different formula).
 
 ### Textures (2508306, model 2508355 mat 9)
 
@@ -3141,24 +2849,18 @@ term's alpha copy; read as "the base colour", UNPROVEN in that detail.)
 | glow × mask, perturbed | the emission block (`_EmissionMap`, `_EmissionMask`, `_EmissionPtrb`) is close but adds, and does not darken the base |
 | dye ch1 + ch2 (red glow through ch2) | `_UseDye` averages by a dyemask; here there is **no dyemask**: ch1 on everything, ch2 on the glow |
 
-Status: needs new mode `_UseSpectral` (GW2.shader, `_Unlit 1`, opaque, cutout 0.5 on 2·T.a). **0 new texture
-properties**: `_MainTex` (t0), `_BumpMap` raw RG (t1, `_BumpMapRawRGB 1`), `_PerturbTex` (t2), `_EmissionMap`
+Status: needs new mode `_UseSpectral` (GW2.shader, `_Unlit 1`, opaque, cutout 0.5 on 2·T.a) = the formula above, in GW2
+UV space and GW2 world units (as `_UseHolo`; position / `_UnityScale`), gamma colour converted at the end. **0 new
+texture properties**: `_MainTex` (t0), `_BumpMap` raw RG (t1, `_BumpMapRawRGB 1`), `_PerturbTex` (t2), `_EmissionMap`
 (t3), `_FlowTex` (t4), `_MaskTex` (t5), `_HoloScan` (t6 fresnelmask, triplanar), `_HoloFlow` (t7
 fresnelflow, triplanar). Vectors `_SpA` = (flowspd, maskscl, curlscl, curlspd), `_SpB` = (curlstr, rimpowr,
 rimstr, baseopc), `_SpC` = (glopspd, gloptrb, 0, 0); dye rows `_Dye1R/G/B`, `_Dye2R/G/B` (already there).
-
-```hlsl
-// GW2 UV space and GW2 world units (as _UseHolo); colour in gamma, converted at the end
-... as above, with t = _Time.y, pos = world (or object) position / _UnityScale ...
-o = half4(GammaToLinear(clamp(0.9 * CM_DyeRows(base, _Dye1R, _Dye1G, _Dye1B)
-                            + 0.8 * CM_DyeRows(half3(e, 0, 0), _Dye2R, _Dye2G, _Dye2B), 0, 0.9)), 1);
-```
 
 ### Per-material constants (1964236 mat 7; mat 8 differs in curlspd -0.1)
 
 flowspd 0.5, maskscl 0.01, curlstr 0.7, curlscl 0.003, curlspd -0.05, rimpowr 1.5, rimstr 2, glopspd 0.05,
 gloptrb 1, baseopc 0.1. One constant decodes to the empty name `''` (value 0): a token whose every digit is
-`a` (a decoder artefact, see the report). Dye rows: the skin's channels 1 and 2.
+`a` (finding 5).
 
 ### UNPROVEN
 
@@ -3170,9 +2872,8 @@ gloptrb 1, baseopc 0.1. One constant decodes to the empty name `''` (value 0): a
 ## P01 Basic dyed sprites (depfade + dyemask)
 
 Representative **1861600** (ps 31 / vs 3, 44 instr). Members 1861600, 1861601, 2286642, 2453946, 2659965, 1862456,
-1891695. Kind particle. Skins 253 (142 + 56 + 30 + 13 + 2 + 7 + 3). Blends (bgfx renderState fields, decoded with the
-bgfx layout castlemist's `make_blend_state_from_bgfx` uses): 69476352 = One / InvSrcColor; 103161856 = One / InvSrcAlpha;
-1099617947648 = SrcAlpha / InvSrcAlpha with alpha ref 1 (bits 40..47 hold the value 1); 0 = opaque (1891695).
+1891695. Kind particle. Skins 253 (142 + 56 + 30 + 13 + 2 + 7 + 3). Blends: 69476352, 103161856, 1099617947648 and
+0 = opaque (1891695).
 
 Textures (1861600):
 
@@ -3191,25 +2892,19 @@ Uniforms (cb0): ScreenDims 0, TexelOffset 1, hsmnta..c 3-5 (ch1 R,G,B rows), hsm
 float4 T  = t0(uv0);
 float3 c0 = 2 * T.rgb * vc.rgb;                         // gamma
 float4 K  = t1(uv0);                                    // dyemask
-// SEQUENTIAL dye (the fur's chain): ch2 reads the undyed colour, ch3 and ch4 read the colour after ch2
-float3 c1 = lerp(c0, rows1(c0), K.r);
-float3 c2 = lerp(c1, rows2(c0), K.g);
-float3 c3 = lerp(c2, rows3(c2), K.b);
-float3 D  = lerp(c3, rows4(c2), K.a);
+float3 D  = dyeSeq(c0, K);
 D *= saturate(4 * dot(T.rgb, float3(0.3, 0.59, 0.11)));  // luminance gate on the TEXTURE colour
 float soft = smooth01(saturate((sceneDepth - depth) / depfade.x));
 float a  = soft * T.a * vc.a;
 out = float4(D * a * (1 - fog.w), a);                   // One / InvSrcColor: family 1's soft additive
 ```
 
-`rows_n(c) = (dot(hsmntR_n, (c,1)), dot(hsmntG_n, (c,1)), dot(hsmntB_n, (c,1)))`.
-
 ### Members
 
 | AMAT | skins | blend | differs from 1861600 | dye form | dyemask ids seen |
 |---|---|---|---|---|---|
 | 1861601 | 56 | One / InvSrcAlpha | rgb = D·lum4·vc.a·soft (no T.a), a = T.a vc.a soft; fog on all four (family 2 premult) | sequential | 1861767 |
-| 2286642 | 30 | One / InvSrcAlpha | as 1861601 | **averaged**: w = K / sum(K), D = sum_i w_i rows_i(c0), C = lerp(D, c0, 1 - min(sum,1)); hsmnt grouped per OUTPUT row (cb0 3-6 = R rows ch1-4 (a,d,g,l), 7-10 = G, 11-14 = B) | 1861669, 2191780 |
+| 2286642 | 30 | One / InvSrcAlpha | as 1861601 | **averaged** (cb0 3-6 = R rows ch1-4, 7-10 = G, 11-14 = B) | 1861669, 2191780 |
 | 2453946 | 13 | One / InvSrcColor | as 1861600, alpha and rgb also x diffade.x (cb0 16) | averaged | 643053 (ch4 only) |
 | 2659965 | 2 | SrcAlpha / InvSrcAlpha + AlphaRef | a = T.a vc.a soft, discard a < AlphaRef; rgb = D (no lum gate, not x a); fog lerps to the fog colour (family 4 fade) | averaged | 1875167, 643053 |
 | 1862456 | 7 | SrcAlpha / InvSrcAlpha + AlphaRef | as 2659965 but soft over the literal 17 (x 0.058824; no depfade uniform) | sequential | 643053 (ch4 only) |
@@ -3231,45 +2926,25 @@ sequential form: identity). Which channels 1861767 / 1861669 / 2191780 weight is
 | **MISSING**: 4-channel dyemask dye, sequential and averaged | new particle option `_PtcDye` (below) |
 | **MISSING**: the `saturate(4 lum(T))` gate | new `_PtcDyeLum` |
 
-Proposed option, shared by P01-P08 (GW2 Particle):
+Proposed option, shared by P01-P08 (GW2 Particle), applied to the family's `2 T vc` in gamma BEFORE the coverage; the
+family then multiplies by its coverage as before:
 
-```hlsl
-// _PtcDye: 0 off, 1 ch4 rows (the existing _PtcDye4 path), 2 sequential, 3 averaged (= GW2Core CM_Dye)
-// _DyeMask (NEW texture property in GW2 Particle, UV0, linear); _Dye1R.._Dye4B already GW2Core uniforms (add Properties)
-// _PtcDyeLum: 0 none, 1 x sat(4 lum(T.rgb)), 2 x sat(4 lum(dye input))   (2 = P04's 2162656 / 2406930)
-half3 CM_PtcDyeSeq(half3 c, half4 K) {
-    half3 c1 = lerp(c,  CM_DyeRows(c,  _Dye1R, _Dye1G, _Dye1B), K.r);
-    half3 c2 = lerp(c1, CM_DyeRows(c,  _Dye2R, _Dye2G, _Dye2B), K.g);
-    half3 c3 = lerp(c2, CM_DyeRows(c2, _Dye3R, _Dye3G, _Dye3B), K.b);
-    return     lerp(c3, CM_DyeRows(c2, _Dye4R, _Dye4G, _Dye4B), K.a);
-}
-half3 CM_PtcDyeIn(half3 cGamma, float2 uv0, half3 Tgamma) {     // called on the family's "2 T vc" BEFORE coverage
-    half4 K = CM_TEX(_DyeMask, uv0);
-    half3 d = _PtcDye > 2.5 ? CM_DyeAvgGamma(cGamma, K)          // CM_Dye's body without the linear round trip
-            : _PtcDye > 1.5 ? CM_PtcDyeSeq(cGamma, K)
-            : CM_DyeRows(cGamma, _Dye4R, _Dye4G, _Dye4B);
-    if (_PtcDyeLum > 0.5) d *= saturate(4 * dot(_PtcDyeLum > 1.5 ? cGamma : Tgamma, half3(0.3, 0.59, 0.11)));
-    return d;   // then the family multiplies by its coverage exactly as before
-}
-```
+- `_PtcDye`: 0 off, 1 ch4 rows, 2 sequential, 3 averaged (= GW2Core `CM_Dye` without the linear round trip).
+- `_PtcDyeLum`: 0 none, 1 × sat(4 lum(T.rgb)), 2 × sat(4 lum(dye input)) (2 = P04's 2162656 / 2406930).
+- `_DyeMask` at UV0, linear: **1** new texture property (GW2 Particle goes 10 → 11). `_Dye1R`..`_Dye4B` are GW2Core
+  uniforms already (add Properties).
 
-Families 1, 2, 4 replace `c.rgb * vc.rgb * x2` with `CM_PtcDyeIn(gamma(2 T vc), uv0, gamma(T))` (converted back to linear)
-when `_PtcDye > 1.5`. The existing post-hoc `_PtcDye4` stays for materials already tuned with it. New texture
-properties: **1** (`_DyeMask`; GW2 Particle goes 10 → 11).
+Families 1, 2, 4 take this path when `_PtcDye > 1.5`. The existing post-hoc `_PtcDye4` stays for materials already
+tuned with it.
 
 ### Per-material constants
 
 - `depfade.x` → `_DepDist` (x unity scale): 1861600 17, 1861601 12, 2286642 32, 2453946 17 / 200, 2659965 17.
 - `diffade.x` (2453946: 1) → `_PtcBright` (rgb) — 1 in all seen materials.
-- hsmnt rows: materials.json `gw2Vectors` holds the identity rows (the export writes identity; the skin's dyes are not
-  in the material). The 12 rows come from `dye_shader_rows(dye_matrix(...))` of the mount skin's 4 dye channels (as in
-  gw2-mount-shaders.md "Dye rows"), sequential members by channel, averaged members the same values (only the register
-  order differs in the shader).
 - `_DyeMask` = the material's dyemask texture (export it as a linear data map; 643053 / 665437 too).
 
 ### UNPROVEN
 
-- The renderState → blend decoding uses the bgfx field layout (src 12-15, dst 16-19); not checked against the client.
 - Which dye channels the real dyemasks 1861767 / 1861669 / 2191780 weight.
 - Row orientation (RGB↔BGR) as in gw2-mount-shaders.md.
 - 1891695's alpha (StencilId) is a G-buffer tag, not coverage; drawing it opaque is a reading.
@@ -3325,21 +3000,14 @@ out = o * (1 - fog.w);
 | **MISSING** where A enters (three orders) | new `_PtcStepDye`: 0 = 2109997 (`rgb = A D(2 T vc)`, `a = T.a A²`), 1 = 1861654 (`rgb = A D(2 A T vc)`, `a = T.a A`), 2 = 2056070 (`rgb = D(2 A T vc soft)`, `a = T.a A soft`) |
 | world-z fade | not ported (see UNPROVEN): treat as 1 |
 
-```hlsl
-// family 3, when _PtcDye > 1.5 (gamma maths, then back to linear):
-half3 c2 = 2 * Tg.rgb * vcG.rgb;
-half3 D  = CM_PtcDyeIn(_PtcStepDye > 0.5 ? c2 * A * (_PtcStepDye > 1.5 ? soft : 1) : c2, uv0, Tg.rgb);
-o = _PtcStepDye > 1.5 ? half4(D, Tg.a * A * soft)
-  : _PtcStepDye > 0.5 ? half4(A * D, Tg.a * A) * soft
-  :                     half4(A * D, Tg.a * A * A) * soft;
-```
+All in gamma, then back to linear; `soft` multiplies the whole output in cases 0 and 1.
 
 New texture properties: none beyond P01's `_DyeMask`.
 
 ### Per-material constants
 
 `step.x` (0.75 / 0.5 / 0.41667), `diffade.x` (0.3, 1), `depfade.x` (17), 2109997: `pspedu.x`, `pspedv.x`, `perturb.x`
-(see gw2-mount-shaders.md section 4); dye rows from the skin's dyes (identity in materials.json).
+(see gw2-mount-shaders.md section 4).
 
 ### UNPROVEN
 
@@ -3383,8 +3051,7 @@ option. No new texture (the dyemask is a constant placeholder here: `_PtcDye 1` 
 
 ### Per-material constants
 
-gradpwr.x = 1; depfade.x = 40 / 17 (2069688), 10 (2332253); ch4 rows from the skin's dye 4 (identity in
-materials.json).
+gradpwr.x = 1; depfade.x = 40 / 17 (2069688), 10 (2332253).
 
 ### UNPROVEN
 
@@ -3396,8 +3063,7 @@ Representative **1913772** (ps 12 / vs 0, 87 instr; read in gw2-mount-shaders.md
 2286641, 1861863, 2190875, 2376891, 2659963, 2406930, 2162656, 2056109, 3780649 (**3780649 is not a flow shader: see
 the last row; proposed to move it to its own family**). Kind particle. Skins 106 (105 without 3780649).
 
-Blends: 1099550576640 = SrcAlpha / One (+AlphaRef); 1099617947648 = SrcAlpha / InvSrcAlpha (+AlphaRef);
-103161856 = One / InvSrcAlpha.
+Blends: 1099550576640 and 1099617947648 (both + AlphaRef), 103161856.
 
 Textures (all but 2659963 / 3780649):
 
@@ -3456,41 +3122,25 @@ out = float4(D * (1 - fog.w), a * band);                 // SrcAlpha / One
 | **MISSING** 2056109's TimeOfDay window | new `_PtcTod` (x, y in; z, w out) with a global `_CastlemistTimeOfDay` (default 0.5); or pin f = 1 (UNPROVEN which) |
 | **MISSING** 3780649 | new family `_PtcShader 56` "age flipbook" (below) |
 
-```hlsl
-// family 5, after a, w (gamma maths):
-half4 C = lerp(_FlowEnd, _FlowStart, w);
-if (_PtcFlowCol < 0.5)       rgb = CM_PtcDyeIn(2 * T.rgb * C.rgb, uv0, T.rgb);                      // 1913772 .. 2190875
-else if (_PtcFlowCol < 1.5)  { half k = saturate(dot(8 * T.rgb * C.rgb, LUM));                       // 2376891
-                               o = half4(CM_PtcDyeIn(C.rgb, uv0, 0), C.a) * k * a; }
-else if (_PtcFlowCol < 2.5)  rgb = 2 * T.rgb * CM_PtcDyeIn(C.rgb, uv0, 0) * saturate(4 * dot(C.rgb, LUM));   // 2659963
-else { half3 c2 = 2 * T.rgb * C.rgb;                                                                  // 2162656 / 2406930
-       half3 Dd = CM_PtcDyeRaw(c2, uv0);
-       half3 O  = T.rgb * lerp(_PtcGlowB.rgb /*oendcl*/, _PtcGlowA.rgb /*ostarcl*/, w);
-       rgb = lerp(Dd * saturate(4 * dot(c2, LUM)), 4 * O * dot(Dd, LUM), _PtcMlt.x /*dyeove.x*/); }
+- `_PtcFlowCol` on family 5, after a and w: 0 = dye on `2 T C` (1913772 .. 2190875), 1 = 2376891's form, 2 =
+  2659963's, 3 = 2162656 / 2406930's (`_PtcGlowB` = oendcl, `_PtcGlowA` = ostarcl, `_PtcMlt.x` = dyeove.x; its
+  `lum(DyeSeq(2c))` uses the dye without the lum gate).
+- Family 56 "age flipbook" (3780649), as in its row: `_Flow.xy` = uvmvspd.xy (8, 8), next frame `frac(ph + 1/(nx ny))`,
+  crossfade `frac(ph nx ny)`, `_PtcPert` = flowspe, `_PtcPertSpeed.xy` = uv.
 
-// family 56 "age flipbook" (3780649):
-float2 n = _Flow.xy;                                  // uvmvspd.xy (8, 8)
-float ph = frac(vcG.r + vcG.g), ph1 = frac(ph + 1 / (n.x * n.y));
-float2 off = CM_FIRE_TEX(_FlowTex, g0 * _PtcPert.xy + t * _PtcPert.zw).xy * _PtcPertSpeed.xy;   // flowspe, uv
-half4 F = lerp(Frame(T, ph, n, g0 + off), Frame(T, ph1, n, g0 + off), frac(ph * n.x * n.y));
-half a = F.a * F.r * vc.a * soft;  clip(a - _Cutoff);
-rgb = 2 * F.rgb * CM_PtcDyeIn(lerp(_FlowEnd, _FlowStart, F.r).rgb, ...);
-```
-
-`CM_PtcDyeRaw` = the dye without the lum gate. New texture properties: none beyond `_DyeMask` (P01).
+New texture properties: none beyond `_DyeMask` (P01).
 
 ### Per-material constants (materials.json gw2Vectors)
 
 flow (x uv scale, y strength, z power, w scroll), startcl, endcl (raw GW2 red data, **do not pre-dye**: the dyemask is
 per texel on most of them), stepcol, deptest / depthe or depfade, oendcl / ostarcl / dyeove (2162656, 2406930),
-fdinsrt / fdinend / fdoutst / fdoutnd (2056109), uvmvspd / flowspe / uv / depthfa (3780649); dye rows from the skin.
+fdinsrt / fdinend / fdoutst / fdoutnd (2056109), uvmvspd / flowspe / uv / depthfa (3780649).
 Examples: 1862572 flow (1, 0.36, 1, 0.1), deptest 20, depthe 0.75; 2190875 flow (0.583, 0.444, 0.5, 0.472), depfade 6.
 
 ### UNPROVEN
 
 - 2056109's TimeOfDay direction (1 - ToD) and what avatars should use for it.
 - 3780649's frame order (row-major, v down) and the `+ 1/N` next-frame step.
-- Exact blend factors (bgfx field reading).
 - With a placeholder dyemask, dyeing startcl / endcl on the CPU would be exact only where the dye is applied to C alone
   and no lum gate is applied after (2056109); everywhere else keep the dye in the shader.
 
@@ -3544,7 +3194,7 @@ Status: covered by existing switches except the shared dye option. No new textur
 ### Per-material constants
 
 ambint.x (0.3 / 1 / 0.25 / 0.1), minlum.x (0.1 / 0.75 / 0.8) → `_PtcLitK.y`, `_PtcLitK.z`; flow, startcl, endcl,
-stepcol, depfade as P04; dye rows from the skin.
+stepcol, depfade as P04.
 
 ### UNPROVEN
 
@@ -3597,24 +3247,14 @@ out = float4(2 * S * D * (1 - fog.w) + fog.rgb, a);
 | **MISSING** 1861599's dye of vc.rgb | new GW2 Distort option `_DistDye` (0 off, 2 sequential, 3 averaged; rows `_Dye1R.._Dye4B`, `_DyeMask` at UV0): `tint = Dye(vc.rgb)` instead of `vc.rgb` |
 | **MISSING** 2329257 | new GW2 Distort `_FlowRamp.x` mode 27 "chromatic split" (below) |
 
-```hlsl
-// GW2 Distort mode 27 (2329257): _MainTex diffuse, _MaskTex mask (R), _DistortTex distort, _DyeMask
-float far = max(1 - CM_Smooth01(saturate(viewDepthGW2 * 1e-4)), 0);
-half4 T = tex(_MainTex, uv0) * half4(vc.rrr, vc.a);
-half a = tex(_MaskTex, uv0).r * T.a * soft * far * saturate(1 - vc.b);   clip(a - _Cutoff);
-half3 D = DistDye(2 * T.rgb);
-float2 d = (tex(_DistortTex, uv0).rg * 2 - 1) * vc.b * _Distort * viewReflect.xy;
-half3 S = half3(grab(suv + d + vc.b * _SplitR.xy).r, grab(suv + d + vc.b * _SplitG.xy).g, grab(suv + d + vc.b * _SplitB.xy).b);
-return half4(lerp(2 * S * D, D, vc.g), a);                    // SrcAlpha / One
-```
-
-New texture properties: **1** in GW2 Distort (`_DyeMask`, 7 → 8). Mode 27 reuses `_MainTex`, `_MaskTex`, `_DistortTex`
-if GW2 Distort declares them (it declares `_DistortTex`; check `_MainTex` / mask slots before adding).
+Mode 27 is the formula of 2329257's row (`_MainTex` diffuse, `_MaskTex` mask R, `_DistortTex` distort, `_SplitR/G/B`).
+New texture properties: **1** in GW2 Distort (`_DyeMask`, 7 → 8). GW2 Distort declares `_DistortTex`; check
+`_MainTex` / mask slots before adding.
 
 ### Per-material constants
 
 distort.x (0.1, 0.025; 2329257: 0.4 / 0.2 / 0.02), depdist.x (5 / 8 / 17 / 1), ru, rv, gu, gv, bu, bv (2329257: e.g.
-(0.01, 0), (0, 0.005), (-0.02, 0)) → `_SplitR/G/B`; dye rows from the skin.
+(0.01, 0), (0, 0.005), (-0.02, 0)) → `_SplitR/G/B`.
 
 ### UNPROVEN
 
@@ -3661,14 +3301,8 @@ out = float4(4 * B * vc.rgb * T.rgb * a * (1 - fog.w), a);
 | 1996484's band | `_PtcEdge.x 1`, `_PtcEdge.y` = depthe, `_DepDist` = deptest |
 | **MISSING** the ramp tint x 2 B | new family-1 option `_PtcRampTint` (uses the existing `_RampTex` property: no new texture) |
 
-```hlsl
-// family 1, _PtcRampTint 1 (1996483/4) or 2 (2069378):
-float u = _PtcRampTint > 1.5 ? CM_Smooth01(saturate((_PtcBlend.x - _PtcBlend.y) / (_PtcBlend.z - _PtcBlend.y))) : _PtcBlend.x;
-half4 B = CM_FIRE_TEX(_RampTex, float2(u, 1));     // GW2 v = 1 (the GW2-space lookup, v down)
-rgb *= 2 * B.rgb;   if (_PtcRampTint > 1.5) { a *= 2 * B.a; }
-```
-
-`_PtcBlend` = (blndcol.x, blndmin.x, blndmax.x, 0) (new vector; or reuse `_PtcPert`).
+`_PtcRampTint` 1 = 1996483 / 1996484, 2 = 2069378 (the smoothed u; alpha × `2 B.a` too). `_PtcBlend` = (blndcol.x,
+blndmin.x, blndmax.x, 0) (new vector; or reuse `_PtcPert`). The lookup is at GW2 v = 1 (v down).
 
 ### Per-material constants
 
@@ -3736,25 +3370,15 @@ o *= vc.a * smooth01(saturate((sceneDepth - depth) / depfade.x)) * (1 - fog.w);
 | **differs from mode 2** | mode 2: `rgb = 4P col vc 2 vc.a` (no saturate, not x P.a), `a = 4 P.a vc.a`. Here rgb is saturated, dyed, then x 5.6 P.a; alpha 5.6 P.a; plus the edge / inglow terms |
 | **MISSING** | new `_FireMode 6` "dyed noise fire, premultiplied by its alpha (2191675)" |
 
-```hlsl
-// CM_FireCore, _FireMode > 5.5 (particles): as modes 2/3 up to P (without the x 4), then
-half3 p3 = 4 * P.rgb;  half pa = 5.6 * P.a;
-half3 col = saturate(1 - p3) * _FireColorL.rgb + _FireColorH.rgb * p3;
-half3 c = CM_PtcDyeIn(saturate(2 * p3 * col * vcG.rgb), uv0, 0);       // P01's dye (no lum gate), gamma
-half4 o = half4(c * pa, pa);
-if (_FireParams2.z > 0) { o.a *= 1 - 2 * pa * _FireParams2.z;           // edgepow
-                          o.rgb = max(o.rgb, _FireParams3.x * pow(abs(28 * P.a), _FireParams2.w)); }  // inglow, edge
-o *= vc.a;  // x soft outside; colour to linear as CM_FireColour
-```
-
-No new texture beyond `_DyeMask`.
+The formula is the one above, with P01's dye (no lum gate); the edge / inglow lines run only where edgepow > 0. No new
+texture beyond `_DyeMask`.
 
 ### Per-material constants (gw2Vectors .x unless noted)
 
 perturb, scalep, speedp, speed → `_FireParams`; scale, scaleb, edgepow, edge → `_FireParams2`; inglow → `_FireParams3.x`;
 colorl, colorh (rgb raw) → `_FireColorL/H`; depfade → `_DepDist`. Examples 2191675 mat 3: perturb 0.194, scalep 0.389,
 speedp 0.333, scale 2.22, speed 0.5, scaleb 1.06, colorl (0.467, 0.09, 0), colorh (0.725, 0, 0), edgepow 2,
-edge 0.444, inglow 0, depfade 17. Dye rows from the skin.
+edge 0.444, inglow 0, depfade 17.
 
 ### UNPROVEN
 
@@ -3764,7 +3388,7 @@ edge 0.444, inglow 0, depfade 17. Dye rows from the skin.
 
 ## P09 macro flow (macrouv modlpos)
 
-Representative **1862574** (ps 31 / vs 3, 105 instr). Members 1862574 (24 skins), 1749691 (1). Kind particle, **25 skins**. renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha** (bgfx blend nibbles 5 / 6), alpha-tested against AlphaRef, fog lerped to the fog colour (an alpha blend, not additive).
+Representative **1862574** (ps 31 / vs 3, 105 instr). Members 1862574 (24 skins), 1749691 (1). Kind particle, **25 skins**. renderState 1099617947648, alpha-tested against AlphaRef, fog lerped to the fog colour (an alpha blend, not additive).
 
 Textures (material 1862583 #9; 1876756 #2 is the same set):
 
@@ -3800,8 +3424,7 @@ float4 C  = lerp(colorl, colorh, w);                          // NB: colorl at w
 float  a  = s * C.a * soft(depfade.x);
 clip(a - AlphaRef);
 float3 x  = 2 * c * C.rgb;
-// dye, sequential (the fur form), K = t3(uv0):
-x = lerp(x, rows1(x), K.r); y = lerp(x', rows2(x), K.g); ... ; rgb = lerp(c3, rows4(c2), K.a);
+rgb = dyeSeq(x, t3(uv0));
 out = float4(rgb * (1 - fog.w) + fog.rgb, a);
 ```
 
@@ -3819,25 +3442,7 @@ Castlemist coverage:
 | soft fade, AlphaRef | shared | covered |
 | single-channel dye | `_PtcDye4` with the right channel's rows | covered by filling `_PtcDye4R/G/B` with ch1 or ch2 rows (importer); see UNPROVEN on the offset |
 
-Proposed new family **"macro flow screen"** (`_PtcShader` next free number, e.g. 56; no new textures: `_MainTex` = t0, `_MaskTex` = t1, `_FlowTex` = t2):
-
-```hlsl
-float2 g0 = CM_FireG(i.uv01.xy);
-float2 d  = mul((float3x3)UNITY_MATRIX_V, unity_ObjectToWorld._m03_m13_m23 - i.worldPos).xy / _UnityScale;  // origin - pixel, GW2 units (modlpos 0: the object origin)
-float2 q  = float2(-d.x, d.y) * 0.02 / max(abs(_PtcPert.xy), 1e-4) * sign(_PtcPert.xy) + _PtcPert.zw + 0.5;  // macrouv; sign of d.x as GW2 (UNPROVEN in Unity's view frame)
-float2 f  = CM_FIRE_TEX(_FlowTex, q * _Flow.x + t * _Flow.w).rg * 2 - 1;
-float2 g  = g0 + f * pow(abs(vcG.r), _Flow.z) * _Flow.y;
-half   m  = CM_FIRE_TEX(_MaskTex, g).r;
-float2 u  = g * _PtcPertSpeed.x;                                                   // dscale.x
-half3  A  = CM_FIRE_TEX(_MainTex, float2(u.x + t * _PtcPertSpeed.y, u.y) + i.uv01.w).rgb;     // dscroll.x; uv1.y = a stable random
-half3  B  = CM_FIRE_TEX(_MainTex, float2(2*u.x + t * _PtcPertSpeed.y, 2*u.y) + i.uv01.z).rgb;
-half3  c  = A + B - A * B;                                                         // gamma numbers
-half   s  = CM_Smooth01(saturate((vc.a * m * c.r - vcG.g) / max(vcG.b - vcG.g, 1e-4)));
-half   w  = CM_Smooth01(saturate((s - _FlowStep.x) / max(_FlowStep.y - _FlowStep.x, 1e-4)));
-half4  C  = lerp(_FlowEnd, _FlowStart, w);                                         // colorl, colorh
-half   a  = s * C.a * soft;  clip(a - _Cutoff);
-o = half4(c * C.rgb * x2, a);                                                      // then _PtcDye4
-```
+Proposed new family **"macro flow screen"** (`_PtcShader 57`; no new textures: `_MainTex` = t0, `_MaskTex` = t1, `_FlowTex` = t2): the formula above, then `_PtcDye4`. d = object origin - pixel in Unity's view frame / `_UnityScale` (modlpos 0: the object origin); uv1 = a stable random; the divides are guarded at 1e-4.
 
 Per-material constants (materials.json gw2Vectors): `colorl` → `_FlowEnd`, `colorh` → `_FlowStart` (raw red-ish data, e.g. mat 9: colorl (0.149, 0, 0, 1), colorh (0.247, 0, 0, 1)); `flow` (1, 0.3, 1, 0.15) → `_Flow`; `macrouv` (2, 2, 0, 0) → `_PtcPert`; `dscale.x` 0.317 and `dscroll.x` 0 → `_PtcPertSpeed.xy`; `stepcol` (0, 1) → `_FlowStep`; `depfade.x` 17 → `_DepDist`. Dye rows: the player's dye for **ch2** (mat 9) or **ch1** (mat 2), from the skin's dye slots via `dye_shader_rows`, into `_PtcDye4R/G/B`, `_PtcDye4 1`. 1749691: `_PtcDye4 0`.
 
@@ -3851,7 +3456,7 @@ UNPROVEN:
 
 Two different shaders that share the `pardist` / `parptrb` parallax tap. Members **2127753** (ps 16 / vs 0, 121 instr, 18 skins) and **1875571** (ps 76 / vs 0, 97 instr, 5 skins). Kind particle (normal + tangent vertex), **23 skins**.
 
-- 2127753: renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha**, AlphaRef discard. (Not opaque.)
+- 2127753: renderState 1099617947648, AlphaRef discard. (Not opaque.)
 - 1875571: renderState 0 = **opaque**, discard `T.a vc.a < 0.5`, alpha out = StencilId.
 
 ### 2127753 "parallax subsurface" (representative)
@@ -3902,25 +3507,9 @@ Castlemist coverage:
 | parallax tap multiplying the colour | none in family 16 | **MISSING** |
 | dye ch4 | `_PtcDye4` | covered (mat 8 with 2191786 needs a dyemask texture for exactness) |
 
-Proposed **`_PtcLitMode 20` "parallax subsurface"** in family 16 (no new texture: `_MainTex` t0, `_LayerTex` the normal as mode 17, `_MaskTex` the parallax):
+Proposed **`_PtcLitMode 20` "parallax subsurface"** in family 16 (no new texture: `_MainTex` t0, `_LayerTex` the normal as mode 17, `_MaskTex` the parallax): the formula above in mode 17's billboard frame (T, B, N = the view matrix rows, y flipped for the parallax tap), `_PtcPert` = (parptrb, pardist, dfsmult, sssmult), `_PtcColor` = ssscolr, SH + main light for L; then `_PtcDye4`.
 
-```hlsl
-half4 c = CM_TEX(_MainTex, i.uv01.xy);
-float3 nt = UnpackNormalmapRGorAG(CM_TEX(_LayerTex, i.uv01.xy));
-float3 N  = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);   // billboard frame, as mode 17
-float3 Vv = normalize(_WorldSpaceCameraPos - i.worldPos);
-half   w  = saturate(0.5 * (1 + dot(Vv, -Ld)) * 0.5 * (1 + dot(UNITY_MATRIX_V[2].xyz, -Ld)));   // GW2: Ls = -shSunData (UNPROVEN direction)
-float2 vt = float2(dot(Vv, UNITY_MATRIX_V[0].xyz), -dot(Vv, UNITY_MATRIX_V[1].xyz));
-half4  P  = CM_TEX(_MaskTex, float2(nt.x, -nt.y) * _PtcPert.x + (vt * 2 - 1) * _PtcPert.y);   // parptrb, pardist
-half4  PT = P * c;
-half3  amb = max(ShadeSH9(float4(N, 1)), 0);
-half3  L  = amb + sun * saturate(dot(N, Ld));
-half4  r  = half4(2 * PT.rgb * vcG.rgb * _PtcPert.z * L, PT.a) + PT * _PtcColor * _PtcPert.w * w;   // dfsmult, ssscolr, sssmult
-clip(r.a * vc.a - _Cutoff);
-o = half4(r.rgb, r.a * vc.a);   // gamma -> project space as mode 17; then _PtcDye4
-```
-
-Per-material constants: `dfsmult.x` (2.5 / 2.0), `parptrb.x` (0.165 / 0.417), `pardist.x` (0.2 / 0.472), `ssscolr` ((1, 0.325, 0.325, 1) / white), `sssmult.x` (3 / 2) from gw2Vectors; 1875571: family 62's set (`prsmspd` 0.5, `prsmfad` 0.38, `speccp` (1,1,1,8), `parcol` 0.118 grey, `parptrb` 0.165, `pardist` 0.2) as 1377175. Dye rows: ch4 from the skin's dyes into `_PtcDye4R/G/B`.
+Per-material constants: `dfsmult.x` (2.5 / 2.0), `parptrb.x` (0.165 / 0.417), `pardist.x` (0.2 / 0.472), `ssscolr` ((1, 0.325, 0.325, 1) / white), `sssmult.x` (3 / 2) from gw2Vectors; 1875571: family 62's set (`prsmspd` 0.5, `prsmfad` 0.38, `speccp` (1,1,1,8), `parcol` 0.118 grey, `parptrb` 0.165, `pardist` 0.2) as 1377175.
 
 UNPROVEN:
 - The sun direction sign (`-shSunData`) and so whether the wrap terms are front- or back-lit.
@@ -3978,17 +3567,7 @@ Castlemist coverage:
 | 1862573 dye (single channel) | `_PtcDye4` filled with ch2 / ch1 rows | covered; `_PtcDye4` runs before the fog, as GW2, and weights the row offset by `sat(a) max(g)` (a = 1 here, but `max(g)` still scales the offset: UNPROVEN size of that deviation) |
 | 866174 | none | **MISSING**: proposed `_PtcLitMode 21` "two-tone" |
 
-Proposed **`_PtcLitMode 21` "two-tone"** (no new texture; the normal in `_LayerTex`):
-
-```hlsl
-half4 c = CM_TEX(_MainTex, i.uv01.xy);  clip(c.a * vc.a - 0.5);
-float3 nt = normalize(CM_TEX(_LayerTex, i.uv01.xy).rgb);     // GW2 reads it raw (a signed/UNPROVEN format): import linear, no UnpackNormal
-float3 N  = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);
-float3 Vv = normalize(_WorldSpaceCameraPos - i.worldPos);
-half   k  = saturate(dot(N, normalize(Vv + Ld)));
-half3  rgb = 2 * cg * vcG.rgb * lerp(_PtcGlowA.rgb, _PtcGlowB.rgb, k) + pow(abs(dot(N, Vv)), _PtcColor.w) * _PtcColor.rgb;   // collit, colshad, speccp
-o = half4(IsGammaSpace() ? rgb : GammaToLinearSpace(max(rgb, 0)), 1);
-```
+Proposed **`_PtcLitMode 21` "two-tone"** (no new texture; the normal in `_LayerTex`): the formula above in the billboard frame. GW2 reads the normal raw (a signed/UNPROVEN format): import it linear, no UnpackNormal. `_PtcGlowA` = collit, `_PtcGlowB` = colshad, `_PtcColor` = speccp.
 
 Per-material constants: 1862573 none but the dye rows (ch2 for 1861727 materials, ch1 for 1861669). 866174: `collit` (0.345, 0.314, 0.294), `colshad` (0.2, 0.2, 0.2), `speccp` (0.631 grey, 32) from gw2Vectors.
 
@@ -3998,7 +3577,7 @@ UNPROVEN:
 
 ## P12 sheen (nfallof surften)
 
-Representative **1876825** (ps 22 / vs 0, 153 instr). Members 1876825 (2 skins), 958055 (1). Kind particle (normal + tangent vertex), **3 skins**. renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha**, AlphaRef discard, soft fade.
+Representative **1876825** (ps 22 / vs 0, 153 instr). Members 1876825 (2 skins), 958055 (1). Kind particle (normal + tangent vertex), **3 skins**. renderState 1099617947648, AlphaRef discard, soft fade.
 
 Textures (model 1876849 mat 2; 2286696 #7 has diffuse 1763247):
 
@@ -4043,18 +3622,7 @@ Castlemist coverage:
 | env-cube reflection x envcol along a second normal N2 | none in family 81 (family 72 / 74 use the probe) | **MISSING** (option on 81) |
 | ch4 dye | `_PtcDye4` | covered |
 
-Proposed option on family 81, **`_PtcSoftPert 1` "sheen surface"** (no new texture; `_EnvCube` exists in the particle shader, the probe when unbound):
-
-```hlsl
-half x0 = saturate(1 - vc.a + _PtcPert.x), y0 = x0 + 3 * _PtcPert.x;
-half band = CM_Smooth01(saturate((y0 - c.a) / (3 * _PtcPert.x))) * CM_Smooth01(saturate((c.a - x0) / (3 * _PtcPert.x)));
-float3 np = nu * f - nu * band * _PtcPert.z;                         // surften
-float3 nt1 = float3(np.x - 0.326078, np.y + 0.326078, np.z + 1);     // as family 81's sign convention
-float3 nt2 = float3(np.x + 0.003922, np.y - 0.003922, np.z + 1);
-float3 N2 = normalize(nt2.x * UNITY_MATRIX_V[0].xyz + nt2.y * UNITY_MATRIX_V[1].xyz + nt2.z * UNITY_MATRIX_V[2].xyz);
-half3 env = probe or _EnvCube along reflect(-Vv, N2), as family 74's (e / e.a)^2;
-rgb += env * _PtcGlowA.rgb;                                           // envcol (gamma)
-```
+Proposed option on family 81, **`_PtcSoftPert 1` "sheen surface"** (no new texture; `_EnvCube` exists in the particle shader, the probe when unbound): the band, Np, N1, N2 and env lines above in the billboard frame, with family 81's sign convention (y flipped: + 0.326078, - 0.003922) and family 74's `(e / e.a)^2`.
 
 Per-material constants (gw2Vectors): `nfallof.x` → `_PtcPert.x`, `opacity.x` → `_PtcPert.y`, `surften.x` → `_PtcPert.z` (new use), `speccp` → `_PtcColor`, `envcol` → `_PtcGlowA`, `depdist.x` → `_DepDist`. 1876825: nfallof 1, surften 1, speccp (0.5,0.5,0.5,128), envcol 0.047 grey, opacity 1, depdist 3. Dye: ch4 rows (1876825 only).
 
@@ -4065,7 +3633,7 @@ UNPROVEN:
 
 ## P13 flow tint (vcolori)
 
-Representative **1876122** (ps 31 / vs 3, 72 instr), the only member. Kind particle, **2 skins**. renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha**, AlphaRef discard, soft fade.
+Representative **1876122** (ps 31 / vs 3, 72 instr), the only member. Kind particle, **2 skins**. renderState 1099617947648, AlphaRef discard, soft fade.
 
 Textures (model 3018155 #2 / #3, 3710199 #2):
 
@@ -4093,21 +3661,9 @@ out = float4(dye(x) * (1 - fog.w) + fog.rgb, a);
 
 Castlemist coverage: **family 90 (618745) is this formula instruction for instruction** (flow tap, `|vc.r perturb|^pertpow`, `T.a mask.g vc.a soft`, `lerp(vcolori, vcoloro, step(vc.g; min, max))`, x 2). What 1876122 adds is the dye, and its dyemask is a **real per-texel G / B mask** (ch2 and ch3), not a constant: `_PtcDye4` (one channel for the whole sprite) cannot reproduce it.
 
-MISSING: a per-texel dyemask option for particles. Proposed **`_PtcDyeMask 1`** (shared by every particle family, applied where `_PtcDye4` is now):
+MISSING: a per-texel dyemask option for particles: P01's `_PtcDye` + `_DyeMask`, applied where `_PtcDye4` is now (the averaged form for 2191510, 2498640, 3796559).
 
-```hlsl
-// new: _PtcDyeTex (texture, linear, uv0), _PtcDye1R/G/B, _PtcDye2R/G/B, _PtcDye3R/G/B (9 vectors); _PtcDye4R/G/B exist
-half4 K = CM_FIRE_TEX(_PtcDyeTex, CM_FireG(i.uv01.xy));
-half3 g  = gamma(o.rgb);
-half3 c1 = lerp(g,  rows(g,  _PtcDye1), K.r);
-half3 c2 = lerp(c1, rows(g,  _PtcDye2), K.g);      // ch2 reads the undyed colour
-half3 c3 = lerp(c2, rows(c2, _PtcDye3), K.b);      // ch3 / ch4 read the post-ch2 colour
-half3 c4 = lerp(c3, rows(c2, _PtcDye4), K.a);
-o.rgb = linear(saturate(c4));                     // rows(x, D) = (dot(D_R.xyz, x) + D_R.w, ...)
-// _PtcDyeMode 1 = the averaged form (2191510, 2498640, 3796559): w = K / sum(K); d = sum_i w_i rows_i(x); lerp(d, x, 1 - min(sum, 1))
-```
-
-One new texture property in `GW2 Particle` (10 → 11 of 64).
+One new texture property in `GW2 Particle` (10 → 11 of 64), shared with P01.
 
 Per-material constants: `vcolori` → `_PtcGlowA` (0.319 / 0.847 grey), `vcoloro` → `_PtcGlowB` (0.169 / 0.592 grey), `min.x`, `max.x` → `_FlowStep.xy` (0, 1), `perturb.x` 0.1, `pertpow.x` 1, `pscale.x` 1, `speedp.x` 0.2 → `_PtcPert`, `depfade.x` (17 / 5) → `_DepDist`. Dye rows: ch2 and ch3 from the skin's dyes (ch1 / ch4 identity is fine since R = A = 0).
 
@@ -4117,7 +3673,7 @@ UNPROVEN:
 
 ## P14 perturb glow step (glodif zotile)
 
-Representative **2191510** (ps 12 / vs 0, 79 instr), the only member. Kind particle, **1 skin**. renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha**, AlphaRef discard, soft fade.
+Representative **2191510** (ps 12 / vs 0, 79 instr), the only member. Kind particle, **1 skin**. renderState 1099617947648, AlphaRef discard, soft fade.
 
 Textures (model 2191543 #3):
 
@@ -4141,8 +3697,7 @@ float  x  = smooth(sat((s * t2(uc).r + s * vc.a - s) / (1 - s))) * vc.r;   // th
 float  e  = smooth(sat(2 * t2(uv0).r));                                     // edge of the unperturbed mask
 float  a  = x * e * soft(depfade.x);  clip(a - AlphaRef);
 float3 B  = t0(screenUV * zotile.x + p * perturb.x).rgb;                    // screen-space background, perturbed
-float4 K  = t3(uv0); float S = dot(K, 1); float4 w = K / S;                 // averaged dye -> rows2(B) with 1861727
-float3 c  = lerp(dyeAvg(B, w), B, 1 - min(S, 1));
+float3 c  = dyeAvg(B, t3(uv0));                                             // -> rows2(B) with 1861727
 c += sat(t4(uv0).r * glodif.x);                                             // grey glow, undyed
 out = float4(c * (1 - fog.w) + fog.rgb, a);
 ```
@@ -4157,18 +3712,7 @@ Castlemist coverage:
 | + glow.r x glodif | none | **MISSING** (part of the option; `_AddTex` holds the glow) |
 | ch2 dye, averaged form | `_PtcDye4` with ch2 rows, applied before the glow is added in GW2 | approximately covered (Castlemist dyes after the glow is added: the glow would be dyed too) |
 
-Proposed option on family 8, **`_PtcStepLum 2` "nebula step"** (the option values are per family; no new textures: `_MaskTex` mask, `_AddTex` glow):
-
-```hlsl
-float2 p  = CM_FIRE_TEX(_PerturbTex, g0 * _PtcUVSS.z + frac(t * _PtcUVSS.xy)).xy * 2 - 1;
-float2 uc = float2(g0.x, saturate(g0.y)) + _PtcPert.x * p;  uc.y = saturate(uc.y);   // cutptrb
-float  s  = _StepMin;                                                                  // step
-half   x  = CM_Smooth01(saturate((s * CM_FIRE_TEX(_MaskTex, uc).r + s * vcG.a - s) / max(1 - s, 1e-4))) * vcG.r;
-half   e  = CM_Smooth01(saturate(2 * CM_FIRE_TEX(_MaskTex, g0).r));
-half   a  = x * e * soft;  clip(a - _Cutoff);
-half3  bg = background as family 8;
-o = half4(bg + saturate(CM_FIRE_TEX(_AddTex, g0).r * _PtcPert.y), a);                  // glodif; dye before the glow needs the dye inside the family
-```
+Proposed option on family 8, **`_PtcStepLum 2` "nebula step"** (the option values are per family; no new textures: `_MaskTex` mask, `_AddTex` glow): the x, e, a and c lines above on family 8's background. The dye before the glow needs the dye inside the family.
 
 Per-material constants (gw2Vectors): `zotile.x` 3 → `_ScreenTile`; `uvss` (0.1, 0.1, 0.889) → `_PtcUVSS`; `perturb.x` 0.25 → `_BasePtrb`; `cutptrb.x` 0.306, `glodif.x` 0.444 → `_PtcPert.xy`; `step.x` 0.639 → `_StepMin`; `depfade.x` 100 → `_DepDist`. Dye rows: ch2.
 
@@ -4178,7 +3722,7 @@ UNPROVEN:
 
 ## P15 scroll abc
 
-Representative **2498640** (ps 31 / vs 3, 75 instr), the only member. Kind particle, **1 skin**. renderState 0x10002525000 = **SrcAlpha / One** (additive), AlphaRef discard, soft fade; fog `rgb x (1 - fog.w)` (to black).
+Representative **2498640** (ps 31 / vs 3, 75 instr), the only member. Kind particle, **1 skin**. renderState 1099550576640 (additive), AlphaRef discard, soft fade; fog `rgb x (1 - fog.w)` (to black).
 
 Textures (model 2498671 #0):
 
@@ -4210,20 +3754,7 @@ out = float4(2 * c * vc.rgb * (1 - fog.w), a);               // SrcAlpha / One
 
 Castlemist coverage: nothing matches the three-scroller product on a perturbed uv. Family 51 (polar scroll, 1009882) multiplies three scroller taps but on a polar tunnel coordinate; family 9 has one scroll layer. The ch4 dye is `_PtcDye4` (dyed before the `x 2 vc.rgb` in GW2; `_PtcDye4` dyes the result: differs by the affine offset, UNPROVEN size).
 
-Proposed new family **"triple scroll"** (next free `_PtcShader`; no new texture properties, by reusing the particle shader's slots: `_MainTex` = diffuse, `_LayerTex` = scrolla, `_AddTex` = scrollb, `_FireDetail` = scrollc, `_MaskTex` = t4, `_PerturbTex` = perturb):
-
-```hlsl
-float2 g0 = CM_FireG(i.uv01.xy) * _PtcPert.x;                         // allscl
-float2 g  = g0 + rand.x * _PtcPert.x;                                 // uv1.x -> a stable random
-float2 gp = g + (CM_FIRE_TEX(_PerturbTex, g0 * _PtcPert.y).xy * 2 - 1) * _PtcPert.z;   // pertscl, pertamt
-half m = CM_FIRE_TEX(_LayerTex,  gp + t * _PtcRot.xy).r              // aspd
-       * CM_FIRE_TEX(_AddTex,    gp + t * _PtcRot.zw).r              // bspd
-       * CM_FIRE_TEX(_FireDetail, gp + t * _PtcRotB.xy).r            // cspd
-       * CM_FIRE_TEX(_MaskTex, CM_FireG(i.uv01.xy)).r;
-half4 D = CM_FIRE_TEX(_MainTex, gp + t * _PtcPertSpeed.xy);           // difspd
-half  a = m * D.a * vc.a * soft;  clip(a - _Cutoff);
-o = half4(D.rgb * vc.rgb * x2, a);                                    // + _PtcDye4 (ch4)
-```
+Proposed new family **"triple scroll"** (`_PtcShader 58`), the formula above + `_PtcDye4` (ch4). No new texture properties: `_MainTex` = diffuse, `_LayerTex` = scrolla, `_AddTex` = scrollb, `_FireDetail` = scrollc, `_MaskTex` = t4, `_PerturbTex` = perturb.
 
 Per-material constants (gw2Vectors): allscl 1, pertscl 2, pertamt 0.2, difspd (0.24, 0), aspd (0, 0.3), bspd (0, 0.48), cspd (0, 0), depfade 17. Dye: ch4 rows.
 
@@ -4234,7 +3765,7 @@ UNPROVEN:
 
 ## P16 motion flip (backa frnta)
 
-Representative **3796559** (ps 16 / vs 0, 134 instr), the only member. Kind particle, **1 skin**. renderState 0x10006565000 = **SrcAlpha / InvSrcAlpha**, AlphaRef discard, soft fade. Despite the constant names it has **no motion-vector flipbook**: it is a perturbed, alpha-eroded smoke sprite coloured front / back.
+Representative **3796559** (ps 16 / vs 0, 134 instr), the only member. Kind particle, **1 skin**. renderState 1099617947648, AlphaRef discard, soft fade. Despite the constant names it has **no motion-vector flipbook**: it is a perturbed, alpha-eroded smoke sprite coloured front / back.
 
 Textures (model 3796590 #0):
 
@@ -4284,20 +3815,7 @@ Castlemist coverage:
 | the spec band x shSunColor x specstr | none | **MISSING** |
 | ch1 dye | `_PtcDye4` with ch1 rows (dyed before the spec in GW2) | approximately covered |
 
-Proposed new family **"eroded smoke"** (next free `_PtcShader`; no new texture properties: `_MainTex` = t0, `_MaskTex` = t1 (same file), `_LayerTex` = normal, `_AddTex` = light / macro, `_PerturbTex` = t5):
-
-```hlsl
-float2 g0 = CM_FireG(i.uv01.xy);
-float2 q  = g0 * _PtcDistAmt.x;                                                       // distscl.x
-float2 g  = g0 + (CM_FIRE_TEX(_PerturbTex, q + t * _PtcRot.xy).xy * 2 - 1)
-               * (CM_FIRE_TEX(_PerturbTex, q + t * _PtcRot.zw).xy * 2 - 1) * _PtcDistAmt.y;   // distdir, diststr
-half4 T = CM_FIRE_TEX(_MainTex, g);
-half S1 = CM_PtcBand(vcG.a, _PtcMlt.xy), S2 = CM_PtcBand(vcG.a, _PtcMlt.zw);          // smoopac
-half4 E = CM_Smooth01(saturate((T.rbga - half4(S1, S2, S1, S2)) / max(_PtcDistAmt.z, 1e-4)));   // edgsoft
-half  A = (E.x * E.y + E.z * E.w) * CM_FIRE_TEX(_MaskTex, g).b * soft;  clip(A - _Cutoff);
-// normal, macro, front / back colour, backlit: as family 54's colour block with the macro at nd.xy + macrouv.zw
-// spec: CM_PtcBand(dot(n * (nd + n), H), spcltsm.xy) * sun; o = half4(C + spec C specstr, A); then _PtcDye4 (ch1)
-```
+Proposed new family **"eroded smoke"** (`_PtcShader 59`; no new texture properties: `_MainTex` = t0, `_MaskTex` = t1 (same file), `_LayerTex` = normal, `_AddTex` = light / macro, `_PerturbTex` = t5): the g, E, A and spec lines above; normal, macro, front / back colour and backlit as family 54's colour block, with the macro at nd.xy + macrouv.zw; then `_PtcDye4` (ch1).
 
 Per-material constants (gw2Vectors): incol (1, 0, 0, 1: red data dyed by ch1), frontb / frnta (0.569 / 0.529 grey), backb (0.569) / backa (1), macrouv (0.001, 0.001, 0.5, 0.867), normstr 0.25, distdir (-0.05, -0.05, 0.05, -0.06), distscl 2, diststr 0.05, lghtdir (0, 0.3, 1), bckrnge (1, 1, 1, 0), backlit 0, spcltsm (0, 1), specstr 0, depdis 17, smoopac (0.5, 0, 0.5, 1), edgsoft 0.15. With specstr 0 and backlit 0 the spec and backlit terms are off for this material. Dye: ch1 rows.
 

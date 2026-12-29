@@ -30,18 +30,16 @@ description: "The frame WorldScene keeps a GW2 map in (map space as stored): axe
 
 # GW2 world frame: axes, units, bounds
 
-Research for the World Engine data core
+Research for the World Engine data core, 2026-10-08
 (spec `docs/superpowers/specs/2026-10-08-world-data-core-design.md`,
-plan `docs/superpowers/plans/2026-10-08-world-data-core.md`). Done
-2026-10-08. `WorldScene` keeps everything in **map space as stored**; this
-note proves what that space is and fixes the conversions in
-`include/castlemist/world/frame.h` / `src/world/frame.cpp` (§1-§2), then
-the terrain chunk layout (§3), terrain materials (§4), props (§5), water and
-environment (§6) and collision (§7). Every warning `load_world` emits starts
-with its section or chunk (`terrain:`, `terrain materials:`, `props:`,
-`collision:`, `water:`, `watr:`, `havk:`, `rive:`, `shor:`, `env:`,
-`environment:`, `chunk ...`, `units:`), and every line about something
-UNPROVEN carries the literal token `UNPROVEN`.
+plan `docs/superpowers/plans/2026-10-08-world-data-core.md`). `WorldScene`
+keeps everything in **map space as stored**; this note proves what that space
+is and fixes the conversions in `include/castlemist/world/frame.h` /
+`src/world/frame.cpp`. Every warning `load_world` emits starts with its
+section or chunk (`terrain:`, `terrain materials:`, `props:`, `collision:`,
+`water:`, `watr:`, `havk:`, `rive:`, `shor:`, `env:`, `environment:`,
+`chunk ...`, `units:`), and every line about something UNPROVEN carries the
+literal token `UNPROVEN`.
 
 ## Evidence base
 
@@ -52,15 +50,13 @@ UNPROVEN carries the literal token `UNPROVEN`.
   `tools/world/t3d_reference.mjs` from T3D commit `b3428b2`
   (conventions in `tools/world/README.md`).
 - **Signed prop/terrain statistics (§1.1 items 2-3):**
-  `tools/world/t3d_reference.mjs --diagnose` prints, per map, the signed gap
-  `prop z - terrain h` over every `propArray` prop (h is T3D's terrain height
-  **as stored** under the prop's x, y), the same gap with h negated, and the
-  sign split of every stored `trn.heightMapArray` value with the `havk` water
-  height. Command (map bytes from `gw2dat_cli extract`, written outside the
-  repo, as in `tools/world/README.md`):
   `node tools/world/t3d_reference.mjs --t3d <t3d> --map-bytes <tmp>/<id>.bin
-  --file-id <id> --diagnose`. Re-run 2026-10-09 on the three maps: every
-  number in the §1.1 tables reproduces exactly.
+  --file-id <id> --diagnose` (map bytes from `gw2dat_cli extract`, written
+  outside the repo) prints, per map, the signed gap `prop z - terrain h` over
+  every `propArray` prop (h **as stored** under the prop's x, y), the same gap
+  with h negated, and the sign split of every stored `trn.heightMapArray`
+  value with the `havk` water height. Re-run 2026-10-09: every number in the
+  §1.1 tables reproduces exactly.
 - **Executable:** `Gw2-64-disable-aslr.exe` (the build `gw2-sky.md` used,
   imagebase `0x140000000`), `objdump -d -M intel`, RIP-relative xrefs found
   by scanning `.text` for displacements.
@@ -75,16 +71,12 @@ one inch (§1.3).**
 
 ### 1.1 Up is −Z
 
-Four independent lines of evidence, two of them from data alone:
-
 1. *Props stand in open air on the −Z side of the terrain (data, castlemist's
-   parser).* `gw2dat_cli map --file-id 192711` reports the stored terrain
-   heights in `[−5768.9, +1701.5]` and the prop positions' z in
-   `[−11748.5, +1807.8]`. Props reach 5980 units past the terrain on the −Z
-   side but only 106 units past it on the +Z side. Things built on a
-   landscape tower above it (trees, buildings, vista props) and are not buried
-   deep beneath its lowest point, so −Z is up. With +Z up, props would reach
-   about 6000 units below the deepest point of the terrain, and only 106 units
+   parser).* `gw2dat_cli map --file-id 192711`: stored terrain heights in
+   `[−5768.9, +1701.5]`, prop z in `[−11748.5, +1807.8]`. Props reach 5980
+   units past the terrain on the −Z side but only 106 on the +Z side. Things
+   built on a landscape tower above it and are not buried deep beneath its
+   lowest point, so −Z is up.
    above its highest.
 2. *Signed prop-to-terrain gap (data).* Over every `propArray` prop with
    terrain under it:
@@ -95,16 +87,13 @@ Four independent lines of evidence, two of them from data alone:
    | Lion's Arch 191000 | 7190 | **88.6** | 1745.0 | −1306.0 | −411.3 | −39.2 | 1.6 | 83.4 |
    | Spirit Vale 1151420 | 1026 | 787.1 | 3808.0 | −3552.8 | −2304.3 | −458.4 | 8.0 | 590.9 |
 
-   - The stored heights and the stored prop z are in **the same sign**:
-     `|z − h|` is 33 / 89 against 2483 / 1745 for `|z + h|`. No negation is
+   - Stored heights and stored prop z have **the same sign**: no negation is
      needed between `trn.heightMapArray` and prop positions. (Spirit Vale's
-     large gap is not a placement error, §3.3: its raid is built on prop
-     floors above the terrain. It still favours `z − h` by 5x.)
-   - The gap's tail is one-sided: props that are far from the ground sit at
-     **smaller z** than the terrain under them (p10 −431 and −1306, p90 +118
-     and +83). Props on bridges, roofs, upper floors and ledges are above the
-     ground they overhang. So smaller z is higher: up = −Z. (Lion's Arch, a
-     city of raised walkways and buildings, has the longest tail.)
+     large gap is not a placement error, §3.3; it still favours `z − h` by 5x.)
+   - The gap's tail is one-sided: props far from the ground sit at **smaller
+     z** than the terrain under them (bridges, roofs, upper floors, ledges).
+     So smaller z is higher. Lion's Arch, a city of raised walkways, has the
+     longest tail.
 3. *Water level against the terrain (data).* The `havk` water surface is
    `waterSurfaceZ = 0` on Queensdale and Lion's Arch (`gw2dat_cli map`
    `collision.waterZ`; `water.havkWaterSurfaceZ` in both references). Sign
@@ -120,43 +109,37 @@ Four independent lines of evidence, two of them from data alone:
    that opens to the sea) is sea floor. With +Z up, 90 % of Queensdale would
    be under water.
 4. *Game code (sky).* `gw2-sky.md` §1 proves −Z up for the sky geometry and
-   shaders. It also shows the sky is drawn with World =
-   translate `(p.x, p.y, −verticalOffset)` × scale 100, **with no rotation**
-   (`0x140c6e19c..0x140c6e1d4`), where `p` is a world position. The sky's
-   axes are therefore the world's axes, so the world also has up = −Z.
-   `MapEnvRig.sunDir` ("−Z is up", `include/castlemist/extract/map_types.h:37`)
-   agrees.
-5. *T3D.* T3D draws a map-space point `(x, y, z)` at three.js
-   `(x, −z, −y)` (`PropertiesRenderer.ts:202`, `HavokRenderer.ts:249`;
-   `tools/world/README.md`). three.js is +Y up, so T3D's up is map −Z. T3D
-   "negates terrain heights" (`Y = −h`, `TerrainRenderer.ts:456`) only
-   because it applies the same `Y = −z` to heights: heights are map-space z,
-   as item 2 measures.
+   shaders, and the sky is drawn with World = translate
+   `(p.x, p.y, −verticalOffset)` × scale 100, **with no rotation**
+   (`0x140c6e19c..0x140c6e1d4`), `p` a world position. So the sky's axes are
+   the world's. `MapEnvRig.sunDir` ("−Z is up",
+   `include/castlemist/extract/map_types.h:37`) agrees.
+5. *T3D* draws a map-space point `(x, y, z)` at three.js `(x, −z, −y)`
+   (`PropertiesRenderer.ts:202`, `HavokRenderer.ts:249`;
+   `tools/world/README.md`), +Y up, so its up is map −Z. Its negated terrain
+   heights (`Y = −h`, `TerrainRenderer.ts:456`) are the same `Y = −z`.
 
-**Resolving the "Z-up" comments.** `MapCollision::verts` "(Z-up, world
+**The "Z-up" comments are wrong.** `MapCollision::verts` "(Z-up, world
 space)" (`include/castlemist/native/gw2model.hpp:1081`) and the glTF map
 export's root node `GW2_ZupToYup` (`src/exportgltf/map_export.cpp:92-99`,
-−90° about X, which sends **+Z** to glTF +Y) both claim +Z up. Neither cites
-evidence. Items 1–5 contradict them: Z is the vertical axis, but up is −Z.
-Consequence, **not fixed here**: the existing glTF map export puts map up
-(−Z) at glTF −Y, so it is upside down. A proper rotation from a left-handed
-frame into right-handed glTF also mirrors it. `src/exportgltf` is outside the
-world layer and is left alone. A later export task should use §1.4 instead.
+−90° about X, which sends **+Z** to glTF +Y) both claim +Z up, without
+evidence. **Not fixed here** (both old files, `map_export.cpp` and the
+`map_scene.cpp` of §3, were removed in a1fec06): that glTF map export is therefore upside
+down (map up lands at glTF −Y), and a proper rotation from a left-handed
+frame into right-handed glTF also mirrors it. A later export task should use
+§1.4 instead.
 
 ### 1.2 North is +Y, east is +X; handedness
 
 - `gw2-sky.md` §1 item 2 proves N = +Y, E = +X for sky space from the game's
   code (NE/SW texture binding to the ±X/±Y faces, and the stored cube sky's
-  N → E → S → W order). The sky is drawn with no rotation in world axes (item
-  4 above), so the same holds for map space.
-- T3D agrees. Its map `(x, y, z) → (x, −z, −y)` has determinant −1. It takes
-  map +Y to three.js −Z, which is "north" in a right-handed, Y-up, X-east
-  frame (X × Y = +Z = south). T3D shows maps unmirrored, so it treats map
-  space as left-handed with X east and Y north.
-- **Left-handed.** With X = east, Y = north and up = −Z, the physical
-  right-hand rule gives east × north = up = −Z, i.e. X × Y = −Z: the frame is
-  left-handed. This rests, like the sky note's, on the game showing the world
-  unmirrored.
+  N → E → S → W order); the sky is drawn unrotated in world axes (item 4 above).
+- T3D agrees: its map `(x, y, z) → (x, −z, −y)` has determinant −1 and takes
+  map +Y to three.js −Z, "north" in a right-handed, Y-up, X-east frame
+  (X × Y = +Z = south).
+- **Left-handed.** East × north = up = −Z by the physical right-hand rule,
+  i.e. X × Y = −Z. This rests, like the sky note's, on the game (and T3D)
+  showing the world unmirrored.
 
 ### 1.3 Units: one map unit is one inch (0.0254 m), PROVEN 2026-12-22
 
@@ -188,11 +171,9 @@ The program and its settings use the same number:
 
 `kMapUnitsPerMetre` (`world/frame.h`) is 39.37.
 
-Before that proof this section was marked UNPROVEN. What had been tried then:
-
-Several places in castlemist say "GW2 inches" (`assemble.h:33`,
-`gltf_export.h:57`, `gw2-model-lods.md`). None of them cites evidence, and
-nothing in the dat template names a unit. What was tried:
+Before that proof this section was marked UNPROVEN: several places say "GW2
+inches" (`assemble.h:33`, `gltf_export.h:57`, `gw2-model-lods.md`) without
+evidence, and nothing in the dat template names a unit. What was tried then:
 
 - `0.0254` is not in the executable as a float or a double (exact bit
   patterns searched). The nearest float, `0.025400052` (`0x3cd013c5`, 28 ulp
@@ -228,23 +209,18 @@ map_to_blender(x, y, z) = ( x,  y, -z )   // Blender: RH, +Z up, +Y = north
 | −Z | up | +Y | +Z |
 
 - **Unity** is left-handed like map space. `C_u` (rows `[1 0 0; 0 0 −1; 0 1 0]`)
-  is a **proper rotation, det = +1** (+90° about X). This is the same formula
-  as `gw2_to_unity` in `src/exportgltf/sky_bake.cpp` / `gw2-sky.md` §1, since
-  the frames are the same. It is written separately in the world layer
-  because `world` must not depend on `exportgltf`.
-- **Blender** is right-handed. `C_b = diag(1, 1, −1)` has **det = −1**. That
-  reflection *is* the handedness change: it keeps east, north and up
-  physically where they are. It cannot be a rotation, because a rotation
-  would mirror the map.
-- **Matrices.** A column-major map-space matrix `M` (taking local
-  coordinates in map space to map space, as `PropInstance::world` and
-  `CollisionInstance::world` do, applied as `p' = M p`) becomes
-  `C M C⁻¹` with `C` padded to 4×4. The converted matrix then works on
-  converted vertices: `map_matrix_to_X(M) · map_to_X(p) = map_to_X(M · p)`.
-  Conjugation keeps the determinant, so a map-space proper rotation (det +1),
-  identity included, stays a proper rotation (det +1) in both Unity and
-  Blender. In Blender, the det −1 handedness change is carried by `C_b` on
-  the vertices and does not appear in the matrices. Translations convert like
+  is a **proper rotation, det = +1** (+90° about X). Same formula as
+  `gw2_to_unity` in `src/exportgltf/sky_bake.cpp` / `gw2-sky.md` §1, written
+  separately because `world` must not depend on `exportgltf`.
+- **Blender** is right-handed. `C_b = diag(1, 1, −1)` has **det = −1**: the
+  reflection *is* the handedness change and keeps east, north and up
+  physically where they are. A rotation would mirror the map.
+- **Matrices.** A column-major map-space matrix `M` (`p' = M p`, as
+  `PropInstance::world` and `CollisionInstance::world`) becomes `C M C⁻¹`
+  with `C` padded to 4×4, so
+  `map_matrix_to_X(M) · map_to_X(p) = map_to_X(M · p)`. Conjugation keeps the
+  determinant: a proper rotation stays one in Unity and in Blender, where the
+  det −1 is carried by `C_b` on the vertices only. Translations convert like
   positions.
 - **Probe.** The conversions are measured, not only derived: `write_frame_probe`
   (`include/castlemist/exportgltf/world_probe.h`) writes three bars along east,
@@ -289,9 +265,8 @@ Evidence:
 - Props can lie outside the rect (Queensdale prop bounds x from −44589.6 to
   43008, y from −31485.3 to 30719). `bounds` is the terrain/map rect, not a
   prop bounding box.
-- No fallback: the spec lists "a hard-coded ±3072 rect when the map has none"
-  as a fudge to remove. Nothing in the dat says what a rect-less map's extent
-  is, so none is made up.
+- No fallback (the old hard-coded ±3072 rect): nothing in the dat says what a
+  rect-less map's extent is.
 
 ---
 
@@ -303,10 +278,10 @@ chunk. A chunk's own samples are the inner `(segments + 1)²` (stored rows and
 columns `1 … segments + 1`); the outer ring is an apron that repeats the
 neighbours' samples. Chunk `cx` runs east from `rect[0]`, chunk `cy` runs
 south from `rect[3]`; inside a chunk column 0 is the west edge and row 0 the
-north edge. Heights are map-space Z as stored (§1.1). This is T3D's layout;
-on all three test maps T3D's odd/even placement rule gives exactly this, so
-the hypothesis that it misplaces Spirit Vale is refuted.** Implemented in
-`include/castlemist/world/terrain.h` / `src/world/terrain.cpp`.
+north edge. Heights are map-space Z as stored (§1.1). This is T3D's layout on
+all three test maps, so the hypothesis that T3D misplaces Spirit Vale is
+refuted.** Implemented in `include/castlemist/world/terrain.h` /
+`src/world/terrain.cpp`.
 
 ### Evidence base and how to reproduce it
 
@@ -315,9 +290,8 @@ the hypothesis that it misplaces Spirit Vale is refuted.** Implemented in
   `terrain_adjacent_chunks_share_edges` and `terrain_props_sit_on_terrain`;
   the last prints the §3.3 props-on-terrain counts.
 - **Hypothesis tables (§3.1, §3.3):** `tools/world/measure_terrain.cpp`,
-  which reads each map from the dat with castlemist's own parser
-  (`Extractor::parseTerrain()`, `Extractor::parseMapProps()`, template
-  `dumps/packfile/gw2_packfile.json`). Built and run with:
+  which reads each map with castlemist's own parser
+  (`Extractor::parseTerrain()`, `Extractor::parseMapProps()`):
 
   ```bash
   cmake --preset debug -DCASTLEMIST_WORLD_MEASURE=ON
@@ -369,10 +343,10 @@ disagree by up to 99 (Queensdale) and 882 (Lion's Arch) units.
 | Lion's Arch | 153.7 / 19.3 % | **142.9 / 20.9 %** | 153.5 / 19.3 % |
 | Spirit Vale | 876.7 / 8.0 % | **847.7 / 9.6 %** | 854.3 / 9.2 % |
 
-**Verdict: T3D's inner-ring rule, PROVEN** (exact shared edges on all maps;
-best prop fit on all maps, by a clear margin on Queensdale and Lion's Arch,
-narrowly on Spirit Vale). What the apron is for (normals across seams, at a
-guess) is UNPROVEN and does not matter: castlemist does not use it.
+**Verdict: T3D's inner-ring rule, PROVEN** (exact shared edges and best prop
+fit on all maps, narrowly on Spirit Vale). What the apron is for (normals
+across seams, at a guess) is UNPROVEN and does not matter: castlemist does not
+use it.
 
 ### 3.2 Chunk grid and samples per chunk — hypothesis (b)
 
@@ -401,8 +375,8 @@ guess) is UNPROVEN and does not matter: castlemist does not use it.
   `s = 32` (stored 35). No solution, or more than one, is an error
   (`TerrainLayout::why`, warning, no terrain), never a guess.
 
-**Verdict: PROVEN** on the three maps (grid equals T3D's and the reference;
-the solved `segments` for Spirit Vale equals T3D's fallback, now derived).
+**Verdict: PROVEN** on the three maps; the solved `segments` for Spirit Vale
+equals T3D's fallback.
 
 ### 3.3 Chunk placement — hypothesis (c)
 
@@ -462,11 +436,10 @@ props are more than 500 units **above** the terrain under them, against 214
 more than 500 below. The raid is built on prop floors above its terrain.
 
 **Verdict: placement PROVEN** as stated (chunk and row order from shared
-edges on all maps; orientation from props on all maps). T3D's odd/even
-*formula* is only proven where it coincides with this rule, which is all three
-test maps. For a map where `rect[1] + rect[3]` is neither, the formula would
-put the terrain off `rect` (contradicting §2); castlemist does not use it and
-places from `rect[3]`.
+edges, orientation from props, on all maps). T3D's odd/even *formula* is only
+proven where it coincides with this rule, which is all three test maps. Where
+`rect[1] + rect[3]` is neither value it would put the terrain off `rect`
+(contradicting §2); castlemist places from `rect[3]`.
 
 ### 3.4 Sampling: `terrain_height_at`
 
@@ -483,24 +456,16 @@ map has no terrain. Points on the outer edge are inside. Agreement with T3D:
 
 ### 3.5 Height sign — hypothesis (d)
 
-Heights are kept **as stored**: map-space Z, up = −Z (§1.1, item 2: stored
-heights and prop z share a sign, median `|z − h|` 33 / 89 against 2483 /
-1745 negated). No negation.
+Heights are kept **as stored**: map-space Z, up = −Z, no negation (§1.1 item 2).
 
 ### 3.6 What changed from the old code
 
 `build_terrain_model` (`src/extract/map_scene.cpp:90-160`) is not used by the
-world layer and none of its rules returns:
-
-- own samples from index 0 (a one-sample shift, apron mismatches) → inner ring (§3.1);
-- `TILES_PER_CHUNK = 32` fixed → `verticesPerChunkSide`, or solved from dims
-  and the sample count (§3.2);
-- rows placed south → north from `rect[1]` (terrain flipped north-south) →
-  north → south from `rect[3]` (§3.3);
-- `±3072` rect when there is none → no terrain and a `"terrain: no parm
-  rect"` warning (§2);
-- heights more than 4000 from the median clamped to the median → no clamp;
-  heights as stored.
+world layer. Its rules that do not return: own samples from index 0 (§3.1);
+fixed `TILES_PER_CHUNK = 32` (§3.2); rows south → north from `rect[1]` (§3.3);
+a `±3072` rect when there is none (§2: now no terrain and a `"terrain: no parm
+rect"` warning); heights more than 4000 from the median clamped to the median
+(now no clamp).
 
 ---
 
@@ -540,11 +505,9 @@ ground repeat is `tiling[1]` (§4.4).** Implemented in
 - **Tokens** decode with GW2's base-23 Token rule (`decode_token`,
   `src/extract/game_shader.cpp:111-122`).
 - **Measurement program** `tools/world/measure_materials.cpp`, built and run
-  with:
+  like §3's, target `world_measure_materials`:
 
   ```bash
-  cmake --preset debug -DCASTLEMIST_WORLD_MEASURE=ON
-  cmake --build --preset debug --target world_measure_materials
   ./build/debug/bin/world_measure_materials.exe "$GW2_TEST_DAT" \
       dumps/packfile/gw2_packfile.json 192711 191000 1151420
   ```
@@ -637,8 +600,8 @@ Measured on every chunk of the three maps:
   that fits the page grid and warns (no pages) when none or several fit.
   `pickerScale = 1/n`. A page with no filename is a solid-colour page (T3D
   makes a 1 × 1 texture from `solidColor`, `TerrainRenderer.ts:283-290`):
-  `pickerFileId` is 0 and `pickerSolid` holds the stored 4 bytes, which are
-  B, G, R, A (next item: measured against the neighbouring textures, two-layer
+  `pickerFileId` is 0 and `pickerSolid` holds the 4 bytes as R, G, B, A; the
+  file has B, G, R, A (next item: measured against the neighbouring textures, two-layer
   terrain files included). On Spirit Vale 128 chunk-layer pairs use such pages.
 - **`solidColor` is stored B, G, R, A** (measured 2026-12-16, every PIMG in the
   archive). Of 82,910 pages in 3,313 PIMG files, 8,841 have no filename, in 428
@@ -649,9 +612,12 @@ Measured on every chunk of the three maps:
   as BGRA and as RGBA: BGRA is closer in all 109 such pairs (mean L1 distance 0.8
   against 173.9 for RGBA), and the alpha byte equals the strip's alpha (0, 1 or
   255). Seven of those pairs are on two-layer (terrain blend) files, 204948,
-  232984 and 776949, so this holds for `pickerSolid` too, which consumers such as
-  `terrain_bake.cpp` still read as R, G, B, A (open). The PIMG preview
-  (`pimg_atlas.cpp`) paints these pages as BGRA.
+  232984 and 776949, so this holds for `pickerSolid` too: since 2026-12-29 it is kept
+  as R, G, B, A (`solid_page_rgba`), for the map view, the bakes and the export. Before,
+  red and blue were swapped, which picks another ground texture on the seven blend
+  pages of 232984 and 776949 and other tints on two pages of 204948; all other
+  two-layer solid pages have the same red and blue. The PIMG preview
+  (`pimg_atlas.cpp`) paints these pages as BGRA too.
 - Layers above 1 (none on the test maps) and `rawPages` (empty) are not read.
 
 ### 4.3 The chunk's sub-rect in its page: orientation
@@ -697,29 +663,23 @@ sub-rect's lower bound. Pages are drawn in by 1/1024 on each side
 **Settled by reading the program ([gw2-proofs.md](gw2-proofs.md) §3.1).** The three `tiling`
 bytes are one per UV set. Set 0 (the blend page) is never tiled; sets 1 and 2 (the ground
 textures) get `u = xi * tiling[set] / N - tiling[set] / 2` for a vertex at cell `xi` of `N`.
-So a ground texture repeats `tiling[1]` times across a chunk, centred on it. The 8 of the
-other viewer is the commonest value, not a constant. The older text follows.
-
-
-T3D hard-codes `uvScale = 8` with "TODO: READ FROM VO"
-(`TerrainRenderer.ts:405-406`). Candidates in the data:
+So a ground texture repeats `tiling[1]` times across a chunk, centred on it. T3D's
+`uvScale = 8` ("TODO: READ FROM VO", `TerrainRenderer.ts:405-406`) is the commonest value,
+not a constant. What the maps store:
 
 - `tiling` (byte[3], byte in v10): `[0, 8, 8]` on 512 / 532 Queensdale
   chunks (`[0, 2, 2]` 8, `[0, 4, 4]` 6, `[0, 8, 2]` 6), 222 / 228 Lion's Arch
   (`[0, 2, 2]` 3, `[0, 2, 8]` 3), Spirit Vale `[8, 8, 8]` 130, `[0, 8, 8]` 108,
-  `[0, 8, 4]` 12. The 8 matches T3D's constant, but there are three bytes for
-  four colour textures and nothing ties a byte to a texture or to a unit.
+  `[0, 8, 4]` 12.
 - `uvData` (`translation`, `xScaleRange`, `yScaleRange`, `scaleSpeed`,
   `rotation`): null on every Queensdale and Lion's Arch chunk, non-null on 36
-  Spirit Vale chunks; it looks like UV animation and was not decoded.
+  Spirit Vale chunks; it looks like UV animation and was not decoded here
+  (what it moves: [gw2-world-materials.md](gw2-world-materials.md) §1.5-1.6).
 - `constArray` is empty on Lion's Arch.
+- The terrain AMAT 187795 has `GRMT` `texCount 10` and 79 DX11 shaders in `BGFX`.
 
-**What would prove it:** the terrain AMAT's shader (e.g. 187795: `GRMT`
-`texCount 10`, 79 DX11 shaders in `BGFX`) disassembled to show how it scales
-the colour-texture UVs, and which constant/`tiling` byte feeds it; or the game
-code that reads `PackMapTerrrainChunkMaterial.tiling`. Until then
-`TerrainMaterial::uvScale = 0` ("unknown", not 8) and the `tiling` bytes are
-kept as stored in `TerrainMaterial::tiling`.
+`TerrainMaterial::uvScale` stays 0 (not 8); `TerrainMaterial::tiling` keeps the bytes as
+stored.
 
 ### 4.5 What `resolve_terrain_materials` does
 
@@ -738,8 +698,8 @@ ground repeat and the `tiling` bytes are settled, §4.4, and have no line any mo
 
 - `materialFileId` is the lo-res material; which of lo-res / hi-res the game
   draws when is unknown (§4.1), on every chunk;
-- the channel order of `pickerSolid` / `picker2Solid` (§4.2), with the number
-  of chunk-layer pairs that use a solid-colour page, only when there are any;
+- (not unproven any more, but still counted) the number of chunk-layer pairs that use
+  a solid-colour page (§4.2), only when there are any;
 - non-null `uvData` not decoded (§4.4), with the number of chunks, only when
   there are any.
 
@@ -761,13 +721,12 @@ placement came from: `propArray`, `propAnimArray`, `propMetaArray`, or
 
 ### 5.1 The transform (proven against the client)
 
-The rule is the client's, not a convention. It is the summary of
-`src/render/detail/math.h:160-189`: `Gw2-64.exe` builds a prop's world
+The rule is the client's, not a convention (summary of
+`src/render/detail/math.h:160-189`): `Gw2-64.exe` builds a prop's world
 transform in one leaf helper (`sub_1409C8920` in the IDB, called from
 `PrContext_LoadPropModel` as `(out, scale, &prop->position, &prop->rotation)`;
-`PrProp` holds position at +32 and rotation at +44). It takes cos/sin of
-`rotation[0..2]` and writes a float3x4 as three 16-byte rows `[r0 r1 r2 | t]`,
-translation in each row's fourth column, i.e. the column-vector layout
+`PrProp` holds position at +32 and rotation at +44). It writes a float3x4 as
+three 16-byte rows `[r0 r1 r2 | t]`, i.e. the column-vector layout
 `p' = M·p + t`. With `cx = cos(rot[0])`, `sx = sin(rot[0])`, `cy`/`sy` for
 `rot[1]`, `cz`/`sz` for `rot[2]`:
 
@@ -778,17 +737,15 @@ translation in each row's fourth column, i.e. the column-vector layout
 ```
 
 which is `Ry(-r1) · Rx(-r0) · Rz(-r2)` for column vectors. The render layer's
-`sceneWorld` builds the same thing in a row-vector basis as
-`rotZ(-r2) · rotX(-r0) · rotY(-r1)`, the transpose; the matrix above is what
-`PropInstance::world` holds directly, so no transposition is needed.
+`sceneWorld` builds the transpose, for row vectors
+(`rotZ(-r2) · rotX(-r0) · rotY(-r1)`).
 
-`PropInstance::world` is **column-major, column vectors, map space** (the same
-convention as §1.4): `world[col * 4 + row] = scale * M[row][col]`,
-translation `pos` in elements 12-14, bottom row `0 0 0 1`. Scale is uniform
-and multiplies the 3×3 only. `pos`, `rot`, `scale` are kept as stored. The
-pure test `world.prop_transform_matches_client` writes the matrix out from the
-formula above for `pos {10,20,30}`, `rot {0.3,-0.2,1.1}`, `scale 2` and
-compares within 1e-6.
+`PropInstance::world` is **column-major, column vectors, map space** (§1.4):
+`world[col * 4 + row] = scale * M[row][col]`, translation `pos` in elements
+12-14, bottom row `0 0 0 1`. Scale is uniform and multiplies the 3×3 only.
+`pos`, `rot`, `scale` are kept as stored. The pure test
+`world.prop_transform_matches_client` checks the formula for
+`pos {10,20,30}`, `rot {0.3,-0.2,1.1}`, `scale 2` within 1e-6.
 
 ### 5.2 Agreement with T3D
 
@@ -798,14 +755,12 @@ column-major, so it is directly comparable. Procedure (`tests/test_world_dat.cpp
 `world_dat.props_match_reference`; reproduce with
 `GW2_TEST_DAT=<dat> build/debug/bin/cm_test_world_dat.exe world_dat`):
 
-1. Parse each test map's props, `build_props`, and bucket castlemist's props by
-   `group`.
-2. Bucket the reference's `props` (the first 50 of each group, file order, a
-   prop's `transforms[]` following it) by `group`. The groups are compared
-   one at a time because castlemist concatenates them as `propArray`,
-   `propAnimArray`, `propMetaArray`, `propInstanceArray` and T3D as
-   `propArray`, `propAnimArray`, `propInstanceArray`, `propMetaArray`.
-3. For the k-th prop of each group: `fileId` equal, `pos` within 0.01, all 16
+1. Bucket castlemist's props and the reference's (the first 50 of each group,
+   file order, a prop's `transforms[]` following it) by `group`, because
+   castlemist concatenates the groups as `propArray`, `propAnimArray`,
+   `propMetaArray`, `propInstanceArray` and T3D as `propArray`,
+   `propAnimArray`, `propInstanceArray`, `propMetaArray`.
+2. For the k-th prop of each group: `fileId` equal, `pos` within 0.01, all 16
    `world` elements within 1e-4.
 
 Result: 150 of 150 props agree on each of 192711, 191000 and 1151420 (50 each
@@ -826,19 +781,17 @@ just outside the map rect; they are kept, not clipped.
 ## 6. Water and environment
 
 **On Queensdale and Lion's Arch the visible water is at about map z = 0:
-the terrain below 0 is the maps' rivers, lakes, bay and sea. Both maps
-store `watr.waterPlaneZ` = 0 and `havk.waterSurfaceZ` = 0, so they cannot
-show that the game draws its water at `waterPlaneZ`. That link is UNPROVEN,
-and so is the area the water covers, which no chunk outlines. Neither map has
-`watr` surfaces, rivers or a shore chunk. Spirit Vale has no water plane.
-Its seven `rive` rivers are read as centrelines, but most float far above
-the ground, so whether they are drawn as water is UNPROVEN.** Implemented
-in `Extractor::parseWater` (plane and flags added), `parseHavokWater`,
-`parseRivers` and `countEnvWaterPresets`
-(`include/castlemist/native/gw2model.hpp`), then `build_water` /
-`attach_water` / `attach_environment` (`src/world/load_world.cpp`). Nothing
-is flood-filled and no plane is made up. A map with no water data gets no
-water.
+the terrain below 0 is the maps' rivers, lakes, bay and sea. Both store
+`watr.waterPlaneZ` = 0 and `havk.waterSurfaceZ` = 0, so they cannot show that
+the game draws its water at `waterPlaneZ`: that link is UNPROVEN, and so is
+the area the water covers. Spirit Vale has no water plane; its seven `rive`
+rivers are read as centrelines, but most float far above the ground, so
+whether they are drawn as water is UNPROVEN.** Implemented in
+`Extractor::parseWater`, `parseHavokWater`, `parseRivers` and
+`countEnvWaterPresets` (`include/castlemist/native/gw2model.hpp`), then
+`build_water` / `attach_water` / `attach_environment`
+(`src/world/load_world.cpp`). Nothing is flood-filled and no plane is made
+up. A map with no water data gets no water.
 
 ### Evidence base and how to reproduce it
 
@@ -891,20 +844,15 @@ water.
 | `env` water presets | 39 (13 blocks × 3) | 21 (7 × 3) | 27 (9 × 3) |
 
 So on these maps the only water geometry is the plane height and Spirit
-Vale's river centrelines. There are no `watr` surfaces (so no
-`waterSurfaceFlags` to interpret), no shore chains and no water volumes. The
-plane and the havk height agree exactly on both maps that have them.
-`build_water` warns when they differ. Every env block with water holds
-exactly 3 presets, which matches the 3 lighting presets (time of day),
-though that pairing is not proven.
+Vale's river centrelines. `build_water` warns when plane and havk height
+differ. Every env block with water holds exactly 3 presets, which matches the
+3 lighting presets (time of day), though that pairing is not proven.
 
 ### 6.2 The visible water is at about z = 0; that it is drawn at `waterPlaneZ`, and where, is UNPROVEN
 
 1. *Two chunks, one value.* `watr` is the render-side water chunk and
-   `havk` the collision chunk. Both store 0 (`waterPlaneZ`,
-   `waterSurfaceZ`). 0 is also a float's default, so by the rule above
-   this agreement is **not evidence** that either field sets the water
-   height.
+   `havk` the collision chunk; both store 0. 0 is also a float's default, so
+   this agreement is **not evidence** that either field sets the water height.
 2. *The terrain below z = 0 is the maps' water bodies.* On a 600-cell
    grid over the terrain (`world_dat.water_plane_traces_water_bodies`;
    cells whose terrain z > planeZ, since up = −Z, §1):
@@ -948,10 +896,10 @@ mask and shoreline props agree with that value rather than with 0.
 `attach_water` names this in `warnings` and keeps `planeZ` as stored.
 
 **UNPROVEN: the area the water covers.** The dat gives a height only. A
-plane drawn over the whole map and depth-tested against the terrain looks
-the same as item 2's region. That is what T3D does and what the old viewer's
-flood fill (`src/extract/map_scene.cpp`, water where all four corners of a
-terrain cell are below `waterZ`) approximates. What the game does with a
+plane drawn over the whole map and depth-tested against the terrain (T3D)
+looks the same as item 2's region, which the old viewer's flood fill
+(`src/extract/map_scene.cpp`, water where all four corners of a terrain cell
+are below `waterZ`) approximates. What the game does with a
 basin below the plane that is cut off from the sea is not known. Queensdale
 has a few small components that may be such basins. `attach_water` names
 this in `warnings`. **What would prove it:** the client's water draw call
@@ -960,9 +908,9 @@ a capture of one of those small components in game.
 
 **`waterFlags`** is 1 on both maps; its meaning is UNPROVEN (warned:
 `watr: waterFlags N kept as stored; meaning UNPROVEN`).
-**`waterSurfaceFlags`** cannot be interpreted: no test map has a surface.
-The relation between `havk.waterSurfaceZ` and the surfaces is therefore
-untested. On these maps havk's height equals the plane's.
+**`waterSurfaceFlags`** cannot be interpreted, and the relation between
+`havk.waterSurfaceZ` and the surfaces is untested here: no test map has a
+surface.
 
 ### 6.3 Rivers (`rive`)
 
@@ -1001,9 +949,7 @@ vertically at their (x, y):
   "soul rivers", but nothing here proves what they are (proof: the `rive` property bag
   decoded, or a river's in-game appearance next to its centreline).
 
-So `Water::rivers` holds the centrelines as stored, and `attach_water`
-warns that river surfaces cannot be built and that whether a river is drawn
-as water is UNPROVEN.
+So `Water::rivers` holds the centrelines as stored, and `attach_water` warns.
 
 **WP07 (2026-11-19): exported raw.** `parseRivers` now also keeps each river's `guid` and its
 `properties` bag and every reach's (`reaches[].properties`): `{type (an unnamed hash), val (qword),
@@ -1075,8 +1021,7 @@ dat-free rule, tested by `cm_test_world environment_names_unattached`.
   waterSurfaces not read: surface struct ... lacks ...`: a present chunk
   that could not be read.
 - `watr: V0 not read (...)`: a V0 `watr`, which has no `waterSurfaces`.
-- `watr: waterPlaneZ has no outline: ...`: the water is drawn at
-  `waterPlaneZ` is UNPROVEN, and so is its coverage (§6.2).
+- `watr: waterPlaneZ has no outline: ...`: §6.2.
 - `watr: waterFlags N kept as stored; meaning UNPROVEN`.
 - `rive: N rivers' points not read (...)`: `points` element not float3.
 - `shor: N shore chains read ..., UNPROVEN on real data ...`: §6.4.
@@ -1168,10 +1113,9 @@ has one). What the other
   in 211 / 211, 215 / 217 and 89 / 89 cases.
 - So a prop placement names the sequence it plays. T3D's rule gives a
   placement another sequence's hulls whenever the named animation is not the
-  last one: 1188 placements on 192711, 652 on 191000 and 103 on 1151420. Add
+  last one: 1188 placements on 192711, 652 on 191000 and 103 on 1151420. With
   the placements whose sequence names no animation of their geometry (0, 6, 5)
-  and the last animation's `sequence` differs from the placement's in 1188,
-  658 and 108 placements: the counts `build_collision`'s warning reports.
+  that is 1188, 658 and 108: the counts `build_collision`'s warning reports.
 - `zoneModels` and `obsModels` carry no `sequence`. Obs geometries have one
   animation, the default. Zone geometries have the default plus
   `566482876922` (last) on 192711 and 191000, a set of six sequences (70
@@ -1187,13 +1131,12 @@ client's rule, and it is not implemented. What would prove it: the client
 code that picks a geometry's animation for a placement.
 
 `Extractor::parseHavok` reads `animations[].sequence` and each placement's
-`sequence` (by name, kind `qword`; only `propModels` has one).
-`build_collision` counts the placements whose geometry has 2+ animations and
-whose `sequence` differs from `animations[last].sequence`, and emits one
-warning: "collision: `N` placements use animations[last] (T3D's rule,
-UNPROVEN, see gw2-world-frame.md §7.1) rather than the animation their
-sequence names". `world_dat.collision_matches_reference` requires exactly
-this warning, with N = 1188 / 658 / 108.
+`sequence` (kind `qword`; only `propModels` has one). `build_collision` counts
+the placements whose geometry has 2+ animations and whose `sequence` differs
+from `animations[last].sequence` in one warning: "collision: `N` placements
+use animations[last] (T3D's rule, UNPROVEN, see gw2-world-frame.md §7.1)
+rather than the animation their sequence names".
+`world_dat.collision_matches_reference` requires exactly this warning.
 
 ### 7.2 Hull units: ×32 (proven)
 

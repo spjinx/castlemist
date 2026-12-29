@@ -23,8 +23,8 @@ Environment: IDA has `Gw2-64-disable-aslr.exe` loaded (imagebase 0x140000000). g
 (`gw2_sniff`/`gw2_extract`/`gw2_parse_packfile`/`gw2_lookup`/`gw2_decode_texture`) is
 the go-to for the dat. Steam dat: `C:/Program Files (x86)/Steam/steamapps/common/Guild Wars 2/Gw2.dat`.
 
-Build recipe + all implementation detail live in memory `castlemist-app.md`. This doc
-is the *research narrative* + the unfinished threads.
+What castlemist did with this in July 2026 is in [castlemist-app.md](castlemist-app.md); later findings about text are
+in [gw2-text-pack.md](gw2-text-pack.md), about content objects in [gw2-chat-links.md](gw2-chat-links.md).
 
 ---
 
@@ -110,14 +110,22 @@ is the *research narrative* + the unfinished threads.
       pages), 763729 (20×28) and five 5×7 files (164557, 191111, 280008, 284402, 376862).
       They are not used as lower levels: nothing in the files links them, and they may be
       other versions of the map.
+  - **Two layers are data, not a picture (2026-12-29).** All 289 two-layer files are
+    terrain control images, and both layers have a page in every cell. Layer 0's R, G, B
+    and A are four blend weights; layer 1's red is brightness, blue saturation and green
+    reflection. Drawn over each other, layer 1 hid layer 0, and an alpha (weight) of 0
+    hid the other three. So the preview and the map view put the layers side by side,
+    layer 0 left, copy each channel as stored, and average each on its own
+    (`PimgAtlas::isData`, `PagedImage::data`; example fileId 2687871). Turn channel A off
+    to see the colours where alpha is 0. One-layer files draw as before. After upstream
+    d65375f and 3c1cafc (Ridwan Hidayatullah).
   - **Shape** (`extract/pimg_paged.h`): an atlas larger than 2048 px on a side is also
     handed on as a `PagedImage`: the page grid, each page already located in the archive
     (offset, size, compressed), so a loader needs only the archive's path.
     **A cell keeps every page it has**, in the order `composite_pimg` draws them: the
     solid ones, then the textured ones, each in file order, blended one over the other
     with the same function (`paged_blend`). 155 large atlases have cells with two
-    textures; keeping one page a cell (the first version) lost alpha or a whole layer
-    there (bases 224420, 767069, 225776). Level L draws a page at `page >> L` px; pages
+    textures (all of them two-layer files, whose layers stand apart since 2026-12-29). Level L draws a page at `page >> L` px; pages
     are always read whole and averaged down, colour weighed by alpha.
   - **Limits** (a damaged file must not ask for gigabytes): a page of at most 2048 px a
     side, at most 2^19 cells, and at most 12 million pixels at the coarsest level. Real
@@ -173,7 +181,7 @@ is the *research narrative* + the unfinished threads.
 - **Asset-reference view (§2c)**: the cntc preview now also lists the external assets it
   references — `cntc_referenced_asset_ids` (fileIndices→fileId) + `classify_fileid` (peek
   each entry's magic) → e.g. 1282844 = "References 2178 fileIds: 73 texture / 22 model / 17
-  audio / 1 AMAT". Confirms cntc = asset DB referencing texture/model/audio by fileId.
+  audio / 1 AMAT". Counted before the shared table was known (§2c); cntc does reference textures, models and audio.
 
 ### Also identified (not fully parsed)
 - **prlt** container → chunk `mfst` v2 = `ContentPortalManifest` (portal→asset dep table).
@@ -183,8 +191,12 @@ is the *research narrative* + the unfinished threads.
 
 ## 2. RESEARCH — cntc ↔ text-pack ↔ asset (the "asset database" question)
 
-**User hypothesis (confirmed):** cntc is GW2's content/asset database; content objects
-reference textures/models by fileId AND text (names/descriptions) by textId.
+**Hypothesis:** cntc is GW2's content/asset database; content objects reference textures/models by
+file AND text (names/descriptions) by textId. Both halves hold; the first is in §2c.
+
+> **Text (settled 2026-12-29):** records hold textIds as plain fields, proven for spoken lines and scenes
+> (types 141 and 41, [gw2-text-pack.md](gw2-text-pack.md)). `stringIndices` are not that link: they point into
+> the cntc's own codename table. The name field of items and skins is not found.
 
 ### 2a. Text-pack system (txt*) — CONFIRMED via IDA + template
 Three separate packfile containers, all part of GW2 localization:
@@ -192,7 +204,8 @@ Three separate packfile containers, all part of GW2 localization:
   `TextPackLanguage = { filename filenames[] }`. **This is the index.**
 - **`txtv`** → `TextPackVoices` = `{ TextPackVoice voices[] }`, `TextPackVoice={textId,voiceId}`.
 - **`txtV`** loads chunk **`vari`** → `TextPackVariants` = `{TextPackVariant variants[]}`,
-  `TextPackVariant={textId, dword variantTextIds[]}` (gendered/plural forms).
+  `TextPackVariant={textId, dword variantTextIds[]}`. ⚠ Read here as textIds of gendered/plural forms;
+  they are **voice ids**, 5 races x 2 sexes (VERIFIED 2026-12-21, [gw2-text-pack.md](gw2-text-pack.md)).
 - **`txtp`** → `TextPackPasswords` = `{ dword stringCount, TextPackPassword passwords[] }`,
   `TextPackPassword={dword textId, qword password}` — **per-string RC4 keys** (encrypted strings).
 
@@ -203,9 +216,9 @@ generic chunk-loader `sub_140DDA130`):
 - `sub_1410CABA0` loads `txtv` → +0x60
 - caller/holder: `sub_1410CBC80`.
 
-### 2b. The resolution chain — WORKS, real strings extracted
+### 2b. The resolution chain — WORKS from a textId on, real strings extracted
 ```
-cntc content object → textId  (a name/description string-ID)
+textId  (a name/description string-ID; a cntc record holds it as a plain field, see above)
   → txtm manifest: file  = languages[lang].filenames[ textId / stringsPerFile ]
                    index =                            textId % stringsPerFile
   → that data file is a `strs` string table
@@ -223,41 +236,34 @@ Lang→fileId bases in 110865: lang0=2440724.., lang2=2441716.., lang3=2442708..
 lang4=2443700.. (each +992 apart, 1169 files each; lang1 empty).
 
 ### 2c. cntc → asset (texture/model) reference mechanism — **CONFIRMED** ✅
-**cntc content records reference textures/models DIRECTLY by fileId, and the
-`fileIndices` fixup table marks exactly where those fileIds live in the content blob.**
+**A content record names a file by its place in one shared list, and the `fileIndices` fixup table marks
+where in the content blob those places are written.**
 
-Mechanism (verified on cntc index **6858**, 10.5 MB, a big master-ish content file):
-- `fileIndices` array (here count 15170) = `PackContentFileIndexFixup{ u32 relocOffset }`,
-  4 bytes each, packed at its dataOff.
-- For each fixup: **`fileId = rd32( contentDataOff + relocOffset )`** — i.e. relocOffset
-  is relative to the **content byte-array start** (`content` array dataOff = 1475460 here),
-  and the dword at that spot is a **raw fileId** pointing to an external asset.
-- Proven: those fileIds resolve to real assets — e.g. 74924 = ATEX **3DCX normal map**;
-  50214/50352/51465/51466/51469/51470/84506 = **DXT1/3DCX textures**. (~3400 distinct
-  "big" fileIds in this one file; a chunk are textures. Some values don't resolve = dat
-  drift or non-fileId slots.) The other fixup tables analogously: `stringIndices`→codename
-  strings, `externalOffsets{relocOffset,targetFileIndex}`→other content files,
-  `localOffsets`→within-file self-rel pointers.
-- So YES — cntc is the asset/content DB and points at texture/model **locations by fileId**.
-  fileRefs=0 in these files is fine: the fileIds are inline in the content blob (not a
-  separate table), just flagged by fileIndices.
-
-Repro (python): read `cntc_master.bin` (idx 6858), `fidx_off=1132364`, `content_off=1475460`;
-`for i: fileId = rd32(content_off + rd32(fidx_off+i*4))`; sniff the big ones → textures.
+- `fileIndices` = `PackContentFileIndexFixup{ u32 relocOffset }`, 4 bytes each, packed at its dataOff.
+- For each fixup: **`fileId = fileRefs[ rd32( contentDataOff + relocOffset ) ]`**. relocOffset counts from the
+  start of the `content` array. `fileRefs` sits in the root pack only (1282830, 91,624 entries); it is empty in
+  the other 31.
+- VERIFIED 2026-12-29 on the live Gw2.dat: 471,997 slots in the 32 packs hold 91,616 different values, the
+  highest 91,623, exactly the table's last place. `format/content_map.h` reads them so, checked against the
+  game's API (item 76158 → icon 1200325).
+- This note first called the values raw fileIds, probably as some are also the ids of textures. That
+  reading was wrong; it is also why "some values don't resolve".
+- The other fixup tables: `stringIndices`→codename strings, `externalOffsets{relocOffset,targetFileIndex}`→
+  other content files, `localOffsets`→self-relative pointers in the file.
 
 - **IDA oddity (still true):** fourcc `cntc` (63 6E 74 63) has **ZERO occurrences** in the
   exe — the client doesn't parse cntc with a hardcoded fourcc; content is consumed via the
   generic packfile/type registry. (txtm/txtv/txtV DO appear as literals.) So to fully build
   the content→asset map you still need the per-type SCHEMA (which record field is icon vs
-  model vs name-textId) — but the raw asset fileIds are right there in the blob.
+  model vs name-textId).
 
 ---
 
 ## 3. TODO / next steps (unfinished)
 
-1. ~~Prove cntc → texture/model~~ **DONE (§2c)**: fileIds are inline in the content blob at
-   the `fileIndices` fixup offsets (`rd32(contentOff+relocOffset)`); confirmed textures.
-   Only 1 cntc container found via scanpf (idx 6858); all cntc have fileRefs=0 (inline refs).
+1. ~~Prove cntc → texture/model~~ **DONE (§2c).** Only 1 cntc container was found via scanpf (idx 6858),
+   with fileRefs=0; [gw2-chat-links.md](gw2-chat-links.md) counts 32 packs and names the root pack that
+   carries fileRefs.
 2. **Content schema** — per `PackContentTypeInfo` (guidOffset, uidOffset, dataIdOffset,
    nameOffset, trackReferences), figure out which field of a content record is the icon
    texture vs model vs name-textId. Needs the master manifest's typeInfos + the record

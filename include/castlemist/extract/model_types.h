@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "castlemist/native/granny_anim.hpp"
+#include "castlemist/extract/color_layers.h"
 #include "castlemist/extract/effect_types.h"
 
 namespace castlemist::model { struct Material; }
@@ -189,6 +190,38 @@ inline bool is_tint_constant(const std::string& name) {
 }
 }  // namespace castlemist::extract
 
+struct GameMaterial;
+
+/// @brief One texture a colour layer reads: which, and through which UV set.
+struct ModelLayerTextureCPU {
+    int texIndex = -1;    ///< Index into ModelPreview::textures.
+    uint32_t fileId = 0;
+    uint8_t uv = 0;       ///< 0 = GVertex.u/v, c = .uv1[c-1]
+    float scale = 1;      ///< times the UV (a constant of the material)
+};
+
+/// @brief One colour layer of a material (castlemist::extract::ColorLayerRule with the model's own
+///        textures): colour = lerp(what is below, texture.rgb x 2 mod.rgb ..., weight).
+struct ModelColorLayerCPU {
+    ModelLayerTextureCPU tex;
+    struct Factor {
+        ModelLayerTextureCPU tex;
+        uint8_t channel = 3;   ///< 0..3 = r g b a
+        castlemist::extract::LayerCurve curve = castlemist::extract::LayerCurve::Twice;
+    };
+    std::vector<Factor> weight;                ///< multiplied; none = 1 (the bottom layer)
+    float scale = 1;                           ///< also multiplies the weight (the material's constants)
+    bool facing = false;                       ///< only where the surface faces up (ColorLayerRule::facing)
+    float fall[2] = {0, 1};                    ///< the material's "prjfall"
+    struct Product {
+        ModelLayerTextureCPU tex;
+        float fade = 1;                        ///< colour x (1 + fade (2 rgb - 1))
+    };
+    float color[3] = {1, 1, 1};                ///< multiplies this layer (the material's constants)
+    std::vector<Product> times;                ///< what multiplies this layer (dirt and light maps)
+    bool modelColor = false;                   ///< a placement's colour multiplies this layer
+};
+
 /// @brief A model material as the reconstruction renderer needs it.
 struct ModelMaterialCPU {
     /// How a plain coloured surface with no textures is drawn (the model collision view).
@@ -317,6 +350,10 @@ struct ModelMaterialCPU {
     /// @brief The material's swappable textures (MatTexture::blitId != 0): (source fileId, blit name,
     ///        e.g. "propmatf"). A map placement's blitTextures[] replaces them (world props, 2026-11-10).
     std::vector<std::pair<uint32_t, std::string>> blitSlots;
+    /// @brief The colour textures laid over each other, bottom first, as the material's own pixel
+    ///        shader does it (extract/color_layers.h). Empty when there is one only and nothing
+    ///        multiplies it, when the shader fits no known form, or on a load without shaders.
+    std::vector<ModelColorLayerCPU> colorLayers;
     /// @brief The slots whose file is a plain DDS cubemap (e.g. the water 3121604's
     ///        "projection" / "reflect" 3124565), which no RGBA8 path decodes: texIndex
     ///        -1, the bytes in ModelPreview::cubeMaps under the fileId.
@@ -333,6 +370,17 @@ struct ModelMaterialCPU {
     ///        the state alone, read from the AMAT, not what the shaders do. Empty when it was
     ///        not asked for or the AMAT did not resolve. renderState stays unset then.
     std::optional<uint64_t> blendWord;
+    /// @brief The picked shaders read ModelColor, the colour of a placement on a map. Known on a
+    ///        load with the game's shaders or with blendWords; false otherwise.
+    bool modelColor = false;
+    /// @brief ... and it multiplies the whole texture, not only a glow, a mask or a layer
+    ///        (extract/shader_recipe.h placement_colours_all). Known when modelColor is.
+    bool modelColorAll = false;
+    /// @brief That colour can tint the texture (not the glow at the edges, as in AMAT 57320).
+    bool placement_tints() const { return modelColorAll && materialFile != 57320; }
+    /// @brief With blendWord: no shader of the material discards by a texture, so holes in the
+    ///        diffuse's alpha are not holes (house 2599212's roof tiles keep a mask there).
+    bool neverCut = false;
     /// @brief The game's shaders cut this material (its normal prepass or its colour pass has
     ///        a `discard` after sampling a material texture, not the stipple fade;
     ///        GameMaterial::prepassTextureCutout / colourDiscard). Only with hasRenderState.
@@ -352,6 +400,16 @@ struct ModelMaterialCPU {
     /// @brief The picked effect's `shaderPassFlags` (GameMaterial::shaderPassFlags: write mask,
     ///        depth test / write, decal bias). Only with hasRenderState.
     uint32_t passFlags = 0;
+    /// @brief A see-through material's surface as its own shaders draw it, baked to one picture
+    ///        (extract/see_through.h): colour, and in the alpha how much it covers what is behind
+    ///        it (SrcAlpha / InvSrcAlpha). An index into ModelPreview::textures, on UV set
+    ///        surfaceUv; -1 for every solid or cut-out material. The Full look and the exports
+    ///        draw this in place of diffuseTex.
+    int surfaceTex = -1;
+    uint8_t surfaceUv = 0;
+    /// @brief The shaders surfaceTex is baked with, kept where GameMaterial lists are dropped (the
+    ///        ripper). Null for a material that is not see-through.
+    std::shared_ptr<const GameMaterial> seeThrough;
 };
 
 /// @name Game-shader (real bgfx DXBC) material payload
@@ -392,6 +450,7 @@ struct GameSamplerCPU {
     ///        a renderer that has the real target can bind it; `global` keeps the
     ///        stand-in for those that do not.
     int engineRole = 0;
+    uint32_t fileId = 0;   ///< The material texture's file; 0 for the atlas and the engine's own.
 };
 
 /// @brief A per-material constant written straight into the shader cbuffer.
@@ -450,6 +509,8 @@ struct GameMaterial {
     ///        it (`mul r, sample, v#` then `add r.xyz, r, r`: the particle shaders of AMAT 19255
     ///        do, 2026-12-22). Read per shader; false when the pattern is not there.
     bool colourTimesTwo = false;
+    /// @brief The placement colour multiplies the whole texture (shader_recipe.h placement_colours_all).
+    bool modelColorAll = false;
     /// @brief The AMAT (material file id) these shaders were taken from.
     uint32_t amatFile = 0;
     /// @brief Drawn with the AMAT's blended colour effect rather than its default one.
@@ -471,6 +532,7 @@ struct MorphTargetCPU {
     std::vector<float> delta;  ///< 3 floats per vertex, model space.
     float weight = 0;          ///< Default weight (0..1).
     uint32_t moved = 0;        ///< A shape of the game's own file: how many vertices it moves. 0 = Castlemist made it.
+    uint64_t token = 0;        ///< ... and the name the game looks it up by (token64); 0 = none.
 };
 
 /// @brief What a mesh is on a character someone will edit (the ripper's combined export):
@@ -514,8 +576,13 @@ struct ModelMeshCPU {
     /// @brief ModelMeshDataV34+.visBone (token64, tokenizeBoneName packing): the bone whose clip
     ///        visibility keys (animClipVis) show and hide this mesh; 0 when absent.
     uint64_t visBone = 0;
+    /// @brief The token64 of the material the file gave this mesh ("skin", "hair", "eye", "armor"), by
+    ///        which the client's effects pick what they colour (format/infusions.h). It stays with the
+    ///        mesh when the mesh moves to another material; 0 on a mesh Castlemist made.
+    uint64_t materialToken = 0;
     /// @brief The mesh's place in the file's own list (castlemist::model::Mesh::sourceIndex),
-    ///        the same in every view of the file; -1 for a mesh Castlemist made.
+    ///        the same in every view of the file; extract::kClothPart + k for cloth piece k; -1 for a
+    ///        mesh Castlemist made.
     int sourceIndex = -1;
     /// @brief Blend shapes (exported as glTF morph targets; Blender shape keys,
     ///        Unity blendshapes). Each delta has 3 floats per vertex.
@@ -660,6 +727,17 @@ struct EffectLightCPU {
     float pos[3] = {0, 0, 0};     ///< Resolved bind-pose model-space position.
 };
 
+/// @brief One point a bolt can run through: a random place around a joint.
+struct LightningNodeCPU {
+    int joint = -1;                    ///< -1 = the model origin (no bone, or one not in the skeleton).
+    std::vector<uint16_t> children;    ///< Indices into LightningBoltCPU::nodes.
+    uint32_t flags = 0;                ///< 0x1: never used. 0x2: bolts start here.
+    float probability = 100;           ///< Percent, asked for each child.
+    float radius[2] = {0, 0};          ///< {min, max} around the joint.
+    uint8_t shape = 0;                 ///< 0 disc, 1 half ball (Z down), 2 ball.
+    float updatePos = 0;               ///< 1: goes with its joint, 0: stays where it struck.
+};
+
 /// @brief One lightning bolt (MODL lightningData), its node tree resolved to joints.
 struct LightningBoltCPU {
     uint32_t materialIndex = 0;   ///< The owning system's material.
@@ -670,7 +748,16 @@ struct LightningBoltCPU {
     float texOffset = 0, texRange[2] = {0, 1}, texScale = 0, texSpeed = 0;
     float thicknessRange[2] = {0, 0}, variance = 0, noise = 0;
     uint16_t numSegments = 0;
-    uint8_t type = 0;
+    uint8_t type = 0;                                ///< The path: 0 straight pieces, 1 Catmull-Rom.
+    // how the client runs it (fxsim/lightning.h)
+    int boneJoint = -1;                              ///< The bolt's own bone, else its system's.
+    std::vector<LightningNodeCPU> nodes;
+    uint32_t flags = 0;
+    float colorPeriod = 0, colorFalloff[2] = {0, 0};
+    float fps = 0, frequency = 0, probability = 0;   ///< New shapes a second, strikes a second, percent.
+    uint32_t groupMin = 0, groupMax = 0;             ///< Bolts a strike.
+    uint8_t opacityPreset = 0, thicknessPreset = 0, variancePreset = 0;   ///< fx::curve_preset ids.
+    ParticleFlipbookCPU flipbook;                    ///< Its frames are rows of the texture.
 };
 /// @}
 
@@ -684,25 +771,27 @@ struct ClothEdgeCPU {
 
 /// @brief One authored cloth simulation piece (`ModelFileData.clothData`).
 ///
-/// GW2 cloth is a self-contained low-resolution *proxy*: its own vertices,
-/// triangle indices and distance constraints, with the first `lockCount`
-/// vertices pinned to the skeleton. Bound to a render material through
-/// `materialIndex`, so the proxy can be textured and the static submesh it
-/// replaces can be hidden.
+/// GW2 cloth is a mesh of its own: vertices, triangle indices and distance
+/// constraints, with the first `lockCount` vertices pinned to the skeleton. The
+/// game draws it with the material `materialIndex` names, beside the model's
+/// other meshes. extract/cloth_mesh.h makes the mesh of it.
 struct ClothPieceCPU {
     uint32_t materialIndex = 0;         ///< Index into ModelPreview::materials.
+    uint64_t materialToken = 0;         ///< As ModelMeshCPU::materialToken.
+    uint32_t fvf = 0;                   ///< As ModelMeshCPU::fvf.
+    uint64_t visBone = 0;               ///< As ModelMeshCPU::visBone: clips show and hide a piece the same way.
     uint32_t lockCount = 0;             ///< Pinned vertices, always the leading prefix.
     float gravity = 1.0f;               ///< Gravity scale.
     float drag = 0.5f;                  ///< Velocity damping.
     float wind = 0.5f;                  ///< Wind susceptibility.
     float rigidness = 0.0f;             ///< Constraint stiffness.
     float translateWeight = 0.0f;       ///< How much rig translation drags the cloth.
-    std::vector<GVertex> vertices;      ///< Proxy vertices, locked prefix first.
+    std::vector<GVertex> vertices;      ///< Its vertices, the pinned ones first.
     /// @brief The vertices carry the file's own skin weights (`ModelClothData.groups`), every bone
     ///        resolved: GVertex::bidx index ModelPreview::joints, bwt sum to 1. False: bidx/bwt are
     ///        unset and a user must find its own bones (docs/research/gw2-cloth-weights.md).
     bool hasWeights = false;
-    std::vector<uint32_t> indices;      ///< Proxy triangle list.
+    std::vector<uint32_t> indices;      ///< Its triangle list.
     std::vector<ClothEdgeCPU> edges;    ///< `lod0Constraints`.
 };
 
@@ -740,6 +829,8 @@ struct ModelPreview {
     std::vector<ModelSoundGroup> soundGroups;
     bool hasLodOverride = false;              ///< The MODL version has the field.
     uint32_t sourceFileId = 0;                ///< Set when the model is loaded by file ID.
+    /// It has meshes, but its placements hide them all (exportgltf::keep_placed_parts).
+    bool placedHidden = false;
 
     /// @name Skeleton (bind pose)
     /// @{

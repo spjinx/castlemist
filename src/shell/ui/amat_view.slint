@@ -330,7 +330,7 @@ component SidePanel inherits Rectangle {
                 overflow: elide;
             }
             SearchBox {
-                placeholder: "Filter: #12, pixel, base";
+                placeholder: root.width < 180px ? "Filter" : root.width < 230px ? "#12 or pixel" : "Filter: #12, pixel, base";
                 text <=> AmatView.filter;
                 edited(t) => { AmatView.filter-edited(t); }
             }
@@ -343,13 +343,22 @@ component SidePanel inherits Rectangle {
 
 component TreeList inherits Rectangle {
     property <bool> narrow: root.width < 640px;
+    // No room for four columns: each effect has its state and its vertex shaders on lines of their own.
+    property <bool> stacked: root.width < 520px;
+    property <length> link-w: 74px;
+    property <int> links-a-line: max(1, floor((root.width - 34px) / root.link-w));
     list := ListView {
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
         accessible-label: "Techniques and effects";
         content-y <=> AmatView.tree-scroll-y;
         for r[i] in AmatView.tree : Rectangle {
-            height: r.kind == 0 ? 60px : r.kind == 1 ? 28px : (r.flags != "" ? 42px : 30px);
+            height: r.kind == 0 ? 60px : r.kind == 1 ? 28px
+                : root.stacked ? 34px + ceil(r.vs.length / root.links-a-line) * 20px + state-text.preferred-height + (r.flags != "" ? flags-text.preferred-height : 0px)
+                : (r.flags != "" ? 42px : 30px);
+            // Measured here, drawn below.
+            state-text := Text { visible: false; width: root.width - 34px; text: r.kind == 2 ? r.state : ""; font-size: Theme.small; wrap: word-wrap; }
+            flags-text := Text { visible: false; width: root.width - 34px; text: r.kind == 2 ? r.flags : ""; font-size: 11px; wrap: word-wrap; }
             // A technique: its name, quality and token, and the column heads.
             if r.kind == 0 : VerticalLayout {
                 padding-left: 16px;
@@ -375,7 +384,8 @@ component TreeList inherits Rectangle {
                         overflow: elide;
                     }
                 }
-                HorizontalLayout {
+                if root.stacked : Text { text: "EFFECT, PIXEL, VERTEX (VARIANT \u{2192} SHADER)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                if !root.stacked : HorizontalLayout {
                     spacing: 10px;
                     Text { width: root.narrow ? 110px : 150px; text: "EFFECT"; color: Theme.muted; font-size: 11px; font-weight: 600; }
                     Text { horizontal-stretch: 1; text: "RENDER STATE"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
@@ -390,7 +400,46 @@ component TreeList inherits Rectangle {
                 Text { text: r.title; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; }
                 Text { horizontal-stretch: 1; text: r.sub; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
             }
-            if r.kind == 2 : Rectangle {
+            if r.kind == 2 && root.stacked : Rectangle {
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 18px;
+                    padding-top: 5px;
+                    alignment: start;
+                    HorizontalLayout {
+                        height: 20px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: r.title;
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            font-family: "Consolas";
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if r.pixel >= 0 : ShaderLink {
+                            shader: r.pixel;
+                            clicked => { AmatView.open-shader(r.pixel); }
+                        }
+                    }
+                    Rectangle {
+                        height: ceil(r.vs.length / root.links-a-line) * 20px;
+                        for v[k] in r.vs : ShaderLink {
+                            x: mod(k, root.links-a-line) * root.link-w - 4px;
+                            y: floor(k / root.links-a-line) * 20px;
+                            shader: v.shader;
+                            lead: v.variant + "\u{2192}";
+                            clicked => { AmatView.open-shader(v.shader); }
+                        }
+                    }
+                    Text { width: root.width - 34px; text: r.state; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if r.flags != "" : Text { width: root.width - 34px; text: r.flags; color: Theme.muted.with-alpha(0.75); font-size: 11px; wrap: word-wrap; }
+                }
+            }
+            if r.kind == 2 && !root.stacked : Rectangle {
                 Rectangle { y: 0; height: 1px; background: Theme.hairline; }
                 HorizontalLayout {
                     padding-left: 16px;
@@ -678,10 +727,10 @@ component OverviewPane inherits Rectangle {
                 vertical-stretch: 0;
                 spacing: 6px;
                 Text { text: "Texture slots"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
-                HorizontalLayout {
-                    height: 24px;
+                // As many rows as the slots need.
+                FlexboxLayout {
+                    width: root.width - 32px;
                     spacing: 6px;
-                    alignment: start;
                     for c in AmatView.slots : Rectangle {
                         height: 24px;
                         width: chip.preferred-width + 18px;
@@ -693,6 +742,7 @@ component OverviewPane inherits Rectangle {
                         accessible-label: "Slot " + c.index + ", " + c.name + ", " + c.tip;
                         chip := HorizontalLayout {
                             x: 9px;
+                            width: self.preferred-width;
                             spacing: 5px;
                             Text { text: c.index; color: Theme.accent; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
                             Text { text: c.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; }
@@ -705,7 +755,7 @@ component OverviewPane inherits Rectangle {
                 for f in AmatView.facts : HorizontalLayout {
                     height: 20px;
                     spacing: 10px;
-                    Text { width: 170px; text: f.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                    Text { width: clamp(root.width * 0.42, 60px, 170px); text: f.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
                     Text {
                         horizontal-stretch: 1;
                         text: f.value;
@@ -859,7 +909,7 @@ component ShaderPane inherits Rectangle {
 // The whole preview body for a material file.
 export component AmatDocCard inherits Rectangle {
     background: Theme.bg;
-    property <length> side-w: clamp(root.width * 0.3, 180px, 280px);
+    property <length> side-w: clamp(root.width * 0.34, 110px, 280px);
     if AmatView.loading || (AmatView.error != "" && AmatView.shaders.length == 0) : Notice {
         title: AmatView.loading ? "Reading" : "The material did not read";
         text: AmatView.loading ? "" : AmatView.error;

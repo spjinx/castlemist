@@ -8,8 +8,14 @@
 
 #include "castlemist/native/gw2dat.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 CM_TEST(dat_lookup, file_to_base_hit_and_miss) {
@@ -102,4 +108,123 @@ CM_TEST(dat_lookup, file_id_to_row_goes_through_base_id) {
     CHECK(base == 0u);
     CHECK_FALSE(mft_row_of_file_id(d, (uint64_t(1) << 32) + 100, base, row));   // never truncated to 100
     CHECK(base == 0u);
+}
+
+// load_dat_file says what is wrong with a file that is not a whole Gw2.dat. It used to answer
+// "std::bad_alloc" for a wrong entry count, and "Failed to read binary data from file." for the rest.
+namespace {
+std::string small_dat(uint32_t entry_count, uint32_t id_table_size) {
+    std::string s;
+    const auto put = [&s](auto v) { s.append(reinterpret_cast<const char*>(&v), sizeof v); };
+    s += "\x97" "AN\x1a";
+    for (uint32_t v : {40u, 0u, 512u, 0u, 0u}) put(v);
+    put(uint64_t{40});
+    put(uint32_t{24 + 2 * 24});
+    put(uint32_t{0});
+    s += "Mft\x1a";
+    put(uint64_t{0});
+    for (uint32_t v : {entry_count, 0u, 0u}) put(v);
+    for (uint32_t size : {0u, id_table_size}) {
+        put(uint64_t{40 + 24 + 2 * 24});
+        put(size);
+        put(uint32_t{0}); put(uint32_t{0}); put(uint32_t{0});
+    }
+    put(uint32_t{7001}); put(uint32_t{1});   // the file id table: one pair
+    return s;
+}
+
+std::string load_error(const std::string& bytes, Gw2Dat* out = nullptr) {
+    const auto path = std::filesystem::temp_directory_path() / "cm_dat_lookup_bad.dat";
+    { std::ofstream(path, std::ios::binary) << bytes; }
+    std::string error;
+    Gw2Dat d;
+    try { load_dat_file(d, path.string()); } catch (const std::exception& e) { error = e.what(); }
+    d.dat_file.close();
+    std::filesystem::remove(path);
+    if (out) *out = std::move(d);
+    return error;
+}
+} // namespace
+
+CM_TEST(dat_lookup, a_file_that_is_not_a_whole_dat_is_named) {
+    const auto says = [](const std::string& error, const char* words) { return error.find(words) != std::string::npos; };
+    const std::string good = small_dat(3, 8);
+    Gw2Dat d;
+    CHECK_EQ(load_error(good, &d), std::string());
+    CHECK_EQ(d.mft_data_list.size(), size_t{2});
+    CHECK_EQ(get_by_base_id(d, 7001), 1u);
+
+    const char* const not_dat = "not a Guild Wars 2 data file";
+    CHECK(says(load_error(""), not_dat));
+    CHECK(says(load_error(std::string(4096, '\0')), not_dat));
+    CHECK(says(load_error(good.substr(0, 39)), not_dat));
+
+    const char* const damaged = "damaged or cut short";
+    CHECK(says(load_error(good.substr(0, 60)), damaged));                    // ends inside the table's header
+    CHECK(says(load_error(good.substr(0, 40 + 24 + 30)), damaged));          // ends inside the rows
+    CHECK(says(load_error(small_dat(0xFFFFFFF0u, 8)), damaged));             // more rows than the file has bytes
+    CHECK(says(load_error(small_dat(3, 0xFFFFFFF0u)), damaged));             // an id table past the end
+    std::string no_mft = good;
+    no_mft[40] = 'X';
+    CHECK(says(load_error(no_mft), damaged));
+}
+
+CM_TEST(dat_lookup, searching_a_ten_digit_id) {
+    Gw2Dat d;
+    d.mft_file_id_data_list = {{1410065408u, 1}, {4294967295u, 2}};   // 10^10 cut to 32 bits is 1410065408
+    CHECK((search_by_file_id(d, 4294967295u) == std::vector<uint32_t>{4294967295u}));
+    CHECK((search_by_file_id(d, 1410065408u) == std::vector<uint32_t>{1410065408u}));
+}
+
+// load_dat_file's two tables from a small archive. The file-id table is not in order, one baseId
+// has several fileIds, 0 is no baseId, and some baseIds are past the last MFT row.
+CM_TEST(dat_lookup, load_builds_both_tables) {
+    std::string out;
+    auto put = [&](uint64_t v, int size) {
+        for (int i = 0; i < size; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
+    };
+    const std::vector<std::pair<uint32_t, uint32_t>> table = {
+        {500, 2}, {30, 9}, {10, 3}, {40, 0}, {20, 3}, {5, 3}, {70, 4000000000u}, {60, 9}, {80, 5}};
+    constexpr uint32_t kRows = 5, kHeader = 40, kMft = 24 + 24 * kRows;
+    put(151, 1); out += "AN\x1a"; put(kHeader, 4); put(0, 4); put(0x10000, 4); put(0, 4); put(0, 4);
+    put(kHeader, 8); put(kMft, 4); put(0, 4);
+    out += "Mft\x1a"; put(0, 8); put(kRows + 1, 4); put(0, 4); put(0, 4);
+    for (uint32_t r = 0; r < kRows; ++r) {   // row 1 is the file-id table
+        put(r == 1 ? kHeader + kMft : 1000 + r, 8);
+        put(r == 1 ? table.size() * 8 : 100 + r, 4);
+        put(r == 3 ? 8 : 0, 2);
+        put(r + 20, 2);
+        put(r + 30, 4);
+        put(0xC0000000u + r, 4);
+    }
+    for (const auto& [file, base] : table) { put(file, 4); put(base, 4); }
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_load_builds_both_tables.dat";
+    std::ofstream(path, std::ios::binary) << out;
+    Gw2Dat d;
+    load_dat_file(d, path.string());
+    std::filesystem::remove(path);
+
+    CHECK_EQ(d.mft_data_list.size(), size_t{kRows});
+    if (d.mft_data_list.size() != kRows) return;
+    const MftData& row = d.mft_data_list[3];
+    CHECK_EQ(row.original_index, uint64_t{3});
+    CHECK_EQ(row.offset, uint64_t{1003});
+    CHECK_EQ(row.size, 103u);
+    CHECK_EQ(row.compression_flag, uint16_t{8});
+    CHECK_EQ(row.entry_flag, uint16_t{23});
+    CHECK_EQ(row.counter, 33u);
+    CHECK_EQ(row.crc, 0xC0000003u);
+
+    std::vector<std::pair<uint32_t, uint32_t>> byFile;
+    for (const MftFileIdData& e : d.mft_file_id_data_list) byFile.emplace_back(e.file_id, e.base_id);
+    std::vector<std::pair<uint32_t, uint32_t>> sorted = table;
+    std::erase(sorted, std::pair<uint32_t, uint32_t>{40, 0});   // names no entry
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(byFile == sorted);
+
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> byBase;
+    for (const MftBaseIdData& e : d.mft_base_id_data_list) byBase.emplace_back(e.base_id, e.file_id);
+    const std::vector<std::pair<uint32_t, std::vector<uint32_t>>> want = {
+        {2, {500}}, {3, {5, 10, 20}}, {5, {80}}, {9, {30, 60}}, {4000000000u, {70}}};
+    CHECK(byBase == want);
 }

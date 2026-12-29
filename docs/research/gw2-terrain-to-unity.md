@@ -20,14 +20,17 @@ description: "How to turn a GW2 map's ground layer (trn heightfield, terrain ble
 
 # GW2 ground layer to native Unity Terrain
 
-Research for a possible stage after the World Export
-(`docs/superpowers/specs/2026-10-15-world-export-design.md`, sub-project 4).
-Done 2026-10-15/16. It builds on `gw2-world-frame.md` (§3 terrain layout,
-§4 terrain materials, §5 props), `gw2-world-materials.md` (§1 terrain blend)
-and `gw2-model-lods.md`, and does not repeat what they prove. Same rule as
-those notes: every claim has its evidence, or is marked **UNPROVEN** with
-what would prove it. Web facts carry their URL; "inference" marks a
-conclusion drawn here rather than read in a source.
+Research of 2026-10-15/16 for the stage after the World Export
+(`docs/superpowers/specs/2026-10-15-world-export-design.md`, sub-project 4). It builds on `gw2-world-frame.md`
+(§3 terrain layout, §4 terrain materials, §5 props), `gw2-world-materials.md` (§1 terrain blend) and
+`gw2-model-lods.md`, and does not repeat what they prove. Every claim has its evidence or is marked **UNPROVEN**
+with what would prove it; web facts carry their URL; "inference" marks a conclusion drawn here.
+
+**What was built since:** foliage, Terrain trees / details and the Unity Terrain tiles (world-foliage work,
+`docs/superpowers/specs/2026-10-16-world-foliage-design.md`, amendments of 2026-10-18), the terrain holes (§1.6),
+decals ([gw2-map-decals.md](gw2-map-decals.md)). §4, §6 (spec D7-D8) and §8 are the proposal as written before that; the spec says
+what changed from it. Placement counts in those sections (217 k, 167 k, 40 k, 10 296) come from the first, wrong zone walk; §1.3 has the
+right ones.
 
 ---
 
@@ -40,42 +43,28 @@ conclusion drawn here rather than read in a source.
 | Quest / Android | **Stay on mesh terrain**, region-limited and decimated; no Unity Terrain, little or no foliage. Queensdale's full terrain mesh alone is 1.09 M triangles against VRChat's ~250 k whole-world budget for Android. | high |
 | Plain Unity (not VRChat) | Unity Terrain in **splat mode** (real ground textures, 4 per pass), with details and trees. | medium |
 | Tile size | **One Unity Terrain per 4 × 4-chunk page block** (the export's cells): heightmap **129**, alphamap **512** (exactly the GW2 blend page), detail resolution **256** (exactly the GW2 zone grid), holes 128, 12 288 map units a side. | high (all exact data fits) |
-| Foliage | GW2 has a real foliage layer, **`zon2`**, that castlemist does not export yet (217 114 placements on Queensdale). Zone layer type 1 and 2 (small cutout cards, ≤ 300 triangles) → **Unity details** (instanced mesh); type 3 (trees, bushes, rocks up to 2119 units tall) → **Unity Terrain trees** via prefabs with a LODGroup. | layer-type meaning LIKELY, §8.5; the size split is measured |
+| Foliage | GW2 has a real foliage layer, **`zon2`** (247 804 placements on Queensdale). Zone layer type 1 and 2 (small cutout cards, ≤ 300 triangles) → **Unity details** (instanced mesh); type 3 (trees, bushes, rocks up to 2119 units tall) → **Unity Terrain trees** via prefabs with a LODGroup. | layer-type meaning LIKELY, §8.5; the size split is measured |
 | `prp2` props | **Stay GameObject instances**, as today, including trees placed as props: they carry full 3-axis rotation, collision hulls, LOD distances and animation. | high |
 | Decals | **Export `dcal` decals as conforming mesh decals** cut from the heightfield (13 on Queensdale, 3 on Lion's Arch, 0 on Spirit Vale). No Projectors. Decal-like props stay props with the dark-decal rule. | high for "mesh, not Projector" |
 | Exporter additions | Per tile: a **16-bit RAW heightmap** in Unity row order, splat RGBA8 PNGs (4 layers each), a holes mask, a layer table (texture fileIds, tile size), detail-count maps and tree-instance lists, in an optional manifest block. The importer only builds; it does no frame maths. | high |
 
-**Top unknowns:** (1) the foliage scatter's exact game placement (per-instance
-jitter, rotation, scale and the RNG; castlemist's zone parser plants one
-unrotated model per cell and only reads each layer's first model); (2) how
-Unity Terrain actually performs and lights in VRChat on this data (known
-avatar-load stutter, historical lightmap problems, instanced details get no
-lightmaps or light probes). The terrain holes and the ground texture repeat are
-no longer on this list: the client's hole rule was read on 2026-12-21 (§1.6:
-whole chunks, by `chunkFlags`), and the repeat on 2026-12-22 (`tiling[1]` per
-chunk, [gw2-proofs.md](gw2-proofs.md) §3.1).
+**Top unknown:** how Unity Terrain actually performs and lights in VRChat on this data (known avatar-load stutter,
+historical lightmap problems, instanced details get no lightmaps or light probes). Three earlier unknowns are
+answered: the foliage scatter (§1.3), the holes (§1.6) and the ground repeat (`tiling[1]` per chunk,
+[gw2-proofs.md](gw2-proofs.md) §3.1).
 
 ---
 
 ## Evidence base
 
-- **Repo, read-only:** the notes and specs named above; `include/castlemist/world/*`
-  (`world_scene.h`, `terrain_blend.h`, `terrain_bake.h`, `cells.h`,
-  `terrain_mesh.h`, `surface_rules.h`), `include/castlemist/native/gw2model.hpp`
-  (`parseMapZones`, lines 960-1090), `tools/unity/Castlemist/Editor/*`,
-  `tools/blender/castlemist_world.py`, the export ledger
-  `.superpowers/sdd/2026-10-15-world-export/task-13-report.md`.
+- **Repo:** `include/castlemist/world/*`, `include/castlemist/native/gw2model.hpp`, `tools/unity/Castlemist/Editor/*`,
+  `tools/blender/castlemist_world.py`, the export ledger `.superpowers/sdd/2026-10-15-world-export/task-13-report.md`.
 - **Template:** `dumps/packfile/gw2_packfile.json` (structs `PackMapTerrainV15`,
   `PackMapZonesV23`, `PackMapDecalsV10`, `PackMapPropV21`).
-- **castlemist tools only opened the dat** (main checkout build
-  `build/debug/bin/gw2dat_cli.exe`, Gw2-64.exe not running), all output to the
-  session scratchpad, nothing committed:
-  - `gw2dat_cli map --file-id {192711, 191000, 1151420}` (terrain dims, height range, zone placements);
-  - `gw2dat_cli world --file-id 192711` (WorldScene warnings: unread chunks);
-  - `gw2dat_cli parse --file-id {192711 depth 8, 191000 / 1151420 depth 6}`, walked by small
-    Python scripts (not committed) for `trn`, `zon2`, `dcal`, `prp2`, `shex`, `octm`, `surf`, `laye`;
-  - `gw2dat_cli model --file-id N` for all 195 distinct Queensdale zone models and a sample of the most-placed `prp2` models;
-  - `gw2dat_cli amat --file-id N --out-dir` for six AMATs (foliage, tree, decal, terrain); uniform names read from the written VS blobs.
+- **Tools** (the dat only; scratch output and scripts not committed): `gw2dat_cli map --file-id` (terrain dims, height
+  range, zone placements), `world` (unread chunks), `parse` (depth 8 / 6; `trn`, `zon2`, `dcal`, `prp2`, `shex`, `octm`,
+  `surf`, `laye`), `model` for all 195 distinct Queensdale zone models and a sample of the most-placed `prp2` models,
+  `amat --out-dir` for six AMATs (uniform names read from the written VS blobs).
 - **Test maps:** Queensdale 192711, Lion's Arch 191000, Spirit Vale 1151420.
 - **Web:** Unity 2022.3 manual and scripting reference, VRChat creator docs and
   release notes, VRChat feedback board, Unity forums, Poiyomi docs. URLs inline.
@@ -171,7 +160,7 @@ From `gw2-world-frame.md` §4 and `gw2-world-materials.md` §1:
 - The ground repeat per chunk: PROVEN 2026-12-22, `tiling[1]` per chunk, used
   in the export ([gw2-proofs.md](gw2-proofs.md) §3.1). `kGroundRepeatsPerChunk`
   (8) is only for a chunk that stores no number.
-- **UNPROVEN:** the normal maps' tangent sign; `pickerSolid` byte order; the 36 Spirit Vale
+- **UNPROVEN:** the normal maps' tangent sign; the 36 Spirit Vale
   chunks with `uvData` animation and a third UV set.
 
 ### 1.3 Foliage and ground clutter: `zon2` — decoded (client decode) and exported as foliage records
@@ -185,31 +174,20 @@ probability, fadeRange, rotRange[3], hslRanges[4], instanceScaleJitter,
 noise, layerFlags, materialname` and `modelArray[]` (`filename, probability,
 flags, hslOffset, zOffsets, permutation`).
 
-> **Corrected 2026-10-18 (world-foliage Task 16).** This section's first
-> version described castlemist's original walk of `flags[]`, which was wrong.
-> The client stores `flags` as run-length **(count, value)** pairs (`count`
-> cells of `value`), and as raw bytes, one per vertex, in a zone with no
-> `encodeData` (34 zones). castlemist now uses that client decode
-> (`walkZoneFlags`, ruling S4): layer = `(flag >> 4) - 1`, model =
-> `layer.modelArray[(flag >> 1) & 7]`, the cell is the walk's position minus
-> one. `WorldScene::zones` holds the result, the Map Window draws it, and the
-> world export writes it as foliage records. The spec is
-> `docs/superpowers/specs/2026-10-16-world-foliage-design.md`, with the
-> corrections in M1-M2 and the amendment of 2026-10-18. The rule that places each
-> instance is the dated amendment below.
+How the walk works (client decode, spec ruling S4, corrected 2026-10-18; `walkZoneFlags`): `flags` holds run-length
+**(count, value)** pairs (`count` cells of `value`), or raw bytes, one per vertex, in a zone with no `encodeData` (34
+zones); layer = `(flag >> 4) - 1`, model = `layer.modelArray[(flag >> 1) & 7]`. `WorldScene::zones` holds the result,
+the Map Window draws it, the world export writes it as foliage records. Spec:
+`docs/superpowers/specs/2026-10-16-world-foliage-design.md` (corrections M1-M2, amendment of 2026-10-18). The rule that
+places each instance is the scatter rule below.
 
-What castlemist did before (kept for the record, **superseded**): it walked
-`flags[]` as `(skip, flag)` byte pairs over the zone's cells on a 48-unit grid
-from the `parm` rect corner, planted one instance per non-zero flag with the
-layer's `modelArray[0]` only, unrotated at scale 1 (ported from Tyria3D's
-ZoneRenderer; see §9). `load_world` did not attach it.
+**Tried and wrong:** the first walk (ported from Tyria3D's ZoneRenderer; see §9) read `flags[]` as `(skip, flag)` pairs,
+planted only `modelArray[0]`, unrotated at scale 1, and gave 217 114 / 32 448 / 7 642 placements.
 
-The 48-unit cell is consistent with the data: Queensdale is 896 terrain tiles
-× 96 = 86 016 units = **1792 × 48**, and the largest `vertRect` x seen is
-1620. (48 = half a height sample; the constant itself is T3D's.)
+The grid is 48 units from the `parm` rect corner (half a height sample). The data agrees: Queensdale is 896 terrain
+tiles × 96 = 86 016 units = **1792 × 48**, and the largest `vertRect` x seen is 1620.
 
-Measured placements (the client decode, counted per layer `type`; the old
-walk gave 217 114 / 32 448 / 7 642 in total):
+Measured placements, per layer `type`:
 
 | map | zone defs / layers | zones | placements | type 1 | type 2 | type 3 |
 |---|---|---|---|---|---|---|
@@ -217,9 +195,8 @@ walk gave 217 114 / 32 448 / 7 642 in total):
 | Lion's Arch | 26 / 60 | 447 | 40 252 | 36 939 | 2 300 | 1 013 |
 | Spirit Vale | 2 / 3 | 26 | 8 670 | 8 386 | 0 | 284 |
 
-The low nibble of each flag holds the model slot in bits 1-3, `(flag >> 1) &
-7` (measured, spec M3, and read from the client); bit 0 is stored and not used
-(**UNPROVEN** meaning, spec M4).
+Bit 0 of the flag is stored and picks the scatter path (below); the slot in bits 1-3 is measured (spec M3) and read
+from the client.
 
 What the layer types hold — all 195 distinct Queensdale zone models through
 `gw2dat_cli model`:
@@ -247,17 +224,12 @@ formula is **UNPROVEN** (proof: transcribe one VS, as `gw2-world-materials.md`
 §1.2 did for the terrain PS). No GW2 model has a billboard or impostor LOD
 (`gw2-model-lods.md` §3); trees fade out at `fadeRange` instead.
 
-Superseded: the per-instance offset, rotation, scale, RNG and seeding, ground
-alignment and `zOffsets`, which this section first listed as unreproduced, are
-the scatter rule below (type 3 reproduced exactly on all 4750 colliders;
-types 1-2 transcribed and UNPROVEN). `noise` and the `hslRanges` tint are not
-applied (spec D11).
+`noise` is not applied (spec D11). The `hslRanges` colour is since 2026-12-22: [gw2-zone-tint.md](gw2-zone-tint.md).
 
 #### 2026-10-16: zone scatter rule (static client and data fit)
 
-(Written against the old walk's counts; the decode it asks for is the one
-described above. The query flags are taken as 0, an unfiltered query: every
-instance emitted, transcribed and not measured; spec setting `zoneQueryFlags`.)
+(The query flags are taken as 0, an unfiltered query: every instance emitted, transcribed and not measured; spec
+setting `zoneQueryFlags`.)
 
 **Decision for the World Foliage spec D5: `exact`.** The rule below, read
 from `Gw2-64.exe` (PE timestamp 1792004482, the disable-ASLR copy, image base
@@ -273,12 +245,9 @@ Spirit Vale 284) within D5 step 2's tolerances:
 | scale | 4750 / 4750 | 4.8e-9 | 1e-5 |
 | z | 4750 / 4750 | 0.0092 | 0.5 |
 
-Queensdale's three "hand-placed" entries (3350-3352, scale 0.84, spec M2) are
-excluded from the count, as D5 says. They are **not** hand-placed: they are the
-three type-3 cells of zone 135, a zone stored without `encodeData`, which the
-castlemist walk misreads (see the decode below). The rule gives their x, y, yaw
-and scale exactly (tilt and z not checked: no terrain stencil was dumped for
-them):
+Queensdale's three "hand-placed" entries (3350-3352, scale 0.84, spec M2) are excluded from the count, as D5 says.
+They are **not** hand-placed: they are the three type-3 cells of zone 135, a zone stored without `encodeData`. The rule
+gives their x, y, yaw and scale exactly (tilt and z not checked: no terrain stencil was dumped for them):
 
 | entry | x, y | yaw | scale | model |
 |---|---|---|---|---|
@@ -331,30 +300,17 @@ Tried and not it: the vtable `0x141d62630` (TrnQueryBasic). Its slots +0x58 and
 +0x68 are not the zone ground query. The ground query's implementation was
 **not located**. Its behaviour is reproduced by the measured terrain rule below.
 
-**The `flags` decode was wrong in castlemist (phase 1).** `0x140cd0410` reads
-`flags` as **(count, value) run-length pairs: `count` cells of `value`**. It is
-not "skip `count`, then one flag". A zone with no `encodeData` stores `flags`
-raw, one byte per vertex (`0x140cd0660`; `flags.size() == w·h` on all 34 such
-zones). Two checks hold on all zones:
+**The `flags` decode** (`0x140cd0410`): the pairs above; a zone with no `encodeData` stores `flags` raw (`0x140cd0660`;
+`flags.size() == w·h` on all 34 such zones). Two checks hold on all zones:
 - `encodeData[r] = {index, offset}` is the pair holding row r's first cell and
   the count already used from it: `Σ count[<index] + offset = r·w` on 687 of
   687 encoded zones.
 - `offsetData[i]` is the first `collideData` index of the zone's i-th 32 × 32
   chunk: 53 of 53 zones.
 
-With the client decode, the true placement counts are:
-
-| map | placements | type 1 / 2 / 3 | old walk |
-|---|---|---|---|
-| Queensdale | 247 804 | 193 125 / 44 380 / 10 299 | 217 114 |
-| Lion's Arch | 40 252 | 36 939 / 2 300 / 1 013 | 32 448 |
-| Spirit Vale | 8 670 | 8 386 / 0 / 284 | 7 642 |
-
-The old walk's `k` is the cell *after* a run. So a run of one cell (all 4750
-collided cells) sits at `k − 1`, which is spec M2's `c − 1` (U4 answered: the
-walk position is `k − 1`, the run's last cell). Runs longer than one and raw
-zones lost cells. On Queensdale, the type-3 cells of the 45 collided models are
-4381 under the true decode, exactly the 4381 colliders (spec M4 holds).
+The old walk's `k` is the cell *after* a run, so a run of one cell (all 4750 collided cells) sits at `k − 1`, which is
+spec M2's `c − 1` (U4 answered); runs longer than one and raw zones lost cells. On Queensdale, the type-3 cells of the
+45 collided models are 4381 under the true decode, exactly the 4381 colliders (spec M4 holds).
 
 **Cell and position.** Cell `p` of a zone is vertex `(col, row) = (vr0 + p mod
 w, vr1 + ⌊p / w⌋)` and sits at `P = (x0 + 48·col, y0 + 48·row)`, with `(x0, y0)`
@@ -483,33 +439,22 @@ Their render-time meaning stays UNPROVEN.
 |---|---|---|
 | tilt = terrain normal, clamped to `rotRange` x/y | 234 / 4750, worst 2.26 rad | UNPROVEN as phrased (tilt is per model flag: none 743, random 417 + 125, ground 3537 + 53) |
 | z = `terrain_height_at` | 2286 / 4750 within 0.5 | UNPROVEN as phrased (z = NE-SW triangle + zOffset: 4535 / 4535, worst 0.0093) |
+| scale = `scaleRange[0] + Δ·k` | 4750 / 4750, Δ = 99/1280 global | **measured** (and read in the code) |
+| `collideData` = the ground (normal, z) | z 215 / 215, normal 53 / 53 | **measured** |
 
 **Amendment 2026-10-18 (world-foliage fix wave, review I2).** castlemist's own
 terrain now splits NE-SW everywhere: `CollisionIndex` (walk.cpp), the mesh
 export (world_cell.cpp `push_quad`) and the Map Window (world_view.cpp
 `grid_indices`). It used NW-SE, chosen only to agree with itself (world-export
-spec, Task 13). The NE-SW split is the client's ground query as measured: the
-z of the client's own collider placements, which `ZnPlacement` (`0x140cc2880`,
-Gw2-64.exe 2026-10-14) takes from that query, sits on the NE-SW triangle plus
-the slot's zOffset for 4535 / 4535. The query's code is still not located, and
-the renderer's own terrain index buffer was not read, so the split is
-*derived*, not read. `world_dat.zones_collision_terrain_is_client_ground` checks
-that `CollisionIndex`'s terrain equals the NE-SW triangle at every zone instance
-(Queensdale: 4381 colliders, previously 479 more than 1 unit off, 243 of
+spec, Task 13). NE-SW is the client's ground query as measured (the z row above: `ZnPlacement` `0x140cc2880`,
+Gw2-64.exe 2026-10-14). The query's code is still not located, and the renderer's own terrain index buffer was not
+read, so the split is *derived*, not read (the collider's own test splits NE-SW too, §1.6).
+`world_dat.zones_collision_terrain_is_client_ground` checks that `CollisionIndex`'s terrain equals the NE-SW triangle at
+every zone instance (Queensdale: 4381 colliders, previously 479 more than 1 unit off, 243 of
 them floating; now 0, worst 0.001 units on all three test maps).
-| scale = `scaleRange[0] + Δ·k` | 4750 / 4750, Δ = 99/1280 global | **measured** (and read in the code) |
-| `collideData` = the ground (normal, z) | z 215 / 215, normal 53 / 53 | **measured** |
 
-**Proven now.** The client uses the anchor and slot rule. The anchor is the
-decoded cell's vertex, the slot is `(f >> 1) & 7`, and the layer is
-`(f >> 4) − 1`. The rule is read in the code and reproduces all 4750
-colliders. U3 (tilt is ground alignment) is answered: only for ground-aligned
-models.
-
-Scratch scripts and dumps for this amendment are not committed (the spec's
-rule): `sim.py`, `validate.py`, `fitn*.py`, `zones.py`, and the dumps from
-`CM_ZONE_SAMPLES` (`*.csv`, `*.terrain.csv`, `*.zones.csv`, `*.layers.csv`,
-`*.unmatched.csv`).
+U3 (tilt is ground alignment) is answered: only for ground-aligned models. The scratch scripts and dumps
+(`CM_ZONE_SAMPLES` writes the dumps) are not committed.
 
 ### 1.4 Trees placed as props: `prp2` — decoded and exported
 
@@ -527,7 +472,10 @@ of them and on 77 % of everything: [gw2-proofs.md](gw2-proofs.md)). The best tre
 the model's AMAT: a VS with `VegPara` (§1.3). How many prop models use such
 shaders is in §6.4 (a sample: 11 % of placements).
 
-### 1.5 Decals: `dcal` — NOT decoded
+### 1.5 Decals: `dcal`
+
+**Superseded 2026-12-22:** decoded and drawn, see [gw2-map-decals.md](gw2-map-decals.md). What follows is the
+first look.
 
 `PackMapDecalsV10.decals[]` = `{position, extents, rotation (float3 each),
 textureScaleUV0/1, textureOffsetUV0/1, gridSize, materialFilename,
@@ -617,88 +565,40 @@ guards for the tile rule. `manifest.terrain.holes`: `rule` names the chunk rule,
 "client-rule". `transferDefault` is still "skip" (the owner decides whether the terrain-project transfer
 takes them now). A chunk with only one of the two bits would be cut from both and warned about.
 
-**History, superseded by the above** (kept for the numbers; the tile rule below is wrong):
+**History: the tile rule, wrong and replaced on 2026-12-21** (kept for the numbers and for what was tried):
 
-**Read from Gw2-64.exe (Ghidra, TrnMap / TrnCreate area):** the loader copies `tileFlagArray`
-(asserting count == dimX · dimY / 16) and keeps `chunkFlags` per chunk (bit 1 inverted, bits 2, 4,
-8, 0x20 kept). The tile getter reads `(flags[i >> 4] >> ((i & 15) · 2)) & 3` with `i = y · dimX + x`,
-**row-major from the north-west** (not chunk-tiled), and its one caller passes the code to the
-chunk's `surfaceIndexArray[code]`: the code is the tile's **surface** (footsteps etc.), not a hole.
-The terrain AMAT (198156 / 198157) has no hole mask: its two discards are a uniform fade test and a
-screen-space dither (LOD cross-fade).
-
-**Holes (MATCHED, not read):** tile code **2 or 3** in a chunk whose `chunkFlags` has bit 2 or 4
-(Comosus Isle: 6 of 143 chunks are 7, the rest 1). On Comosus this cuts exactly the terrain over a
-cave mouth the user cut by hand (code 2) and the terrain walls inside the Leyspire cave (code 3), and
-opens nothing on the seabed; every code-2 tile (any chunk) cut the seabed. The exporter cuts these tiles (TerrainChunk::holes: Unity holes PNG, cell mesh quads).
-**Proof still wanted:** the client code that reads the chunk flag bits.
-
-**WP07 (2026-11-19): diagnostics, rule still UNPROVEN.** The rule is unchanged (no Ghidra pass in WP07),
-and its output is now labelled so the consumers can tell padding from map holes and rule from proof:
-
-- `manifest.terrain.holes`: `rule`, `ruleStatus` "UNPROVEN", `read` (the rule ran) / `why`, the chunks
-  with hole tiles `[{chunk [cx, cy], tiles, chunkFlags, status "rule-derived-unconfirmed"}]`, `holeChunks`,
-  `holeTiles`, `chunkFlagsHistogram`, `tileCodes` and `tileCodesInFlaggedChunks` (tiles per 2-bit code),
-  and `transferDefault` "skip": the terrain-project transfer leaves rule-derived holes out until the rule
-  or the user confirms them (plan default). GW2Porting keeps cutting them.
-- `unityTerrain.tiles[]`: `holes` (unchanged: padding and map holes, black) plus `paddingTiles` and
-  `mapHoles` {`png` = `terrain/<tile>_maphole.png` (map holes alone, black, row 0 north), `tiles`,
-  `chunks`, `rule` "UNPROVEN", `status` "rule-derived-unconfirmed"} or null.
-- build_terrain names a tileFlagArray / chunkFlags pair whose sizes do not fit the chunk grid
-  ("terrain: hole tiles not read (...)") instead of cutting nothing silently.
-
-Measured on the WP07 re-exports: Janthir Syntri 3415804 has chunkFlags 1 ×597, 7 ×2, 0 ×1; the two
-7-chunks (4, 14) and (3, 17) hold 517 and 536 code-2|3 tiles (tiles t4_12 and t0_16), 1053 in all; tile
-codes over the map 149 356 / 111 298 / 99 855 / 253 891 (codes 0-3), and 265 / 730 / 157 / 896 inside the
-two flagged chunks, so the rule cuts 1053 of their 2048 tiles (about half), a blotchy pattern that looks like painting
-noise rather than caves (UNPROVEN either way). Lowland Shore 3414888 has no chunk with bit 2 or 4 and no
-hole tile (results in docs/superpowers/plans/wp07-results.md).
-
-**rg1 (2026-12-04): Spirit Vale's flagged words are floats, not codes — no holes cut there.** The rule had cut
-64 934 of Spirit Vale's (1151420) tiles: every one of its 122 flagged chunks (chunkFlags 7) about half cut, in
-6 319 pieces of which 3 047 single tiles; 382 132 of 512 000 cell terrain triangles were left. Measured
-against the game's own collision (`havk` instances, a vertical ray through every hole tile): 99.9 % of those
-tiles have no collision anywhere in their column (the chunks are the non-playable backdrop; 107 of the 122
-also have an all-0xFFFF `surfaceIndexArray`, so no surface lookup ever reads their codes). Their
-`tileFlagArray` words are float bit patterns: 80.9 % have an exponent byte of 0x70-0x88 (BF800000 = -1.0f,
-BF7E98FD, BF5DB3D8 ...), against 1.8 % on Comosus (3718508), 0.6 % on Lion's Arch (191000) and 2.3 % on
-Janthir (3415804), whose holes are coherent (Comosus 11 pieces, Lion's Arch 3, no single tiles; 99.98 % of
-Comosus's hole tiles have collision in their column). So build_terrain judges the flagged words first: when
-more than half of the (at least 1024) flagged tiles sit in float-like words the map's words are not tile
-codes, `holes.read` is false with that `why`, and nothing is cut (TerrainHoleStats::floatTilesFlagged).
-Comosus, Lion's Arch and Janthir keep 17 353 / 10 402 / 1 053 hole tiles. CollisionIndex::build now leaves
-hole tiles out of its terrain too, so the export and the scene's index agree wherever holes are cut. The rule
-itself is still UNPROVEN.
-
-**R13 (2026-12-04): judged per chunk, on the mask's shape.** The map-wide float vote above could keep a genuine
-packed mask out (0xBFAAAAAA reads as a float and as sixteen hole codes) and could not tell a mixed map's chunks
-apart. Measured per flagged chunk (4-connected pieces of the code-2|3 tiles, single-tile pieces): Comosus's 6,
-Lion's Arch's 11 and Janthir's 2 hole chunks have at most 10 pieces and 3 single tiles; every one of Spirit Vale's
-122 has at least 37 pieces and 12 single tiles. The float share does not separate them per chunk (Spirit Vale's
-8 chunks at rows 21-24 have no float words at all, and 4 of its chunks have surfaces assigned); collision does not
-either (Lion's Arch (18, 3), (0, 11) and (1, 11) are whole-chunk holes with no collision under them). So
-build_terrain leaves a flagged chunk solid when its mask has >= 16 pieces and >= 8 single tiles
-(TerrainHoleStats::noiseChunks / noiseTiles, manifest `terrain.holes.noise`), an inference from these four maps.
-`holes.read` is true again on Spirit Vale (the rule ran): 0 holes cut, 122 noise chunks (64 934 tiles). Every
-consumer asks terrain_tile_is_hole: the map window's draw (its own index buffer for a chunk with holes),
-CollisionIndex (walking, surface rays), the cell meshes, the Unity hole PNGs, the single-glb export and the
-manifest counts.
-
-Older notes:
-
-- `trn.tileFlagArray` holds `dimX · dimY / 16` dwords (Queensdale 34 048 =
-  896 · 608 / 16; Lion's Arch 14 592; Spirit Vale 16 000), so **2 bits per
-  terrain tile** is the natural reading. On Queensdale and Lion's Arch the
-  commonest values are `0xFFFFFFFF`, `0`, `0xAAAAAAAA`, `0x55555555` (2-bit
-  patterns). Spirit Vale's include `0x3F800000` (= 1.0f) and values near
-  `0xBF7Fxxxx`, which look like floats, not flags. Whether any bit means "hole"
-  is UNPROVEN. **Proof:** render a map's tiles by their 2-bit code against a
-  known cave mouth or a known hole, or find the client code that reads the
-  array.
-- `trn.chunkArray[].chunkFlags`: Queensdale 0 ×520, 1 ×12; Lion's Arch 0 ×215,
-  6 ×13; Spirit Vale 7 ×122, 1 ×92, 9 ×36. Meaning UNPROVEN.
-- No map so far needs holes to be walkable: castlemist's walker already uses
-  terrain ∪ `havk`, and Spirit Vale's raid floors are props.
+- **The tile rule (matched, never read):** cut the tiles of code **2 or 3** in a chunk with bit 2 or 4. On Comosus Isle
+  (6 of 143 chunks are 7, the rest 1) it cut the terrain over a cave mouth the user had cut by hand (code 2) and the
+  terrain walls inside the Leyspire cave (code 3), and opened nothing on the seabed; cutting every code-2 tile of any
+  chunk cut the seabed. It kept 17 353 / 10 402 / 1 053 hole tiles on Comosus, Lion's Arch and Janthir.
+- The codes are stored **row-major from the north-west** (not chunk-tiled), `dimX · dimY / 16` dwords (Queensdale 34 048
+  = 896 · 608 / 16; Lion's Arch 14 592; Spirit Vale 16 000). The terrain AMAT (198156 / 198157) has no hole mask: its two
+  discards are a uniform fade test and a screen-space dither (LOD cross-fade).
+- **WP07 (2026-11-19)** only labelled the output (docs/superpowers/plans/wp07-results.md; the status strings then:
+  "UNPROVEN", "rule-derived-unconfirmed"; `mapHoles` {`png` = `terrain/<tile>_maphole.png`, map holes alone, black, row
+  0 north}, `paddingTiles`) and added the manifest counts `holeChunks`, `holeTiles`, `chunkFlagsHistogram`,
+  `tileCodes`, `tileCodesInFlaggedChunks`. Janthir Syntri 3415804: chunkFlags 1 ×597, 7 ×2, 0 ×1; the 7-chunks (4, 14) and (3, 17) hold
+  517 and 536 code-2|3 tiles (tiles t4_12 and t0_16); tile codes over the map 149 356 / 111 298 / 99 855 / 253 891 (codes
+  0-3), 265 / 730 / 157 / 896 inside the two chunks. build_terrain names a tileFlagArray / chunkFlags pair whose sizes do
+  not fit the chunk grid ("terrain: hole tiles not read (...)") instead of cutting nothing silently.
+- **rg1 (2026-12-04): Spirit Vale's flagged words are floats, not codes.** The tile rule cut 64 934 tiles there, every
+  one of its 122 flagged chunks (chunkFlags 7) about half, in 6 319 pieces of which 3 047 single tiles; 382 132 of
+  512 000 cell terrain triangles were left. 99.9 % of those tiles have no `havk` collision in their column (non-playable
+  backdrop; 107 of the 122 also have an all-0xFFFF `surfaceIndexArray`). 80.9 % of the words have an exponent byte of
+  0x70-0x88 (BF800000 = -1.0f, BF7E98FD, BF5DB3D8, 0x3F800000 = 1.0f, 0xBF7Fxxxx ...), against 1.8 % on Comosus (3718508), 0.6 % on
+  Lion's Arch (191000) and 2.3 % on Janthir (3415804), whose holes are coherent (Comosus 11 pieces, Lion's Arch 3, no
+  single tiles; 99.98 % of Comosus's hole tiles have collision in their column). First guard: a map-wide float vote (more
+  than half of the at least 1024 flagged tiles).
+- **R13 (2026-12-04): a guard per chunk on the mask's shape.** The vote could keep a genuine packed mask out
+  (0xBFAAAAAA reads as a float and as sixteen hole codes). Pieces (4-connected) and single tiles per flagged chunk:
+  Comosus's 6, Lion's Arch's 11 and Janthir's 2 hole chunks at most 10 pieces and 3 single tiles; each of Spirit Vale's
+  122 at least 37 pieces and 12 single tiles; the limit was >= 16 pieces and >= 8 single tiles. The float share does not
+  separate them per chunk (Spirit Vale's 8 chunks at rows 21-24 have no float words at all, and 4 of its chunks have
+  surfaces assigned); collision does not either (Lion's Arch (18, 3), (0, 11) and (1, 11) are whole-chunk holes with no
+  collision under them).
+- On Queensdale and Lion's Arch the commonest words are `0xFFFFFFFF`, `0`, `0xAAAAAAAA`, `0x55555555`.
+  `chunkFlags`: Queensdale 0 ×520, 1 ×12; Lion's Arch 0 ×215, 6 ×13; Spirit Vale 7 ×122, 1 ×92, 9 ×36.
+- castlemist's walker already uses terrain ∪ `havk`, and Spirit Vale's raid floors are props.
 
 ### 1.7 Other ground-related chunks — NOT decoded
 
@@ -712,15 +612,13 @@ Older notes:
 
 ### 1.8 Summary of what is missing for this work
 
-| needed | chunk / field | castlemist today | research to do |
-|---|---|---|---|
-| foliage placements | `zon2` | native RLE walk, first model only, no jitter, not in `WorldScene` | own decoder from the template; `flags` low nibble; jitter, rotation, scale, probability, RNG |
-| foliage wind | foliage AMAT VS (`Wind`, `WindGust`, `VegPara`, vertex `COLOR`) | read 2026-10-23: two variants, grass (77876, 189570: xy sway by COLOR.a + an engine noise texture) and tree (56795, 69668, 47468, 57606, 78966: COLOR R/G/B/A branch, phase, edge, bend; VegPara = the material's grvegp); transcribed in GW2Core.cginc (_VegMode) | trace the client's Wind / WindGust from PackMapEnvDataWind (azimuth, elevation, noise, speed, gust, gustFreq, gustSpeed; exported raw as environment.wind) and the noise texture |
-| decals | `dcal` | not read | conform rule (`gridSize`, `surfaceBias`, `projection`), `flags`, UV fields |
-| holes | `trn.chunkArray[].chunkFlags` | read from the client 2026-12-21: a chunk with bit 2 is not drawn, with bit 4 not collided; cut whole (§1.6) | bit 0x20; a look at the two Janthir places in the map window |
-| ground repeat | `tiling` | PROVEN 2026-12-22: `tiling[1]` per chunk, used in the export | none |
-| height sentinels | `trn.heightMapArray` values 10000 / 4999.9995 | kept as stored | count and map them |
-| tree flag on props | `prp2 flags` | read, unnamed | bit census against VegPara models |
+| needed | chunk / field | state |
+|---|---|---|
+| foliage placements | `zon2` | done (§1.3) |
+| foliage wind | foliage AMAT VS (`Wind`, `WindGust`, `VegPara`, vertex `COLOR`) | read 2026-10-23: two variants, grass (77876, 189570: xy sway by COLOR.a + an engine noise texture) and tree (56795, 69668, 47468, 57606, 78966: COLOR R/G/B/A branch, phase, edge, bend; VegPara = the material's grvegp); transcribed in GW2Core.cginc (_VegMode). To do: trace the client's Wind / WindGust from PackMapEnvDataWind (azimuth, elevation, noise, speed, gust, gustFreq, gustSpeed; exported raw as environment.wind) and the noise texture |
+| decals | `dcal` | done ([gw2-map-decals.md](gw2-map-decals.md)) |
+| holes | `trn.chunkArray[].chunkFlags` | read from the client (§1.6); open: bit 0x20 |
+| tree flag on props | `prp2 flags` | no flag separates trees (§1.4) |
 
 ---
 
@@ -994,10 +892,6 @@ steps above hold.
 
 ## 6. Props: Terrain trees, details, or instances
 
-> World-foliage status (2026-10-18): the Terrain-tree / detail / instance split
-> in this section is built (spec D7-D8; amendment 2026-10-18 in
-> `docs/superpowers/specs/2026-10-16-world-foliage-design.md`).
-
 ### 6.1 Rules
 
 | source | Unity target | why |
@@ -1098,10 +992,6 @@ not the whole map.
 
 ## 8. Pipeline proposal
 
-> Built as the world-foliage work (sub-project 5); see the spec and its
-> amendments (`docs/superpowers/specs/2026-10-16-world-foliage-design.md`,
-> 2026-10-18 Task 16) for what changed from this proposal.
-
 ### 8.1 world
 
 1. **`ZoneScatter` in `WorldScene`** (new struct, `world/scatter.h`): layer
@@ -1178,17 +1068,15 @@ not the whole map.
 3. `dcal` mesh decals.
 4. Splat mode (layers, control maps, flipped layer PNGs).
 5. Research items, each a small note amendment: zone jitter/RNG, foliage wind
-   VS, `tileFlagArray`, `uvScale`, sentinels.
+   VS, `tileFlagArray`, `uvScale`, sentinels. (Since answered: §1.3, §1.6, §1.1; the wind VS in §1.8.)
 
 ### 8.5 Risks and unknowns
 
 | risk | status |
 |---|---|
-| zone scatter exact positions, rotation, scale, probability, RNG | UNPROVEN; density per cell only |
+| zone scatter exact positions, rotation, scale | read from the client: type 3 validated, types 1-2 transcribed (§1.3) |
 | zone layer `type` meaning (detail vs tree split) | LIKELY (2026-12-22): type 3 is trees, plants and rocks, types 1 and 2 are ground cover. All 37 zone models with a `Prop\Tree` path sit in type 3 layers only; 9 of the 11 with a `Groundcover` path sit in type 1 or 2 only ([gw2-proofs.md](gw2-proofs.md)) |
-| `flags` low nibble meaning | UNPROVEN |
-| foliage wind formula | UNPROVEN (uniforms proven present) |
-| ground repeat | PROVEN 2026-12-22: `tiling[1]` per chunk, used in the export |
+| foliage wind formula | VS read 2026-10-23 (§1.8); the client's Wind values UNPROVEN |
 | splat height-bias and `modx` lost in Built-in splat | known loss; baked-layer mode avoids it |
 | heightmap row order / alphamap texel centre in Unity | UNPROVEN until the terrain frame check passes |
 | Unity heightmap bit depth | UNPROVEN (16 assumed; 15 also fine) |
@@ -1196,8 +1084,6 @@ not the whole map.
 | TerrainCollider diagonal vs `CollisionIndex` | UNPROVEN; re-run the 32-ray test |
 | VRChat avatar-load stutter with Terrain, lightmaps on terrain and details | reported (2023, 2017-19); current status UNPROVEN |
 | instanced details unlit by lightmaps / probes | documented Unity limitation |
-| holes in GW2 data (`chunkFlags` bits 2 and 4, whole chunks) | read from the client 2026-12-21 (§1.6) |
-| height sentinel values 10000 / 4999.9995 | UNPROVEN |
 | Quest viability of foliage at GW2 density (217 k on Queensdale) | not viable in full (inference from 250 k triangle budget) |
 
 ---
@@ -1208,8 +1094,8 @@ not the whole map.
   Cite, never copy. Note: `gw2model.hpp`'s `parseMapZones` comment says it was
   "Ported from Tyria3D's ZoneRenderer". **If that port follows T3D's code
   rather than only its behaviour, castlemist may already contain GPL-derived
-  code**; this is for the user to review. A new `world` decoder should be
-  written from the template and the data, not from that function or T3D.
+  code**; this is for the user to review. (The reader was replaced since: `parseZon2` / `walkZoneFlags` follow the
+  client's decode, `gw2model.hpp`.)
 - **Mesh → heightmap** (raycast sampling, e.g. the Unity-forum
   "Object2Terrain" style scripts,
   [discussions.unity.com](https://discussions.unity.com/t/how-can-i-turn-multiple-objects-into-a-single-terrain/118635)):
@@ -1240,7 +1126,6 @@ not the whole map.
    (Nature/Terrain/Standard, or a bought one such as MicroSplat), or must
    everything be Poiyomi (which means staying on mesh terrain)?
 5. **Wind**: do trees and grass need to sway (a custom vertex shader)?
-6. **Licence**: review `parseMapZones`' Tyria3D port before anything builds on
-   it?
+6. **Licence**: review `parseMapZones`' Tyria3D port (§9).
 7. **Both modes in one scene**: keep the mesh terrain as a fallback alongside
    Unity Terrain (doubles the import, lets the user switch), or one only?

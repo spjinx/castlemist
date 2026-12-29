@@ -10,7 +10,9 @@ makes them again, or asks for them.
 | `content_map.bin` | setup | the content map |
 | `content_names.tsv` | setup | game names |
 | `data_stamps.json` | setup | which game version each file is for ([Data status](../using/tools/data-status.md)) |
+| `npc_catalogue.json`, `npc_facts.bin` | NPC catalogue | the NPCs, and which lines and scenes are theirs |
 | `character_looks.json` | Character Ripper | saved looks |
+| `dress_looks.json` | Character Ripper | looks from the Dress up page |
 | `%APPDATA%\castlemist\api_keys.dpapi` | Character Ripper | your [API keys](../using/tools/api-keys.md), encrypted |
 | `dumps\binaries\bink2w64.dll` | you (optional) | the video player for [cinematics](../using/viewers/cinematics.md) |
 

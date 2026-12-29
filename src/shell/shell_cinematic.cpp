@@ -5,6 +5,7 @@
 #include "shell_cinematic.h"
 
 #include "shell_app.h"
+#include "shell_cinematic_stage.h"
 #include "shell_win32.h"
 
 #include "castlemist/ui/shell_bridge.h"
@@ -162,6 +163,13 @@ CinematicViewer::CinematicViewer(App& app)
     group_model_->rows = &groups_;
     group_model_->paint = &g_paint;
     track_model_->paint = &g_paint;
+    CinematicStage::Voice voice;
+    voice.play = [this](uint32_t id) {
+        if (session_ && bank_index_) session_->play_voice(id, "voice " + std::to_string(id));
+    };
+    voice.stop = [this] { stop(); };
+    voice.words = [this](int text) { return words_of(text); };
+    stage_ = std::make_unique<CinematicStage>(app_, std::move(voice));
     wire();
 }
 
@@ -170,6 +178,7 @@ CinematicViewer::~CinematicViewer() { shutdown(); }
 void CinematicViewer::shutdown() {
     alive_.reset();
     clock_.stop();
+    if (stage_) stage_->shutdown();
     session_.reset();
 }
 
@@ -232,6 +241,7 @@ void CinematicViewer::ensure_session(const std::string& dat_path, uint32_t bank_
 
 void CinematicViewer::close() {
     clock_.stop();
+    if (stage_) stage_->set_scene(nullptr, -1, dat_path_);
     if (session_) session_->close();
 }
 
@@ -263,6 +273,7 @@ void CinematicViewer::entry_applied(uint32_t) {
 void CinematicViewer::show_movie(bool movie) {
     cm::set_cinematic_movie(movie);
     if (movie) {
+        stage_->show(false);
         stop();
     } else {
         cm::cinematic_pause_movie();
@@ -326,12 +337,14 @@ void CinematicViewer::rebuild_scene() {
     if (view && static_cast<size_t>(sequence_) >= view->sequence.size()) sequence_ = 0;
     v.set_many_sequences(view && view->sequence.size() > 1);
     select_sequence(sequence_);
+    stage_->show(v.get_tab() == 3);
 }
 
 void CinematicViewer::select_sequence(int sequence) {
     const auto& v = app_.ui->global<CineView>();
     const ex::CinematicView* view = g_paint.view;
     sequence_ = sequence;
+    if (stage_) stage_->set_scene(view ? session_->state().view : nullptr, sequence_, dat_path_);
     group_ = -2;
     v.set_current_group(-1);
     v.set_detail("");
@@ -428,27 +441,41 @@ void CinematicViewer::rebuild_detail() {
     track_model_->reset();
 }
 
+std::string CinematicViewer::voice_text(uint32_t voice) const {
+    const cm::CinematicState* s = state();
+    if (!s) return {};
+    if (!s->lookup_done) return "(looking up voice " + std::to_string(voice) + "\xE2\x80\xA6)";
+    const auto it = std::lower_bound(s->voices.begin(), s->voices.end(), voice,
+                                     [](const ex::CinematicVoiceText& a, uint32_t b) { return a.voiceId < b; });
+    if (it == s->voices.end() || it->voiceId != voice) return {};
+    if (!it->text.empty()) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, it->text.data(), static_cast<int>(it->text.size()), nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<size_t>(std::max(0, n)), '\0');
+        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, it->text.data(), static_cast<int>(it->text.size()), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+    if (it->textId) return "(text " + std::to_string(it->textId) + " of voice " + std::to_string(voice) + " did not resolve)";
+    return "(the text packs name no text for voice " + std::to_string(voice) + ")";
+}
+
+/// What text resource @p text says, for the line under the 3D picture.
+std::string CinematicViewer::words_of(int text) const {
+    for (const cm::CineLineRow& r : lines_) {
+        const cm::CinematicState* s = state();
+        if (!s || r.line < 0 || static_cast<size_t>(r.line) >= s->lines.size()) continue;
+        if (s->lines[static_cast<size_t>(r.line)].text != text || !r.text_known) continue;
+        return r.speaker.empty() ? r.text : r.speaker + ": " + r.text;
+    }
+    return {};
+}
+
 void CinematicViewer::rebuild_lines() {
     const cm::CinematicState* s = state();
     const ex::CinematicView* view = g_paint.view;
     lines_.clear();
     std::vector<CineLineItem> items;
     if (s && view) {
-        auto voice_text = [s](uint32_t voice) -> std::string {
-            if (!s->lookup_done) return "(looking up voice " + std::to_string(voice) + "\xE2\x80\xA6)";
-            const auto it = std::lower_bound(s->voices.begin(), s->voices.end(), voice,
-                                             [](const ex::CinematicVoiceText& a, uint32_t b) { return a.voiceId < b; });
-            if (it == s->voices.end() || it->voiceId != voice) return {};
-            if (!it->text.empty()) {
-                const int n = WideCharToMultiByte(CP_UTF8, 0, it->text.data(), static_cast<int>(it->text.size()), nullptr, 0, nullptr, nullptr);
-                std::string out(static_cast<size_t>(std::max(0, n)), '\0');
-                if (n > 0) WideCharToMultiByte(CP_UTF8, 0, it->text.data(), static_cast<int>(it->text.size()), out.data(), n, nullptr, nullptr);
-                return out;
-            }
-            if (it->textId) return "(text " + std::to_string(it->textId) + " of voice " + std::to_string(voice) + " did not resolve)";
-            return "(the text packs name no text for voice " + std::to_string(voice) + ")";
-        };
-        lines_ = cm::cine_line_rows(*view, s->lines, -1, voice_text);  // every sequence: each row names its own
+        lines_ = cm::cine_line_rows(*view, s->lines, -1, [this](uint32_t voice) { return voice_text(voice); });  // every sequence: each row names its own
         const bool live = s->playback.loading || (session_ && session_->playing());
         for (const cm::CineLineRow& r : lines_) {
             CineLineItem it{};
@@ -479,6 +506,7 @@ void CinematicViewer::rebuild_lines() {
         tabs.push_back(CineTabItem{ss("Timeline"), ss(std::to_string(groups))});
         tabs.push_back(CineTabItem{ss("Dialogue"), ss(std::to_string(lines_.size()))});
         tabs.push_back(CineTabItem{ss("Resources"), ss(s ? std::to_string(s->resources.size()) : std::string())});
+        tabs.push_back(CineTabItem{ss("3D"), ss("")});
     }
     tabs_model_->set_vector(std::move(tabs));
 }
@@ -541,7 +569,10 @@ void CinematicViewer::push_playback() {
 
 // ----------------------------------------------------------------- actions --
 
-void CinematicViewer::select_tab(int tab) { app_.ui->global<CineView>().set_tab(tab); }
+void CinematicViewer::select_tab(int tab) {
+    app_.ui->global<CineView>().set_tab(tab);
+    stage_->show(tab == 3);
+}
 
 void CinematicViewer::open_sequence_menu(float x, float y) {
     const ex::CinematicView* view = g_paint.view;

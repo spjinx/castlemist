@@ -221,6 +221,23 @@ CM_TEST(shell_map_props, picture_store_is_bounded) {
     CHECK(c.find(3) == nullptr);
 }
 
+// The list's picture shows a model as most of its placements on this map look.
+CM_TEST(shell_map_props, the_look_most_placements_have) {
+    castlemist::world::WorldScene s;
+    s.models = {{10}};
+    s.props.resize(5);
+    s.props[1].blit[0] = 7;
+    s.props[2].blit[0] = 8;
+    s.props[2].color[2] = 0xFF;
+    s.props[3] = s.props[2];
+    s.props[3].constants = {{"prkfall", {1, 1, 0, 0}, 0}};   // no matter to a picture
+    const auto look = sh::map_prop_look(s, {0, 1, 2, 3, 99});
+    CHECK_EQ(look.blit[0], 8u);
+    CHECK_EQ(int(look.color[2]), 0xFF);
+    CHECK(sh::map_prop_look(s, {4, 1}) == castlemist::world::PropSwap{});   // the first of equals
+    CHECK(sh::map_prop_look(s, {}) == castlemist::world::PropSwap{});
+}
+
 CM_TEST(shell_map_props, pictures_are_made_off_thread_and_the_last_wish_counts) {
     struct Gate {
         std::mutex m;
@@ -232,21 +249,22 @@ CM_TEST(shell_map_props, pictures_are_made_off_thread_and_the_last_wish_counts) 
     auto g = std::make_shared<Gate>();
     sh::MapPropPictures::Make make = [g](const sh::MapPropWant& w) {
         std::unique_lock<std::mutex> l(g->m);
-        g->made.push_back(w.file_id);
+        g->made.push_back(w.model);
         g->thread = std::this_thread::get_id();
         g->cv.notify_all();
         g->cv.wait(l, [&] { return g->open; });
-        if (w.file_id == 3) throw std::runtime_error("bad model");
+        if (w.model == 3) throw std::runtime_error("bad model");
         sh::MapPropPicture p;
         p.size = 1;
         p.rgba = {1, 2, 3, 4};
         return p;
     };
     auto pics = std::make_unique<sh::MapPropPictures>(std::move(make));
-    pics->want({{1, nullptr}, {2, nullptr}});
+    // Models 1 and 4 are one file with two material sets: a picture each.
+    pics->want({{1, 90, nullptr, 7}, {2, 91, nullptr}});
     CHECK(wait_for([&] { const std::lock_guard<std::mutex> l(g->m); return g->made.size() == 1; }));
     // The list scrolled on: 2 is no longer wanted; 1 is in hand and not asked for twice.
-    pics->want({{3, nullptr}, {1, nullptr}, {4, nullptr}, {4, nullptr}});
+    pics->want({{3, 92, nullptr}, {1, 90, nullptr, 7}, {4, 90, nullptr, 8}, {4, 90, nullptr, 8}});
     CHECK_EQ(pics->waiting(), size_t(3));
     {
         const std::lock_guard<std::mutex> l(g->m);
@@ -257,10 +275,10 @@ CM_TEST(shell_map_props, pictures_are_made_off_thread_and_the_last_wish_counts) 
     const std::vector<sh::MapPropPicture> done = pics->take();
     CHECK_EQ(done.size(), size_t(3));
     if (done.size() != 3) return;
-    CHECK_EQ(done[0].file_id, 1u);
-    CHECK_EQ(done[1].file_id, 3u);
+    CHECK_EQ(done[0].model, 1u);
+    CHECK_EQ(done[1].model, 3u);
     CHECK_EQ(done[1].size, 0);   // it failed: nothing to show, and the worker lives on
-    CHECK_EQ(done[2].file_id, 4u);
+    CHECK_EQ(done[2].model, 4u);
     CHECK_EQ(done[2].size, 1);
     CHECK(pics->take().empty());
     CHECK(g->thread != std::this_thread::get_id());
@@ -271,7 +289,7 @@ CM_TEST(shell_map_props, pictures_are_made_off_thread_and_the_last_wish_counts) 
         g->open = false;
         g->made.clear();
     }
-    pics->want({{5, nullptr}, {6, nullptr}});
+    pics->want({{5, 93, nullptr}, {6, 94, nullptr}});
     CHECK(wait_for([&] { const std::lock_guard<std::mutex> l(g->m); return g->made.size() == 1; }));
     const auto t0 = std::chrono::steady_clock::now();
     pics.reset();
@@ -328,7 +346,7 @@ CM_TEST(shell_map_props, real_prop_has_a_picture) {
     load_dat_file(dat, path);
     // Prop\Architecture\Valley\Divinitystands\Breadbasket2.amdl2 (gw2-collision-manifest.md)
     const auto t0 = std::chrono::steady_clock::now();
-    const sh::MapPropPicture p = sh::make_map_prop_picture(dat, {91409, nullptr}, 96);
+    const sh::MapPropPicture p = sh::make_map_prop_picture(dat, {0, 91409, nullptr}, 96);
     std::printf("    %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     CHECK_EQ(p.size, 96);
     CHECK_EQ(p.rgba.size(), size_t(96 * 96 * 4));
@@ -341,5 +359,5 @@ CM_TEST(shell_map_props, real_prop_has_a_picture) {
     CHECK(solid > 96 * 96 / 20);
     CHECK(solid < 96 * 96);
     CHECK(coloured > solid / 4);   // textured, not the plain grey of a missing texture
-    CHECK_EQ(sh::make_map_prop_picture(dat, {4294967295u, nullptr}, 96).size, 0);
+    CHECK_EQ(sh::make_map_prop_picture(dat, {0, 4294967295u, nullptr}, 96).size, 0);
 }

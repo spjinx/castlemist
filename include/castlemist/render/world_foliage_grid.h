@@ -66,6 +66,7 @@ struct FoliageGrid {
     /// 16 per instance: its row-vector world, the scene's column-major bytes
     /// as they are (colmajor_to_rowvec is the same bytes).
     std::vector<float> world;
+    std::vector<uint32_t> tint;        ///< per instance: world::zone_instance_tint
     std::vector<uint32_t> mesh;        ///< per instance: its model; UINT32_MAX = never drawn (bad model or matrix)
     uint32_t models = 0;               ///< the scene's model count the draw data was built for
     /// Model m's drawable instances, ascending: byModel[modelStart[m] .. modelStart[m + 1]).

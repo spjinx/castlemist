@@ -75,7 +75,7 @@ export global AudioView {
     in-out property <string> bank-filter;
     in property <string> bank-count;            // "38,130 banks"
     in property <string> presence-note;         // "checking the archive…", "archive not checked: …"
-    in property <string> presence-legend: "\u{25CF} in this archive   \u{25CB} named, not in it";
+    in property <string> presence-legend: "\u{25CF} in this archive   \u{25CB}\u{A0}named, not in it";
     in-out property <int> current-bank: -1;     // row of `banks`
     in-out property <length> bank-scroll-y;
     in property <string> bank-title;            // "Bank #0"
@@ -336,7 +336,7 @@ component CheckLine inherits Rectangle {
             height: 14px;
             border-radius: 3px;
             border-width: 1px;
-            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.edge(30%);
             background: root.checked ? Theme.accent : transparent;
             Text {
                 visible: root.checked;
@@ -783,16 +783,17 @@ component IndexView inherits Rectangle {
                 }
                 BankList { vertical-stretch: 1; narrow: root.bank-w < 210px; }
                 Rectangle {
-                    height: 26px;
+                    height: max(26px, legend.preferred-height + 10px);
                     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
-                    Text {
+                    legend := Text {
                         x: 12px;
-                        width: parent.width - 24px;
+                        width: root.bank-w - 24px;
+                        height: parent.height;
                         text: AudioView.presence-legend;
                         color: Theme.muted;
                         font-size: 11px;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;   // two lines in a narrow list
                     }
                 }
             }

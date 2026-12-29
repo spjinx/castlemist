@@ -109,6 +109,7 @@ std::vector<ModelPart> model_parts() {
         const int state = game ? gv::part_state(r::part_slot(p.index)) : r::submesh_visible(p.index) ? r::part_shown(p.index) : -1;
         if (state < 0) continue;
         out.push_back(p);
+        out.back().vertices = r::submesh_vertices(p.index, game ? 0 : r::submesh_lod(p.index));   // "Game 1:1" draws LOD 0
         out.back().shown = state == 1;
         out.back().picked = r::part_picked(p.index);
     }

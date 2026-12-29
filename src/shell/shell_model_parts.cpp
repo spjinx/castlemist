@@ -65,6 +65,7 @@ void ModelPartsPanel::push() {
         it.index = parts_[i].index;
         it.name = ss(to_utf8(parts_[i].name));
         it.mesh = ss(to_utf8(parts_[i].mesh));
+        it.vertices = ss(cm::format_count(static_cast<size_t>(parts_[i].vertices)) + (parts_[i].vertices == 1 ? " vert" : " verts"));
         it.shown = parts_[i].shown;
         it.picked = parts_[i].picked;
         items.push_back(std::move(it));

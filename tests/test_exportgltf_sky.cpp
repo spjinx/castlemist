@@ -9,6 +9,7 @@
 #include "castlemist/exportgltf/sky_bake.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/exportgltf/sky_project.h"
+#include "castlemist/exportgltf/star_export.h"
 #include "castlemist/exportgltf/world_folder.h"
 #include "castlemist/core/write_atomic.h"
 #include "long_path.h"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -3194,4 +3196,157 @@ CM_TEST(skybake, ground_fill_fades_below_horizon) {
     CHECK(parse_ground_fill("white", f) && f == GroundFill::White);
     CHECK(parse_ground_fill(ground_fill_name(GroundFill::Skirt), f) && f == GroundFill::Skirt);
     CHECK(!parse_ground_fill("grey", f));
+}
+
+// ---- the stars as a 3D model, and live for Unity (star_export.h) ----
+
+CM_TEST(star_export, glb_has_every_star_where_the_game_puts_it) {
+    const castlemist::test::FsSandbox sb("star_export", "glb", true);
+    const fs::path file = sb.dir / "stars.glb";
+    castlemist::format::StarField f;
+    f.present = true;
+    f.scale = 0.125f;
+    f.atlas = kAtlas;
+    const float north = -kPi / 2;
+    f.stars = {{north, 0, 0, 0.25f, 0, 0.5f},                       // on the horizon, due north
+               {0, kPi / 6, 0.25f, 0.5f, 0, 0.25f},                 // east, 30 degrees up
+               {1.0f, kPi / 2, 0.5f, 0.75f, 0.5f, 0.75f},           // the zenith
+               {std::nanf(""), 0.5f, 0, 0.25f, 0, 0.25f},           // left out
+               {0.5f, 0.5f, 0.25f, 0.25f, 0, 0.25f}};               // no width: left out
+    const eg::StarAtlas atlas{4, 4, std::vector<uint8_t>(64, 128)};
+    const std::string path = file.string();
+    const eg::StarDomeReport r = eg::write_star_dome_glb(f, atlas, path);
+    CHECK_EQ(r.error, std::string());
+    CHECK_EQ(r.stars, size_t{3});
+
+    std::ifstream in(file, std::ios::binary);
+    const std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    auto u32 = [&](size_t at) { uint32_t v = 0; std::memcpy(&v, all.data() + at, 4); return v; };
+    CHECK(all.size() > 28);
+    if (all.size() <= 28) return;
+    CHECK_EQ(u32(0), 0x46546C67u);
+    const uint32_t jsonLen = u32(12);
+    const nlohmann::json doc = nlohmann::json::parse(all.substr(20, jsonLen));
+    const char* const bin = all.data() + 20 + jsonLen + 8;
+    const auto& prim = doc["meshes"][0]["primitives"][0];
+    auto floats = [&](int accessor) {
+        const auto& a = doc["accessors"][static_cast<size_t>(accessor)];
+        const auto& bv = doc["bufferViews"][a["bufferView"].get<size_t>()];
+        const size_t n = a["count"].get<size_t>() * (a["type"] == "VEC3" ? 3 : 2);
+        std::vector<float> v(n);
+        std::memcpy(v.data(), bin + bv.value("byteOffset", size_t{0}), n * 4);
+        return v;
+    };
+    const std::vector<float> pos = floats(prim["attributes"]["POSITION"]), nrm = floats(prim["attributes"]["NORMAL"]),
+                             uv = floats(prim["attributes"]["TEXCOORD_0"]);
+    CHECK_EQ(pos.size(), size_t{3 * 4 * 3});
+    CHECK_EQ(doc["accessors"][prim["indices"].get<size_t>()]["count"].get<int>(), 18);
+    // glTF: east +X, up +Y, north -Z.
+    const float want[3][3] = {{0, 0, -1}, {std::cos(kPi / 6), 0.5f, 0}, {0, 1, 0}};
+    for (size_t s = 0; s < 3; ++s) {
+        float mid[3] = {0, 0, 0};
+        for (size_t k = 0; k < 4; ++k) {
+            const float* p = &pos[(s * 4 + k) * 3];
+            CHECK_NEAR(std::sqrt(dot3(p, p)), eg::kStarModelRadius, 1e-2f);
+            for (int i = 0; i < 3; ++i) mid[i] += p[i] / 4;
+        }
+        CHECK(angle_between(mid, want[s]) < 1e-3f);
+        CHECK(angle_between(&nrm[s * 12], want[s]) > 3.14f);   // toward the middle
+    }
+    // The north star: the u0 side to the west (left, looking north), v0 on top.
+    // Half-sizes 2500 S du / 18432 and 2500 S dv / 18432 of the radius.
+    const float hu = 2500 * 0.125f * 0.25f / 18432 * 100, hv = 2 * hu;
+    CHECK_NEAR(pos[0], -hu, 1e-3f);
+    CHECK_NEAR(pos[1], hv, 1e-3f);
+    CHECK_EQ(uv[0], 0.0f);
+    CHECK_EQ(uv[1], 0.0f);
+    CHECK_NEAR(pos[9], hu, 1e-3f);
+    CHECK_NEAR(pos[10], -hv, 1e-3f);
+    CHECK_EQ(uv[6], 0.25f);
+    CHECK_EQ(uv[7], 0.5f);
+    // The first triangle faces the middle.
+    float a[3], b[3];
+    for (int i = 0; i < 3; ++i) { a[i] = pos[3 + i] - pos[i]; b[i] = pos[6 + i] - pos[i]; }
+    const float cross[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    CHECK(dot3(cross, &nrm[0]) > 0);
+    const auto& m = doc["materials"][0];
+    CHECK_EQ(m["alphaMode"].get<std::string>(), std::string("BLEND"));
+    CHECK(m.contains("emissiveTexture"));
+    CHECK_EQ(doc["images"].size(), size_t{1});
+
+    castlemist::format::StarField none = f;
+    none.stars.clear();
+    CHECK_FALSE(eg::write_star_dome_glb(none, atlas, path).error.empty());
+    CHECK_FALSE(eg::write_star_dome_glb(f, atlas, (sb.dir / "no" / "such" / "x.glb").string()).error.empty());
+    CHECK(sb.intact());
+}
+
+// The world export's 3D stars: off, the stars are in the baked sky and nowhere else;
+// on, they are in files of their own and not in the sky. Never both.
+CM_TEST(star_export, world_has_the_stars_baked_or_live_never_both) {
+    castlemist::world::WorldScene s = castlemist::test_world::synthetic_world();
+    castlemist::test_world::SyntheticModelSource src;
+    SkyInputs in = panorama_inputs();
+    in.textures[kNE] = in.textures[kSW] = in.textures[kT] = solid(8, 10, 10, 10, 255);
+    in.sky.modes.push_back(in.sky.modes[0]);
+    in.sky.skyDistance = 24576;
+    in.sky.starFile = kStarFile;
+    in.sky.params.dayStarDensity = 0;
+    in.sky.params.nightStarDensity = 0.5f;
+    in.stars = one_star(-kPi / 2, 0.5f, 10.0f);   // a big one, so the small test picture shows it
+    in.textures[kAtlas] = solid(16, 200, 200, 200, 255);
+    s.environment.sky = in.sky;
+    const castlemist::test::FsSandbox sb("star_export", "world", true);
+    auto brightest = [](const fs::path& p) {
+        int w = 0, h = 0, n = 0;
+        std::ifstream f(p, std::ios::binary);
+        const std::string b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        uint8_t* px = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(b.data()), static_cast<int>(b.size()), &w, &h, &n, 4);
+        int best = -1;
+        for (int i = 0; px && i < w * h; ++i) best = std::max(best, static_cast<int>(px[i * 4]));
+        stbi_image_free(px);
+        return best;
+    };
+    eg::WorldFolderOptions o;
+    o.threads = 1;
+    o.texelsPerChunk = 16;
+    for (const bool live : {false, true}) {
+        const fs::path dir = sb.dir / (live ? "live" : "baked");
+        o.stars3d = live;
+        const eg::WorldFolderReport r = eg::export_world_folder(s, src, &in, dir.string(), o);
+        if (!r.ok) std::printf("    %s\n", r.error.c_str());
+        CHECK(r.ok);
+        if (!r.ok) return;
+        const nlohmann::json man = read_json(dir / "manifest.json"), sky = read_json(dir / "sky" / "sky.json");
+        const int light = brightest(dir / "sky" / "night" / "baked" / "equirect.png");
+        CHECK_EQ(man["environment"].contains("stars"), live);
+        CHECK_EQ(fs::exists(dir / "environment" / ("stars_" + std::to_string(kAtlas) + ".png")), live);
+        const nlohmann::json layers = sky["modes"][1]["layers"];
+        CHECK_EQ(std::count(layers.begin(), layers.end(), "stars"), live ? 0 : 1);
+        if (live) CHECK(light < 20);
+        else CHECK(light > 100);
+        if (!live) continue;
+        const nlohmann::json& b = man["environment"]["stars"];
+        CHECK_EQ(b["count"].get<int>(), 1);
+        CHECK_EQ(b["radius"].get<float>(), 12288.0f);
+        CHECK_EQ(b["density"][0].get<float>(), 0.0f);
+        CHECK_EQ(b["density"][1].get<float>(), 0.5f);
+        const nlohmann::json list = read_json(dir / b["file"].get<std::string>());
+        CHECK_EQ(list["scale"].get<float>(), 10.0f);
+        CHECK_NEAR(list["stars"][0][0].get<float>(), -kPi / 2, 1e-6f);
+    }
+    // A dome without a size cannot be built: the stars stay in the baked sky.
+    const float distance = in.sky.skyDistance;
+    in.sky.skyDistance = 0;
+    CHECK_FALSE(eg::can_export_live_stars(in));
+    in.sky.skyDistance = distance;
+    CHECK(eg::can_export_live_stars(in));
+    // No atlas: the option changes nothing, and says so.
+    in.textures.erase(kAtlas);
+    CHECK_FALSE(eg::can_export_live_stars(in));
+    const eg::WorldFolderReport r = eg::export_world_folder(s, src, &in, (sb.dir / "none").string(), o);
+    CHECK(r.ok);
+    CHECK_FALSE(read_json(sb.dir / "none" / "manifest.json")["environment"].contains("stars"));
+    CHECK(sb.intact());
 }

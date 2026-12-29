@@ -2,7 +2,7 @@
 // 2026-11-20). A side folder (gw2dat_cli world-export --materials-only --materials-target <live>) holds
 // materials_manifest.json, models/<id>/materials.json, textures/ (+gen) and shader_facts.json. Applying it:
 //   * compares every model's materials.json with the live one (text, then values) and the manifest fields the side
-//     carries (materialKeys, darkDecalMaterials, uvScroll);
+//     carries (materialKeys, darkDecalMaterials, uvScroll, looks);
 //   * plans the Materials/Shared .mat files: a material key that changed changes its variant and maybe its stem
 //     ("<first model>_<name>", WorldImporter.SharedMaterialStems). Where one old stem becomes one new stem that nothing
 //     else used, the .mat is MOVED to the new name, so its GUID, and every prefab, merged cell and transferred copy that
@@ -37,8 +37,9 @@ namespace Castlemist
         sealed class ModelChange
         {
             public long FileId;
+            public string Id;   // ModelEntry.AssetId: a model with several sets of materials is there once per set
             public string LiveRel, SideRel;   // models/<id>/materials.json, relative to each folder
-            public bool Materials, Keys, Dark, Scroll;
+            public bool Materials, Keys, Dark, Scroll, Looks, Layers;
             public Dictionary<string, object> SideEntry;
         }
 
@@ -140,7 +141,7 @@ namespace Castlemist
             float scale = 0.0254f;
             GameObject mapRoot = MapRoots.All(EditorSceneManager.GetActiveScene()).FirstOrDefault(g => g.name == "GW2_" + p.MapFileId);
             if (mapRoot != null) scale = mapRoot.transform.localScale.x;
-            long[] ids = p.Changes.Select(c => c.FileId).ToArray();
+            long[] ids = p.Changes.Select(c => c.FileId).Distinct().ToArray();
             long[] inPlace = ids.Where(i => !p.Remap.Contains(i)).ToArray();
             if (inPlace.Length > 0) Note(p, "materials", WorldImporter.RefreshMaterialsIn(Rel(p, p.Live), scale, ShaderMode.Castlemist, inPlace));
             if (p.Remap.Count > 0)
@@ -173,7 +174,7 @@ namespace Castlemist
         static string SpliceManifest(Plan p, string text)
         {
             var edits = new List<KeyValuePair<KeyValuePair<int, int>, string>>();
-            var byId = p.Changes.Where(c => c.Keys || c.Dark || c.Scroll).ToDictionary(c => c.FileId);
+            var byId = p.Changes.Where(c => c.Keys || c.Dark || c.Scroll || c.Looks || c.Layers).ToDictionary(c => c.Id);
             foreach (var top in Json.Members(text, 0))
             {
                 if (top.Key == "models")
@@ -182,12 +183,18 @@ namespace Castlemist
                         var mem = Json.Members(text, el.Key);
                         var fid = mem.FirstOrDefault(x => x.Key == "fileId");
                         if (fid.Key == null) continue;
-                        long id = (long)(double)MiniJson.Parse(text.Substring(fid.Value.Key, fid.Value.Value - fid.Value.Key));
+                        string id = AssetId(mem.Where(x => x.Key == "fileId" || x.Key == "permutation").ToDictionary(x => x.Key, x => MiniJson.Parse(text.Substring(x.Value.Key, x.Value.Value - x.Value.Key))));
                         if (!byId.TryGetValue(id, out ModelChange c)) continue;
                         foreach (string k in new[] { "materialKeys", "darkDecalMaterials", "uvScroll" })
                             if (!mem.Any(x => x.Key == k)) throw new InvalidOperationException("material re-export: model " + id + " has no " + k + " in the live manifest");
+                        // colour layers are newer than the live export may be (0.6.3): written after the last field then
+                        if (c.Layers && !mem.Any(x => x.Key == "colorLayers"))
+                        {
+                            int end = mem[mem.Count - 1].Value.Value, ind = Json.IndentAt(text, mem[0].Value.Key);
+                            edits.Add(Edit(new KeyValuePair<int, int>(end, end), ",\n" + new string(' ', ind) + "\"colorLayers\": " + Json.Write(Get(c.SideEntry, "colorLayers"), ind)));
+                        }
                         foreach (var x in mem)
-                            if ((x.Key == "materialKeys" && c.Keys) || (x.Key == "darkDecalMaterials" && c.Dark) || (x.Key == "uvScroll" && c.Scroll))
+                            if ((x.Key == "materialKeys" && c.Keys) || (x.Key == "darkDecalMaterials" && c.Dark) || (x.Key == "uvScroll" && c.Scroll) || (x.Key == "looks" && c.Looks) || (x.Key == "colorLayers" && c.Layers))
                                 edits.Add(Edit(x.Value, Json.Write(Get(c.SideEntry, x.Key), Json.IndentAt(text, x.Value.Key))));
                     }
                 else if (top.Key == "sharedMaterials" && p.SharedChanged)
@@ -262,17 +269,17 @@ namespace Castlemist
             WorldManifest liveM = WorldManifest.Parse(File.ReadAllText(p.Live + "/manifest.json"));
 
             // models
-            var liveModels = new Dictionary<long, Dictionary<string, object>>();
-            foreach (object o in Arr(p.LiveMan, "models")) if (o is Dictionary<string, object> d) liveModels[(long)Num(d, "fileId")] = d;
+            var liveModels = new Dictionary<string, Dictionary<string, object>>();
+            foreach (object o in Arr(p.LiveMan, "models")) if (o is Dictionary<string, object> d) liveModels[AssetId(d)] = d;
             int same = 0, formatOnly = 0;
             foreach (object o in Arr(p.SideMan, "models"))
             {
                 var sm = (Dictionary<string, object>)o;
-                long id = (long)Num(sm, "fileId");
+                string id = AssetId(sm);
                 if (!liveModels.TryGetValue(id, out Dictionary<string, object> lm)) { p.Problems.Add("model " + id + " is not in the live manifest"); continue; }
                 string lrel = Str(lm, "materials"), srel = Str(sm, "materials");
                 if (lrel == null || srel == null) continue;
-                var c = new ModelChange { FileId = id, LiveRel = lrel, SideRel = srel, SideEntry = sm };
+                var c = new ModelChange { FileId = (long)Num(sm, "fileId"), Id = id, LiveRel = lrel, SideRel = srel, SideEntry = sm };
                 string a = File.Exists(p.Live + "/" + lrel) ? File.ReadAllText(p.Live + "/" + lrel).Replace("\r\n", "\n") : null;
                 string b = File.ReadAllText(p.Side + "/" + srel).Replace("\r\n", "\n");
                 if (a != b)
@@ -283,11 +290,21 @@ namespace Castlemist
                 c.Keys = !Json.Covers(Get(lm, "materialKeys"), Get(sm, "materialKeys"));
                 c.Dark = !Json.Covers(Get(lm, "darkDecalMaterials"), Get(sm, "darkDecalMaterials"));
                 c.Scroll = !Json.Covers(Get(lm, "uvScroll"), Get(sm, "uvScroll"));
-                if (c.Materials || c.Keys || c.Dark || c.Scroll) p.Changes.Add(c); else ++same;
+                // instances[].look counts on them: the same number, in the same order
+                List<object> ll = Get(lm, "looks") as List<object>, sl = Get(sm, "looks") as List<object>;
+                if ((ll != null ? ll.Count : 0) != (sl != null ? sl.Count : 0))
+                {
+                    p.Problems.Add("model " + id + ": " + (sl != null ? sl.Count : 0) + " look(s) in the side folder, " + (ll != null ? ll.Count : 0) + " in the live one: export the map again");
+                    continue;
+                }
+                c.Looks = ll != null && !Json.DeepEqual(ll, sl);
+                List<object> sc = Get(sm, "colorLayers") as List<object>;
+                c.Layers = sc != null && !Json.DeepEqual(Get(lm, "colorLayers"), sc);
+                if (c.Materials || c.Keys || c.Dark || c.Scroll || c.Looks || c.Layers) p.Changes.Add(c); else ++same;
             }
             p.Lines.Add("models: " + p.Changes.Count + " changed, " + same + " unchanged" + (formatOnly > 0 ? " (" + formatOnly + " differ in formatting only)" : ""));
             foreach (ModelChange c in p.Changes)
-                p.Lines.Add("  " + c.FileId + ":" + (c.Materials ? " materials.json" : "") + (c.Keys ? " keys" : "") + (c.Dark ? " darkDecal" : "") + (c.Scroll ? " uvScroll" : ""));
+                p.Lines.Add("  " + c.Id + ":" + (c.Materials ? " materials.json" : "") + (c.Keys ? " keys" : "") + (c.Dark ? " darkDecal" : "") + (c.Scroll ? " uvScroll" : "") + (c.Looks ? " looks" : "") + (c.Layers ? " colour layers" : ""));
 
             // textures the changed materials name
             var tex = new HashSet<string>(StringComparer.Ordinal);
@@ -303,6 +320,15 @@ namespace Castlemist
                     else if (!SameBytes(p.Side + "/" + rel, p.Live + "/" + rel)) p.KeptTextures.Add(rel);
                 }
             }
+            // and the ones their colour layers name (textures/<fileId>.png; a missing one is the importer's warning)
+            foreach (ModelChange c in p.Changes.Where(c => c.Layers))
+                foreach (Match mt in Regex.Matches(Json.Write(Get(c.SideEntry, "colorLayers")), "\"texture\"\\s*:\\s*(\\d+)"))
+                {
+                    string rel = "textures/" + mt.Groups[1].Value + ".png";
+                    if (!tex.Add(rel) || !File.Exists(p.Side + "/" + rel)) continue;
+                    if (!File.Exists(p.Live + "/" + rel)) p.CopyTextures.Add(rel);
+                    else if (!SameBytes(p.Side + "/" + rel, p.Live + "/" + rel)) p.KeptTextures.Add(rel);
+                }
             p.Lines.Add("textures: " + tex.Count + " named, " + p.CopyTextures.Count + " to copy, " + p.KeptTextures.Count + " differ (live copy kept)");
             foreach (string t in p.KeptTextures.Take(20)) p.Lines.Add("  kept " + t);
 
@@ -322,12 +348,14 @@ namespace Castlemist
             }
 
             // manifest merge (in memory)
-            foreach (ModelChange c in p.Changes.Where(c => c.Keys || c.Dark || c.Scroll))
+            foreach (ModelChange c in p.Changes.Where(c => c.Keys || c.Dark || c.Scroll || c.Looks || c.Layers))
             {
-                Dictionary<string, object> lm = liveModels[c.FileId];
+                Dictionary<string, object> lm = liveModels[c.Id];
                 if (c.Keys) lm["materialKeys"] = Get(c.SideEntry, "materialKeys");
                 if (c.Dark) lm["darkDecalMaterials"] = Get(c.SideEntry, "darkDecalMaterials");
                 if (c.Scroll) lm["uvScroll"] = Get(c.SideEntry, "uvScroll");
+                if (c.Looks) lm["looks"] = Get(c.SideEntry, "looks");
+                if (c.Layers) lm["colorLayers"] = Get(c.SideEntry, "colorLayers");
                 p.ManifestChanges = true;
             }
             if (p.SideMan.TryGetValue("sharedMaterials", out object ssm) && !Json.DeepEqual(Get(p.LiveMan, "sharedMaterials"), ssm))
@@ -346,17 +374,17 @@ namespace Castlemist
         static void PlanStems(Plan p, WorldManifest liveM)
         {
             Dictionary<string, string> oldStems = WorldImporter.SharedMaterialStems(p.Live, liveM);
-            var changed = new HashSet<long>(p.Changes.Where(c => c.Materials).Select(c => c.FileId));
-            var sideRel = p.Changes.ToDictionary(c => c.FileId, c => c.SideRel);
+            var changed = new HashSet<string>(p.Changes.Where(c => c.Materials).Select(c => c.Id));
+            var sideRel = p.Changes.ToDictionary(c => c.Id, c => c.SideRel);
             Dictionary<string, string> newStems = WorldImporter.SharedMaterialStems(p.NewManifest,
-                e => changed.Contains(e.FileId) ? p.Side + "/" + sideRel[e.FileId] : p.Live + "/" + e.Materials.Replace('\\', '/'));
+                e => changed.Contains(e.AssetId) ? p.Side + "/" + sideRel[e.AssetId] : p.Live + "/" + e.Materials.Replace('\\', '/'));
             var oldUsed = new HashSet<string>(oldStems.Values, StringComparer.Ordinal);
             var newUsed = new HashSet<string>(newStems.Values, StringComparer.Ordinal);
             var pairs = new List<KeyValuePair<long, KeyValuePair<string, string>>>();
             foreach (ModelChange c in p.Changes)
             {
-                WorldManifest.ModelEntry le = liveM.Models.FirstOrDefault(e => e.FileId == c.FileId);
-                WorldManifest.ModelEntry ne = p.NewManifest.Models.FirstOrDefault(e => e.FileId == c.FileId);
+                WorldManifest.ModelEntry le = liveM.Models.FirstOrDefault(e => e.AssetId == c.Id);
+                WorldManifest.ModelEntry ne = p.NewManifest.Models.FirstOrDefault(e => e.AssetId == c.Id);
                 if (le == null || ne == null) continue;
                 Dictionary<string, string> before = Slots(p.Live + "/" + c.LiveRel, liveM, le, oldStems);
                 Dictionary<string, string> after = Slots(c.Materials ? p.Side + "/" + c.SideRel : p.Live + "/" + c.LiveRel, p.NewManifest, ne, newStems);
@@ -420,7 +448,7 @@ namespace Castlemist
                 if (!string.IsNullOrEmpty(g)) guids[g] = s;
             }
             if (guids.Count == 0) return;
-            var own = new HashSet<string>(p.Remap.Select(id => p.Live + "/Prefabs/" + id + ".prefab"), StringComparer.OrdinalIgnoreCase);
+            var own = new HashSet<string>(p.NewManifest.Models.Where(e => p.Remap.Contains(e.FileId)).Select(e => p.Live + "/Prefabs/" + e.AssetId + ".prefab"), StringComparer.OrdinalIgnoreCase);
             foreach (string f in Directory.EnumerateFiles(p.Live, "*.*", SearchOption.AllDirectories))
             {
                 string ext = Path.GetExtension(f).ToLowerInvariant();
@@ -453,7 +481,7 @@ namespace Castlemist
                 Copy(p.Live + "/Materials/Shared/" + s + ".mat");
                 Copy(p.Live + "/Materials/Shared/" + s + ".mat.meta");
             }
-            foreach (long id in p.Remap)
+            foreach (string id in p.NewManifest.Models.Where(e => p.Remap.Contains(e.FileId)).Select(e => e.AssetId))
             {
                 Copy(p.Live + "/Prefabs/" + id + ".prefab");
                 Copy(p.Live + "/Prefabs/" + id + ".prefab.meta");
@@ -495,6 +523,8 @@ namespace Castlemist
             return sb.ToString();
         }
 
+        /// A models[] entry's WorldManifest.ModelEntry.AssetId.
+        static string AssetId(Dictionary<string, object> d) { return new WorldManifest.ModelEntry { FileId = (long)Num(d, "fileId"), Permutation = string.IsNullOrEmpty(Str(d, "permutation")) ? null : Str(d, "permutation") }.AssetId; }
         static object Get(Dictionary<string, object> d, string k) { return d != null && d.TryGetValue(k, out object v) ? v : null; }
         static string Str(Dictionary<string, object> d, string k) { return Get(d, k) as string; }
         static double Num(Dictionary<string, object> d, string k) { return Get(d, k) is double x ? x : 0; }

@@ -63,10 +63,11 @@ private:
 /// The base ids of @p rows, in order, used by an object in @p objects (content_name_key), or
 /// showing one of the folders @p key finds. @p shows_folder says whether a row's Name cell
 /// is its folder now (a row with a better name is not found by its folder); it is asked
-/// only for rows whose folder matches. @p folders may be null.
+/// only for rows whose folder matches. @p folders may be null. @p last_file is the highest
+/// file id of @p rows, when the caller has it; 0: looked for.
 std::vector<uint32_t> rows_matching_name(const std::vector<MftBaseIdData>& rows,
                                          const std::unordered_set<uint64_t>& objects, const ContentFolders* folders,
                                          const CodeNames& code_names, const std::wstring& key,
-                                         const std::function<bool(uint32_t base_id)>& shows_folder);
+                                         const std::function<bool(uint32_t base_id)>& shows_folder, uint32_t last_file = 0);
 
 } // namespace castlemist::ui

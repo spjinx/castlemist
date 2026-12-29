@@ -57,9 +57,9 @@ The type table gives no appearance offset. The content map follows +136
 when listed in `localOffsets`, checking that the token fits inside the skin.
 Only records without that relocation use the old +208+v calculation.
 Cache magic `GCAN` forced a rebuild of `GC9N` maps with missing tokens;
-`GCGN` (now) holds the armor sets' facts, the back items' own dyes and models by race
+`GCIN` (now) holds the armor sets' facts, the back items' own dyes and models by race
 and sex, and each skin's type, armor slot or weapon type, and weight (`cmap::skin_facts`),
-and outfits (`cmap::outfits`), all below. Older caches (`GCBN` to `GCFN`) are rebuilt. The layout,
+and outfits (`cmap::outfits`), all below. Older caches (`GCBN` to `GCHN`) are rebuilt. The layout,
 and how to add a section, is written above `kCacheMagic` in `src/format/content_map.cpp`.
 
 Weapon types: 0 sword, 1 hammer, 2 longbow, 3 short bow, 4 axe, 5 dagger,
@@ -201,6 +201,55 @@ Undyed, the cape shows its red dye master. `cmap::back_dyes()` reads the dyes an
 the file: this race and sex, else this race and "either", else this race's other
 sex. `ripper::piece_model_file()` uses it for the character, for a single piece
 and for "Open model". A race with no tag keeps the first listed file.
+
+A back item's rig can hold a body bone at another size (measured 2026-12-28: the Holographic Dragon
+Wings' spine is 0.36 of the body's, 14 of 450 back skins change size by it, no armor or outfit does).
+`merge_into` works such bones out again against the body's, and takes the size out of the skinned ones:
+Blender's rest bones have none, and a vertex shared with a body bone went wrong there.
+
+**Where a back item goes (measured 2026-12-29, all 450 back skins that load, on five bodies: Asura, Charr,
+Human and Norn male, Sylvari female; the same skins fall out on each).** `castlemist::back_place()`
+(`include/castlemist/extract/back_item.h`) is the one rule, for the Ripper and the game view:
+
+| the item's rig | goes | skins |
+| --- | --- | --- |
+| `bone:COGCape`, and weights on the body's bones or no stow point | on the body's bones, by name | 82 |
+| `actionpoint:CStowBack` | that point on `actionpoint:CHolsterBack`, with its turn and size | 356 |
+| neither, and no bone of the body | its origin on the holster | 8 |
+| neither, but a bone of the body or a weapon's point | as before: on the body, by name | 4 |
+
+- A bone named like the body's says nothing. The Griffon Hatchling has a `bone:Spine03` and knees of its own.
+  Until this day such a weight meant "a cape", and 23 skins with a stow point stood where their file has them,
+  at the feet; so did the 8 with no point.
+- The stow point's size counts. The Jackal Pup (7755) is a pony in its file with a stow point of 2.83, and a pup
+  on the holster. The holster has a size as well (Sylvari female 0.9, Asura male 0.77).
+- Checked by eye against pictures of the item worn in the game (wiki, human male) for 23 of the 31 that changed:
+  all sit where the picture has them (the Naga Spirit in its stowed pose only). Before, most stood at the
+  feet. Of the 8 with no point, the pictures cover the
+  Toymaker's Bag, the two guild banners and the Mist Herald. 2373, 12373 and 14034 have no name and no picture,
+  so for them the rule is only carried over. No picture either for 2342, 6561, 7004, 7743 and 8319.
+- Why a pack with straps is not a stow item: the Cuddly Cat (11428) has both a stow point and the cape bone. On the
+  body its straps go round the shoulders of an Asura; on the holster they float in front of him.
+- Not settled: 8431, 7288 (a weapon's points) and 11297 (made on a body, no cape bone) have no name or picture.
+- **Pose.** 142 of the 357 skins with a stow point carry a `Stowed...` clip, the same on every body. The item is
+  worn in it: folded wings, a pet that clings. One rule picks the clip for the Ripper and the game view
+  (`back_worn_clip()` in `extract/back_item.h`): the last two digits of a clip's name are its part, `04` the way in,
+  `08` the loop, `12` the way out, so the worn pose is the start of the `stowed..08` loop, else of the one `StowedA`.
+  `stoweda04` ends where `stoweda08` starts in 70 of 72 skins. Names come with and without a capital.
+  - The Ripper makes that pose the item's rest pose before it goes on the holster (`pose_at_rest()`), so previews
+    and exports of a whole character have it, with the bones and weights kept. Measured over all 450 skins on a
+    Sylvari female and an Asura male: 104 and 105 change, 41 and 43 of them by more than 5 units (median), up to 62.
+    Each vertex is within 0.012 units of the pose worked out apart from the assembly. Skins without the clip, the
+    body and the bone weights do not change.
+  - Items worn on the body are not posed, in either view: capes, and 7288, 11428, 12625, 13090, 13548, 14046.
+    12625 (Flowing Silk) sticks straight out for that reason; in the game its silk hangs.
+  - A piece exported alone, and "Open model", stay as the file has them.
+  - 8930 (Citadel Assault Pack) is folded in its loop, but the wiki's picture has it spread, as in its `04` clip.
+  - Not done: a stowed clip can also hide meshes (glider wings, jets) by their visibility bone. No view hides them, so
+    9617 has a second pair of wings and 8038 has its jets.
+  - The game view played the pose for 65 of the 142 until 2026-12-29: it looked for a capital S, did not read clips
+    kept in another file (2328, 2330 to 2335, 2337), and took the first model listed, not the one tagged for
+    the race (133 of 450 skins on a Charr female).
 
 ## 2. The Composite file (`cmpc` / chunk `comp`, PackCompositeV20)
 
@@ -533,25 +582,54 @@ skirt), the weight the preset's slider value. Record = **53 bytes, packed**:
 {u64 bone, u8 flag, f32 max, f32 min, 9 x f32}. `bone` is the joint's name
 packed exactly like `tokenizeBoneName` ("claviclel" = bone:ClavicleL,
 "spine2" = bone:Spine02, "kneel", "anklel", "bccloth1", ...); the 9 floats are
-the deltas at full weight in the bone's own frame -- rotation in degrees
-(x y z), scale (x y z, added to 1), offset (x y z) -- applied at
-clamp(weight, min, max); flag bit 2 applies a left bone's deltas to its right
-twin too. The order in the bone's frame is scale, then rotation, then offset.
-Rotation and offset carry down to the child bones, and so does the scale --
-a bigger hand has bigger fingers -- unless flag bit 1 is set: then the scale
-stays on that bone. This is read off the values, not off the client's code:
-NornMale preset 2, `DwarfMelee`, scales `root` by 0.51 with bit 1 clear, which
-only makes sense if the body below it shrinks too (its face ends at 0.82).
-Whether a kept scale moves the child bones' places is open. Sylvari female physique 4 (index 3)
-= broad shoulders and arms, fuller hips (`ripper/physique.cpp` bakes it into
+the change at full weight in the bone's own frame: rotation in degrees
+(x y z), scale (x y z) and place (x y z). How they apply is the next section.
+Sylvari female physique 4 (index 3) = broad shoulders and arms, fuller hips (`ripper/physique.cpp` bakes it into
 the meshes and bind pose; the exported bones keep unit scale).
+
+**The bone scale rule** (`ripper/bone_rule.h`; body types, face regions and the
+separate bone scale files). With `t` = the group's weight `w`,
+`t = w < 0 ? w * |min| : w * max` (`min` and `max` are factors, not limits):
+
+- rotation: `t * v` degrees, about z, then x, then y;
+- scale and place: the factor `1 + t * v`. **0 = no change.** The place's
+  factors multiply the bone's place on its parent; nothing is added to it;
+- records of one bone in several groups: rotations add, factors multiply, no
+  factor is under 0.1, the first record's flags hold;
+- flag bit 2: the record is for the twin bone (L/R) too. A later record that
+  reaches the same bone replaces the earlier one;
+- flag bit 1: the scale stays on the bone. Its direct children take 1 / scale
+  in front of their whole local, so they neither grow nor move. With the bit
+  clear the scale carries down (a bigger hand has bigger fingers).
+
+Until 0.6.2 Castlemist added the place values, in inches, cut the weight off at
+`min..max`, and added scales. How we know that this was wrong:
+
+- *The file.* All 850 place values of the 80-odd body types are between -1 and
+  1, and 841 are on a coordinate that is not 0. Left and right bones have places
+  that are each other's negative; where that is so and the coordinate is 0.5 or
+  more, both sides carry the **same** value 227 times and opposite ones 4 times
+  (test `physique_dat.place_values_are_factors`).
+  As factors both sides move alike; as offsets a body shifts to one side: the
+  joints of NornFemale `Built` were up to 4.3 cm from mirrored, and are 0.02 now.
+  NornMale `DwarfMelee` has 0.2, 0.2, 0.2 on every finger joint: a fifth
+  further, not a fifth of an inch. A turtle's bone scale file has 500 on
+  the place of its shell, 0.23 of it: as an offset the shell would be 115
+  inches away.
+- *The client.* Ridwan Hidayatullah traced it in upstream Castlemist (MIT,
+  commit ed2c257). We read the same steps again in the 2026-12 client, without
+  running it: body and face presets go through one function, which multiplies
+  the place it finds.
+
+Heights do not tell the two readings apart: the place values hardly touch them.
+Not checked: a side by side with the running game, and the client's path for
+the separate bone scale files (same record, same names; the shell fits).
 
 **Additional V20 appearance fields.** Both kinds of bone-scale preset have a
 second array of packed `MorphWeight {u64 name, f32 value}` records. HumanMale
 face preset 33 includes `lipswidth = -0.05`; CharrFemale body preset 0 includes
-`teethsize = 1`. The conversion from these signed game weights to Castlemist's
-generated face sliders, and the target for `teethsize`, still need to be
-established. The `bodyBoneScaleFiles` array contains UTF-16 file names such as
+`teethsize = 1`. The names are shapes of the models; the creator's sliders use
+the same ones. See [gw2-face-morphs.md](gw2-face-morphs.md). The `bodyBoneScaleFiles` array contains UTF-16 file names such as
 `Average` (HumanMale) and `Big` (NornMale). Its records contain no file IDs.
 Assembly uses the decoded body bone scale groups for a chosen physique.
 

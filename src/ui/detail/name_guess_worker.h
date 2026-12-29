@@ -382,6 +382,12 @@ public:
     void clear();
 
     size_t size() const { return entries_.size(); }
+    /// Calls @p fn with the base id of each entry that shows a guess.
+    template <class Fn>
+    void each_guess(Fn&& fn) const {
+        for (const auto& [base, e] : entries_)
+            if (e.done && !e.text.empty()) fn(base);
+    }
     size_t waiters() const { return waiter_count_; }
     size_t pending() const;  ///< For tests: entries with pending index clues.
 

@@ -31,6 +31,8 @@
 
 #include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/format/face_sliders.h"
+#include "castlemist/format/infusions.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ui/char_editor_source.h"
 
@@ -157,6 +159,20 @@ public:
     /// that is not one of the race's, preview colours, hidden meshes and picked bones.
     void composed(castlemist::character::CharacterManifest& manifest, castlemist::ripper::AssemblyOptions& look) const;
 
+    /// @name The face
+    /// The game's own face sliders for this race and sex (ripper/face_morphs.h), at 0..1 with
+    /// 0.5 the middle. A change shows at once.
+    /// @{
+    /// Null before a race is built, or when the archive has none for it.
+    const castlemist::face::SliderSet* face_sliders() const { return sliders_ ? &*sliders_ : nullptr; }
+    float face_slider(const std::string& name) const;
+    void set_face_slider(const std::string& name, float position);
+    /// Whether it moves anything on the face worn: a named character's face has nothing for it.
+    bool face_slider_works(const castlemist::face::Slider& slider) const;
+    /// Every slider back to the middle.
+    void reset_face();
+    /// @}
+
     /// @name Its meshes
     /// @{
     int draw_count() const;
@@ -235,6 +251,19 @@ public:
     std::string note(Slot slot) const;
     /// @}
 
+    /// @name The infusion
+    /// One at a time, on the body and what is worn on it; not on weapons and back items.
+    /// @{
+    uint32_t infusion() const { return infusion_; }   ///< its item id; 0 = none
+    /// What item @p id does to @p race ("CharrMale"); null when it is no infusion. A second of work
+    /// the first time for an archive. Any thread, with a Gw2Dat of its own.
+    static std::shared_ptr<const castlemist::infusion::Effects> read_infusion(Gw2Dat& dat, uint32_t id, const std::string& race);
+    /// Takes @p effects (null: none) of item @p id for the pieces from now on; infuse_next() puts it on
+    /// those there already, one at a time, until it is false. @p error: why one stayed as it was.
+    void set_infusion(uint32_t id, std::shared_ptr<const castlemist::infusion::Effects> effects);
+    bool infuse_next(std::string& error);
+    /// @}
+
     /// @name Preview colours (never exported)
     /// @{
     bool set_piece_color(Slot slot, std::optional<Rgb> color, std::string& error);
@@ -308,6 +337,8 @@ private:
     std::vector<castlemist::character::ManifestDye> dyes_for(const Dress& dress, int slot, uint32_t model) const;
     void equip_overlap(int slot);
     void take_off(int slot);
+    int face_index() const;
+    void shape_body();
     std::vector<castlemist::composite::BlitRect> face_rects(int race, uint32_t model) const;
     bool equip_model(int slot, uint32_t model, std::string& error, uint64_t token = 0);
     std::optional<Rgb> tint_for(int slot) const;
@@ -321,6 +352,7 @@ private:
     uint64_t token_of(uint32_t model, int slot) const;
     const castlemist::composite::CompositeFileData* file_data(int race, uint64_t token, uint32_t model) const;
     uint32_t hides(const Piece& piece) const;
+    std::vector<size_t> own_places(const Piece& piece) const;
     uint32_t overlap_model(int race, uint64_t token, uint32_t model) const;
     Lookups lookups(int race) const;
 
@@ -328,6 +360,9 @@ private:
     castlemist::gw2bgfxview::View* view_ = nullptr;
     std::shared_ptr<const castlemist::ripper::AssemblyOptions> look_options_;   // the plan's
     std::shared_ptr<const castlemist::composite::Composite> comp_;
+    std::shared_ptr<const ModelPreview> joints_;                // the race's rig, its joints alone
+    std::optional<castlemist::face::SliderSet> sliders_;        // the race's
+    std::map<std::string, float> slider_values_;                // the ones not in the middle
     std::vector<std::string> races_;
     std::vector<int> race_index_;   // races_[i] -> Composite::races index
     int race_ = -1;
@@ -353,6 +388,9 @@ private:
     bool rebuilding_ = false;            // set_race: the bare atlas shows every part
     bool atlas_later_ = false;           // build: one atlas at the end, not one per part
     int read_late_ = 0;
+    uint32_t infusion_ = 0;
+    std::shared_ptr<const castlemist::infusion::Effects> effects_;   // the infusion's, for this race
+    std::vector<int> to_infuse_;         // the slots set_infusion() has still to do
     std::shared_ptr<Stock> stock_;       // stock()'s, until the next one
     std::set<uint32_t> undergarments_;   // the race's undergarment models
 };

@@ -103,3 +103,41 @@ The global list has 15 fields, all type 2 except TwinkleStar (type 1):
 | ShootingStar | 1–11 | 60 000 | — |
 
 Textures: 3560858 (4×4 frames), 188545 (8×8), 191224, 52952.
+
+## Amendment 2026-12-29: rain and snow, type 0, and a gate that was read wrong
+
+Read from Gw2-64.exe's shaders and counted over all 289 maps (`gw2dat_cli world --particle-fields`); nothing run.
+`src/render/world_weather.cpp` draws the fields named rain or snow in the Map window: 55 maps have some.
+
+- **The lifetime / period gate.** With both 0 the client divides by 0. The result goes through a saturate, which makes
+  the not-a-number 0, so the particle is **always on**. 1,293 of the 1,506 global fields store 0 and 0, all the rain and
+  snow among them.
+- **Type 0** (`0x141d78280`, the rain): drift = lerp(speed, seed) x time x 2000 / extent, no wobble. The quad lies along
+  the fall and turns to the eye: right = cross(normalize(point - eye), direction), up = -direction, then the turn by
+  angle + rotation x time as the other types.
+- **Day and night.** Flag 0x2 is day, 0x4 night: of the 164 fields with "night" in their name 155 have 0x4 and 9 have
+  neither; the 5 with "day" have 0x2 alone. (A field with neither: see the next part.)
+- **Blend.** 0x20 is on glows, bubbles and light rays (it adds), 0x40 on snow, rain, clouds and pollen (taken as plain
+  alpha: LIKELY), 0x80 on smoke, ash and "Dark" ones (not read, not drawn).
+- **Cutouts.** The point goes through the box's three rows, x 0.85. If any of the three is 1 or more in size the particle
+  stays; else its alpha takes the largest one to the 16th power. At most 6 boxes.
+- **Not done:** the zones' own lists (rain of one area), flag 0x10's shaders, the part of the visibility that comes from
+  the camera's height. We draw no rain while the camera is under the map's water.
+
+## Amendment 2026-12-29: when a field shows, and Unity
+
+Read from `0x140ca5de0` of the client of 2026-09-19 (the build this note's addresses belong to). Per field and frame:
+
+    v = 1 (flag 0x10), else min(|camera z| / 10, 1) squared
+    camera above the water:  v = v x (day if 0x2, plus 1 - day if 0x4)
+    camera under the water:  v = v if 0x8, else 0
+    v = at most the field list's own fade
+
+- **0x8 is "under water".** Without 0x2 or 0x4 such a field never shows above the water: bubbles, algae, light rays.
+  594 of the 1,112 fields that have particles and not 0x10 are like that, 45 more have 0x8 beside day or night.
+- **No field has none of the three**, so "neither day nor night" is not "always".
+- "The water" is the height the caller hands over, compared with the camera's z: LIKELY the map's water plane.
+- `world_weather.cpp`'s `field_visibility` does the same for the rain and snow it draws (above the water only).
+- **Unity** (`ParticleFields.cs`, `GW2 Particle Field.shader`) now does all of this, with types 0 to 2, the 0x20 and 0x40
+  blends and the first 6 cutouts. Left out, with a warning: flag 0x10 (its shaders are not read) and 0x80 (its blend is
+  not read). A material made before keeps drawing as it did until the map is imported again: it does not know its flags.

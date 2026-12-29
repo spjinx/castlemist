@@ -19,48 +19,71 @@ metadata:
   originSessionId: 47e51c6f-31f3-480e-a546-008fa6fc0b77
 ---
 
-Rendering a GW2 **map** = a coordinated collection of placed 3D models. Done + verified 2026-07 (test map fileId 2257438/2962409 → idx 179282, a small `mapc`).
+A GW2 **map** as a collection of placed models: the first map viewer, 2026-07, and its fly view, 2026-08. Both view
+paths are gone (`MapScene` and `map_fly` were removed in a1fec06; the Map Window replaced them). The proven frame,
+terrain layout, materials, props and water are in [gw2-world-frame.md](gw2-world-frame.md); where the two differ, that
+note is right. Test map fileId 2257438/2962409 → idx 179282, a small `mapc`.
 
-**Terrain size does NOT follow water (2026-07-16, user asked "peta daratan terlihat dikompres").** Verified in code + 3 real maps: terrain = its own `heightMapArray` (trn chunk) spanning the map's world `rect` (parm chunk); water is only a flat translucent quad at the REAL `waterSurfaceZ` (havk) drawn over cells that dip below it → water conforms to land, never the reverse. GW2 maps are SQUARE (dimX==dimY, perfect-square heightfield, square rect, 96 units/chunk): 179282=64² grid→70² heights rect±3072; 176494=256²→280² rect±12288; 181140=320²→350² rect±15360 (heightfield side = chunks×35/32). Heights read correctly (0 clamped). The "compressed" look = the terrain plane spans the WHOLE map rect (6k–30k units) while props cluster in a small central part, and `set_scene` framed the camera on the COMBINED prop+terrain bbox → camera pulled way out → props render tiny. **Fix:** `set_scene` (model_renderer.cpp) now tracks a **PROP-only** bbox (`plo/phi`) alongside prop+terrain, and frames on props when any exist (terrain-only maps fall back to the full box). Terrain still renders full-size; it just no longer drags the camera out. Verified 181140: buildings now fill the view instead of a tiny cluster on a flat green square. Also note the rendered terrain is a COARSE heightmap downsample (70²–350² over the whole map) so relief is smooth/blobby; genuinely-flat zones (181140 range only ~680u over 30720u) look like a pancake — that's real, not a bug. See [[castlemist-app]].
+## File format
 
-**Map file format:** a **`mapc`** (or `area`) PF packfile holds many chunks (`trn`=terrain, `havk`=collision, `zon2`, `env`, `prp2`=props, …). Prop placement is the **`prp2` chunk** → `PackMapPropV21` (fileTypes key resolves via the `area` container map; the `mapc` container reuses the same chunk types — Extractor's `chunkType` falls back to the global `chunks` table so it resolves for `mapc` too). `prp2.propArray[]` = `PackMapPropObjV21`, and `prp2.propInstanceArray[]` = `PackMapPropObjInstanceV21` (a base prop + a `transforms[]` list of extra `PackMapPropTransformV21{position,rotation,scale}` reusing the same model). Each prop obj: **`filename`→model fileId**, `position` float3, `rotation` float3 **Euler radians**, `scale` float, `bounds` float4.
+A **`mapc`** (or `area`) PF packfile holds `trn` (terrain), `havk` (collision), `zon2`, `env`, `prp2` (props), … The
+`mapc` container reuses the `area` chunk types, so `chunkType` falls back to the template's global `chunks` table. A
+file with `prp2` is a map (test it BEFORE the GEOM check).
 
-**GW2 is Z-UP:** props sit on the XY ground plane at a near-constant Z (test map z≈−100); the dominant rotation is **rot[2] = yaw about Z**. (The model viewer's camera is Y-up; the map still renders fine via the orbit trackball, just tilt to taste.)
+**Props:** `prp2` → `PackMapPropV21`: `propArray[]` = `PackMapPropObjV21`, `propInstanceArray[]` =
+`PackMapPropObjInstanceV21` (a base prop + `transforms[]` = `PackMapPropTransformV21{position,rotation,scale}` of the
+same model). Each: **`filename` → model fileId**, `position` float3, `rotation` float3 **Euler radians**, `scale`,
+`bounds` float4. `gw2dat_cli map --index N`: 179282 = **14 props / 11 models**.
 
-**Code:**
-- `gw2model.hpp`: `Extractor::parseMapProps()` → `vector<MapProp{fileId,pos[3],rot[3],scale,bounds[4]}}`. CLI **`gw2dat_cli map --index N --template ...`** dumps propCount/uniqueModels/bounds/sample. Validated on idx 179282 = **14 props / 11 unique models**.
-- `entry_extractor.{h,cpp}`: `PreviewKind::Map`; `ExtractedEntry.map` = `MapScene{ vector<ModelPreview> models; vector<MapInstance>{model,pos,rot,scale}; totalProps; loadedModels }`. `build_map_scene()` parses props, **dedupes fileId → loads each unique model** via `load_modl_bytes_by_fileid` + `build_model_preview` (cap **600** unique models), one instance per placement. Detection: `pf_has_chunk("prp2")` BEFORE the GEOM check (a map has prp2, no GEOM).
-- `model_renderer.{h,cpp}`: `castlemist::render::SceneInstance{model,pos[3],rot[3],scale}`; **`set_scene(models, instances)`** uploads each unique model to its own `SceneModelGPU{vb,ib,mats,subs}` and stores per-instance `world = Scale·RotXYZ·Translate` (row-major); `render_scene()` orbits the scene center (reuses g_rot/g_dist so the existing drag/zoom work), draws every instance (props static → skinning off, two-pass opaque/effect). `render()` branches to `render_scene()` when `g_scene_mode`. `clear_model()` also clears the scene.
-- `main.cpp`: `apply_extracted_entry` Map case → convert `MapInstance`→`SceneInstance`, `set_scene`. show_model visibility includes maps. Info panel shows prop/model/instance counts. Headless test: **`GW2_AUTOLOAD=179282`** → `shot_map.bmp` (auto-detects Map). NOTE: a map loads N models synchronously → give the headless run ~35s.
+**Z is the vertical axis:** props sit near a constant Z (179282: z ≈ −100) and the main rotation is **rot[2] = yaw about
+Z**. (This note said "Z-up"; up is **−Z**, [gw2-world-frame.md](gw2-world-frame.md) §1.1.)
 
-**Verified render (idx 179282):** screenshot shows 11 distinct models placed at world coords — palm tree, structures, teal platform, striped cylinders, marker rows, coral — a real coordinated scene. See [[castlemist-app]], [[gw2-skeleton]].
+**Prop rotation order is Y·X·Z**, verified against the client 2026-08; the XYZ assumed before put every pitched or
+rolled prop wrong. The client's helper (`sub_1409C8920`) and its matrix are in [gw2-world-frame.md](gw2-world-frame.md)
+§5.1. `PackMapPropObjV3{position:float3, rotation:float3}` matches `PrProp` (+32, +44). Of all six orders in
+`math.h`'s row-vector basis **only `rotY * rotX * rotZ` matches**.
 
-**TERRAIN — DONE (2026-07).** `trn` chunk = `PackMapTerrainV15`{ `dims` dword2 (tiles), `heightMapArray` array_ptr<float> (row-major heights = **Z**, GW2 Z-up), `swapDistance`, `verticesPerChunkSide`, `chunkArray`, `materials` }. World placement from the **`parm` chunk `MapParam.rect` float4** = (x0,y0,x1,y1) map world rect. Test map 179282: dims 64×64, **4900 height samples = 70×70 grid**, rect [-3072..3072]² (6144²), heights −1627..529; props fit inside the rect (same coord space). `castlemist::model::Extractor::parseTerrain()` → `MapTerrain{dimX,dimY,heights[],rect[4],hasRect,...}`. `entry_extractor.cpp build_terrain_model()` makes a **70×70 grid mesh**: vertex = (x0+i·dx, y0+j·dy, height) [world XY + Z-up height], normal from height central-diffs, one no-texture material (shader's neutral grey), sentinel heights clamped to ±4000 of the median. Added to the MapScene as a model + **identity instance** (verts already world-space). `set_scene` now expands the scene AABB by each instance's **model radius** (so the big terrain frames the whole map). CLI `map` reports terrain dims/samples/rect/heightMin-Max. Verified render: grey rolling ground with props sitting on it.
+**Terrain:** `trn` = `PackMapTerrainV15` {`dims` dword2 (tiles), `heightMapArray` (heights = Z), `swapDistance`,
+`verticesPerChunkSide`, `chunkArray`, `materials`}, placed by the **`parm` `MapParam.rect`** (x0, y0, x1, y1). 179282:
+dims 64×64, 4900 samples, rect ±3072 (6144²), heights −1627..529.
 
-**MULTITHREADED map load (2026-07):** `build_map_scene` de-dupes prop fileIds then loads the unique models **in parallel** via a `parallel_for` worker pool (`std::thread::hardware_concurrency`, atomic work-queue) in `entry_extractor.cpp`. Thread-safe: shared read-only `Gw2Dat` for MFT lookup + `read_entry_bytes` (own file handle per call), `build_model_preview` opens its own dat, no shared mutable state, GPU upload deferred to `set_scene` (single thread). Map 179282 load+render dropped **~35s → ~10s**. Cap 600 unique models.
+- *Replaced reading:* "maps are SQUARE and the heights are one flat square grid": 179282 = 64² → 70² heights,
+  rect ±3072; 176494 = 256² → 280², ±12288; 181140 = 320² → 350², ±15360 (side = chunks × 35/32, 96 units per chunk).
+  The heights are 35×35 blocks per chunk with an apron, and maps need not be square (gw2-world-frame §3).
+- **Terrain does NOT follow water:** water is a flat quad at the `havk` `waterSurfaceZ` over the cells that dip below.
+  Maps "looked compressed" because the camera framed the whole terrain (6k-30k units) while props cluster in the
+  middle; framing on the PROPS' box fixed it (181140). Flat zones are real (181140: ~680 units of relief over 30720).
 
-**DDS uncompressed preview FIXED (2026-07):** `dds.cpp parse_dds` only handled BC1–BC7 → GW2's plain **uncompressed** DDS (e.g. fileId 2590159 = 32-bit BGRA, masks B=0xFF/R=0xFF0000, no FourCC) were rejected → blank preview. Added `uncompressed_from_pixel_format` (32bpp BGRA→`B8G8R8A8_UNORM`/RGBA→`R8G8B8A8_UNORM`, 16bpp 565/1555/4444, 8bpp→R8) + `uncompressed_bpp_from_dxgi` for DX10-header uncompressed formats; pitch = width·bpp. `set_texture` (d3d_renderer) uses the DXGI format directly so the GPU does the B/R swizzle — no CPU conversion. `dxgi_short_name` labels the new formats.
+## The 2026-07 viewer
 
-**GRASS + WATER terrain shading (2026-07, procedural — NOT the game splat textures).** Added a material **`kind`** (0 normal, 1 terrain, 2 water) plumbed ModelMaterialCPU→MaterialGPU→CB `uMatKind` (replaced pad1). HLSL: VSOut now carries `up` (geometric i.nrm.z, before rotation) + `height` (world Z); PS kind==1 = **grass** (green `0.24,0.42,0.17`) blended to **rock** on steep slopes via `smoothstep(0.28,0.62, 1-up)`, lambert-lit; kind==2 = **translucent blue water** (alpha 0.78, renders in the effect/blend pass with depth-test-on/write-off so higher terrain occludes it → water pools only in depressions). `build_terrain_model` marks the terrain material kind=1 and adds a **16×16 water quad** at the **30th-percentile height** (only if there's a basin ≥4u deep), material kind=2. Verified: green rolling terrain with blue ponds in the craters, props on top. Water level = `heights[30th pct]` — tune the 0.30 for more/less flooding. render_scene sets uMatKind + routes water to the effect pass; single-model render() leaves uMatKind=0.
+Unique models were loaded once (cap **600**) and placed per instance, props without skinning, opaque then effects.
+Loading on a worker pool (`std::thread::hardware_concurrency`; a file handle per read, GPU upload on one thread) took
+179282 from **~35 s to ~10 s**. Verified: `GW2_AUTOLOAD=179282` shows its 11 models in place (palm, structures, teal
+platform, striped cylinders, marker rows, coral).
 
-**Not yet done (future):** REAL terrain **splat textures** (`trni`=`MapTerrainImg` tableData/pageData atlas + `PackMapTerrainChunk` per-chunk material indices/blend; current grass/water is procedural), real water bodies (`rive`/`watr` chunks vs the height-percentile heuristic), lighting/env (`env`/`lght`), streaming/LOD, big-map perf (thousands of props). Prop rotation order (XYZ) assumed. Camera is Y-up so maps view ~top-down (GW2 Z-up); orbit to tilt.
+**Made-up terrain look** (NOT the game's textures): grass `0.24,0.42,0.17` to rock by `smoothstep(0.28,0.62, 1-up)`, and
+blue water (alpha 0.78) at the **30th-percentile height** when a basin is ≥ 4 units deep. Heights were clamped to
+±4000 of the median. Not done then: the real ground textures (`trni` = `MapTerrainImg`; since: gw2-world-frame §4),
+`rive` / `watr` water, `env` / `lght` light, streaming and LOD.
 
-**PROP ROTATION ORDER IS Y·X·Z -- verified against the client, 2026-08 (was an assumption).** The "Prop rotation order (XYZ) assumed" note above was wrong, and it is why props with any pitch or roll sat at the wrong orientation. Gw2-64.exe builds a prop's world transform in one leaf helper (`sub_1409C8920` in the IDB), called from `PrContext_LoadPropModel` as `(out, scale, &prop->position, &prop->rotation)` -- `PrProp` holds position at +32 and rotation at +44, both float3, matching `PackMapPropObjV3{position:float3, rotation:float3}`. It takes cos/sin of `rotation[0..2]` and writes a **float3x4** (3 rows of 4 floats, translation in the 4th column) whose 3x3 part is, with `cx=cos(rot[0]) sx=sin(rot[0]) cy=cos(rot[1]) sy=sin(rot[1]) cz=cos(rot[2]) sz=sin(rot[2])`:
+**Uncompressed DDS (2026-07):** `parse_dds` took only BC1-BC7, so plain DDS (fileId 2590159 = 32-bit BGRA, masks
+B = 0xFF, R = 0xFF0000, no FourCC) was blank. Now 32 bpp BGRA / RGBA, 16 bpp 565 / 1555 / 4444, 8 bpp → R8 and DX10
+headers (pitch = width·bpp); the GPU does the B/R swizzle.
 
-```
-[ cz*cy - sy*sx*sz   cz*sx*sy + sz*cy   -cx*sy ]
-[ -cx*sz             cz*cx               sx    ]
-[ cy*sx*sz + cz*sy   sz*sy - cz*cy*sx    cy*cx ]
-```
+## The fly view (`RenderMode::MapFly`, 2026-08)
 
-Checked numerically against all six orderings in `math.h`'s row-vector basis: **only `rotY * rotX * rotZ` matches**. With `rot[0]`/`rot[1]` zero it collapses to a plain yaw about Z, consistent with "rot[2] is the yaw, GW2 is Z-up". Fixed in `sceneWorld()` (`src/render/detail/math.h`), which every map path shares, so the orbit views got the correction too.
+Geometry only (no textures, materials, game shaders or transparency), because the orbit path did one cbuffer update +
+one draw per *instance per submesh* and framed the map with a Y-up camera. What it taught:
 
-**MESH-ONLY FLY VIEW (`RenderMode::MapFly`, 2026-08).** A second draw path for maps that drops textures, materials, game DXBC shaders and transparency, keeping only geometry -- added because the orbit path issues one cbuffer update + one `DrawIndexedInstanced` per *instance per submesh* (tens of thousands of draws on a real map) and frames maps with a Y-up camera over Z-up data.
+- One vb/ib per model with all its submeshes (legal without materials): **about one draw per visible model per LOD**. A
+  16-byte vertex (position + normal / AO as R8G8B8A8_UNORM) against 144; 64 bytes per instance.
+- **AO baked per model at load:** a 32/48³ occupancy grid, 16 cosine-weighted rays × 8 voxels per vertex. It cannot see
+  between objects.
+- The free camera holds an orthonormal basis, NOT yaw / pitch: no pole, no clamp, it can fly inverted; roll builds up
+  by design (`fly_level()` levels it).
+- Frame on the FULL scene box: the prop-only box started the camera *under* the terrain on maps with clustered props.
+- Light: hemisphere ambient + one directional light from `env`, × AO, × layer albedo, then **gamma-encoded** (the swap
+  chain is not sRGB; raw linear looked dark and muddy).
+- A map and a single model can be loaded together; layers: Props / Terrain / Zones / Collision.
 
-- `src/render/detail/map_fly.h` -- 16-byte `MapVtx` (pos + normal/AO packed R8G8B8A8_UNORM) vs GVertex's 144; 64-byte `MapInstGPU` (world matrix as 3 columns + per-layer tint).
-- `src/render/map_fly.cpp` -- flattens every submesh of a model into ONE vb/ib (legal only because there are no materials to rebind), bakes AO, culls, draws. **Roughly one draw call per visible model per LOD** for a whole map.
-- **AO is baked per model at load, in model space**, so it is shared by every instance and costs nothing at runtime: voxelize the model into a 32/48^3 occupancy grid, then march 16 cosine-weighted hemisphere rays x 8 voxels per vertex. Cannot see between objects (a prop does not darken the terrain under it) -- that needs a screen-space pass.
-- `src/render/flycam.cpp` -- free camera carrying an explicit orthonormal basis, NOT yaw/pitch. Euler angles need a clamp short of vertical; rotating the basis about its own axes has no pole, so pitch is unclamped and the camera can fly inverted. Roll accumulates by design; `fly_level()` re-levels.
-- Framing uses the FULL scene box (`g_scene_lo/g_scene_hi`), not `g_scene_center/g_scene_radius` -- those track the prop-only box on purpose, and using them started the camera *under* the terrain on maps whose props cluster inside a big ground plane.
-- Shading: hemisphere ambient + one directional light from the map's `env` rig, x baked AO, x per-layer albedo, then **gamma-encoded** (the swap chain is non-sRGB; writing linear radiance straight out is what made the first pass read as dark and muddy).
-- A map and a single model now coexist: `clear_model()` no longer tears the scene down, and `g_scene_shown` picks which owns the surface ("Map" toggle). Layer toggles are Props / Terrain / Zones / Collision (Terrain was previously forced on with no toggle).
+See [[castlemist-app]], [[gw2-skeleton]].

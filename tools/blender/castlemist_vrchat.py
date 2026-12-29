@@ -34,6 +34,7 @@ import os
 import sys
 
 import bpy
+from mathutils import Matrix
 
 GLB = ""  # interactive use: path to the castlemist .glb
 FBX = ""  # interactive use: where to write the .fbx
@@ -154,6 +155,68 @@ def step(name):
     print("CM_STEP", name, flush=True)
 
 
+def save_image(img, path):
+    """The image as a .png at path. One packed as a .png already goes out as it is: Blender would
+    read it, and pack the same pixels again, which takes seconds for a large one."""
+    data = img.packed_file.data if img.packed_file is not None and not img.is_dirty else b""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        with open(path, "wb") as f:
+            f.write(data)
+        return
+    img.file_format = 'PNG'
+    img.save(filepath=path)
+
+
+def stop_deforming(meshes):
+    """The skinned meshes stand still while the clips are baked: the FBX holds the meshes at rest and
+    the bones' keys, and bending every mesh in every frame was most of the bake. The modifiers stay
+    on for rendering, which is what the FBX writer asks for the skin."""
+    for o in meshes:
+        for mod in o.modifiers:
+            if mod.type == 'ARMATURE' and mod.show_render:
+                mod.show_viewport = False
+
+
+def quick_bones(wrapper):
+    """The FBX writer asks where every bone is in every frame, and most of that answer was looking the
+    bone and its parent up by name again. This keeps them, for one clip, and does the same sums.
+    The first answer for each bone is held against the writer's own: where one differs (another
+    Blender version) the writer's own is used. Returns what starts it, forgets the bones (after a clip) and ends it."""
+    own = wrapper.fbx_object_tx
+    known = {}
+
+    def quick(self, scene_data, rest=False, rot_euler_compat=None):
+        if rest or self._tag != 'BO':
+            return own(self, scene_data, rest=rest, rot_euler_compat=rot_euler_compat)
+        found = known.get(self)
+        if found is None:
+            bones = self._ref.pose.bones
+            parent = self.bdata.parent
+            known[self] = found = (bones[self.bdata.name], bones[parent.name] if parent else None)
+            right = own(self, scene_data, rot_euler_compat=rot_euler_compat)
+            if quick(self, scene_data, rot_euler_compat=rot_euler_compat)[:4] != right[:4]:
+                wrapper.fbx_object_tx = own
+            return right
+        bone, parent = found
+        matrix = (parent.matrix.inverted_safe() if parent else Matrix()) @ bone.matrix
+        settings = scene_data.settings
+        if parent and settings.bone_correction_matrix_inv:
+            matrix = settings.bone_correction_matrix_inv @ matrix
+        if settings.bone_correction_matrix:
+            matrix = matrix @ settings.bone_correction_matrix
+        loc, rot, scale = matrix.decompose()
+        rot = rot.to_euler('XYZ') if rot_euler_compat is None else rot.to_euler('XYZ', rot_euler_compat)
+        return loc, rot, scale, matrix, None   # the last is not used for clips
+
+    def start():
+        wrapper.fbx_object_tx = quick
+
+    def stop():
+        wrapper.fbx_object_tx = own
+
+    return start, known.clear, stop
+
+
 def show_clip_progress():
     """Has Blender's FBX writer say how many animations it has done. It bakes every action of every
     animated object in one call, so its own function for one action is wrapped. Without that function
@@ -167,6 +230,7 @@ def show_clip_progress():
     try:
         from io_scene_fbx import export_fbx_bin as writer
         one, every = writer.fbx_animations_do, writer.fbx_animations
+        start, forget, stop = quick_bones(writer.ObjectWrapper)
     except (ImportError, AttributeError):
         return
     done = 0
@@ -174,12 +238,17 @@ def show_clip_progress():
     def counted_one(*args, **kwargs):
         nonlocal done
         r = one(*args, **kwargs)
+        forget()
         done += 1
         print("CM_COUNT", min(done, total), total, "animations", flush=True)
         return r
 
     def counted_every(*args, **kwargs):
-        r = every(*args, **kwargs)
+        start()
+        try:
+            r = every(*args, **kwargs)
+        finally:
+            stop()
         step("fbx")   # the animations are in memory; now the file is written
         return r
 
@@ -257,8 +326,7 @@ def convert(src, out, mode="character", save_blend=True):
             if img.name not in saved:
                 safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in mat.name + " " + node.label + " " + img.name)
                 path = os.path.join(tex_dir, safe.strip() + ".png")
-                img.file_format = 'PNG'
-                img.save(filepath=path)
+                save_image(img, path)
                 loaded = bpy.data.images.load(path, check_existing=False)
                 loaded.colorspace_settings.name = img.colorspace_settings.name
                 loaded.alpha_mode = img.alpha_mode
@@ -270,6 +338,7 @@ def convert(src, out, mode="character", save_blend=True):
         bpy.ops.wm.save_as_mainfile(filepath=os.path.splitext(out)[0] + ".blend")
     if mode == "model" and animated:
         rest_pose(arm)
+    stop_deforming([o for o in bpy.context.scene.objects if o.type == 'MESH'])
     show_clip_progress()
     bpy.ops.export_scene.fbx(
         filepath=out,
@@ -314,4 +383,5 @@ if __name__ == "__main__":
     out = args[1] if len(args) > 1 else (FBX or os.path.splitext(src)[0] + ".fbx")
     if not src:
         raise SystemExit("usage: blender -b -P castlemist_vrchat.py -- <in.glb> [out.fbx] [--mode model|character]")
-    convert(src, out, mode, save_blend)
+    # Full paths: Blender does not load the textures it saved from a relative one.
+    convert(os.path.abspath(src), os.path.abspath(out), mode, save_blend)

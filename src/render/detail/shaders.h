@@ -159,6 +159,12 @@ float4 PSMain(VSOut i):SV_TARGET{
     // uCutout gates it to textures whose alpha really is a mask (see hasCutout), so a
     // material that just leaves alpha at 0 is not erased.
     if (uHasTex > 0.5 && uIsEffect < 0.5 && uCutout > 0.5) clip(saturate(tex.a * 2.0) - 0.5);
+    // 7 and 8: a see-through surface baked with the material's own shaders (extract/see_through.h):
+    // lit, and its alpha is its opacity; 8 also writes colour x alpha, for a One source blend.
+    if (uIsEffect > 6.5){
+        float3 o = tonemapGamma(tex.rgb * uTint.rgb * envLight(N));
+        return float4(uIsEffect > 7.5 ? o * tex.a : o, tex.a);
+    }
     if (uIsEffect > 0.5){
         // Split each texel between a shaded-surface part and a self-illuminated
         // (emissive) part. Genuinely bright pixels -- runes, energy trails, fire,

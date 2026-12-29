@@ -51,11 +51,54 @@ component Cell inherits Text {
     overflow: elide;
 }
 
+component TextSearch inherits HorizontalLayout {
+    spacing: 4px;
+    SearchBox {
+        horizontal-stretch: 1;
+        text <=> TextPackView.query;
+        placeholder: TextPackView.manifest ? "Search text" : "Search text or speaker";
+        key(e) => {
+            if e.text == "\n" { TextPackView.search(self.text); return accept; }
+            return reject;
+        }
+        edited(t) => { if t == "" { TextPackView.search(""); } }
+    }
+    TextButton { text: "Search"; clicked => { TextPackView.search(TextPackView.query); } }
+}
+
+component TextJump inherits HorizontalLayout {
+    spacing: 4px;
+    SearchBox {
+        width: 130px;
+        text <=> TextPackView.target;
+        placeholder: "Text ID";
+        key(e) => {
+            if e.text == "\n" { TextPackView.jump(self.text); return accept; }
+            return reject;
+        }
+    }
+    TextButton { text: "Go"; clicked => { TextPackView.jump(TextPackView.target); } }
+}
+
+component PageButtons inherits HorizontalLayout {
+    spacing: 4px;
+    TextButton { text: "Previous"; enabled: TextPackView.previous; clicked => { TextPackView.move-page(-1); } }
+    TextButton { text: "Next"; enabled: TextPackView.next; clicked => { TextPackView.move-page(1); } }
+}
+
 export component TextPackViewer inherits Rectangle {
     background: Theme.panel;
     // Narrow (the inspector is open): a line's text goes under its ids and speaker.
     property <bool> two-line: root.width < 640px && !TextPackView.manifest;
+    // Narrower still: the page buttons go up beside Go, and the speaker gets a line too.
+    property <bool> tight: root.width < 560px;
+    property <length> row-h: !root.two-line ? 34px : root.tight ? 68px : 50px;
     VerticalLayout {
+        // Placed, not sized from its content: its rows follow the width.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         padding: 8px;
         spacing: 5px;
         HorizontalLayout {
@@ -73,27 +116,14 @@ export component TextPackViewer inherits Rectangle {
         HorizontalLayout {
             height: 32px;
             spacing: 4px;
-            SearchBox {
-                horizontal-stretch: 1;
-                text <=> TextPackView.query;
-                placeholder: TextPackView.manifest ? "Search text" : "Search text or speaker";
-                key(e) => {
-                    if e.text == "\n" { TextPackView.search(self.text); return accept; }
-                    return reject;
-                }
-                edited(t) => { if t == "" { TextPackView.search(""); } }
-            }
-            TextButton { text: "Search"; clicked => { TextPackView.search(TextPackView.query); } }
-            SearchBox {
-                width: 130px;
-                text <=> TextPackView.target;
-                placeholder: "Text ID";
-                key(e) => {
-                    if e.text == "\n" { TextPackView.jump(self.text); return accept; }
-                    return reject;
-                }
-            }
-            TextButton { text: "Go"; clicked => { TextPackView.jump(TextPackView.target); } }
+            TextSearch { horizontal-stretch: 1; }
+            if !root.tight : TextJump { }
+        }
+        if root.tight : HorizontalLayout {
+            height: 32px;
+            TextJump { }
+            Rectangle { horizontal-stretch: 1; }
+            PageButtons { }
         }
         HorizontalLayout {
             height: 28px;
@@ -108,8 +138,7 @@ export component TextPackViewer inherits Rectangle {
                 active: TextPackView.known-only;
                 clicked => { TextPackView.toggle-known(); }
             }
-            TextButton { text: "Previous"; enabled: TextPackView.previous; clicked => { TextPackView.move-page(-1); } }
-            TextButton { text: "Next"; enabled: TextPackView.next; clicked => { TextPackView.move-page(1); } }
+            if !root.tight : PageButtons { }
         }
         Rectangle {
             height: 26px;
@@ -126,7 +155,7 @@ export component TextPackViewer inherits Rectangle {
                 Cell { width: 70px; text: "Text ID"; color: Theme.muted; }
                 Cell { width: 78px; text: TextPackView.manifest ? "Text file" : "Voice ID"; color: Theme.muted; }
                 if !TextPackView.manifest && !root.two-line : Cell { width: 34%; text: "Who says it"; color: Theme.muted; }
-                Cell { horizontal-stretch: 1; text: root.two-line ? "Who says it, and the text" : "Text"; color: Theme.muted; }
+                Cell { horizontal-stretch: 1; text: !root.two-line ? "Text" : root.tight ? "Speaker, text" : "Who says it, and the text"; color: Theme.muted; }
                 Rectangle { width: 84px; }
             }
         }
@@ -137,19 +166,28 @@ export component TextPackViewer inherits Rectangle {
                 horizontal-scrollbar-policy: always-off;
                 content-y <=> TextPackView.scroll-y;
                 for row[i] in TextPackView.rows : Rectangle {
-                    height: root.two-line ? 50px : 34px;
+                    height: root.row-h;
                     background: i == TextPackView.marked ? Theme.selected : hover.has-hover ? Theme.hover : transparent;
                     hover := TouchArea {
                         clicked => { TextPackView.pick(i); }
                     }
                     if root.two-line : Cell {
-                        x: 6px + 70px + 6px;
-                        y: 25px;
-                        width: parent.width - self.x - 14px - 84px - 6px;
+                        x: root.tight ? 6px : 6px + 70px + 6px;
+                        y: root.tight ? 44px : 25px;
+                        width: parent.width - self.x - 14px - (root.tight ? 0px : 84px + 6px);
                         height: 20px;
                         text: row.line;
                         color: row.dim ? Theme.muted : Theme.text;
                         font-italic: row.dim;
+                    }
+                    if root.two-line && root.tight : Cell {
+                        x: 6px;
+                        y: 25px;
+                        width: parent.width - 20px;
+                        height: 20px;
+                        text: row.speaker;
+                        color: row.speaker-dim ? Theme.muted : Theme.text;
+                        font-italic: row.speaker-dim;
                     }
                     HorizontalLayout {
                         y: 0;
@@ -167,7 +205,7 @@ export component TextPackViewer inherits Rectangle {
                         }
                         Cell {
                             horizontal-stretch: 1;
-                            text: root.two-line ? row.speaker : row.line;
+                            text: !root.two-line ? row.line : root.tight ? "" : row.speaker;
                             color: (root.two-line && row.speaker-dim) || (!root.two-line && row.dim) ? Theme.muted : Theme.text;
                             font-italic: (root.two-line && row.speaker-dim) || (!root.two-line && row.dim);
                         }

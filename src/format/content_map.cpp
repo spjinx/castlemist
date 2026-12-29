@@ -3,11 +3,14 @@
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/format/content_names.h"
 #include "castlemist/format/content_objects.h"
+#include "castlemist/format/content_professions.h"
 #include "castlemist/format/content_schema.h"
+#include "castlemist/format/content_text_names.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -75,6 +79,28 @@ struct PendingObject {
     std::string name;
 };
 std::vector<PendingObject> g_pending;
+
+// The names in the game's own text (content_text_names.h). The scan is there only while a
+// build runs that was given the texts. The names are part of the disk cache.
+std::unique_ptr<TextNameScan> g_text_scan;
+bool g_texts_failed = false;  // TextNameScan::failed(): the map is not worth keeping on disk
+std::shared_ptr<const ContentTextNames> g_text_names = std::make_shared<const ContentTextNames>();
+// Professions (content_professions.h). The scan is there only while a build runs. Part of the disk cache.
+std::unique_ptr<ProfessionScan> g_profession_scan;
+std::shared_ptr<const ContentProfessions> g_professions = std::make_shared<const ContentProfessions>();
+std::mutex g_text_names_mutex;  // for both: lists and searches ask from their own threads
+
+void set_professions(ContentProfessions professions) {
+    auto next = std::make_shared<const ContentProfessions>(std::move(professions));
+    std::lock_guard<std::mutex> lock(g_text_names_mutex);
+    g_professions = std::move(next);
+}
+
+void set_text_names(ContentTextNames names) {
+    auto next = std::make_shared<const ContentTextNames>(std::move(names));
+    std::lock_guard<std::mutex> lock(g_text_names_mutex);
+    g_text_names = std::move(next);
+}
 
 // Folder name codes the shipped name table names in this archive, from the root pack's
 // namespace table: publish_file_names() prefers these. Only while a build runs.
@@ -310,8 +336,10 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                          file_id, base_id);
         }
         if (const auto meta = cschema::parse_content_metadata(d); meta && meta->namespaces)
-            for (const auto& [code, name] : cschema::known_namespace_names_by_code(*meta->namespaces))
+            for (const auto& [code, name] : cschema::known_namespace_names_by_code(*meta->namespaces)) {
                 g_named_folders.insert(code);
+                if (g_profession_scan) g_profession_scan->name_folder(code, name);
+            }
         if (!g_root_tables) adopt_root_tables(d);
     }
     auto arr = [&](int i, size_t& off) -> uint32_t {
@@ -581,11 +609,27 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             refs.push_back(u32(cOff + *f));
         }
 
+        if (g_text_scan && nextOff > o) g_text_scan->add(index_type, {d.data() + cOff + o, std::min<size_t>(nextOff - o, n - cOff - o)}, refs);
+
         std::string name;
-        if (!refs.empty()) {
+        const bool professional = g_profession_scan && type == index_type && ProfessionScan::wants(type);
+        if (!refs.empty() || professional) {
             const auto it = std::lower_bound(names.begin(), names.end(), o,
                                              [](const auto& entry, uint32_t at) { return entry.first < at; });
             if (it != names.end() && it->first == o) name = it->second;
+        }
+        if (professional) {
+            std::vector<ProfessionScan::Pointer> pointers;
+            std::vector<std::pair<uint32_t, uint32_t>> files;
+            if (ProfessionScan::wants_pointers(type)) {
+                for (auto r = std::lower_bound(lo.begin(), lo.end(), o); r != lo.end() && *r < nextOff; ++r)
+                    pointers.push_back({false, 0, u32(cOff + *r)});
+                for (auto e = std::lower_bound(eo.begin(), eo.end(), std::make_pair(o, 0u)); e != eo.end() && e->first < nextOff; ++e)
+                    pointers.push_back({true, e->second, u32(cOff + e->first)});
+                for (auto f = std::lower_bound(fi.begin(), fi.end(), o); f != fi.end() && *f < nextOff; ++f)
+                    files.emplace_back(*f - o, u32(cOff + *f));
+            }
+            g_profession_scan->add(pack, o, type, id, std::string_view(name).substr(0, name.find('.')), pointers, files);
         }
         if (!refs.empty()) g_pending.push_back({key(type, id), base_id, std::move(refs), std::move(name)});
     }
@@ -873,6 +917,14 @@ void finalize() {
     finalize_outfits();
     finalize_palettes();
     if (g_file_refs.empty()) return;
+    if (g_profession_scan) {
+        const PackOrder order = pack_order();
+        set_professions(g_profession_scan->finish([&](uint32_t tfi) -> std::optional<uint32_t> {
+            const uint32_t p = order.target(tfi);
+            return p == UINT32_MAX ? std::nullopt : std::optional<uint32_t>(p);
+        }, g_file_refs));
+        g_profession_scan.reset();
+    }
     for (PendingBackModels& p : g_pending_back_models) {
         std::vector<BackModel> models;
         for (BackModel m : p.models) {
@@ -935,11 +987,17 @@ const ContentKind* content_kind(uint32_t content_type) {
     static const ContentKind kSkill{"Skill", "skills", 0x06};
     static const ContentKind kSkin{"Skin", "skins", 0x0A};
     static const ContentKind kMountSkin{"Mount skin", "mounts/skins", 0};
+    static const ContentKind kPet{"Pet", "pets", 0};
+    static const ContentKind kMini{"Mini", "minis", 0};
+    static const ContentKind kFinisher{"Finisher", "finishers", 0};
     switch (content_type) {
     case 0: return &kAchievement;
+    case 10: return &kPet;
     case CONTENT_TYPE_ITEM: return &kItem;
     case 45: return &kMap;
+    case 48: return &kMini;
     case CONTENT_TYPE_OUTFIT: return &kOutfit;
+    case 55: return &kFinisher;
     case 64: return &kSkill;
     case CONTENT_TYPE_SKIN: return &kSkin;
     case CONTENT_TYPE_MOUNT_SKIN: return &kMountSkin;
@@ -976,6 +1034,11 @@ void clear() {
     g_base_id.clear();
     g_fileid_name.clear();
     g_file_refs.clear();
+    g_text_scan.reset();
+    set_text_names({});
+    g_texts_failed = false;
+    g_profession_scan.reset();
+    set_professions({});
     g_pending.clear();
     g_named_folders.clear();
     g_root_tables.reset();
@@ -1009,11 +1072,40 @@ void clear() {
     g_revision.clear();
 }
 
+std::shared_ptr<const ContentTextNames> text_names() {
+    std::lock_guard<std::mutex> lock(g_text_names_mutex);
+    return g_text_names;
+}
+
+std::shared_ptr<const ContentProfessions> professions() {
+    std::lock_guard<std::mutex> lock(g_text_names_mutex);
+    return g_professions;
+}
+
+namespace {
+
+// Lets go of what only reading the packs needs, about 80 MB for the live game. After a whole
+// archive only: packs handed over in parts still look each other up. A second build() without
+// a clear() reads every pack again, so it misses nothing.
+void release_build_state() {
+    const auto drop = [](auto&... held) { (std::decay_t<decltype(held)>().swap(held), ...); };
+    drop(g_obj_at, g_file_refs, g_pack_file_ids, g_pending, g_edges, g_named_folders, g_pending_dyes, g_pending_lists,
+         g_sibling_uid_at, g_colors_at, g_color_materials, g_pending_backs, g_pending_back_models, g_pending_outfits,
+         g_pending_skin_dyes, g_pending_palettes);
+    g_profession_scan.reset();
+    g_anchor_pack = UINT32_MAX;
+}
+
+} // namespace
+
 const std::string& revision() { return g_revision; }
 void set_revision(const std::string& rev) { g_revision = rev; }
 
 size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entries,
-             const std::vector<uint32_t>& file_ids, const std::function<void(size_t, size_t)>& progress) {
+             const std::vector<uint32_t>& file_ids, const std::function<void(size_t, size_t)>& progress,
+             const TextSource* texts) {
+    if (texts) g_text_scan = std::make_unique<TextNameScan>();
+    if (!g_profession_scan) g_profession_scan = std::make_unique<ProfessionScan>();
     size_t total = cntc_entries.size();
     // The root pack's tables say where the names are: read them before any pack.
     size_t root = SIZE_MAX;
@@ -1035,10 +1127,20 @@ size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entri
     }
     finalize();
     g_root_tables.reset();  // also when finalize() waits for the file table
+    if (texts) {
+        std::vector<uint32_t> moved;
+        set_text_names(g_text_scan->finish(*texts, g_file_refs, &moved));
+        g_texts_failed = g_text_scan->failed();
+        g_text_scan.reset();
+        for (uint32_t type : moved)
+            std::fprintf(stderr, "[content_map] warning: type %u: the game moved its name field, so it has no names\n", type);
+    }
+    release_build_state();  // after the names: finish() needs g_file_refs
     return g_map.size();
 }
 
 size_t build_from_packs(const std::vector<PackBytes>& packs) {
+    if (!g_profession_scan) g_profession_scan = std::make_unique<ProfessionScan>();
     for (const PackBytes& p : packs)
         if (p.file_id == cschema::CONTENT_ROOT_FILE_ID && adopt_root_tables(p.bytes)) break;
     for (const PackBytes& p : packs)
@@ -1156,7 +1258,7 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 }
 
 // ---- binary cache ----
-// "GCGN", then these sections in this order, each a u32 count and that many records:
+// "GCIN", then these sections in this order, each a u32 count and that many records:
 //   1 objects            {u64 key, u8 n, n * u32 fileId}
 //   2 item links         {u32 item dataId, u16 n, n * {u32 type, u32 id, u32 via}}
 //   3 skin tokens        {u32 skin, u64 token}
@@ -1172,6 +1274,8 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 //  13 outfit dyes        {u32 skin, u8 d, d * {u32 slot, u32 colour id, 4 * 5 floats}}
 //  14 file names         {u32 fileId, u8 n, n chars}: the code names (name_for_fileid), for the
 //                        Name column's content folder
+//  15 text names         ContentTextNames::save(): the names in the game's own text
+//  16 professions        ContentProfessions::save()
 // then the end: u64 FNV-1a of every byte before it and then of the revision text (so a cache
 // cannot be relabelled for another archive), the revision's bytes, u32 length, u32 kRevisionTag.
 // The loader takes a cache only when every record reads in full, the records end exactly at the
@@ -1179,17 +1283,18 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 //
 // To add one: write it in save() after the last section, read it in load() at the same place
 // into a local, hand the local over below the check at the end of load(), and move its line up into
-// the list. The magic stays GCGN until a release has it: a cache with fewer or more sections does
+// the list. The magic stays GCIN until a release has it: a cache with fewer or more sections does
 // not end at its checksum and is refused. After that release every change of the layout needs a new
 // magic. The map names are a list of their own and need no section.
 //
 // Older magics, all refused: GC2N (keyed by uid@+20, raw fileRefs indices), GC3N / GC4N (partial
 // item->skin links), GC7N / GC8N (a wrong token for skins with an inline array), GC9N (no armor tokens
 // after a patch), GCAN (sections 1 to 4), GCBN to GCEN (each written by two branches in different
-// layouts), GCFN (outfits without the rest).
+// layouts), GCFN (outfits without the rest), GCGN (0.6.2: sections 1 to 14), GCHN
+// (never released: without the names of eleven kinds).
 namespace {
 
-constexpr uint32_t kCacheMagic = 0x4E474347;  // 'GCGN'
+constexpr uint32_t kCacheMagic = 0x4E494347;  // 'GCIN'
 constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
 constexpr size_t kMaxFileNameLength = 32;
 
@@ -1232,6 +1337,10 @@ struct CacheReader {
 }  // namespace
 
 bool save(const std::wstring& path) {
+    if (g_texts_failed) {
+        std::fprintf(stderr, "[content_map] not saved: the game's texts could not all be read, so names are missing\n");
+        return false;
+    }
     // Built in memory and published through the shared atomic writer
     // (core/write_atomic.h, T09b-F05): a crash or a full disk leaves the previous cache whole.
     std::string f;
@@ -1373,6 +1482,8 @@ bool save(const std::wstring& path) {
         put(&n, 1, 1);
         put(name.data(), 1, n);
     }
+    text_names()->save(f);
+    professions()->save(f);
     // The next section goes here.
     const uint32_t rev_len = static_cast<uint32_t>(std::min<size_t>(g_revision.size(), 4096));
     const uint64_t sum = fnv1a(g_revision.data(), rev_len, fnv1a(f.data(), f.size()));  // the records, then the revision
@@ -1384,7 +1495,16 @@ bool save(const std::wstring& path) {
     return core::write_atomic(std::filesystem::path(path), f, why);
 }
 
+bool other_layout(const std::wstring& path) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) return false;
+    uint32_t magic = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    return !in || magic != kCacheMagic;
+}
+
 bool load(const std::wstring& path, const std::string& expected_revision) {
+    if (other_layout(path)) return false;   // before all of it is read
     std::string bytes;
     {
         std::ifstream in(std::filesystem::path(path), std::ios::binary);
@@ -1546,6 +1666,11 @@ bool load(const std::wstring& path, const std::string& expected_revision) {
         if (!name.empty()) r.get(name.data(), 1, name.size());
         file_names.emplace_back(file, std::move(name));
     }
+    ContentTextNames names;
+    std::span<const char> rest(bytes.data() + r.at, r.ok ? r.end - r.at : 0);
+    ContentProfessions professions_read;
+    r.ok = r.ok && names.load(rest) && professions_read.load(rest);
+    r.at = r.end - rest.size();
     // The next section goes here.
     if (!r.ok || r.at != r.end) return false;  // a short record, or bytes nothing accounts for
 
@@ -1571,6 +1696,9 @@ bool load(const std::wstring& path, const std::string& expected_revision) {
     for (auto& [skin, dyes] : outfit_dyes) g_outfit_dyes[skin] = std::move(dyes);
     sort_armor();
     for (auto& [file, name] : file_names) g_fileid_name[file] = std::move(name);
+    set_text_names(std::move(names));
+    g_texts_failed = false;
+    set_professions(std::move(professions_read));
     g_revision = rev;
     return !g_map.empty() || !g_palettes.empty() || !g_armor.empty();
 }

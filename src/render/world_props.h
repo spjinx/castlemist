@@ -4,7 +4,9 @@
 /// @warning Not a public header -- internal to `src/render/`.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@ struct PreparedModel {
     std::vector<MapVtx> verts;       ///< collision and water; empty for a prop model
     std::vector<MatVtx> matVerts;    ///< prop models: the flattened vertices with UVs and baked AO
     std::vector<SkinVtx> skinVerts;  ///< parallel to matVerts; only when prepared withSkin
+    std::vector<std::array<float, 4>> uv23;   ///< parallel to matVerts, UV sets 2 and 3; only when a colour layer reads one
     std::vector<std::vector<SubRange>> subRanges;   ///< per LOD: one range per non-empty submesh
     std::vector<uint32_t> indices;
     std::vector<std::pair<uint32_t, uint32_t>> lodRanges;   ///< (first index, count) per LOD
@@ -77,11 +80,14 @@ float max_column_length(const float w[16]);
 /// so t is the same parameter on both sides: in world units when @p d is
 /// unit. Triangles are two-sided. Returns t >= 0, or -1 for no hit, a
 /// singular or non-finite matrix, or an empty model.
-float ray_model_hit(const ModelPreview& m, const float worldColMajor[16], const float o[3], const float d[3]);
+/// The parts in @p hidden (ModelMeshCPU::sourceIndex, ascending) are not hit.
+float ray_model_hit(const ModelPreview& m, const float worldColMajor[16], const float o[3], const float d[3],
+                    const std::vector<int>& hidden = {});
 
 /// @brief The view's mesh slots for placements with their own textures.
 ///
-/// Slots 0..models-1 are the scene's models as they are; each distinct swap set
+/// Slots 0..models-1 are the scene's models as they are (without a clip: a part only another
+/// placement's clip shows is left out, hidden()); each distinct swap set
 /// (world::prop_swaps) owns one slot after them. A slot past the models draws the
 /// same GPU buffers as its model with other textures, so everything that groups by
 /// mesh index (buckets, game shader groups) keeps identical placements together.
@@ -98,16 +104,22 @@ public:
     /// Model @p m is in: settles which slot each of its sets draws with. A set that
     /// changes nothing on @p preview's materials draws as the model; two that change
     /// the same draw with one slot. Returns the slots in use, ascending.
-    std::vector<uint32_t> settle(uint32_t m, const ModelPreview& preview);
+    /// @p hidden: per clip (PropInstance::animSequence, 0: none) the parts it hides that
+    /// @p preview still has (WorldModelLoad::hidden).
+    std::vector<uint32_t> settle(uint32_t m, const ModelPreview& preview,
+                                 const std::map<uint64_t, std::vector<int>>& hidden = {});
     /// The slot of scene prop @p prop (its model's own before settle()).
     uint32_t slot_of(uint32_t prop, uint32_t model) const;
     /// What slot @p slot changes (after settle(): only what counts); nothing for a model's own slot.
     const castlemist::world::PropSwap& changes(uint32_t slot) const;
+    /// The parts slot @p slot leaves out (after settle()), ascending.
+    const std::vector<int>& hidden(uint32_t slot) const;
 
 private:
     size_t models_ = 0;
     castlemist::world::PropSwaps swaps_;
     std::vector<uint32_t> slot_;   ///< per set, once settled
+    std::map<uint32_t, std::vector<int>> atRest_;   ///< per settled model that has any: hidden without a clip
 };
 
 } // namespace castlemist::render

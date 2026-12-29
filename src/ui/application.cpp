@@ -11,6 +11,8 @@
 ///     process exits silently after ~2 seconds with no window and no WER event.
 
 #include "detail/app_state.h"
+#include "detail/atlas_export.h"
+#include "detail/background_open.h"
 #include "detail/index_build.h"
 #include "detail/setup_locations.h"
 #include "detail/unity_export.h"
@@ -74,31 +76,33 @@ std::string dump_path(const char* name) { return dump_dir() + name; }
 /// and a baseId on the command line means a link to an entry can be shared as
 /// a command. Both arguments are optional and a bad one is ignored rather than
 /// fatal: the window is already up, so the user can still open a dat by hand.
-void apply_command_line(HWND hwnd) {
+void apply_command_line(HWND hwnd, std::function<void()> then) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv == nullptr) return;
-
-    if (argc > 1 && GetFileAttributesW(argv[1]) != INVALID_FILE_ATTRIBUTES) {
-        if (load_dat_path(hwnd, argv[1]) && argc > 2) {
-            // baseId is the MFT index plus one -- the ids in
-            // docs/research/curated-test-ids.txt are baseIds.
-            wchar_t* end = nullptr;
-            unsigned long base = wcstoul(argv[2], &end, 10);
-            if (end != argv[2] && base > 0) {
-                // baseId is 1-based over the MFT, so the entry is base - 1.
-                //
-                // The list is NOT told to select that row. Its rows are not MFT
-                // indices -- entries without a baseId are skipped, so row 2870
-                // is some other entry entirely -- and setting the selection
-                // fires the list's own callback, which then races this one and
-                // wins. Loading the entry directly is unambiguous; the list
-                // simply stays where it is.
-                on_entry_selected(static_cast<uint32_t>(base - 1));
-            }
-        }
+    if (argv == nullptr) {
+        then();
+        return;
     }
+
+    const std::wstring dat = argc > 1 && GetFileAttributesW(argv[1]) != INVALID_FILE_ATTRIBUTES ? argv[1] : L"";
+    // baseId is 1-based over the MFT, so the entry is base - 1 -- the ids in
+    // docs/research/curated-test-ids.txt are baseIds.
+    const unsigned long base = argc > 2 ? wcstoul(argv[2], nullptr, 10) : 0;
     LocalFree(argv);
+    if (dat.empty()) {
+        then();
+        return;
+    }
+    start_load_dat(hwnd, dat, [base, then = std::move(then)](bool ok) {
+        // The list is NOT told to select that row. Its rows are not MFT
+        // indices -- entries without a baseId are skipped, so row 2870
+        // is some other entry entirely -- and setting the selection
+        // fires the list's own callback, which then races this one and
+        // wins. Loading the entry directly is unambiguous; the list
+        // simply stays where it is.
+        if (ok && base > 0) on_entry_selected(static_cast<uint32_t>(base - 1));
+        then();
+    });
 }
 
 void prepare_process(HINSTANCE hInstance) {
@@ -209,7 +213,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
     UpdateWindow(hwnd);
     refresh_theme(hwnd); // children exist by now; push the palette into them
 
-    apply_command_line(hwnd);
+    apply_command_line(hwnd, [] {});
 
     // How the GW2_*TEST hooks below that end the program leave: through WM_DESTROY and the
     // loop's own tail, so the sound, video and graphics objects are freed as on a normal
@@ -1235,6 +1239,8 @@ int run(HINSTANCE hInstance, int cmd_show) {
             h.foliageScale = castlemist::core::env::real("GW2_MAPWIN_FOLIAGE_SCALE", 0.0f, 0.0f);
         // GW2_MAPWIN_FOLIAGE=off|colliders|all: the Foliage layer (on, Colliders otherwise).
         h.foliage = castlemist::ui::mapwin_foliage_from_text(castlemist::core::env::text("GW2_MAPWIN_FOLIAGE"));
+        // GW2_MAPWIN_EFFECTS=on: the props' particles (off otherwise).
+        h.effects = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_EFFECTS")) == 1;
         if (castlemist::core::env::is_set("GW2_MAPWIN_SHADER_RANGE"))
             h.shaderRange = castlemist::core::env::real("GW2_MAPWIN_SHADER_RANGE", 0.0f, -1.0f);
         if (castlemist::core::env::is_set("GW2_MAPWIN_SHADER_MAX"))
@@ -1293,13 +1299,17 @@ void startup_autoload(HWND hwnd, bool mapwin_hook) {
     if (!mapwin_hook) {
         try {
             if (show_setup) checking_recovery = offer_pending_index_publish(hwnd);
-            if (!checking_recovery) try_autoload_index(hwnd);
         } catch (const std::exception&) {
             // Manual File > Open Index DB remains available.
         }
     }
-    request_data_status_refresh();
-    if (show_setup && !checking_recovery) maybe_offer_setup_at_startup(hwnd);
+    // The data status and the setup offer look at what is open: once the index is, or none was found.
+    const auto then = [hwnd, offer = show_setup && !checking_recovery] {
+        request_data_status_refresh();
+        if (offer) maybe_offer_setup_at_startup(hwnd);
+    };
+    if (mapwin_hook || checking_recovery) then();
+    else try_autoload_index(hwnd, then);
     // GW2_GALLERY=ui-candidates opens the Texture Gallery on the window-art
     // filter; GW2_GALLERY_SHOT=<png> captures it once the view settles
     // (GW2_GALLERY_QUIT: then closes the app).
@@ -1362,7 +1372,12 @@ int shutdown_tail(int exit_code) {
     };
     const bool world_done = wait_world_export(ms_left());
     const bool sky_done = wait_skybox_export(ms_left());
-    const bool export_done = world_done && sky_done;
+    // A model's, a character's or an NPC's export has a thread of its own that nothing joins.
+    for (const ExportJobView& v : export_job_views()) cancel_export_job(v.id);   // those that can be
+    const bool jobs_done = wait_export_jobs(ms_left());
+    // Its cancel was asked at WM_DESTROY; a moment at least, to take its unfinished files away.
+    const bool atlas_done = wait_atlas_export(std::max(ms_left(), 1500));
+    const bool export_done = world_done && sky_done && jobs_done && atlas_done;
     OleUninitialize();
     if (!workers_done || !export_done) {
         // A Map window thread is still inside load_world (or one model load),

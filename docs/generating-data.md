@@ -123,7 +123,7 @@ cd build/release/bin
 | `--dat` | The archive to scan |
 | `--out` | The SQLite file to write |
 | `--template` | `gw2_packfile.json`, so chunks get their struct variant |
-| `--threads` | Worker count |
+| `--threads` | Worker count. Without it, or with 0: all but an eighth of the processor's threads |
 | `--full` | Force a complete re-index |
 | `--replace-damaged` | Allow replacing an `--out` that SQLite reports as corrupt |
 
@@ -231,6 +231,10 @@ shows meshes using the material in permutation 0, with the same diffuse shading 
 the composite viewer. A cube shows a sample of the selected model's diffuse texture
 when available. Open the model for the full 3D view.
 
+**Similar models.** Clue revision 8 adds `model_shapes`, a small fingerprint of each model
+with meshes. An index without it still opens. Castlemist then says that the index must be
+updated to see similar models. See [gw2-similar-models](research/gw2-similar-models.md).
+
 **Name-guess clues.** With a template, a build also records which textures each
 model's materials use (`model_textures`) and which models each map places, and how
 often (`map_models`), and reads the collision model manifest (`cmaC`) into
@@ -305,6 +309,7 @@ chunks(base_id, seq, fourcc, version, struct_variant, chunk_size)
 meta(key, value)              -- 'dat_path' is the archive it was built from
 clue_reads(base_id PK, status, fingerprint, provenance)  -- each MODL, mapc and cmaC: 0 ok, 1 unsupported, 2 failed
 model_materials(base_id, slot, material_file_id, texture_count) -- PK (model base_id, slot)
+model_shapes(base_id PK, shape)                 -- a model's fingerprint, for similar models
 model_textures(base_id, texture_file_id)        -- a model's material textures (permutation 0)
 map_models(base_id, model_file_id, placements)  -- a map's props, by model
 manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path)

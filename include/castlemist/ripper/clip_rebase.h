@@ -9,7 +9,7 @@
 // under the clips. rebase_clips re-expresses every clip on the changed skeleton so
 // that, at every sample the glTF writer takes, each kept joint has the world
 // transform the clip gives it on the skeleton it was authored for -- with a
-// physique's joint-local delta applied before the clip's local, exactly as
+// physique's turn applied before the clip's local and its factors on the clip's place, exactly as
 // apply_physique moves the bind. A clip that holds the authored bind pose
 // therefore plays the changed skeleton's bind pose.
 //
@@ -23,7 +23,7 @@
 // A vertex shared by joints the body type changes differently is exact in the bind pose only:
 // in a clip it can be off (up to about 2 inches on Norn Female's first body type).
 //
-// Where the passed sizes are even and nothing else changes on a joint, its curves are kept and
+// Where the passed sizes are even and only its place changes on a joint, its curves are kept and
 // only its places grow; the other changed joints are keyed again at the writer's rate.
 //
 // The reference is the pose the writer gives the authored skeleton: each track
@@ -89,7 +89,9 @@ using JointMatrix = std::array<double, 16>;
 /// `pre` is empty or holds one matrix per `authored` joint, applied before that joint's
 /// animated local (a physique's delta, in the joint's own frame). `passed` is empty or
 /// holds, per `authored` joint, the size (x y z factors, in its own frame) it hands to the
-/// joints under it: their places are stretched by it, their axes are not. Only tracks whose
+/// joints under it: their places are stretched by it, their axes are not. `places` is empty or
+/// holds, per `authored` joint, the factors on its own animated place, along its parent's axes
+/// (ripper/bone_rule.h). Only tracks whose
 /// joint's relation to its parent changed are re-keyed (linearly, at the writer's
 /// sample times for `fps`): those with an animated joint between them and their new
 /// parent, and -- in a clip the writer emits -- those whose new static bind local is
@@ -100,7 +102,8 @@ using JointMatrix = std::array<double, 16>;
 /// every clip the writer emits.
 ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>& authored,
                               const std::vector<JointMatrix>& pre = {}, int fps = kCharacterClipFps,
-                              const std::vector<std::array<double, 3>>& passed = {});
+                              const std::vector<std::array<double, 3>>& passed = {},
+                              const std::vector<std::array<double, 3>>& places = {});
 
 /// The world matrices of every joint of `model` at time `t` of clip `clip`, as the glTF
 /// writer animates them: each joint's track sampled over its bind local (only the

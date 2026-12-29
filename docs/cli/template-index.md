@@ -45,5 +45,17 @@ The history commands record each index, then list what changed.
 - The first record is the starting point. It has no events.
 - `--since N` shows events after revision N. Leave it out for all events.
 
+`whats-new` turns the history into a list by kind: models, textures, maps,
+sounds, text, items and skins. The app keeps a history next to its index.
+
+```powershell
+.\gw2dat_cli.exe whats-new --index dumps\index\gw2_index.db --out news.json
+```
+
+- `--update N` picks an older update. Without it you get the newest.
+- `--change new` and `--category textures` keep one part of the list.
+- With only one version in the history, it says there is nothing to compare yet.
+- `history record --cmap content_map.bin` also saves the items and skins.
+
 **See also:** [Set up Castlemist](../using/tools/setup.md),
 [Data status](../using/tools/data-status.md).

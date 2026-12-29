@@ -100,6 +100,7 @@ struct GameMatWorld {
     std::vector<uint8_t> vsSkinBase;
     std::vector<Dyn> vsSkinDyn;
     std::vector<GameUvScroll> vsSkinScroll;
+    int colourOff = -1;  ///< ModelColor's byte offset in vsBase (a plant's colour is written there per instance)
     int bonesOff = -1;   ///< grbones' byte offset in vsSkinBase
     int bonesMax = 0;    ///< palette entries the shader declares (255 in every traced one)
     bool skinWanted = false;
@@ -133,6 +134,7 @@ struct GameModelWorld {
     /// each mesh's index set k clamped to the sets it has (mesh_bake.cpp flatten's
     /// packing, so the game pass and the Materials look agree on a LOD).
     std::vector<std::vector<Sub>> lodSubs;
+    std::vector<std::vector<Sub>> wholeSubs;   ///< build() hid parts: lodSubs with them, for the swap sets; else empty
     std::vector<GameMatWorld> mats;   ///< by position, as ModelMeshCPU::materialIndex
     UINT stride = sizeof(GVertex);    ///< sizeof(GameTerrainVtx) for a terrain slot
     State state = State::NoData;
@@ -195,12 +197,21 @@ public:
     /// NoData before add(), Waiting until build() ran and every material
     /// texture is settled in @p tex, then Ready or NoShader.
     GameModelWorld::State state(uint32_t m, const ModelPreview* preview, const TextureCache& tex);
+    /// Adds the textures slot @p m's shaders sample to @p out, once built.
+    void texture_ids(uint32_t m, std::vector<uint32_t>& out) const {
+        if (m >= models_.size()) return;
+        for (const GameMatWorld& g : models_[m].mats)
+            for (uint32_t id : g.texFile)
+                if (id) out.push_back(id);
+    }
     /// Whether @p m has data and geometry but has not been built yet.
     bool needs_build(uint32_t m, const ModelPreview* preview) const;
     /// Creates @p m's GPU state from its game data and @p preview's LOD0
     /// meshes. NoShader when any submesh's material has no usable game
-    /// shader (the whole model then falls back).
-    void build(ID3D11Device* dev, uint32_t m, const ModelPreview& preview, const GameVals& vals);
+    /// shader (the whole model then falls back). The parts @p hidden (Sub::mesh, ascending)
+    /// are not drawn in this slot; build_swap() sees them.
+    void build(ID3D11Device* dev, uint32_t m, const ModelPreview& preview, const GameVals& vals,
+               const std::vector<int>& hidden = {});
     /// Slot @p slot (below the terrain) becomes model @p base, already built, with the
     /// textures and shader values of a placement's @p changes: the same buffers and
     /// shaders. NoShader when @p base is. Nothing before @p base is built.
@@ -218,7 +229,7 @@ public:
     /// ones. Returns draw calls, adds triangles to @p tris.
     int draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const Mat4& world, bool blendedPass,
                       const TextureCache& tex, ID3D11DepthStencilState* dss, ID3D11DepthStencilState* dssNoWrite,
-                      size_t& tris, int lod = 0);
+                      size_t& tris, int lod = 0, uint32_t tint = 0);
     /// Compiles the light pre-pass (kNormalGBuffer, kLightAccum). False on failure.
     bool create_prepass(ID3D11Device* dev);
     /// (Re)creates the pre-pass targets at @p w x @p h; false on failure
@@ -241,11 +252,17 @@ public:
                        const TextureCache& tex, const GameVals& vals, int w, int h);
     /// Forgets the frame's light buffer (the next draws bind the stand-in).
     void clear_light() { lightValid_ = false; }
+    /// The light buffer light_prepass just filled and the normals it read (null without one), for more lights on top.
+    ID3D11RenderTargetView* light_target() const { return lightValid_ ? lightRtv_.Get() : nullptr; }
+    ID3D11ShaderResourceView* light_normals() const { return nrmSrv_.Get(); }
+    static float light_encode();   ///< what light_prepass multiplied the light by
     /// Draws the opaque submeshes of Ready model @p m at LOD @p lod for every
     /// world in @p worlds: each material is bound once, then per instance only
     /// the cbuffers that read per-instance values are rewritten. Returns draw calls.
+    /// @p tints: per world its plant's colour (FoliageGrid::tint), null = none has one.
     int draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const std::vector<const Mat4*>& worlds,
-                          const TextureCache& tex, ID3D11DepthStencilState* dss, size_t& tris, int lod = 0);
+                          const TextureCache& tex, ID3D11DepthStencilState* dss, size_t& tris, int lod = 0,
+                          const std::vector<uint32_t>* tints = nullptr);
     /// Whether Ready model @p m has any blended submesh.
     bool has_blended(uint32_t m) const;
     /// In-game animated props (map-game-look-plan.md §8): whether instances of
@@ -308,7 +325,8 @@ private:
                    GameMatWorld& g);
     ID3D11Buffer* cbuffer(ID3D11Device* dev, size_t bytes, bool vs);
     void write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const std::vector<uint8_t>& base,
-                  const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll);
+                  const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll, int colourOff = -1,
+                  uint32_t tint = 0);
     /// Binds @p g's shaders, layout, cbuffers and textures (not blend/depth);
     /// with @p skinned its skinned VS and layout instead of the plain ones.
     void bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& g, ID3D11Buffer* vcb, ID3D11Buffer* pcb,

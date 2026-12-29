@@ -153,11 +153,15 @@ export component ImageViewer inherits Rectangle {
     in property <int> slot;
     // Narrow: the buttons lose their words and the detail is left out.
     in property <bool> compact;
+    // Narrower still: no zoom buttons. The wheel and the keys (+, - and 1) do the same.
+    in property <bool> tiny;
     // More for the corner, after the size and format ("10 mips").
     in property <string> detail;
     in property <bool> can-export;
     // False for a picture with no colour to split (a glyph page): no R, G, B, A buttons.
     in property <bool> channels: true;
+    // True for white ink on nothing: the checkerboard stays dark in the light theme.
+    in property <bool> light-ink;
     callback export-requested(length, length);
     out property <float> zoom: root.fit-mode ? root.fit : root.free-zoom;
     out property <bool> fitted: root.fit-mode;
@@ -299,16 +303,16 @@ export component ImageViewer inherits Rectangle {
                     checked: root.fit-mode;
                     clicked => { root.fit-view(); }
                 }
-                ToolButton {
+                if !root.tiny : ToolButton {
                     text: "1:1";
                     tip: "Actual size: one image pixel on one screen pixel (1)";
                     checked: !root.fit-mode && abs(root.zoom - 1) < 0.001;
                     clicked => { root.actual-size(); }
                 }
-                ToolButton { glyph: VGlyph.zoom-out; tip: "Zoom out (-)"; enabled: root.has-image; clicked => { root.step-zoom(-1, canvas.width / 2, canvas.height / 2); } }
+                if !root.tiny : ToolButton { glyph: VGlyph.zoom-out; tip: "Zoom out (-)"; enabled: root.has-image; clicked => { root.step-zoom(-1, canvas.width / 2, canvas.height / 2); } }
                 // Sized on its own: the zoom follows the pane's size, so the toolbar's
                 // layout must not follow the zoom.
-                Rectangle {
+                if !root.tiny : Rectangle {
                     width: root.compact ? 46px : 52px;
                     height: 28px;
                     Text {
@@ -325,7 +329,7 @@ export component ImageViewer inherits Rectangle {
                         accessible-label: "Zoom " + root.zoom-text;
                     }
                 }
-                ToolButton { glyph: VGlyph.zoom-in; tip: "Zoom in (+)"; enabled: root.has-image; clicked => { root.step-zoom(1, canvas.width / 2, canvas.height / 2); } }
+                if !root.tiny : ToolButton { glyph: VGlyph.zoom-in; tip: "Zoom in (+)"; enabled: root.has-image; clicked => { root.step-zoom(1, canvas.width / 2, canvas.height / 2); } }
                 // A large map is not rotated.
                 if !root.frame.paged : ToolButton {
                     glyph: VGlyph.rotate;
@@ -373,9 +377,9 @@ export component ImageViewer inherits Rectangle {
         canvas := Rectangle {
             vertical-stretch: 1;
             clip: true;
-            background: ImageViews.background == 1 ? #000000 : ImageViews.background == 2 ? #ffffff : ImageViews.background == 3 ? ImageViews.colour : Theme.dark ? #26282d : #ececec;
+            background: ImageViews.background == 1 ? #000000 : ImageViews.background == 2 ? #ffffff : ImageViews.background == 3 ? ImageViews.colour : Theme.dark || root.light-ink ? #26282d : #ececec;
 
-            if ImageViews.background == 0 : Image {
+            if ImageViews.background == 0 && (Theme.dark || !root.light-ink) : Image {
                 width: 100%;
                 height: 100%;
                 source: ImageViews.checker;
@@ -528,7 +532,7 @@ export component ImageViewer inherits Rectangle {
             background: Theme.panel;
             border-radius: Theme.radius;
             border-width: 1px;
-            border-color: Theme.hairline.brighter(30%);
+            border-color: Theme.edge(30%);
             drop-shadow-blur: 12px;
             drop-shadow-color: #00000066;
             ColourEditor {

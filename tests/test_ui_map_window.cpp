@@ -2,8 +2,10 @@
 /// @brief Tests for the Map window's pure input maths (src/ui/detail/map_window.h).
 
 #include "test_framework.h"
+#include "castlemist/extract/model_types.h"
 
 #include "detail/map_window.h"
+#include "detail/map_window_sounds.h"
 #include "detail/map_window_loader.h"
 
 #include <atomic>
@@ -495,4 +497,137 @@ CM_TEST(map_window, look_at_belongs_to_one_open) {
     CHECK(!a.ask(500, p, std::nanf(""), 7));
     CHECK(!a.ask(0, p, 150, 7));
     CHECK(a.file == 0u);
+}
+
+// The clips a model's hidden parts are taken from: its plants count as a placement without one.
+CM_TEST(map_window, a_models_clips_count_its_plants) {
+    auto scene = std::make_shared<castlemist::world::WorldScene>();
+    scene->models = {{10}, {11}, {12}};
+    scene->props.resize(4);
+    scene->props[0].animSequence = scene->props[1].animSequence = 463;
+    scene->props[2].model = scene->props[3].model = 1;
+    scene->props[2].animSequence = 463;
+    const float cam[3] = {0, 0, 0};
+    using Clips = std::vector<uint64_t>;
+    {
+        const castlemist::ui::MapWinModelQueue q(scene, cam);
+        CHECK(q.clips_of(0) == Clips({463}));
+        CHECK(q.clips_of(1) == Clips({463, 0}));   // one stands still
+        CHECK(q.clips_of(2) == Clips({0}));
+    }
+    scene->zones.instances.resize(1);   // a plant of model 0
+    const castlemist::ui::MapWinModelQueue q(scene, cam);
+    CHECK(q.clips_of(0) == Clips({463, 0}));
+}
+
+// The Effects button: the last choice, on before there is one; its tip says why it is greyed.
+CM_TEST(map_window, the_effects_button) {
+    CHECK(mapwin_effects_from_pref(std::nullopt));
+    CHECK(mapwin_effects_from_pref(1));
+    CHECK_FALSE(mapwin_effects_from_pref(0));
+    CHECK(mapwin_effects_tip(true) != mapwin_effects_tip(false));
+}
+
+// Workers ready the particles nearest the camera first, and stop when the window goes.
+CM_TEST(map_window, effect_queue_takes_the_nearest) {
+    auto s = std::make_shared<castlemist::world::WorldScene>();
+    s->models.resize(3);
+    for (int i = 0; i < 4; ++i) {
+        castlemist::world::PropInstance p;
+        p.model = static_cast<uint32_t>(i % 3);
+        p.world[12] = 1000.0f * i;   // model 0 at 0 and 3000, 1 at 1000, 2 at 2000
+        if (i == 0) p.animSequence = 5;
+        s->props.push_back(p);
+    }
+    s->zones.instances.resize(1);   // a plant of model 2, far off
+    s->zones.instances[0].model = 2;
+    s->zones.instances[0].world[12] = -9000;
+    MapWinEffectQueue q(s);
+    for (uint32_t m : {0u, 1u, 2u}) q.add(m);
+    const float eye[3] = {2900, 0, 0};
+    q.look(eye);
+    uint32_t m = 9;
+    std::vector<uint64_t> n;
+    const auto go = [] { return false; };
+    CHECK(q.pop(m, n, go) && m == 0 && n == std::vector<uint64_t>({5, 0}));
+    CHECK(q.pop(m, n, go) && m == 2 && n.size() == 2);
+    CHECK_FALSE(q.pop(m, n, [] { return true; }));
+    CHECK(q.pop(m, n, go) && m == 1);
+    CHECK_FALSE(q.pop(m, n, [] { return true; }));   // empty: does not wait for ever
+}
+
+// The window's newest list of textures counts; one being decoded is not decoded twice.
+CM_TEST(map_window, sharp_queue_follows_the_window) {
+    MapWinSharpQueue q;
+    const auto go = [] { return false; };
+    uint32_t id = 0;
+    CHECK(q.idle());
+    q.want({5, 6});
+    CHECK(q.pop(id, go) && id == 5);
+    q.want({7, 5, 6});
+    CHECK(q.pop(id, go) && id == 7);
+    q.want({});
+    CHECK_FALSE(q.pop(id, [] { return true; }));
+    CHECK_FALSE(q.idle());   // 5 and 7 are being decoded
+    for (uint32_t t : {5u, 7u}) {
+        auto x = std::make_shared<CappedTexture>();
+        x->fileId = t;
+        x->mips.emplace_back(100);
+        q.done(x);
+    }
+    CHECK_EQ(q.take(150).size(), size_t(1));   // 150 bytes' worth
+    CHECK_FALSE(q.idle());
+    CHECK_EQ(q.take(10).size(), size_t(1));    // always one
+    CHECK(q.idle());
+}
+
+// Off, Effects readies nothing more; the window closing still ends the wait.
+CM_TEST(map_window, effect_queue_pauses) {
+    auto s = std::make_shared<castlemist::world::WorldScene>();
+    s->models.resize(1);
+    MapWinEffectQueue q(s);
+    q.add(0);
+    q.pause(true);
+    std::atomic<int> got{0};
+    std::atomic<bool> closed{false};
+    auto take = [&] {
+        uint32_t m = 9;
+        std::vector<uint64_t> n;
+        got = q.pop(m, n, [&] { return closed.load(); }) ? 1 : 2;
+    };
+    std::thread first(take);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK_EQ(got.load(), 0);
+    q.pause(false);
+    first.join();
+    CHECK_EQ(got.load(), 1);
+    q.add(0);
+    q.pause(true);
+    got = 0;
+    std::thread second(take);
+    closed = true;
+    second.join();
+    CHECK_EQ(got.load(), 2);
+}
+
+// The Sounds button: off until it was asked for once, greyed only when it is known to be of no use.
+CM_TEST(map_window, the_sounds_button) {
+    using castlemist::ui::MapWinSoundState;
+    CHECK_FALSE(castlemist::ui::mapwin_sounds_from_pref(std::nullopt));
+    CHECK_FALSE(castlemist::ui::mapwin_sounds_from_pref(0ul));
+    CHECK(castlemist::ui::mapwin_sounds_from_pref(1ul));
+    for (MapWinSoundState s : {MapWinSoundState::Unasked, MapWinSoundState::Reading, MapWinSoundState::Ready})
+        CHECK(castlemist::ui::mapwin_sound_enabled(s));
+    for (MapWinSoundState s : {MapWinSoundState::None, MapWinSoundState::NoIndex, MapWinSoundState::Failed}) {
+        CHECK_FALSE(castlemist::ui::mapwin_sound_enabled(s));
+        CHECK(castlemist::ui::mapwin_sound_tip(s) != castlemist::ui::mapwin_sound_tip(MapWinSoundState::Ready));
+    }
+    // Nothing found is only "none" when all of it could be read.
+    castlemist::world::MapSoundSet set;
+    CHECK(castlemist::ui::mapwin_sound_result(set, false) == MapWinSoundState::None);
+    CHECK(castlemist::ui::mapwin_sound_result(set, true) == MapWinSoundState::Failed);
+    set.unread = 1;
+    CHECK(castlemist::ui::mapwin_sound_result(set, false) == MapWinSoundState::Failed);
+    set.beds.emplace_back();
+    CHECK(castlemist::ui::mapwin_sound_result(set, true) == MapWinSoundState::Ready);
 }

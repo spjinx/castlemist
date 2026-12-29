@@ -1,5 +1,7 @@
 #include "castlemist/format/struct_template.h"
 
+#include "castlemist/core/text.h"
+
 #include <fstream>
 #include <mutex>
 #include <vector>
@@ -23,9 +25,9 @@ bool g_auto_load_attempted = false;
 // Directory the running .exe lives in (with trailing backslash), for locating a
 // bundled templates/ folder regardless of the process working directory.
 std::string exe_dir() {
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    std::string path(buf, n);
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    const std::string path = castlemist::core::to_ansi(std::wstring(buf, n));
     size_t slash = path.find_last_of("\\/");
     return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
 }

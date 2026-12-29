@@ -8,6 +8,7 @@
 #include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/render/gw2bgfx_view.h"
 
@@ -616,4 +617,33 @@ CM_TEST(gw2bgfx_bake, ingame_real_unused_textures_lose_their_pixels) {
         const size_t diffuse = size_t(m.materials[0].diffuseTex);
         CHECK_EQ(b.textures[diffuse].rgba.empty(), only == nullptr);
     }
+}
+
+// 1200313 (Astralaria): the stars on the blade fade in with `diffade`, which rests at 0: clear at
+// rest, as in the Game 1:1 view, and a blue night sky with the fade on.
+CM_TEST(gw2bgfx_bake, ingame_real_the_stars_of_astralaria_fade_in) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    const ModelPreview m = load(dat, 1200313);
+    CHECK(mean(bake_one(m, 3), false)[3] < 0.1);
+    bv::set_uniform_overrides({{"diffade", {1.0f, 0.0f, 0.0f, 0.0f}}});
+    const ModelTextureCPU shown = bake_one(m, 3);
+    bv::set_uniform_overrides({});
+    const auto c = mean(shown, true);
+    CHECK(c[2] > 40 && c[2] > c[0]);
+}
+
+// 3122017: its long hanging cloth is the only mesh of its material, so the bake left it with no
+// atlas of its own while Game 1:1 did not draw it.
+CM_TEST(gw2bgfx_bake, ingame_real_cloth_is_baked) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    const ModelPreview m = load(dat, 3122017);
+    CHECK(!m.meshes.empty() && castlemist::extract::is_cloth_mesh(m.meshes.back()));
+    const ModelTextureCPU t = bake_one(m, m.materials[m.meshes.back().materialIndex].index);
+    const auto c = mean(t, true);
+    std::printf("    mean colour %.0f %.0f %.0f\n", c[0], c[1], c[2]);
+    CHECK(c[0] + c[1] + c[2] > 30);
 }

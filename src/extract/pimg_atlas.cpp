@@ -112,10 +112,24 @@ namespace {
 // Whether extract_entry previews every page of an atlas (set_pimg_full_atlas).
 std::atomic<bool> g_pimg_full_atlas{false};
 
+std::string fourcc_text(uint32_t code) {
+    char s[5] = {0};
+    std::memcpy(s, &code, 4);
+    for (int i = 0; i < 4; ++i) if (s[i] < 32) s[i] = '?';
+    return s;
+}
+
 bool outside_crop(const PimgAtlas& a, const PimgAtlas::Page& pg) {
     return pg.cx < a.cropMinX || pg.cx > a.cropMaxX || pg.cy < a.cropMinY || pg.cy > a.cropMaxY;
 }
 } // namespace
+
+std::string PimgAtlas::formatLabel() const {
+    if (!isData()) return fourcc_text(format);
+    std::string s;
+    for (const auto& l : layers) s += (s.empty() ? "" : " + ") + fourcc_text(l.format);
+    return s + ", layers side by side";
+}
 
 std::vector<PimgOuterSolid> pimg_outer_solid_pages(const PimgAtlas& a) {
     std::map<uint32_t, size_t> byColour;  // key: R, G, B, A from the high byte down
@@ -165,7 +179,9 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     // The canvas: the textured pages' rectangle, or with full_atlas every page's.
     const int x0 = full_atlas ? a.minX : a.cropMinX, x1 = full_atlas ? a.maxX : a.cropMaxX;
     const int y0 = full_atlas ? a.minY : a.cropMinY, y1 = full_atlas ? a.maxY : a.cropMaxY;
-    long long gridW = (long long)x1 - x0 + 1, gridH = (long long)y1 - y0 + 1;
+    // Layers stand side by side, each as wide as the grid (PimgAtlas::isData).
+    const long long layerW = (long long)x1 - x0 + 1;
+    long long gridW = layerW * a.shownLayers(), gridH = (long long)y1 - y0 + 1;
     long long fullW = gridW * a.tileW, fullH = gridH * a.tileH;
     double scale = std::min(1.0, (double)kMaxDim / std::max(fullW, fullH));
     int outW = std::max(1, (int)(fullW * scale)), outH = std::max(1, (int)(fullH * scale));
@@ -178,15 +194,18 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     // transparent so the checkerboard shows and overlapping tiles combine correctly.
     // The paged viewer draws a cell's pages with the same function (paged_blend,
     // castlemist/extract/pimg_paged.h), so both show the same picture.
-    auto blend = [](uint8_t* o, const uint8_t* s) { paged_blend(o, s); };
+    // Data layers are copied: their alpha is one more value, not an opacity.
+    const bool data = a.isData();
+    auto blend = [data](uint8_t* o, const uint8_t* s) { data ? (void)std::memcpy(o, s, 4) : paged_blend(o, s); };
     // Destination rectangle of a page in the downscaled canvas, from its own edge to
     // the next page's, so neighbours meet without the one-pixel seams a rounded-down
     // common tile size leaves between them.
     int dw = 0, dh = 0;
     auto origin = [&](const PimgAtlas::Page& pg, int& dx0, int& dy0) {
-        dx0 = (int)(((long long)(pg.cx - x0) * a.tileW) * scale);
+        const long long col = (long long)pg.cx - x0 + layerW * a.shownLayer(pg);
+        dx0 = (int)((col * a.tileW) * scale);
         dy0 = (int)(((long long)(pg.cy - y0) * a.tileH) * scale);
-        dw = std::max(1, (int)(((long long)(pg.cx - x0 + 1) * a.tileW) * scale) - dx0);
+        dw = std::max(1, (int)(((col + 1) * a.tileW) * scale) - dx0);
         dh = std::max(1, (int)(((long long)(pg.cy - y0 + 1) * a.tileH) * scale) - dy0);
     };
 
@@ -244,9 +263,8 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     result.preview_width = outW;
     result.preview_height = outH;
     result.preview_pitch = outW * 4;
-    char fourcc[5] = {0}; std::memcpy(fourcc, &a.format, 4);
-    for (int i = 0; i < 4; ++i) if (fourcc[i] < 32) fourcc[i] = '?';
-    result.preview_format_label = std::string("PIMG atlas ") + fourcc;
+    const std::string format = a.formatLabel();
+    result.preview_format_label = "PIMG atlas " + format;
     result.is_pimg_atlas = true;
     result.pimg_full_extent = full_atlas;
     result.preview_note = describe_outer_solid_pages(pimg_outer_solid_pages(a), full_atlas);
@@ -255,12 +273,12 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
         std::snprintf(buf, sizeof buf,
                       "PIMG paged-image atlas: %zu tiles (%zu solid-colour; %lldx%lld grid, %dx%d px each, %s), "
                       "%lldx%lld px in all. Too large for one picture: the map view loads its pages as you zoom.",
-                      a.pages.size(), solid, gridW, gridH, a.tileW, a.tileH, fourcc, fullW, fullH);
+                      a.pages.size(), solid, gridW, gridH, a.tileW, a.tileH, format.c_str(), fullW, fullH);
     else
         std::snprintf(buf, sizeof buf,
                       "PIMG paged-image atlas: %zu tiles (%zu solid-colour; %lldx%lld grid, %dx%d px each, %s), "
                       "%d textured tiles loaded into a %dx%d preview.",
-                      a.pages.size(), solid, gridW, gridH, a.tileW, a.tileH, fourcc, loaded, outW, outH);
+                      a.pages.size(), solid, gridW, gridH, a.tileW, a.tileH, format.c_str(), loaded, outW, outH);
     return buf;
 }
 

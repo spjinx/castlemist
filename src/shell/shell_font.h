@@ -59,6 +59,14 @@ public:
     void set_view_width(float width);
     void grid_step(int step);
     void pick_font(int index);
+    /// The text drawn with the bitmap font picked.
+    void set_text(const std::string& text);
+    /// Draws the text again, in place of a range's letters.
+    void show_text();
+    /// Shows the letters of slot @p slot in the font picked; -1 the last one shown, or the first there is.
+    void show_letters(int slot);
+    /// Saves what the font table's page shows as a PNG.
+    void save_picture();
     /// Opens the glyph file of slot @p slot of the font picked.
     void open_slot(int slot);
     /// -1 and 1 a page; -2 the first, 2 the last.
@@ -90,6 +98,7 @@ private:
     void draw_lines();
     void draw_grid();
     void show_page();
+    void draw_bitmap();
     void place_glyphs();
     float scale() const;
 
@@ -108,6 +117,12 @@ private:
     bool saving_ = false;
     bool catalog_failed_ = false;
     std::string sample_;
+    std::string text_;                  ///< drawn with the bitmap font; stays from one opening to the next
+    bool letters_ = false;              ///< the font table's page shows a range's letters, not the text
+    int slot_ = -1;                     ///< the range picked
+    size_t range_pages_ = 0;            ///< the pages of the range on show
+    cm::ImagePixels shown_;             ///< what the font table's page shows, to save
+    std::wstring shown_name_;           ///< the file name the save window suggests for it
     float view_w_ = 0;                  ///< as Slint last said; 0 before it has
     size_t grid_page_ = 0;
     int font_ = -1;

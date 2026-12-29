@@ -35,6 +35,13 @@ void close_map_particle_windows();
 
 /// Installed by install_map_particle_windows; each closes its window and its timers.
 void install_map_tool(App& app);
+/// CASTLEMIST_SHELL_TOUR_HOMESTEAD=<dir>: opens the layout CASTLEMIST_SHELL_TOUR_HOMESTEAD_FILE names and
+/// uses its controls, writes a PNG of each step into <dir> with tour.txt, and closes the application
+/// (shell_homestead_tour.cpp).
+std::shared_ptr<void> make_homestead_tour(App& app, const std::string& dir);
+/// @brief The Map window's own controls as a BMP at @p path, for a tour's picture: painted here, as
+///        Windows keeps only what is on a screen. @p screen: their place. False without the window.
+bool save_map_controls(const std::string& path, RECT& screen);
 void close_map_tool();
 /// Map names came (castlemist/ui/shell_map_names.h): the Map window's heading and its picker show them.
 void map_tool_names_changed();

@@ -2,6 +2,8 @@
 /// @brief Opening a gw2index SQLite and wiring its type/container filters.
 
 #include "detail/app_state.h"
+#include "detail/background_open.h"
+#include "detail/index_side.h"
 #include "detail/popup_host.h"
 #include "detail/setup_locations.h"
 
@@ -11,10 +13,23 @@
 #include <algorithm>
 #include <cwchar>
 #include <filesystem>
+#include <functional>
 #include <vector>
 #include <commdlg.h>
 
 namespace castlemist::ui {
+
+// The Type / Container / Content filters back to "all". True when one narrowed the list, which
+// the caller then filters again.
+static bool reset_index_filters() {
+    bool narrowed = false;
+    for (HWND combo : {g_app->hwnd_filter_type, g_app->hwnd_filter_container, g_app->hwnd_filter_content}) {
+        if (!combo) continue;
+        narrowed |= SendMessageW(combo, CB_GETCURSEL, 0, 0) > 0;
+        SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    }
+    return narrowed;
+}
 
 // Closes the open index because it may not answer for the open archive, keeping its
 // path for Data Status. Every caller that checks for an index then sees none.
@@ -30,7 +45,9 @@ void reject_open_index() {
     g_app->index_asset_paths.clear();
     g_app->idx_type_names.clear();
     g_app->idx_cont_names.clear();
+    set_model_words({});
     reset_asset_ages();  // the Era / First seen columns go blank, their filters hide
+    if (reset_index_filters()) apply_filters();
     on_index_changed_for_guesses();
     request_data_status_refresh();
     shell::notify(shell::Event{shell::EventKind::IndexChanged});
@@ -43,59 +60,59 @@ std::wstring asset_path_text(uint32_t mft_index) {
     return L"\r\n--- Asset path ---\r\n" + path->second + L"\r\n";
 }
 
-void finish_open_index(HWND hwnd, bool silent) {
-    // Previews still come from the .dat -> auto-open the one this index was built
-    // from, unless an archive is already loaded.
-    if (!g_app->dat_loaded) {
-        std::wstring datp = castlemist::db::dat_path();
-        if (datp.empty() || GetFileAttributesW(datp.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            if (!silent)
-                popup_notice(hwnd,
-                             L"Index opened, but its .dat was not found on disk.\n"
-                             L"Open the archive via File > Open .dat for previews; filtering still works.",
-                             L"castlemist", MB_ICONWARNING);
-        } else {
-            load_dat_path(hwnd, datp.c_str());
-        }
-    }
+// The Gw2.dat the open index was built from, for previews. Empty when it is not there (said,
+// unless @p silent).
+std::wstring dat_of_index(HWND hwnd, bool silent) {
+    std::wstring datp = castlemist::db::dat_path();
+    if (!datp.empty() && GetFileAttributesW(datp.c_str()) != INVALID_FILE_ATTRIBUTES) return datp;
+    if (!silent)
+        popup_notice(hwnd,
+                     L"Index opened, but its .dat was not found on disk.\n"
+                     L"Open the archive via File > Open .dat for previews; filtering still works.",
+                     L"castlemist", MB_ICONWARNING);
+    return {};
+}
 
+IndexSide read_index_side(const std::atomic<bool>* stop) {
+    IndexSide s;
+    s.columns = read_index_columns(stop);
+    if (stop && *stop) return s;
+    castlemist::db::load_model_asset_paths([&](uint32_t base_id, const char* path) {
+        if (!s.asset_paths.contains(base_id)) s.asset_paths.emplace(base_id, utf8_to_wide(path));
+    });
+    if (stop && *stop) return s;
+    s.words = read_model_words();
+    return s;
+}
+
+void finish_open_index(HWND hwnd, bool silent) {
+    if (!g_app->dat_loaded)
+        if (const std::wstring dat = dat_of_index(hwnd, silent); !dat.empty()) load_dat_path(hwnd, dat.c_str());
+    HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    apply_index(hwnd, silent, read_index_side());
+    SetCursor(old_cursor);
+}
+
+void apply_index(HWND hwnd, bool silent, IndexSide&& read) {
     HCURSOR oc = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+
+    // The combos are filled again below, at "all": a list still narrowed would not say why.
+    // It is filtered again once it is known whether this index answers for the archive.
+    const bool narrowed = reset_index_filters();
 
     // Ages of whatever index was open before are not this one's. A dropped Era / Seen
     // filter is reapplied by the start / reset at the end, once the other combos hold
     // this index's values.
     reset_asset_ages(nullptr, /*refilter_now=*/false);
 
-    // Intern base_id -> (typeIdx<<16 | contIdx) so 800k rows cost ~3MB.
-    g_app->idx_type_names.clear();
-    g_app->idx_cont_names.clear();
-    g_app->index_meta.clear();
-    g_app->index_meta.reserve(castlemist::db::entry_count() + 16);
-    std::unordered_map<std::string, int> tmap, cmap;
-    auto intern = [](std::unordered_map<std::string, int>& m, std::vector<std::string>& names, const char* s) -> int {
-        if (!s || !s[0]) return 0xFFFF;
-        auto it = m.find(s);
-        if (it != m.end()) return it->second;
-        int id = static_cast<int>(names.size());
-        names.emplace_back(s);
-        m[s] = id;
-        return id;
-    };
-    castlemist::db::load_meta_map([&](uint32_t base_id, const char* type, const char* cont) {
-        int ti = intern(tmap, g_app->idx_type_names, type);
-        int ci = intern(cmap, g_app->idx_cont_names, cont);
-        g_app->index_meta[base_id] = (static_cast<uint32_t>(ti & 0xFFFF) << 16) | static_cast<uint32_t>(ci & 0xFFFF);
-    });
-
-    // Real "Uncompressed" column: the MFT field is 0 for every compressed entry
-    // (99.4% of a retail dat), so feed the list the index's decompressed sizes.
-    g_app->index_usize.assign(castlemist::db::entry_count() + 2, 0);
-    castlemist::db::load_size_map([](uint32_t base_id, long long size_final) {
-        if (size_final <= 0) return;
-        // Grow if this DB's base_ids aren't dense (Local.dat etc.); amortized.
-        if (base_id >= g_app->index_usize.size()) g_app->index_usize.resize(base_id + 4096, 0);
-        g_app->index_usize[base_id] = static_cast<uint64_t>(size_final);
-    });
+    // The sizes feed the "Uncompressed" column: the MFT field is 0 for every compressed
+    // entry (99.4% of a retail dat).
+    g_app->idx_type_names = std::move(read.columns.type_names);
+    g_app->idx_cont_names = std::move(read.columns.container_names);
+    g_app->index_meta = std::move(read.columns.meta);
+    g_app->index_usize = std::move(read.columns.sizes);
+    g_app->index_asset_paths = std::move(read.asset_paths);
+    set_model_words(std::move(read.words));
     castlemist::mft::set_size_provider(g_app->hwnd_list, [](uint32_t base_id, uint64_t& usize) -> bool {
         if (base_id >= g_app->index_usize.size()) return false;
         uint64_t v = g_app->index_usize[base_id];
@@ -104,11 +121,6 @@ void finish_open_index(HWND hwnd, bool silent) {
         return true;
     });
 
-    g_app->index_asset_paths.clear();
-    castlemist::db::load_model_asset_paths([](uint32_t base_id, const char* path) {
-        if (!g_app->index_asset_paths.contains(base_id))
-            g_app->index_asset_paths.emplace(base_id, utf8_to_wide(path));
-    });
     castlemist::mft::set_asset_path_provider(g_app->hwnd_list, [](uint32_t base_id) -> const std::wstring* {
         const auto path = g_app->index_asset_paths.find(base_id);
         // A map without a name in the game: the developers' word for it, marked the same way.
@@ -117,21 +129,20 @@ void finish_open_index(HWND hwnd, bool silent) {
 
     castlemist::mft::set_metadata_provider(g_app->hwnd_list,
         [](uint32_t base_id, std::wstring& type, std::wstring& cont) -> bool {
-            auto it = g_app->index_meta.find(base_id);
-            if (it == g_app->index_meta.end()) return false;
-            int ti = (it->second >> 16) & 0xFFFF, ci = it->second & 0xFFFF;
+            IndexMeta::Entry meta;
+            if (!g_app->index_meta.get(base_id, meta)) return false;
             auto tow = [](const std::string& s) { return std::wstring(s.begin(), s.end()); };
             // Append the friendly name (see type_names.h) after the raw db value, e.g.
             // "MODL (Model)", so the list itself reads the same way the filter combos
             // do -- the raw value stays first and unambiguous for anyone cross-
             // referencing the fourcc against the format docs.
-            if (ti != 0xFFFF && ti < static_cast<int>(g_app->idx_type_names.size())) {
-                const std::string& raw = g_app->idx_type_names[ti];
+            if (meta.type < g_app->idx_type_names.size()) {
+                const std::string& raw = g_app->idx_type_names[meta.type];
                 type = tow(raw);
                 if (const char* n = castlemist::db::coarse_type_name(raw)) { type += L" ("; type += tow(n); type += L")"; }
             }
-            if (ci != 0xFFFF && ci < static_cast<int>(g_app->idx_cont_names.size())) {
-                const std::string& raw = g_app->idx_cont_names[ci];
+            if (meta.container < g_app->idx_cont_names.size()) {
+                const std::string& raw = g_app->idx_cont_names[meta.container];
                 cont = tow(raw);
                 if (const char* n = castlemist::db::container_type_name(raw)) { cont += L" ("; cont += tow(n); cont += L")"; }
             }
@@ -143,7 +154,10 @@ void finish_open_index(HWND hwnd, bool silent) {
     // style categories: "MODL — Model", "mach — Anim Blend Tree", ...), so the
     // dropdown itself can be sorted/scanned by meaning; combo_sel() (file_ops.cpp)
     // strips the suffix back off before the raw value goes into the SQL filter.
-    auto fill = [](HWND combo, const std::vector<std::string>& vals, const char* (*name_of)(const std::string&)) {
+    auto fill = [](HWND combo, std::vector<std::string> vals, const char* (*name_of)(const std::string&)) {
+        std::sort(vals.begin(), vals.end());
+        // Not redrawn for every line, which took most of the time.
+        SendMessageW(combo, WM_SETREDRAW, FALSE, 0);
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
         SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(all)"));
         for (const std::string& v : vals) {
@@ -156,9 +170,11 @@ void finish_open_index(HWND hwnd, bool silent) {
             SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
         }
         SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        SendMessageW(combo, WM_SETREDRAW, TRUE, 0);   // it counts as shown again, as it is below
+        InvalidateRect(combo, nullptr, TRUE);
     };
-    fill(g_app->hwnd_filter_type, castlemist::db::types(), castlemist::db::coarse_type_name);
-    fill(g_app->hwnd_filter_container, castlemist::db::containers(), castlemist::db::container_type_name);
+    fill(g_app->hwnd_filter_type, g_app->idx_type_names, castlemist::db::coarse_type_name);
+    fill(g_app->hwnd_filter_container, g_app->idx_cont_names, castlemist::db::container_type_name);
     // Content choices are a fixed table, not distinct values off the DB -- they
     // are predicates over the chunk list, which has no single column to enumerate.
     SendMessageW(g_app->hwnd_filter_content, CB_RESETCONTENT, 0, 0);
@@ -168,7 +184,6 @@ void finish_open_index(HWND hwnd, bool silent) {
     ShowWindow(g_app->hwnd_filter_type, SW_SHOW);
     ShowWindow(g_app->hwnd_filter_container, SW_SHOW);
     ShowWindow(g_app->hwnd_filter_content, SW_SHOW);
-
     g_app->index_loaded = true;
     on_index_changed_for_guesses();
     request_data_status_refresh();
@@ -179,6 +194,7 @@ void finish_open_index(HWND hwnd, bool silent) {
     std::string why;
     if (!castlemist::db::usable_for_archive(&why)) {
         reject_open_index();
+        if (narrowed) apply_filters();
         const std::wstring w = utf8_to_wide(why);
         SetWindowTextW(g_app->hwnd_status_label,
                        (L"Index not used: " + w + L" Rebuild it with File > Build Index DB.").c_str());
@@ -194,6 +210,7 @@ void finish_open_index(HWND hwnd, bool silent) {
     }
     g_app->rejected_index_path.clear();
     g_app->rejected_index_reason.clear();
+    if (narrowed) apply_filters();
     // The entry on show gains its index sections (sizes, chunks, texture mip levels).
     refresh_entry_info();
     // Review R20 #12: "stamped complete" is what the file says about itself; only
@@ -205,7 +222,7 @@ void finish_open_index(HWND hwnd, bool silent) {
                                : L"unverified: not stamped complete";
     wchar_t st[256];
     swprintf(st, 256, L"Index loaded (%ls): %zu entries, %zu types, %zu containers", trust,
-             castlemist::db::entry_count(), g_app->idx_type_names.size(), g_app->idx_cont_names.size());
+             ist.rows, g_app->idx_type_names.size(), g_app->idx_cont_names.size());
     SetWindowTextW(g_app->hwnd_status_label, st);
     // Release dating needs a complete index of exactly the open archive: the history
     // records it as that archive's revision. It is built in the background; the list
@@ -217,6 +234,7 @@ void finish_open_index(HWND hwnd, bool silent) {
     SetCursor(oc);
     request_video_subtitles();  // a movie on show can be looked up now
     shell::notify(shell::Event{shell::EventKind::IndexChanged});
+    renew_content_map(hwnd);
 }
 
 // File -> Open Index DB: pick a gw2index/gw2local SQLite, then finish_open_index.
@@ -275,18 +293,23 @@ std::vector<std::wstring> index_db_candidates() {
     return candidates;
 }
 
-void try_autoload_index(HWND hwnd) {
-    std::string err;
-    for (const std::wstring& p : index_db_candidates()) {
+static void try_index_candidates(HWND hwnd, std::vector<std::wstring> left, std::function<void()> then) {
+    while (!left.empty() && !g_app->index_loaded) {
         std::error_code error;
-        const auto path = std::filesystem::absolute(p, error);
-        if (error || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        if (castlemist::db::open(path.wstring(), err)) {
-            finish_open_index(hwnd, /*silent=*/true);
-            if (g_app->index_loaded) return;
-        }
+        const auto path = std::filesystem::absolute(left.front(), error);
+        left.erase(left.begin());
+        std::string err;
+        if (error || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES || !castlemist::db::open(path.wstring(), err))
+            continue;
+        start_open_index(hwnd, /*silent=*/true, [hwnd, left = std::move(left), then = std::move(then)] {
+            try_index_candidates(hwnd, left, then);   // refused: the next one
+        });
+        return;
     }
+    then();
 }
+
+void try_autoload_index(HWND hwnd, std::function<void()> then) { try_index_candidates(hwnd, index_db_candidates(), std::move(then)); }
 
 
 } // namespace castlemist::ui

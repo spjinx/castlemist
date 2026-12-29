@@ -1,4 +1,4 @@
-// The cinematic viewer (CINP): a sequence picker and three tabs.
+// The cinematic viewer (CINP): a sequence picker and four tabs.
 //
 // Timeline: every track group of the sequence as a row, its kind and name, and its keys
 // on a time ruler (curve keys as dots, flag keys as bars, triggers as diamonds). The
@@ -7,6 +7,7 @@
 // Dialogue: the lines the scene's triggers load, with their time, their subtitle style,
 // the text and the voice, which plays where Castlemist finds it.
 // Resources: every file the scene names, each opening on a click.
+// 3D: the scene played with its models, its cameras and its map (shell_cinematic_stage.h).
 //
 // Everything shown comes from the CineView global, which C++ fills
 // (src/shell/shell_cinematic.cpp over castlemist/ui/shell_cinematic.h); every click goes
@@ -109,6 +110,29 @@ export global CineView {
     in property <[CineResourceItem]> resources;
     in-out property <length> resource-scroll-y;
     in property <string> resource-note;         // the lookup's state
+
+    // ---- 3D ----
+    in property <image> stage-picture;
+    in property <bool> stage-ready;             // pictures can be drawn
+    in property <bool> stage-loading;
+    in property <string> stage-phase;           // "Loading the map: 120 of 800 models"
+    in property <string> stage-error;
+    in property <string> stage-missing;         // what is not shown, in one line
+    in property <bool> stage-playing;
+    in property <float> stage-at;               // 0..1 of the scene
+    in property <string> stage-time;            // "0:12.3 / 1:20.0"
+    in property <string> stage-words;           // the line being said
+    in property <bool> stage-free;
+    in property <bool> stage-has-camera;
+    callback stage-load();
+    callback stage-cancel();
+    callback stage-play();
+    callback stage-seek(float);
+    callback stage-camera(bool);                // true: the free one
+    callback stage-look(float, float);          // px dragged
+    callback stage-wheel(float);
+    callback stage-key(int, bool);              // a CinematicStage key bit; -1 lets go of all
+    callback stage-resized(length, length);
 
     callback tab-selected(int);
     callback sequence-menu(length, length);
@@ -280,7 +304,7 @@ component Ruler inherits Rectangle {
         Rectangle {
             y: tick.label == "" ? parent.height - 4px : parent.height - 7px;
             height: tick.label == "" ? 4px : 7px;
-            background: Theme.hairline.brighter(40%);
+            background: Theme.edge(40%);
         }
         if tick.label != "" : Text {
             x: 3px;
@@ -420,11 +444,44 @@ component GroupList inherits Rectangle {
     }
 }
 
+component TrackTools inherits HorizontalLayout {
+    spacing: 8px;
+    ToolButton {
+        text: "Hide empty tracks";
+        checked: CineView.hide-empty;
+        enabled: !CineView.show-records && !(CineView.show-swatches && CineView.has-swatches);
+        clicked => { CineView.hide-empty = !CineView.hide-empty; CineView.detail-changed(); }
+    }
+    ToolButton {
+        text: "Keys & properties";
+        checked: CineView.show-records;
+        clicked => {
+            CineView.show-swatches = false;
+            CineView.show-records = !CineView.show-records;
+            CineView.detail-changed();
+        }
+    }
+    if CineView.has-swatches : ToolButton {
+        text: "Swatches";
+        checked: CineView.show-swatches;
+        clicked => {
+            CineView.show-records = false;
+            CineView.show-swatches = !CineView.show-swatches;
+            CineView.detail-changed();
+        }
+    }
+}
+
 component TrackPanel inherits Rectangle {
+    property <bool> narrow: root.width < 640px;   // its buttons go under the group's name
     background: Theme.panel;
     property <length> row-h: 74px;
     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
     VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         HorizontalLayout {
             height: 32px;
             padding-left: 12px;
@@ -439,36 +496,19 @@ component TrackPanel inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            ToolButton {
-                text: "Hide empty tracks";
-                checked: CineView.hide-empty;
-                enabled: !CineView.show-records && !(CineView.show-swatches && CineView.has-swatches);
-                clicked => { CineView.hide-empty = !CineView.hide-empty; CineView.detail-changed(); }
-            }
-            ToolButton {
-                text: "Keys & properties";
-                checked: CineView.show-records;
-                clicked => {
-                    CineView.show-swatches = false;
-                    CineView.show-records = !CineView.show-records;
-                    CineView.detail-changed();
-                }
-            }
-            if CineView.has-swatches : ToolButton {
-                text: "Swatches";
-                checked: CineView.show-swatches;
-                clicked => {
-                    CineView.show-records = false;
-                    CineView.show-swatches = !CineView.show-swatches;
-                    CineView.detail-changed();
-                }
-            }
+            if !root.narrow : TrackTools { }
             ToolButton {
                 y: 2px;
                 glyph: "\u{E711}";
                 tip: "Close the tracks";
                 clicked => { CineView.close-detail(); }
             }
+        }
+        if root.narrow : HorizontalLayout {
+            height: 32px;
+            padding-left: 6px;
+            TrackTools { }
+            Rectangle { horizontal-stretch: 1; }
         }
         Rectangle {
             vertical-stretch: 1;
@@ -540,7 +580,31 @@ component TrackPanel inherits Rectangle {
     }
 }
 
+component TimelineNote inherits Text {
+    text: CineView.detail == "" ? "Click a group to see its tracks. Group kinds are inferred."
+        : "Provisional curves (per-second tangents). Channel names are inferred.";
+    color: Theme.muted;
+    font-size: 11px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component GroupFilter inherits SearchBox {
+    height: 28px;
+    placeholder: "Filter groups";
+    text <=> CineView.group-filter;
+    edited(t) => { CineView.group-filter-edited(t); }
+}
+
+component TimelineZoom inherits HorizontalLayout {
+    spacing: 6px;
+    ToolButton { y: 4px; glyph: VGlyph.zoom-out; tip: "Zoom out (-, Ctrl + wheel)"; clicked => { CineView.zoom(1 / 1.5, 0.5); } }
+    ToolButton { y: 4px; glyph: VGlyph.zoom-in; tip: "Zoom in (+, Ctrl + wheel)"; clicked => { CineView.zoom(1.5, 0.5); } }
+    ToolButton { y: 4px; glyph: VGlyph.fit; tip: "Whole sequence"; clicked => { CineView.fit(); } }
+}
+
 component TimelineView inherits Rectangle {
+    property <bool> narrow: root.width < 640px;   // the zoom buttons and the filter get their own row
     VerticalLayout {
         x: 0;
         y: 0;
@@ -566,17 +630,16 @@ component TimelineView inherits Rectangle {
                 font-family: "Consolas";
                 vertical-alignment: center;
             }
-            ToolButton { y: 4px; glyph: VGlyph.zoom-out; tip: "Zoom out (-, Ctrl + wheel)"; clicked => { CineView.zoom(1 / 1.5, 0.5); } }
-            ToolButton { y: 4px; glyph: VGlyph.zoom-in; tip: "Zoom in (+, Ctrl + wheel)"; clicked => { CineView.zoom(1.5, 0.5); } }
-            ToolButton { y: 4px; glyph: VGlyph.fit; tip: "Whole sequence"; clicked => { CineView.fit(); } }
-            SearchBox {
-                y: 4px;
-                width: 180px;
-                height: 28px;
-                placeholder: "Filter groups";
-                text <=> CineView.group-filter;
-                edited(t) => { CineView.group-filter-edited(t); }
-            }
+            if !root.narrow : TimelineZoom { }
+            if !root.narrow : GroupFilter { y: 4px; width: 180px; }
+        }
+        if root.narrow : HorizontalLayout {
+            height: 36px;
+            padding-left: 8px;
+            padding-right: 10px;
+            spacing: 6px;
+            TimelineZoom { }
+            GroupFilter { y: 4px; horizontal-stretch: 1; }
         }
         HorizontalLayout {
             height: 22px;
@@ -599,15 +662,14 @@ component TimelineView inherits Rectangle {
             Text { text: "\u{25CF} curve key"; color: #6ea8fe; font-size: 11px; vertical-alignment: center; }
             Text { text: "\u{2503} flag key"; color: #6cc57f; font-size: 11px; vertical-alignment: center; }
             Text { text: "\u{25C6} trigger"; color: #f08a4b; font-size: 11px; vertical-alignment: center; }
-            Text {
-                horizontal-stretch: 1;
-                text: CineView.detail == "" ? "Click a group to see its tracks. Group kinds are inferred."
-                    : "Provisional curves (per-second tangents). Channel names are inferred.";
-                color: Theme.muted;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+            if !root.narrow : TimelineNote { horizontal-stretch: 1; }
+            if root.narrow : Rectangle { horizontal-stretch: 1; }
+        }
+        if root.narrow : HorizontalLayout {
+            height: 22px;
+            padding-left: 12px;
+            padding-right: 12px;
+            TimelineNote { }
         }
     }
 }
@@ -780,9 +842,19 @@ component DialogueView inherits Rectangle {
 // --------------------------------------------------------------- resources --
 
 component ResourcesView inherits Rectangle {
-    property <length> row-h: 30px;
+    property <bool> narrow: root.width < 640px;   // the name goes under the file
+    property <length> row-h: root.narrow ? 46px : 30px;
     VerticalLayout {
-        HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        // The kinds; more than fit move sideways.
+        Flickable {
+            height: 36px;
+            content-width: max(self.width, kinds.preferred-width);
+        kinds := HorizontalLayout {
+            width: max(parent.width, self.preferred-width);
             height: 36px;
             padding-left: 12px;
             padding-right: 12px;
@@ -803,13 +875,20 @@ component ResourcesView inherits Rectangle {
             }
             Text {
                 horizontal-stretch: 1;
-                text: CineView.resource-note;
+                text: root.narrow ? "" : CineView.resource-note;
                 color: Theme.muted;
                 font-size: 11px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 overflow: elide;
             }
+        }
+        }
+        if root.narrow && CineView.resource-note != "" : HorizontalLayout {
+            height: 22px;
+            padding-left: 12px;
+            padding-right: 12px;
+            Text { text: CineView.resource-note; color: Theme.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
         }
         Rectangle {
             height: 26px;
@@ -821,9 +900,9 @@ component ResourcesView inherits Rectangle {
                 spacing: 10px;
                 HeadText { width: 96px; text: "FILE"; }
                 HeadText { width: 110px; text: "KIND"; }
-                HeadText { horizontal-stretch: 1; text: "NAME"; }
-                HeadText { horizontal-stretch: 1; text: "NAMED BY"; }
-                Rectangle { width: 96px; }
+                HeadText { horizontal-stretch: 1; text: root.narrow ? "NAME, NAMED BY" : "NAME"; }
+                if !root.narrow : HeadText { horizontal-stretch: 1; text: "NAMED BY"; }
+                if !root.narrow : Rectangle { width: 96px; }
             }
         }
         Rectangle {
@@ -843,7 +922,20 @@ component ResourcesView inherits Rectangle {
                         mouse-cursor: r.link ? MouseCursor.pointer : MouseCursor.default;
                         clicked => { if r.link { CineView.resource-open(i); } }
                     }
+                    if root.narrow : Text {
+                        x: 12px;
+                        y: 24px;
+                        width: parent.width - 30px;
+                        height: 18px;
+                        text: r.name == "" ? r.via : r.via == "" ? r.name : r.name + "  \u{00B7}  " + r.via;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                     HorizontalLayout {
+                        y: 0;
+                        height: root.narrow ? 26px : parent.height;
                         padding-left: 12px;
                         padding-right: 18px;
                         spacing: 10px;
@@ -856,8 +948,9 @@ component ResourcesView inherits Rectangle {
                             vertical-alignment: center;
                         }
                         Text { width: 110px; text: r.kind; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
-                        Text { horizontal-stretch: 1; text: r.name; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
-                        Text { horizontal-stretch: 1; text: r.via; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        if !root.narrow : Text { horizontal-stretch: 1; text: r.name; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        if !root.narrow : Text { horizontal-stretch: 1; text: r.via; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        if root.narrow : Rectangle { horizontal-stretch: 1; }
                         Text { width: 96px; text: r.uses; color: Theme.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
                     }
                     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline.with-alpha(0.45); }
@@ -884,13 +977,229 @@ component ResourcesView inherits Rectangle {
     }
 }
 
+// ----------------------------------------------------------------------- 3D --
+
+component StageBar inherits Rectangle {
+    height: 24px;
+    property <float> at: touch.pressed ? clamp(touch.mouse-x / max(1px, root.width), 0, 1) : CineView.stage-at;
+    accessible-role: slider;
+    accessible-label: "Scene time";
+    accessible-value: CineView.stage-time;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1;
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.hairline;
+        Rectangle { x: 0; width: parent.width * root.at; border-radius: 2px; background: Theme.accent; }
+    }
+    Rectangle {
+        x: (root.width - 12px) * root.at;
+        y: (root.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: touch.pressed || touch.has-hover ? Theme.text : Theme.muted.brighter(20%);
+    }
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                CineView.stage-seek(clamp(self.mouse-x / max(1px, root.width), 0, 1));
+            }
+        }
+        moved => { CineView.stage-seek(clamp(self.mouse-x / max(1px, root.width), 0, 1)); }
+    }
+}
+
+component StageView inherits Rectangle {
+    property <bool> free: CineView.stage-free;
+    function bit(t: string) -> int {
+        if t == "w" || t == "W" || t == Key.UpArrow { return 1; }
+        if t == "s" || t == "S" || t == Key.DownArrow { return 2; }
+        if t == "a" || t == "A" || t == Key.LeftArrow { return 4; }
+        if t == "d" || t == "D" || t == Key.RightArrow { return 8; }
+        if t == "e" || t == "E" { return 16; }
+        if t == "q" || t == "Q" { return 32; }
+        if t == Key.Shift { return 64; }
+        return 0;
+    }
+    VerticalLayout {
+        keys := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(e) => {
+                if e.modifiers.control || e.modifiers.alt { return reject; }
+                if e.text == " " { CineView.stage-play(); return accept; }
+                if root.bit(e.text) != 0 { CineView.stage-key(root.bit(e.text), true); return accept; }
+                reject
+            }
+            key-released(e) => {
+                if root.bit(e.text) != 0 { CineView.stage-key(root.bit(e.text), false); return accept; }
+                reject
+            }
+            changed has-focus => { if !self.has-focus { CineView.stage-key(-1, false); } }
+            screen := Rectangle {
+                background: #101214;
+                clip: true;
+                init => { CineView.stage-resized(self.width, self.height); }
+                changed width => { CineView.stage-resized(self.width, self.height); }
+                changed height => { CineView.stage-resized(self.width, self.height); }
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: CineView.stage-picture;
+                    image-fit: contain;
+                }
+                look := TouchArea {
+                    property <length> last-x;
+                    property <length> last-y;
+                    enabled: CineView.stage-ready;
+                    accessible-role: image;
+                    accessible-label: "The scene in 3D";
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            keys.focus();
+                            self.last-x = self.mouse-x;
+                            self.last-y = self.mouse-y;
+                        }
+                    }
+                    moved => {
+                        CineView.stage-look((self.mouse-x - self.last-x) / 1px, (self.mouse-y - self.last-y) / 1px);
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    }
+                    scroll-event(e) => {
+                        CineView.stage-wheel(e.delta-y / 1px);
+                        accept
+                    }
+                }
+                if CineView.stage-words != "" : Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 18px;
+                    width: min(parent.width - 40px, said.preferred-width + 28px);
+                    height: said.preferred-height + 14px;
+                    border-radius: Theme.radius;
+                    background: #000000b0;
+                    said := Text {
+                        x: 14px;
+                        width: parent.width - 28px;
+                        text: CineView.stage-words;
+                        color: #f2f2f2;
+                        font-size: Theme.title;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                if CineView.stage-loading : Rectangle {
+                    x: 12px;
+                    y: 12px;
+                    width: load.preferred-width;
+                    height: 36px;
+                    border-radius: Theme.radius;
+                    background: Theme.panel.with-alpha(0.92);
+                    load := HorizontalLayout {
+                        padding: 4px;
+                        padding-left: 12px;
+                        spacing: 10px;
+                        Text { text: CineView.stage-phase; color: Theme.text; font-size: Theme.small; vertical-alignment: center; }
+                        ToolButton { text: "Cancel"; tip: "Stop loading"; clicked => { CineView.stage-cancel(); } }
+                    }
+                }
+                if CineView.stage-error != "" : CineNotice {
+                    title: "Nothing to play here";
+                    text: CineView.stage-error;
+                }
+            }
+        }
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                ToolButton {
+                    glyph: CineView.stage-playing ? VGlyph.pause : VGlyph.play;
+                    tip: CineView.stage-playing ? "Pause (Space)" : "Play (Space)";
+                    enabled: CineView.stage-ready;
+                    clicked => { CineView.stage-play(); keys.focus(); }
+                }
+                bar := Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 60px;
+                    StageBar { y: 2px; width: parent.width; }
+                }
+                Text {
+                    text: CineView.stage-time;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    vertical-alignment: center;
+                }
+                ToolButton {
+                    text: "Scene camera";
+                    tip: "Look through the scene's own cameras";
+                    enabled: CineView.stage-ready && CineView.stage-has-camera;
+                    checked: CineView.stage-has-camera && !root.free;
+                    clicked => { CineView.stage-camera(false); }
+                }
+                ToolButton {
+                    text: "Free camera";
+                    tip: "Drag to look, W A S D to move, Q and E for down and up, Shift for faster";
+                    enabled: CineView.stage-ready;
+                    checked: root.free;
+                    clicked => { CineView.stage-camera(true); keys.focus(); }
+                }
+                if !CineView.stage-loading && CineView.stage-error != "" : ToolButton {
+                    text: "Load";
+                    tip: "Load the scene again";
+                    clicked => { CineView.stage-load(); }
+                }
+            }
+        }
+        if CineView.stage-missing != "" : Rectangle {
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 8px;
+                padding-top: 0px;
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: CineView.stage-missing;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
 // --------------------------------------------------------------------- card --
+
+component SequenceButton inherits ChoiceButton {
+    text: CineView.sequence-label;
+    placeholder: "No sequence";
+    enabled: CineView.many-sequences;
+    tip: "Sequence";
+    open(x, y) => { CineView.sequence-menu(x, y); }
+}
 
 export component CineCard inherits Rectangle {
     background: Theme.bg;
+    property <bool> narrow: root.width < 560px;   // the sequence goes under the tabs
     VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
         Rectangle {
-            height: 40px;
+            height: root.narrow ? 76px : 40px;
             background: Theme.panel;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             HorizontalLayout {
@@ -898,7 +1207,7 @@ export component CineCard inherits Rectangle {
                 x: 0;
                 y: 0;
                 width: parent.width;
-                height: parent.height;
+                height: 40px;
                 padding-left: 6px;
                 padding-right: 12px;
                 spacing: 4px;
@@ -913,16 +1222,16 @@ export component CineCard inherits Rectangle {
                     }
                 }
                 Rectangle { width: 10px; }
-                ChoiceButton {
+                if !root.narrow : SequenceButton {
                     y: 6px;
                     width: min(320px, max(160px, root.width * 0.3));
-                    text: CineView.sequence-label;
-                    placeholder: "No sequence";
-                    enabled: CineView.many-sequences;
-                    tip: "Sequence";
-                    open(x, y) => { CineView.sequence-menu(x, y); }
                 }
                 Rectangle { horizontal-stretch: 1; }
+            }
+            if root.narrow : SequenceButton {
+                x: 12px;
+                y: 42px;
+                width: parent.width - 24px;
             }
         }
         Rectangle {
@@ -935,6 +1244,7 @@ export component CineCard inherits Rectangle {
             if !CineView.loading && CineView.error == "" && CineView.tab == 0 : TimelineView { }
             if !CineView.loading && CineView.error == "" && CineView.tab == 1 : DialogueView { }
             if !CineView.loading && CineView.error == "" && CineView.tab == 2 : ResourcesView { }
+            if !CineView.loading && CineView.error == "" && CineView.tab == 3 : StageView { }
         }
     }
 }

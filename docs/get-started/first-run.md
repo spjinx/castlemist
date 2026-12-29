@@ -55,7 +55,7 @@ Each step is also in the menus:
 | Open the archive | **File > Open .dat...** (Ctrl+O) |
 | Struct template | **File > Load Struct JSON (gw2_packfile.json)...**, or [`gw2dat_cli gen-template`](../cli/template-index.md#make-the-struct-template) |
 | Index | **File > Build Index DB from .dat...**, or [`gw2index`](../cli/template-index.md#build-the-index) |
-| Game names | **Tools > Download all game names (GW2 API)** |
+| More game names (optional) | **Tools > Download all game names (GW2 API, optional)** |
 
 Save the index as `dumps\index\gw2_index.db` in the Castlemist folder, so it
 opens by itself next time.

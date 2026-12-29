@@ -21,7 +21,7 @@ export struct AnimClipItem {
     speed: string,      // "5.3 m/s", "" when the file stores none
     length: string,     // "1.53 s", "" when the file does not say
     facts: string,      // "46 frames · 149 bones · streamed · 3 events"
-    tip: string,
+    tip: string,        // a heading's shows under it
 }
 
 export struct AnimMarkerItem {
@@ -552,6 +552,8 @@ component ClipList inherits Rectangle {
     // No room for the columns: direction and speed go on the second line.
     property <bool> narrow: root.width < 300px;
     property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    property <int> tip-row: -1;   // the heading under the pointer
+    property <string> tip: root.tip-row >= 0 && root.tip-row < AnimView.clips.length && AnimView.clips[root.tip-row].heading ? AnimView.clips[root.tip-row].tip : "";
     // Two headings never stand together, so one step is enough.
     pure function clip-at(row: int, down: bool) -> int {
         if !AnimView.clips[row].heading { return row; }
@@ -593,8 +595,12 @@ component ClipList inherits Rectangle {
                 accessible-item-index: i;
                 accessible-action-default => { touch.clicked(); }
                 touch := TouchArea {
-                    enabled: !clip.heading;
+                    changed has-hover => {
+                        if self.has-hover && clip.heading { root.tip-row = i; }
+                        else if !self.has-hover && root.tip-row == i { root.tip-row = -1; }
+                    }
                     clicked => {
+                        if clip.heading { return; }
                         keys.focus();
                         AnimView.current-clip = i;
                         AnimView.clip-clicked(i);
@@ -678,6 +684,27 @@ component ClipList inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         wrap: word-wrap;
+    }
+    // A heading's tooltip, under it (over it at the bottom of the list).
+    if root.tip != "" : Rectangle {
+        property <length> row-y: root.tip-row * root.row-h + list.content-y;
+        x: 12px;
+        y: self.row-y + root.row-h + self.height <= parent.height ? self.row-y + root.row-h : self.row-y - self.height;
+        width: parent.width - 26px;
+        height: tip-text.preferred-height + 12px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: Theme.raised;
+        tip-text := Text {
+            x: 8px;
+            y: 6px;
+            width: parent.width - 16px;
+            text: root.tip;
+            color: Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
     }
     ScrollThumb {
         x: parent.width - self.width - 1px;

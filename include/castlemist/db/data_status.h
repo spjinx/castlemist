@@ -111,6 +111,10 @@ private:
 /// A file stamped by castlemist when it built it.
 Verdict judge_stamped(const std::optional<Stamp>& stamp, const DatFingerprint& now);
 
+/// content_map.bin: a file of another castlemist version (@p other_layout, cmap::other_layout())
+/// is Stale whatever its stamp says; any other is judged by the stamp.
+Verdict judge_content_map(bool other_layout, const std::optional<Stamp>& stamp, const DatFingerprint& now);
+
 /// The index: its meta table against the open dat. A complete generation (N10) is
 /// judged by its archive revision against @p now_revision (ArchiveIdentity::to_string()
 /// of the open dat; empty = not computed, then the weak fingerprint decides). A working

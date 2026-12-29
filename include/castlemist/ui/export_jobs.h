@@ -40,5 +40,7 @@ struct ExportJobView {
 /// The running exports, oldest first: @p owner's only, or all.
 std::vector<ExportJobView> export_job_views(std::optional<ExportOwner> owner = std::nullopt);
 void cancel_export_job(int id);
+/// Waits up to @p ms for every running export to end (the app is closing). True when none runs.
+bool wait_export_jobs(int ms);
 
 } // namespace castlemist::ui

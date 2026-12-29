@@ -4,6 +4,7 @@
 ///        GW2_TEST_DAT; without it every test here skips.
 
 #include "test_framework.h"
+#include "internal.h"
 
 #include "ripper_real_data.h"
 
@@ -150,6 +151,42 @@ CM_TEST(export, armor_tokens_from_live_content_map) {
     CHECK(fs::file_size(out) > 0);
     fs::remove(out);
     fs::remove(out.parent_path());
+}
+
+// A surface is cut exactly where its meshes' UVs move to the piece's own picture.
+CM_TEST(export, a_surface_is_cut_with_the_meshes_that_are_moved) {
+    ModelPreview m;
+    const auto add = [&m](uint8_t uv) {
+        ModelTextureCPU t;
+        t.width = t.height = 64;
+        for (int i = 0; i < 64 * 64; ++i) t.rgba.insert(t.rgba.end(), {uint8_t(i % 64), uint8_t(i / 64), 0, 128});
+        ModelMaterialCPU mat;
+        mat.index = static_cast<uint32_t>(m.materials.size());
+        mat.surfaceTex = static_cast<int>(m.textures.size());
+        mat.surfaceUv = uv;
+        m.textures.push_back(t);
+        m.materials.push_back(mat);
+    };
+    add(0), add(0), add(0), add(1);
+    m.meshes.resize(5);
+    const uint32_t uses[] = {0, 1, 1, 2, 3};   // 1: one mesh moves, one stays; 2 stays
+    for (size_t i = 0; i < 5; ++i) m.meshes[i].materialIndex = uses[i];
+    castlemist::composite::BlitRect rect{};
+    rect.x0 = 512, rect.y0 = 256, rect.x1 = 1024, rect.y1 = 512;
+    detail::cut_surfaces(m, {0, 1, 4}, rect);
+    const auto picture = [&](size_t mesh) -> const ModelTextureCPU& {
+        return m.textures.at(static_cast<size_t>(m.materials.at(m.meshes[mesh].materialIndex).surfaceTex));
+    };
+    for (const size_t cut : {size_t(0), size_t(1)}) {
+        CHECK_EQ(picture(cut).width, 32);
+        CHECK_EQ(picture(cut).height, 16);
+        CHECK_EQ(int(picture(cut).rgba[0]), 32);
+        CHECK_EQ(int(picture(cut).rgba[1]), 16);
+    }
+    for (const size_t whole : {size_t(2), size_t(3), size_t(4)}) CHECK_EQ(picture(whole).width, 64);
+    CHECK_EQ(m.materials.size(), size_t(5));
+    CHECK_EQ(m.meshes[1].materialIndex, 4u);
+    CHECK_EQ(m.materials[4].index, 4u);
 }
 
 CM_TEST(export, exports_sylvari_female_warden_coat) {
@@ -419,9 +456,9 @@ CM_TEST(export, body_shape_moves_points_as_the_physique_does) {
     sub.values[6] = 0.5f;
     g.subs.push_back(sub);
     preset.groups.push_back(g);
-    const std::vector<JointShape> shape = body_shape(m, &preset, {});
+    const std::vector<JointShape> shape = body_shape(m, &preset, nullptr, {});
     CHECK_EQ(shape.size(), size_t{3});
-    CHECK(body_shape(m, nullptr, {}).empty());
+    CHECK(body_shape(m, nullptr, nullptr, {}).empty());
 
     ModelPreview shaped = m;
     ModelMeshCPU mesh;
@@ -450,7 +487,8 @@ CM_TEST(export, body_shape_moves_points_as_the_physique_does) {
     float moved = 0;
     for (size_t b = 0; b < 3; ++b) {
         CHECK(shape[b].joint == names[b]);
-        M place{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, m.joints[b].pos[0], m.joints[b].pos[1], m.joints[b].pos[2], 1};
+        M place{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, m.joints[b].pos[0] * shape[b].place[0],
+                m.joints[b].pos[1] * shape[b].place[1], m.joints[b].pos[2] * shape[b].place[2], 1};
         parent = mul(mul(shape[b].local, place), parent);   // the renderer's pose
         const M all = mul(shape[b].skin, parent);           // from the joint's own axes to the model's
         const float in[4] = {1, 2, 3, 1};
@@ -654,8 +692,10 @@ CM_TEST(export, a_vrchat_export_reports_its_steps) {
     p.cancel();
     vrc.cancel = p.cancel_flag();
     const VrchatModelReport stopped = export_vrchat_model(vrchat_quad(), parent.string(), "stopped", 123, vrc);
-    CHECK(stopped.fbx.empty());
-    CHECK(stopped.blender.find("cancelled") != std::string::npos);
+    CHECK_FALSE(stopped.ok);   // before the textures are done, so Blender is not started
+    CHECK_EQ(stopped.error, std::string("export cancelled"));
+    CHECK(stopped.fbx.empty() && stopped.blender.empty());
+    CHECK_FALSE(fs::exists(parent / "stopped" / "stopped.glb"));
     // A run that ends while the .fbx is written leaves no cut-off file.
     vrc.cancel = nullptr;
     const VrchatModelReport crashed = export_vrchat_model(vrchat_quad(), parent.string(), "crash", 123, vrc);

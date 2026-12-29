@@ -44,8 +44,7 @@ namespace castlemist::test::gw2 {
 /// @brief The decompressed bytes of MFT row @p row.
 inline std::vector<uint8_t> row_bytes(Gw2Dat& dat, uint32_t row) {
     const MftData& e = dat.mft_data_list[row];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    return e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
+    return read_entry(dat.file_info.file_path, e);
 }
 
 /// @brief The type tag of decompressed entry bytes (see the file comment).

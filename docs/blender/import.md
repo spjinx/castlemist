@@ -8,7 +8,9 @@ Then, in Blender:
 1. **File > Import > glTF 2.0 (.glb/.gltf)**.
 2. Pick the `.glb`.
 
-The textures are inside the `.glb`.
+The textures are inside the `.glb`. The model stands upright and looks at you in the
+front view, like a character export. Writing on it reads the right
+way round. (Up to version 0.6.2 it hung upside down and was a mirror image.)
 
 A VRChat export also has a `.blend` beside the `.fbx`. Open it to edit the
 model as Castlemist built it.

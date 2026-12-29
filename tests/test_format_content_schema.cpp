@@ -611,6 +611,20 @@ CM_TEST(content_schema, parses_item_fields_and_resolves_its_icon_through_file_re
     CHECK_EQ(*icon, 500u);  // regression check for the idx==0-is-not-"unset" fix
 }
 
+CM_TEST(content_schema, the_icon_and_the_main_model_of_each_type_are_known) {
+    const auto label = [](uint32_t type, uint32_t at) { return std::string(asset_ref_label(type, at)); };
+    CHECK_EQ(label(CONTENT_TYPE_SKINS, 48), std::string("model"));
+    CHECK_EQ(label(CONTENT_TYPE_SKINS, 88), std::string("icon"));
+    CHECK_EQ(label(CONTENT_TYPE_SKINS, 224), std::string("model variant"));
+    CHECK_EQ(label(CONTENT_TYPE_SKINS, 256), std::string("model variant"));
+    CHECK_EQ(label(CONTENT_TYPE_SKINS, 192), std::string("file ref"));   // before the list
+    CHECK_EQ(label(30, 64), std::string("model"));
+    CHECK_EQ(label(30, 152), std::string("icon"));
+    CHECK_EQ(label(67, 240), std::string("model"));
+    CHECK_EQ(label(67, 0), std::string("file ref"));   // no icon known: not at the first byte
+    CHECK_EQ(label(434, 48), std::string("file ref"));
+}
+
 CM_TEST(content_schema, non_armor_items_do_not_decode_armor_only_fields) {
     PackBuilder b;
     size_t cOff = 300;
@@ -1216,7 +1230,7 @@ CM_TEST(content_map, cmap_skin_token_recorded) {
     // Every older cache is refused, whatever its payload: one written before a fix can have an
     // empty token table (GC9N) or no file names (GCAN).
     for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN",
-                              "GCEN", "GCFN"}) {
+                              "GCEN", "GCFN", "GCGN", "GCHN"}) {
         {
             std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
             CHECK(old.write(magic, 4).good());
@@ -1456,8 +1470,8 @@ CM_TEST(content_map, one_cache_holds_armor_and_back_items_and_older_magics_are_r
     CHECK(good.size() > trailer + 8);
     if (good.size() <= trailer + 8) return;
     const size_t sum_at = good.size() - trailer - 8;
-    CHECK_EQ(good.substr(0, 4), std::string("GCGN"));
-    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN", "GCEN", "GCFN"}) {
+    CHECK_EQ(good.substr(0, 4), std::string("GCIN"));
+    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN", "GCEN", "GCFN", "GCGN", "GCHN"}) {
         std::string b = good;
         b.replace(0, 4, magic);
         const uint64_t sum = cache_sum(b, sum_at);
@@ -1649,6 +1663,9 @@ CM_TEST(content_map, content_kinds_name_their_api_endpoint_and_chat_link) {
     const cmap::ContentKind* mount = cmap::content_kind(cmap::CONTENT_TYPE_MOUNT_SKIN);
     CHECK(mount != nullptr);
     if (mount) CHECK_EQ(mount->chat_header, uint8_t{0});  // mount skins have no chat link
+    CHECK_EQ(std::string(cmap::content_kind(10)->api), std::string("pets"));
+    CHECK_EQ(std::string(cmap::content_kind(48)->api), std::string("minis"));
+    CHECK_EQ(std::string(cmap::content_kind(55)->api), std::string("finishers"));
     CHECK(cmap::content_kind(123456) == nullptr);
 }
 

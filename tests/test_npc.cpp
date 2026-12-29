@@ -4,6 +4,7 @@
 #include "test_framework.h"
 #include "gw2_fixture.h"
 
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/npc/browse.h"
@@ -15,8 +16,11 @@
 #include "character.h"
 #include "ripper_real_data.h"
 
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -250,7 +254,7 @@ std::vector<uint8_t> cat_minipet_pack(uint32_t mini, uint32_t chr) {
     return b.d;
 }
 
-std::string stub_container(uint32_t fid) { return fid == 500 ? "MODL" : fid == 777 ? "AMSP" : ""; }
+std::optional<std::string> stub_container(uint32_t fid) { return fid == 500 ? "MODL" : fid == 777 ? "AMSP" : std::string(); }
 
 }  // namespace
 
@@ -275,7 +279,7 @@ CM_TEST(npc_catalogue, builds_records_from_the_content_map_and_character_fields)
             CHECK_EQ(r->weapons[0].slot, 200u);
             CHECK_EQ(r->weapons[0].item, 76158u);
             CHECK_EQ(r->weapons[0].skin, 6506u);
-            CHECK_EQ(r->weapons[0].model, 777u);
+            CHECK_EQ(r->weapons[0].model, 0u);   // the skin's one file is not a model
         }
         CHECK_EQ(c.by_model(500).size(), size_t(1));
     }
@@ -283,6 +287,17 @@ CM_TEST(npc_catalogue, builds_records_from_the_content_map_and_character_fields)
     CHECK_EQ(cov.npcs, size_t(1));
     CHECK_EQ(cov.with_model, size_t(1));
     CHECK_EQ(cov.with_weapons, size_t(1));
+
+    const Catalogue armed = build_catalogue(packs, [](uint32_t) { return std::string("MODL"); });
+    CHECK(armed.find(4242) && armed.find(4242)->weapons.size() == 1 && armed.find(4242)->weapons[0].model == 777);
+    // Nobody knows the file: it may be the model, so it stays.
+    const Catalogue unknown = build_catalogue(packs, [](uint32_t) { return std::nullopt; });
+    CHECK(unknown.find(4242) && unknown.find(4242)->weapons.size() == 1 && unknown.find(4242)->weapons[0].model == 777);
+    // The table the windows make holds the weapon's file too, not only the body's.
+    const ContainerOf table = catalogue_containers([](uint32_t) { return std::string("MODL"); });
+    CHECK(table(500) == std::string("MODL"));
+    CHECK(table(777) == std::string("MODL"));
+    CHECK(!table(12345).has_value());
     cmap::clear();
 }
 
@@ -380,6 +395,38 @@ CM_TEST(npc_catalogue, round_trips_through_json) {
     std::filesystem::remove(path);
 }
 
+// The saved catalogue was used for ever, also after a game update moved its ids.
+CM_TEST(npc_catalogue, a_cache_of_another_archive_is_refused_and_its_names_kept) {
+    Catalogue old;
+    NpcRecord mini;
+    mini.id = 7; mini.minipet = 321; mini.name = "Mini Foo";
+    old.npcs.push_back(mini);
+    old.revision = "cmrev1:a";
+    const auto path = std::filesystem::temp_directory_path() / "cm_npc_catalogue_rev.json";
+    CHECK(save(old, path));
+    CHECK(load(path).has_value());
+    CHECK(load(path, "cmrev1:a").has_value());
+    CHECK(!load(path, "cmrev1:b").has_value());
+
+    Catalogue fresh;
+    mini.id = 8; mini.name.clear();
+    fresh.npcs = {mini};
+    CHECK_EQ(keep_names(fresh, path), size_t(1));
+    CHECK_EQ(fresh.npcs[0].name, std::string("Mini Foo"));
+
+    { std::ofstream(path) << R"({"version":3,"warnings":[],"npcs":[{"id":7,"codename":"","model":0,"sound_script":0,"race":"","modifier":"","weapons":[],"skills":[],"looks":[],"minipet":321,"name":"Mini Old"}]})"; }
+    CHECK(!load(path).has_value());   // may hold weapons without their model: made again, names kept
+    fresh.npcs[0].name.clear();
+    CHECK_EQ(keep_names(fresh, path), size_t(1));
+    CHECK_EQ(fresh.npcs[0].name, std::string("Mini Old"));
+
+    { std::ofstream(path) << R"({"version":4,"warnings":[],"npcs":[]})"; }   // written before revisions
+    CHECK(load(path).has_value());
+    CHECK(!load(path, "cmrev1:a").has_value());
+    std::filesystem::remove(path);
+    CHECK_EQ(keep_names(fresh, path), size_t(0));
+}
+
 CM_TEST(npc_catalogue, load_rejects_wrong_version) {
     auto path = std::filesystem::temp_directory_path() / "cm_npc_catalogue_bad.json";
     { std::ofstream(path) << R"({"version":1,"warnings":[],"npcs":[]})"; }
@@ -394,11 +441,11 @@ CM_TEST(npc_catalogue, load_rejects_wrong_version) {
 
 CM_TEST(npc_catalogue, load_rejects_a_cache_without_npcs) {
     auto path = std::filesystem::temp_directory_path() / "cm_npc_catalogue_nonpcs.json";
-    { std::ofstream(path) << R"({"version":3,"warnings":[]})"; }
+    { std::ofstream(path) << R"({"version":4,"warnings":[]})"; }
     CHECK(!load(path).has_value());
-    { std::ofstream(path) << R"({"version":3,"warnings":[],"npcs":{}})"; }
+    { std::ofstream(path) << R"({"version":4,"warnings":[],"npcs":{}})"; }
     CHECK(!load(path).has_value());
-    { std::ofstream(path) << R"({"version":3,"warnings":[],"npcs":[]})"; }
+    { std::ofstream(path) << R"({"version":4,"warnings":[],"npcs":[]})"; }
     CHECK(load(path).has_value());
     std::filesystem::remove(path);
 }
@@ -613,6 +660,20 @@ CM_TEST(npc_character, reads_look_records) {
     }
 }
 
+CM_TEST(npc_character, tells_race_words_from_others) {
+    const auto race_of = [](const std::string& word) {
+        PackSet set;
+        set.packs.push_back(make_char_pack({{9, 0, 1}}, {}, {{632, pack_token(word)}}, {}));
+        set.finish();
+        return read_character(set, 0, *set.packs[0].object_at(0)).race;
+    };
+    for (const std::string word : {"humanmale", "charrfemale", "nornfemal", "asurafemalx", "sylvarimale", "creatureab", "creatureabc"})
+        CHECK_EQ(race_of(word), word);
+    for (const std::string word : {"human", "humanmales", "humanfema", "nornfemal x", "xhumanmale", "creature", "creaturea",
+                                   "creatureabcd", "creaturea ", "malehuman"})
+        CHECK_EQ(race_of(word), std::string());
+}
+
 CM_TEST(npc_character, drops_a_slot_ref_whose_target_has_the_wrong_type) {
     PackSet set;
     set.packs.push_back(make_char_pack(
@@ -718,6 +779,59 @@ CM_TEST(npc_export, failed_conversion_keeps_the_previous_unity_npc) {
     std::ifstream(first.folder / "24471.fbx") >> contents;
     CHECK_EQ(contents, std::string("previous"));
     fs::remove_all(project);
+}
+
+// GW2's X points the other way than a .glb's: the body file has it turned round, or it is a mirror image.
+CM_TEST(npc_body_dat, a_creature_body_is_no_mirror_image) {
+    const char* path = castlemist::test_ripper::real_dat();
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    NpcRecord r;
+    r.id = 9;
+    r.model = 24471;
+    const auto model = load_model_by_fileid(dat, r.model);
+    CHECK(model && !model->meshes.empty());
+    if (!model || model->meshes.empty()) return;
+    float lo = 1e9f, hi = -1e9f;
+    for (const GVertex& v : model->meshes[0].vertices) lo = std::min(lo, v.px), hi = std::max(hi, v.px);
+    const auto dir = std::filesystem::temp_directory_path() / "cm_test_npc_unmirror";
+    std::filesystem::remove_all(dir);
+    const auto res = castlemist::npc::export_npc(dat, r, dir, castlemist::npc::ExportOptions{});
+    CHECK(res.ok);
+    std::ifstream in(res.folder / "body.glb", std::ios::binary);
+    const std::string glb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    CHECK(glb.size() > 20);
+    if (glb.size() <= 20) return;
+    uint32_t len = 0;
+    std::memcpy(&len, glb.data() + 12, 4);
+    const auto doc = nlohmann::json::parse(glb.substr(20, len));
+    const auto& pos = doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"].get<size_t>()];
+    CHECK(std::fabs(lo + hi) > 1e-3f);   // else the two could not be told apart
+    CHECK_NEAR(pos["min"][0].get<float>(), -hi, 1e-4f);
+    CHECK_NEAR(pos["max"][0].get<float>(), -lo, 1e-4f);
+    std::filesystem::remove_all(dir);
+}
+
+CM_TEST(npc_export, a_cancelled_export_leaves_no_empty_folder_of_its_own) {
+    namespace fs = std::filesystem;
+    Gw2Dat dat;  // never opened: nothing to load
+    NpcRecord r;
+    r.id = 9;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path out = fs::temp_directory_path() / ("cm_npc_cancel_" + std::to_string(stamp));
+    fs::create_directories(out);
+    const std::atomic<bool> stop{true};
+    ExportOptions options;
+    options.cancel = &stop;
+    const ExportResult first = export_npc(dat, r, out, options);
+    CHECK_FALSE(first.ok);
+    CHECK(first.files.empty());
+    CHECK(fs::is_empty(out));
+    fs::create_directories(first.folder);   // the user's: it stays
+    CHECK_FALSE(export_npc(dat, r, out, options).ok);
+    CHECK(fs::exists(first.folder));
+    fs::remove_all(out);
 }
 
 CM_TEST(npc_export, npc_model_without_body_or_look_is_a_note) {

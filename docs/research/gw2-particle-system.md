@@ -621,3 +621,61 @@ at rest, or only haze. The other, 50104, is a flat wing: Full's first view sees 
 longest clip. No shape is newly black. The models that went empty are empty in Game 1:1 too. Nine
 decals and planes that were missing draw now. Exports: 198 of 1348 materials changed colour, each
 one a lone constant.
+
+## Amendment 2026-12-29: lightning in full, and how common each kind is
+
+Read from Gw2-64.exe (GrLightning.cpp, GrLightningJob.cpp), nothing run. `fxsim::Lightning` runs it, the
+Map window draws it. This settles what 2026-10-28 (2) left open.
+
+**File to runtime.** `ModelLightningBoltV66` is 0x92 bytes. `flags` goes over unchanged. `type` is the path: 0
+straight pieces, 1 Catmull-Rom. The ranges are {min, max}. `opacityPreset`, `thicknessPreset` and `variancePreset`
+are ids in the table of 18 curves (`fx::curve_preset`). A ribbon has `numSegments` + 1 points, at least 2.
+`texScale` is loaded but the ribbon does not use it.
+
+**Strikes** (`FUN_140b106a0`). `frequency` times a second, for each start node (node flag 0x2):
+- with a chance of `probability` percent, a number of bolts between `groupMin` and `groupMax`;
+- for each, `FUN_140b13cf0` walks the tree, taking each child with the `probability` percent of the node it comes from. Each path
+  from the root to an end, of 2 nodes or more, is one bolt;
+- a node with flag 0x1 is never used. The loader keeps the node's flags as stored (`FUN_140b12970`) and puts a node
+  with 0x2 in the list of starts (`FUN_140b12b90`); the walk skips 0x1. Bolt flag 0x40: only once, when the effect starts.
+
+**A bolt's dice**: `lifetime`, a start in the texture (u x `texOffset`), `opacity`, a seed, `thicknessRange`.
+
+**Its nodes** by `shape`: 0 a disc; 1 half a ball (z = -|z|); 2 a ball. The ball (`FUN_140e1f170`): with a `radius`
+minimum of 0, a random point inside the maximum; else a random direction, at a distance between the two. The bone's
+matrix moves the point. `updatePos` 1: it goes on with the bone; 0: it stays where it struck; between: between.
+
+**The ribbon** (`FUN_140c09ab0`), made anew each frame from the seed. `fps` times a second the seed changes; 0: never.
+At point i, t = i / segments, with a turn that starts at u x 2 pi and a = 1:
+- turn += (u - 0.5) x `noise`; a += ((u x `noise` + 0.5) - a) / 2
+- A = a x `variance` x variance curve(t); the point moves by A x (cos turn, sin turn, -sin turn x cos turn)
+- half width = the thickness x thickness curve(t), across normalize(view x path direction)
+- texture: along = `texSpeed` x age + start + the length so far / the whole length; across = `texRange`.
+
+Flags 0x1 / 0x2 turn the variance curve's time / value round (1 - it), 0x4 / 0x8 the thickness curve's, 0x10 / 0x20
+the opacity curve's.
+
+**Its colour** (`FUN_140c08650`). Three colours lie along it, at t 0, 0.5 and 1. Each goes from `colorBegin` to
+`colorEnd` by f: life share / `colorPeriod` (0: f is 0), back on each second period, then (f - `colorFalloff`[0]) /
+(`colorFalloff`[1] - [0]), 0 when those are equal. The stored bytes are B, G, R, A. Alpha takes the opacity.
+
+**Its flipbook** (`FUN_140c08c50`): the frames are rows. Row = (age x fps mod `count` + `start`) mod `rows`, and
+`texRange` is taken inside it. Flag 0x100 starts at a random frame. Flag 0x400 blends into the next one (not drawn so).
+
+**castlemist's choices**: at most 128 live bolts a model and 128 points a bolt. The view direction is one for a model.
+A bolt whose own bone (else its system's) is hidden does not strike, as for emitters (not read for lightning).
+
+**How common** (289 maps, 2026-12-29; props by placement):
+
+| Kind | Models | Maps | Placements |
+|---|---|---|---|
+| clouds | 3,249 with any effect | 283 | 139,165 |
+| clouds on props that play a clip | | 260 | 31,205 |
+| model lights | 165 | 145 | 1,821 |
+| lightning | 254 | 166 | 4,228 |
+| streaks | 153 | 176 | 2,257 (774 on props that play a clip) |
+| emitted meshes | 17 | 9 | 132 |
+| clouds on zone plants | 234 | 60 | |
+
+Streaks are not drawn: a ribbon grows only behind an anchor that moves (2026-10-29), so two thirds of them never show
+one, and how its points are spaced and cut is not fully read. Emitted meshes are too rare.

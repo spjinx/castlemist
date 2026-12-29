@@ -6,11 +6,13 @@
 /// device object lives in WorldView::Impl. The instanced draw (props,
 /// collision, water) lives in world_draw.cpp.
 
+#include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/render/world_view.h"
 
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/world/anim.h"
+#include "castlemist/world/homestead.h"
 #include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_mesh.h"
 #include "castlemist/world/zone_scatter.h"
@@ -19,7 +21,12 @@
 #include "detail/light_calib.h"
 #include "detail/mesh_bake.h"
 #include "world_camera.h"
+#include "world_decals_draw.h"
 #include "world_draw.h"
+#include "world_fx.h"
+#include "world_layers.h"
+#include "world_lights.h"
+#include "world_weather.h"
 #include "world_game.h"
 #include "world_ingame.h"
 #include "world_materials.h"
@@ -93,6 +100,7 @@ struct WorldCB {
     float matSkyCol[3]; float _pad4;
 };
 static_assert(sizeof(WorldCB) % 16 == 0, "constant buffers are 16-byte multiples");
+static_assert(kWorldLightsSlot != kLayerCBSlot, "a layered material's shader reads both");
 
 /// One terrain vertex: MapVtx plus the sample's chunk coordinate (s, t) as
 /// UNORM16, s = i/(n-1) from the west, t = j/(n-1) from the north. Both
@@ -199,8 +207,8 @@ struct ChunkGPU {
     float groundRepeats0 = castlemist::world::kGroundRepeatsPerChunk;
     uint32_t color[4] = {0, 0, 0, 0}, normal[4] = {0, 0, 0, 0};
     uint32_t picker = 0, picker2 = 0;
-    /// 1x1 UNORM pages from pickerSolid / picker2Solid (stored byte order,
-    /// UNPROVEN, note §1.6), made when that page has no fileId.
+    /// 1x1 UNORM pages from pickerSolid / picker2Solid (R, G, B, A;
+    /// note §1.6), made when that page has no fileId.
     ComPtr<ID3D11ShaderResourceView> solid, solid2;
     // In-game (game_terrain_vertices): the lo-res AMAT and the texIndexArray
     // fileIds and roles by position. The samples come back from `vb` when the
@@ -281,6 +289,10 @@ struct WorldView::Impl {
     ComPtr<ID3D11VertexShader> vsFol, vsFolMat;
     ComPtr<ID3D11PixelShader> psFol, psFolMat;
     ComPtr<ID3D11InputLayout> ilFol, ilFolMat;
+    // The three textured prop pipelines with the materials' colour layers (world_layers.h).
+    ComPtr<ID3D11VertexShader> vsPropLayers, vsSkinLayers, vsFolLayers;
+    ComPtr<ID3D11PixelShader> psPropLayers, psSkinLayers, psFolLayers;
+    ComPtr<ID3D11InputLayout> ilPropLayers, ilSkinLayers, ilFolLayers;
     int w = 1, h = 1;
 
     std::vector<ChunkGPU> chunks;
@@ -364,7 +376,12 @@ struct WorldView::Impl {
     std::vector<std::vector<PoseRig>> rigs;
     int clipMisses = 0, skinMisses = 0, clipDecodeFails = 0;   ///< unresolvedClips split: no such clip / no skin stream / clip exists but failed to decode
 
+    WorldFx fx;             ///< the props' particles
+    WorldWeather weather;   ///< the map's rain and snow, with Effects
+    WorldLights lights;     ///< the map's lights, part of Effects
+    WorldDecals decals;     ///< the map's projected pictures (world_decals_draw.h)
     TextureCache textures;  ///< fileId -> texture, filled by add_textures
+    size_t sharpBudget = 0; ///< bytes for sharpen's full-size textures: an eighth of the card's memory
     WorldShading shading = WorldShading::Materials;
     // Sky (set_sky): one equirect per baked mode, drawn first under the
     // Materials look (kSky); its horizon colour becomes the fog colour.
@@ -395,6 +412,7 @@ struct WorldView::Impl {
         uint32_t m = 0;
         const Mat4* world = nullptr;
         const std::vector<float>* pose = nullptr;
+        uint32_t tint = 0;   ///< a zone instance's colour (FoliageGrid::tint)
     };
     /// In-game animated props (map-game-look-plan.md §8): one pose_palette per
     /// (model, clip) drawn on game shaders this frame, at the material clock
@@ -438,6 +456,42 @@ struct WorldView::Impl {
     bool hasFrame = false;
     bool lost = false;   ///< Device removed/reset or targets unrecoverable; owner must create() again.
     LARGE_INTEGER freq{};
+
+    // A homestead layout's decorations are props with a layer of their own (world/homestead.h).
+    int homesteadProps = 0;                                              ///< how many of `props` are
+    std::map<uint32_t, std::shared_ptr<PreparedEffects>> fxOf;           ///< add_effects' models, to place again
+
+    bool on(WorldLayer l) const { return layers[static_cast<int>(l)]; }
+    /// Whether any prop is drawn: the map's own, or a layout's decorations.
+    bool props_on() const { return on(WorldLayer::Props) || (homesteadProps > 0 && on(WorldLayer::Homestead)); }
+    /// Hides what belongs to a layer that is off. Without a layout nothing is hidden: the Props layer
+    /// alone decides then.
+    void apply_prop_layers() {
+        for (InstCPU& in : props)
+            in.hide = homesteadProps > 0 && !on(in.homestead ? WorldLayer::Homestead : WorldLayer::Props);
+        for (const auto& [m, f] : fxOf) place_effects(m, f);
+    }
+    /// Model @p m's particles and lights at its shown placements, and its particles on the plants.
+    void place_effects(uint32_t m, const std::shared_ptr<PreparedEffects>& f) {
+        std::vector<Mat4> at;
+        std::vector<FxAt> places;
+        for (uint32_t pi : instOf[m]) {
+            if (props[pi].hide) continue;
+            at.push_back(props[pi].world);
+            places.push_back({at.back(), props[pi].animSequence});
+        }
+        if (fol && m + 1 < fol->modelStart.size())
+            for (uint32_t k = fol->modelStart[m]; k < fol->modelStart[m + 1]; ++k) {
+                const uint32_t zi = fol->byModel[k];
+                FxAt a;
+                std::memcpy(a.world.m, &fol->world[static_cast<size_t>(zi) * 16], sizeof a.world.m);
+                a.on = fol->collider[zi] ? FxPlace::On::Plant : FxPlace::On::LoosePlant;
+                a.fadeAway = fol->fadeFar[zi];
+                places.push_back(a);
+            }
+        fx.add(m, f, places);
+        lights.add(m, f->lights, at);
+    }
 
     Impl() {
         for (bool& l : layers) l = true;
@@ -628,6 +682,10 @@ struct WorldView::Impl {
         return upload_palette(all);
     }
 
+    /// Whether the particles have a pass: the props' and the plants' go with their layers.
+    bool effects_drawn() const {
+        return fx.on() && materials_look() && (props_on() || (fol && layers[static_cast<int>(WorldLayer::Foliage)]));
+    }
     /// The ready playing instance (clip >= 0) whose world centre is nearest
     /// @p pos, or null.
     const InstCPU* nearest_animated(const float pos[3]) const {
@@ -740,6 +798,18 @@ struct WorldView::Impl {
         if (!compile(skinSrc.c_str(), "world_prop_skinned", els, 10, vsSkin, psSkin, ilSkin) ||
             !compile_ps(skinSrc.c_str(), "world_prop_skinned", "PSAo", psSkinAo))
             return false;
+        {
+            const D3D11_INPUT_ELEMENT_DESC uv23{"TEXCOORD", 6, DXGI_FORMAT_R32G32B32A32_FLOAT, kLayerUvStream, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+            std::vector<D3D11_INPUT_ELEMENT_DESC> ell(elp, elp + 8), elsl(els, els + 10);
+            ell.push_back(uv23);
+            elsl.push_back(uv23);
+            const std::string prop = layered_source(world_shaders::kPropMat), sk = layered_source(skinSrc), fo = layered_source(folMatSrc);
+            if (prop.empty() || sk.empty() || fo.empty() ||
+                !compile(prop.c_str(), "world_prop_layers", ell.data(), 9, vsPropLayers, psPropLayers, ilPropLayers) ||
+                !compile(sk.c_str(), "world_prop_skinned_layers", elsl.data(), 11, vsSkinLayers, psSkinLayers, ilSkinLayers) ||
+                !compile(fo.c_str(), "world_foliage_layers", ell.data(), 9, vsFolLayers, psFolLayers, ilFolLayers))
+                return false;
+        }
         {
             using world_shaders::pick_source;
             const std::string tex = pick_source(world_shaders::kPropMat, nullptr),
@@ -869,6 +939,7 @@ struct WorldView::Impl {
             {WorldAlpha::Premultiplied, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
             {WorldAlpha::Multiply, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ZERO},
             {WorldAlpha::Multiply2x, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_SRC_COLOR},
+            {WorldAlpha::Relief, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_SRC_COLOR},
         };
         for (const auto& m : modes) {
             t.SrcBlend = m.src;
@@ -1098,7 +1169,7 @@ struct WorldView::Impl {
         for (const InstCPU& in : props) {
             // (Shader keeps animated placements on the Materials skinned pass;
             // In-game draws them on their game shaders, so builds their models too.)
-            if (!in.ready || (in.clip >= 0 && shading != WorldShading::InGame) || in.mesh >= models.size()) continue;
+            if (!in.ready || in.hide || (in.clip >= 0 && shading != WorldShading::InGame) || in.mesh >= models.size()) continue;
             const float dx = in.centerW[0] - cam.pos[0], dy = in.centerW[1] - cam.pos[1], dz = in.centerW[2] - cam.pos[2];
             const float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 > game_reach2(in)) continue;
@@ -1129,7 +1200,7 @@ struct WorldView::Impl {
                     ++waiting;
                     continue;
                 }
-                game.build(dev.Get(), base, *pv, gameVals);
+                game.build(dev.Get(), base, *pv, gameVals, swaps.hidden(base));
             }
             if (base != m && pv && game.needs_swap(m, base)) game.build_swap(m, base, *pv, swaps.changes(m));
             const GameModelWorld::State st = game.state(m, pv, textures);
@@ -1156,7 +1227,7 @@ struct WorldView::Impl {
         const uint32_t nProps = static_cast<uint32_t>(props.size());
         for (uint32_t i = 0; withProps && i < nProps; ++i) {
             const InstCPU& in = props[i];
-            if (!in.ready || in.mesh >= models.size() || !models[in.mesh].ok) continue;
+            if (!in.ready || in.hide || in.mesh >= models.size() || !models[in.mesh].ok) continue;
             const float dx = in.centerW[0] - cam.pos[0], dy = in.centerW[1] - cam.pos[1], dz = in.centerW[2] - cam.pos[2];
             const float d2 = dx * dx + dy * dy + dz * dz;
             if (inGame) {   // the Materials cull's own reach: the far plane
@@ -1200,7 +1271,8 @@ struct WorldView::Impl {
                 if (gs == GameModelWorld::State::Ready) {
                     const int lod = game_lod(fol->sphere[static_cast<size_t>(v.instance) * 4 + 3], d2, game.lod_count(m));
                     gameDraw.push_back(
-                        {d2, kGameFoliage, lod, m, reinterpret_cast<const Mat4*>(&fol->world[v.instance * 16])});
+                        {d2, kGameFoliage, lod, m, reinterpret_cast<const Mat4*>(&fol->world[v.instance * 16]),
+                         nullptr, v.instance < fol->tint.size() ? fol->tint[v.instance] : 0});
                     ++st.shaderFoliageGame;
                     drawn = true;
                 } else if (gs == GameModelWorld::State::NoShader) {
@@ -1227,7 +1299,7 @@ struct WorldView::Impl {
                 // In-game: LOD by screen size, every one drawn; an animated one
                 // with its clip's pose, or the Materials skinned pass when its
                 // model cannot skin on its game shaders (can_animate).
-                const int lod = game_lod(in.radiusW, d2, game.lod_count(in.mesh));
+                const int lod = game_lod(in.radiusW, d2, game.lod_count(in.mesh), in.lodAt);
                 const std::vector<float>* pose = nullptr;
                 if (in.clip >= 0) {
                     pose = game_pose(in.mesh, in.clip);
@@ -1424,24 +1496,28 @@ struct WorldView::Impl {
         if (!blended) {
             // Grouped by model, so each material binds once for all its instances.
             // Grouped by (model, LOD), so each material binds once per group.
-            struct ByModel { uint32_t m; int lod; const Mat4* world; };
+            struct ByModel { uint32_t m; int lod; const Mat4* world; uint32_t tint; };
             std::vector<ByModel> byModel;
             byModel.reserve(gameDraw.size());
             for (const GameItem& g : gameDraw)
                 if (g.pose) draws += game.draw_animated(dev.Get(), ctx.Get(), g.m, *g.world, *g.pose, false, textures,
                                                         dss.Get(), dssNoWrite.Get(), tris, g.lod);
-                else byModel.push_back({g.m, g.lod, g.world});
+                else byModel.push_back({g.m, g.lod, g.world, g.tint});
             std::stable_sort(byModel.begin(), byModel.end(), [](const ByModel& a, const ByModel& b) {
                 return a.m != b.m ? a.m < b.m : a.lod < b.lod;
             });
             std::vector<const Mat4*> worlds;
+            std::vector<uint32_t> tints;
             for (size_t k = 0; k < byModel.size();) {
                 const uint32_t m = byModel[k].m;
                 const int lod = byModel[k].lod;
                 worlds.clear();
-                for (; k < byModel.size() && byModel[k].m == m && byModel[k].lod == lod; ++k)
+                tints.clear();
+                for (; k < byModel.size() && byModel[k].m == m && byModel[k].lod == lod; ++k) {
                     worlds.push_back(byModel[k].world);
-                draws += game.draw_opaque_group(dev.Get(), ctx.Get(), m, worlds, textures, dss.Get(), tris, lod);
+                    tints.push_back(byModel[k].tint);
+                }
+                draws += game.draw_opaque_group(dev.Get(), ctx.Get(), m, worlds, textures, dss.Get(), tris, lod, &tints);
             }
         } else {
             for (auto it = gameDraw.rbegin(); it != gameDraw.rend(); ++it) {
@@ -1451,7 +1527,7 @@ struct WorldView::Impl {
                                                 dss.Get(), dssNoWrite.Get(), tris, it->lod);
                 else
                     draws += game.draw_instance(dev.Get(), ctx.Get(), it->m, *it->world, true, textures, dss.Get(),
-                                                dssNoWrite.Get(), tris, it->lod);
+                                                dssNoWrite.Get(), tris, it->lod, it->tint);
             }
         }
         ID3D11ShaderResourceView* none[16] = {};
@@ -1767,7 +1843,7 @@ struct WorldView::Impl {
             }
             if (cur == 1) unbind_terrain_textures();
         }
-        if (clipped && layers[static_cast<int>(WorldLayer::Props)]) {
+        if (clipped && props_on()) {
             reflSkip.assign(props.size(), 0);
             for (size_t i = 0; i < props.size(); ++i) {
                 const uint32_t src = props[i].source;
@@ -1781,7 +1857,8 @@ struct WorldView::Impl {
                 for (int k = 0; k < static_cast<int>(WorldAlpha::Count); ++k) blendOf[k] = bsProp[k].Get();
                 const PropMatPipeline pm{pl,      ilProp.Get(), vsProp.Get(), psProp.Get(), cbMat.Get(), sWrap.Get(),
                                          blendOf, &textures,    mat.srgbColourTextures,
-                                         clock, mat.uvScrollUnitSeconds};
+                                         clock, mat.uvScrollUnitSeconds, nullptr,
+                                         ilPropLayers.Get(), vsPropLayers.Get(), psPropLayers.Get()};
                 size_t tris = 0;
                 int untextured = 0;
                 draws += reflBatch.draw_materials(ctx.Get(), pm, 1, tris, untextured);
@@ -1890,7 +1967,11 @@ struct WorldView::Impl {
         pickRest.clear();
         pickOne.clear();
         for (uint32_t pi : instOf[static_cast<size_t>(pickModel)])
-            (static_cast<int>(props[pi].source) == pickProp ? pickOne : pickRest).push_back(props[pi]);
+        {
+            std::vector<InstCPU>& to = static_cast<int>(props[pi].source) == pickProp ? pickOne : pickRest;
+            to.push_back(props[pi]);
+            to.back().hide = false;   // green shows with its layer off too
+        }
         const bool mats = materials_look();
         pickBatch.clear();
         pickSkinBatch.clear();
@@ -1909,6 +1990,7 @@ struct WorldView::Impl {
         PropMatPipeline p = pm;
         p.ao.ps = psPickAo.Get();
         p.ps = psPick.Get();
+        p.psLayers = nullptr;   // green over all: the diffuse's shape is enough
         if (!mats) {
             draws += pickBatch.draw(dev.Get(), ctx.Get(), p.ao, tris);
         } else {
@@ -1918,6 +2000,7 @@ struct WorldView::Impl {
                 PropMatPipeline s = sk;
                 s.ao.ps = psPickSkinAo.Get();
                 s.ps = psPickSkin.Get();
+                s.psLayers = nullptr;
                 ctx->VSSetShaderResources(1, 1, paletteSrv.GetAddressOf());
                 for (int pass : {1, 2}) draws += pickSkinBatch.draw_materials(ctx.Get(), s, pass, tris, untextured);
                 ID3D11ShaderResourceView* none = nullptr;
@@ -1955,7 +2038,7 @@ struct WorldView::Impl {
         st.shaderFoliage = 0;
         st.foliageCullMs = 0;
         st.highlighted = 0;
-        const bool gameProps = world_shading_uses_game(shading) && layers[static_cast<int>(WorldLayer::Props)];
+        const bool gameProps = world_shading_uses_game(shading) && props_on();
         // In-game: the terrain chunks in view whose game material is ready
         // draw with it (and go into the light pre-pass); the rest keep the
         // Materials terrain, counted.
@@ -2005,6 +2088,13 @@ struct WorldView::Impl {
                 st.foliageCullMs = static_cast<float>(1000.0 * static_cast<double>(f1.QuadPart - f0.QuadPart) /
                                                       static_cast<double>(freq.QuadPart));
         }
+        {
+            WorldLights::Frame lf;
+            lf.dev = dev.Get(); lf.ctx = ctx.Get(); lf.cam = &cam; lf.planes = planes; lf.w = w; lf.h = h; lf.clock = clock;
+            lf.on = fx.on() && materials_look(); lf.props = props_on();
+            lf.night = skyTime == WorldSkyTime::Night;
+            lights.begin(lf);
+        }
         GameFrame gf;
         game.clear_light();
         if (gameProps || gameTerrain || gameFol || gameWater) {
@@ -2022,6 +2112,7 @@ struct WorldView::Impl {
                 for (uint32_t ci : terrGame) li.push_back({game.terrain_slot(chunks[ci].src), &kIdentityWorld, 0});
                 for (const GameItem& g : gameDraw) li.push_back({g.m, g.world, g.lod, g.pose});
                 game.light_prepass(ctx.Get(), li, dsv.Get(), dss.Get(), rs.Get(), textures, gameVals, w, h);
+                lights.add_to_light_buffer(ctx.Get(), game.light_target(), game.light_normals(), depthSrv.Get(), game.light_encode());
                 ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
                 ctx->RSSetViewports(1, &vp);
                 ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
@@ -2061,7 +2152,9 @@ struct WorldView::Impl {
         // The AO look's budget above is tuned for a constant 0.78 albedo and
         // left real textures about 2x too dark (ruling P6).
         calibrated_light(sunColor, sunIntensity, fillColor, fillIntensity, 1.0f, c.matSunCol, c.matSkyCol);
+        lights.bind(ctx.Get(), false);   // the picture in the water has another camera
         if (gameWater) st.waterReflDraws = draw_water_reflection(c, cam, farD, sky);
+        lights.bind(ctx.Get(), true);
         upload_world_cb(c);
         if (sky) draw_sky(*sky, cam);
         bind_terrain_state();
@@ -2118,7 +2211,7 @@ struct WorldView::Impl {
         skinBatch.clear();
         const bool matProps = materials_look();
         if (gameProps) st.shaderInstances = gameProps_;
-        if (layers[static_cast<int>(WorldLayer::Props)]) {
+        if (props_on()) {
             if (matProps) {
                 visible += propBatch.cull_into(props, models, kPropTint, 1.0f, cam, farD, planes, CullSkin::Static,
                                                gameProps ? &gameSkip : nullptr);
@@ -2154,7 +2247,8 @@ struct WorldView::Impl {
         for (int k = 0; k < static_cast<int>(WorldAlpha::Count); ++k) blendOf[k] = bsProp[k].Get();
         const PropMatPipeline pm{pl,      ilProp.Get(), vsProp.Get(), psProp.Get(), cbMat.Get(), sWrap.Get(),
                                  blendOf, &textures,    mat.srgbColourTextures,
-                                 clock, mat.uvScrollUnitSeconds};
+                                 clock, mat.uvScrollUnitSeconds, nullptr,
+                                 ilPropLayers.Get(), vsPropLayers.Get(), psPropLayers.Get()};
         // The skinned pass: kPropSkinned's PSAo for the AO look, PSMain textured.
         PropMatPipeline sk = pm;
         sk.ao = InstPipeline{ilSkin.Get(), vsSkin.Get(), psSkinAo.Get(), bsAlpha.Get(), dssNoWrite.Get(), dss.Get()};
@@ -2162,6 +2256,9 @@ struct WorldView::Impl {
         sk.vs = vsSkin.Get();
         sk.ps = psSkin.Get();
         sk.cbSkin = cbSkin.Get();
+        sk.ilLayers = ilSkinLayers.Get();
+        sk.vsLayers = vsSkinLayers.Get();
+        sk.psLayers = psSkinLayers.Get();
         // Foliage: kFoliageHead's VS with kInstanced's PS (AO) and kPropMat's PS (textured), both dithered.
         const InstPipeline folAo{ilFol.Get(), vsFol.Get(), psFol.Get(), bsAlpha.Get(), dssNoWrite.Get(), dss.Get()};
         PropMatPipeline folPm = pm;
@@ -2169,6 +2266,9 @@ struct WorldView::Impl {
         folPm.il = ilFolMat.Get();
         folPm.vs = vsFolMat.Get();
         folPm.ps = psFolMat.Get();
+        folPm.ilLayers = ilFolLayers.Get();
+        folPm.vsLayers = vsFolLayers.Get();
+        folPm.psLayers = psFolLayers.Get();
         size_t folTris = 0;
         int folUntextured = 0;   // the foliage's AO-look sub-ranges (not counted in materialsUntextured)
         int matUntextured = 0;
@@ -2187,6 +2287,17 @@ struct WorldView::Impl {
         // translucent water; Geometry draws it all in the AO look.
         if (folUp) st.foliageDraws += folBatch.draw_materials(ctx.Get(), folPm, 1, folTris, folUntextured);
         else if (!matProps) st.foliageDraws += folBatch.draw(dev.Get(), ctx.Get(), folAo, folTris);
+        st.decalDraws = 0;
+        if (matProps) {   // on the solid scene, under the water and everything see-through
+            st.decalDraws = decals.draw(dev.Get(), ctx.Get(),
+                                        {cb.Get(), sWrap.Get(), rs.Get(), dss.Get(), &textures, planes, cam.pos, farD,
+                                         layers[static_cast<int>(WorldLayer::Terrain)],
+                                         layers[static_cast<int>(WorldLayer::Props)]},   // decals lie on the map's own props
+                                        tris);
+            draws += st.decalDraws;
+        }
+        st.decals = matProps ? decals.parts_drawn() : 0;
+        st.decalParts = decals.parts();
         draws += batch.draw(dev.Get(), ctx.Get(), pl, tris);
         if (gameWater) {
             st.waterGame = draw_game_water(gf, farD, tris);
@@ -2214,6 +2325,30 @@ struct WorldView::Impl {
             const int n = draw_game(true, gf, tris);
             draws += n;
             st.shaderDraws += n;
+        }
+
+        // The props' particles, over everything solid and the water; Geometry stays bare.
+        if (effects_drawn()) {
+            ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+            WorldFx::Frame ff;
+            ff.dev = dev.Get(); ff.ctx = ctx.Get(); ff.textures = &textures; ff.sampler = sWrap.Get();
+            ff.depth = dssNoWrite.Get(); ff.raster = rs.Get();
+            ff.cam = &cam; ff.viewProj = VP; ff.planes = planes; ff.clock = clock;
+            ff.aspect = static_cast<float>(w) / static_cast<float>(std::max(1, h));
+            ff.fogStart = c.fogStart; ff.fogEnd = c.fogEnd;
+            ff.kinds = {props_on(), layers[static_cast<int>(WorldLayer::Foliage)], folShow != FoliageShow::Colliders, folScale * folQuality};
+            draws += fx.draw(ff);
+        }
+
+        // Rain and snow, last: the target without the depth buffer, which the shader reads. Not under the water.
+        if (fx.on() && matProps && weather.known() > 0 && !(hasWater && cam.pos[2] > waterPlaneZ)) {
+            ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+            WorldWeather::Frame wf;
+            wf.dev = dev.Get(); wf.ctx = ctx.Get(); wf.textures = &textures; wf.sampler = sWrap.Get(); wf.raster = rs.Get();
+            wf.depth = depthSrv.Get(); wf.cam = &cam; wf.viewProj = VP.m; wf.nearDist = world_camera_near(cam.farDist); wf.farDist = farD;
+            wf.clock = clock; wf.night = skyTime == WorldSkyTime::Night;
+            draws += weather.draw(wf);
+            ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
         }
 
         if (pickModel >= 0) draws += draw_highlight(c, cam, farD, planes, pm, sk, tris);
@@ -2268,8 +2403,14 @@ bool WorldView::create(HWND surface) {
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, ARRAYSIZE(levels),
                                            D3D11_SDK_VERSION, &sc, &d->swap, &d->dev, &got, &d->ctx);
     if (FAILED(hr)) return failed(CreateStage::Device, hr);
+    ComPtr<IDXGIDevice> xd;
+    ComPtr<IDXGIAdapter> card;
+    DXGI_ADAPTER_DESC about{};
+    if (SUCCEEDED(d->dev.As(&xd)) && SUCCEEDED(xd->GetAdapter(&card))) card->GetDesc(&about);
+    d->sharpBudget = std::clamp<size_t>(about.DedicatedVideoMemory / 8, size_t{256} << 20, size_t{1} << 30);
     if (!d->create_targets()) return failed(CreateStage::Targets, S_OK);
     if (!d->create_pipeline()) return failed(CreateStage::Pipeline, S_OK);
+    d->decals.create(d->dev.Get());   // without it the map draws, only without decals
     if (!d->game.create(d->dev.Get())) return failed(CreateStage::Game, S_OK);
     if (!d->game.create_prepass(d->dev.Get())) return failed(CreateStage::Prepass, S_OK);
     return true;
@@ -2307,7 +2448,8 @@ void WorldView::resize(int w, int h) {
         d->lost = true;
 }
 
-void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid) {
+void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid,
+                          std::unique_ptr<std::vector<DecalPart>> groundDecals) {
     d->chunks.clear();
     d->swaps.reset(s);
     d->models.assign(d->swaps.size(), MeshGPU{});
@@ -2319,6 +2461,12 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
     d->terrAmats.clear();
     d->terrAmatsFailed = 0;
     d->instOf.assign(s.models.size(), {});
+    d->fx.reset();
+    d->lights.reset();
+    d->lights.set_placed(s.environment.lights);
+    d->weather.set(s.environment.sky);
+    d->fxOf.clear();
+    d->homesteadProps = 0;
     d->pickModel = d->pickProp = -1;
     d->props.clear();
     d->colSrc = castlemist::world::Collision{};
@@ -2381,6 +2529,10 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
         in.world = colmajor_to_rowvec(p.world);
         in.scale = max_column_length(p.world);
         in.animSequence = p.animSequence;
+        in.homestead = p.group == castlemist::world::kHomesteadGroup;
+        d->homesteadProps += in.homestead;
+        if ((in.ownLod = castlemist::exportgltf::prop_lod_override(p.lod1, p.lod2, p.flags, in.lodAt)))
+            for (float& at : in.lodAt) at *= in.scale;
         d->instOf[p.model].push_back(static_cast<uint32_t>(d->props.size()));
         d->props.push_back(in);
         const float* t = p.world + 12;   // column 3 = translation
@@ -2390,6 +2542,7 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
         }
         d->hasExtent = true;
     }
+    d->apply_prop_layers();
 
     // Foliage (spec D6): the worker-built grid with its draw data (each zone
     // instance's matrix and model, by model), placed by add_models. The UI
@@ -2409,6 +2562,7 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
     }
 
     if (!d->gpu_ok()) return;
+    d->decals.set_world(s, groundDecals ? *groundDecals : terrain_decal_parts(s));
 
     // Collision: ~1M triangles on a big map, off by default -- kept on the
     // CPU here and uploaded when the layer is first shown (ruling R8).
@@ -2466,6 +2620,7 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         if (!l.preview || m >= d->swaps.models()) { ++d->st.modelsFailed; continue; }
         if (d->modelTried[m]) continue;   // loaded, failed, or earlier in this batch
         d->modelTried[m] = 1;
+        d->decals.add(l.decals);
         if (l.preview->meshes.empty()) { ++d->st.modelsEmpty; continue; }
         if (!l.prep || !upload_mesh(d->dev.Get(), *l.prep, d->models[m])) { ++d->st.modelsFailed; continue; }
         // The material pass's state: each material's diffuse, and its alpha
@@ -2476,6 +2631,10 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         mats.resize(pms.size());
         for (size_t k = 0; k < pms.size(); ++k) {
             mats[k].m = pms[k];
+            mats[k].blends = word_blends(l.preview->materials[k]);
+            mats[k].takesTint = k < l.tinted.size() && l.tinted[k];
+            if (pms[k].textured) mats[k].layers = prop_layers(*l.preview, l.preview->materials[k]);
+            if (mats[k].layers && !upload_layers(d->dev.Get(), *mats[k].layers)) mats[k].layers.reset();
             if (pms[k].scroll >= 0) ++d->scrollingMaterials;
             for (int f = 0; f < 8; ++f)
                 mats[k].alphaBy[f] =
@@ -2484,12 +2643,17 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         ++d->st.modelsLoaded;
         d->previews[m] = l.preview;
         // The placements with their own textures: the same buffers, other diffuses.
-        for (uint32_t slot : d->swaps.settle(m, *l.preview)) {
+        for (uint32_t slot : d->swaps.settle(m, *l.preview, l.hidden)) {
             d->models[slot] = d->models[m];
             d->previews[slot] = l.preview;
-            swap_diffuses(d->models[slot], *l.preview, d->swaps.changes(slot).blit);
+            const castlemist::world::PropSwap& change = d->swaps.changes(slot);
+            swap_diffuses(d->models[slot], *l.preview, change.blit);
+            recolour(d->models[slot], *l.preview, change.color);
+            own_falloff(d->dev.Get(), d->models[slot], change.constants);
+            hide_parts(d->models[slot], change.hidden);
             ++d->st.swapSets;
         }
+        hide_parts(d->models[m], d->swaps.hidden(m));   // last: the slots above are copies of the whole model
         // Its zone instances: world spheres into the foliage grid (one
         // MeshGPU serves the model's props and zone instances alike).
         if (d->fol && m + 1 < d->fol->modelStart.size()) {
@@ -2512,6 +2676,11 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         for (uint32_t pi : d->instOf[m]) {
             InstCPU& in = d->props[pi];
             place(in, d->models[m]);
+            if (!in.ownLod) {
+                bool fromFile[2];
+                castlemist::exportgltf::model_lod_distances(pv.lodOverride, in.lodAt, fromFile);
+                for (float& at : in.lodAt) at *= in.scale;
+            }
             in.mesh = d->swaps.slot_of(in.source, m);
             if (in.mesh != m) ++d->st.swappedProps;
             in.clip = -1;
@@ -2562,6 +2731,69 @@ void WorldView::add_textures(const std::vector<std::shared_ptr<const CappedTextu
         if (t) d->textures.add(d->dev.Get(), *t);
 }
 
+std::vector<uint32_t> WorldView::sharpen(const float from[3]) {
+    if (!d->gpu_ok()) return {};
+    if (!d->materials_look()) return d->textures.plan_sharp({}, 0);   // gives them all back
+    constexpr float kNear = 2500;   // castlemist's choice: further off a small texture is sharp enough
+    auto edge = [&](const float c[3], float r) {
+        return std::max(0.0f, std::hypot(c[0] - from[0], c[1] - from[1], c[2] - from[2]) - r);
+    };
+    std::unordered_map<uint32_t, float> meshAt;   // model slot -> its nearest placement
+    auto near_mesh = [&](uint32_t mesh, float at) {
+        if (!(at < kNear)) return;
+        const auto [it, fresh] = meshAt.try_emplace(mesh, at);
+        if (!fresh) it->second = std::min(it->second, at);
+    };
+    for (const InstCPU& in : d->props)
+        if (in.ready && !in.hide) near_mesh(in.mesh, edge(in.centerW, in.radiusW));
+    if (d->fol)
+        for (const FoliageVisible& v : d->folVis) {
+            const size_t i = v.instance;
+            if (i < d->fol->mesh.size() && i * 4 + 3 < d->fol->sphere.size())
+                near_mesh(d->fol->mesh[i], edge(&d->fol->sphere[i * 4], d->fol->sphere[i * 4 + 3]));
+        }
+    std::vector<std::pair<float, uint32_t>> order;   // distance, slot (the chunks after the models, the decals last)
+    for (const auto& [mesh, at] : meshAt)
+        if (mesh < d->models.size()) order.emplace_back(at, mesh);
+    const auto nModels = static_cast<uint32_t>(d->models.size());
+    for (size_t c = 0; c < d->chunks.size(); ++c)
+        if (const float at = edge(d->chunks[c].center, d->chunks[c].radius); at < kNear)
+            order.emplace_back(at, nModels + static_cast<uint32_t>(c));
+    const auto nChunks = static_cast<uint32_t>(d->chunks.size());
+    const std::vector<WorldDecals::Near> decals = d->decals.near_textures(from, kNear);
+    for (size_t k = 0; k < decals.size(); ++k)
+        order.emplace_back(decals[k].at, nModels + nChunks + static_cast<uint32_t>(k));
+    std::sort(order.begin(), order.end());
+    std::vector<uint32_t> want;
+    for (const auto& [at, i] : order) {
+        if (i >= nModels + nChunks) {
+            const WorldDecals::Near& n = decals[i - nModels - nChunks];
+            want.push_back(n.colour);
+            if (n.mask) want.push_back(n.mask);
+            continue;
+        }
+        if (i >= nModels) {
+            const ChunkGPU& g = d->chunks[i - nModels];
+            want.insert(want.end(), g.color, g.color + 4);
+            want.insert(want.end(), g.normal, g.normal + 4);
+            continue;
+        }
+        for (const PropMatGPU& pm : d->models[i].materials)
+            if (pm.m.textured) {
+                want.push_back(prop_diffuse(pm, d->textures));
+                if (pm.layers) want.insert(want.end(), pm.layers->files.begin(), pm.layers->files.end());
+            }
+        if (world_shading_uses_game(d->shading)) d->game.texture_ids(i, want);
+    }
+    return d->textures.plan_sharp(want, d->sharpBudget);
+}
+
+void WorldView::add_sharp_textures(const std::vector<std::shared_ptr<const CappedTexture>>& batch) {
+    if (!d->gpu_ok()) return;
+    for (const auto& t : batch)
+        if (t) d->textures.add_sharp(d->dev.Get(), *t, d->sharpBudget);
+}
+
 void WorldView::add_models(const std::vector<std::pair<uint32_t, std::shared_ptr<const ModelPreview>>>& batch) {
     if (!d->gpu_ok()) return;
     // The CPU half (flatten + AO) touches no D3D and runs across cores; the
@@ -2589,7 +2821,7 @@ void WorldView::render(const WorldCamera& cam) {
     if (d->layers[static_cast<int>(WorldLayer::Collision)]) d->ensure_collision();
     d->st.shaderBuildMs = 0;
     if (world_shading_uses_game(d->shading) &&
-        (d->layers[static_cast<int>(WorldLayer::Props)] ||
+        (d->props_on() ||
          (d->shading == WorldShading::InGame && d->layers[static_cast<int>(WorldLayer::Terrain)]))) {
         const auto t0 = std::chrono::steady_clock::now();
         d->prepare_game(cam, kShaderBuildBudgetMs);
@@ -2609,12 +2841,14 @@ void WorldView::render(const WorldCamera& cam) {
 void WorldView::set_layer(WorldLayer l, bool on) {
     const int i = static_cast<int>(l);
     if (i < 0 || i >= static_cast<int>(WorldLayer::Count)) return;
+    const bool was = d->layers[i];
     d->layers[i] = on;
+    if (was != on && d->homesteadProps > 0 && (l == WorldLayer::Props || l == WorldLayer::Homestead)) d->apply_prop_layers();
     if (on && l == WorldLayer::Collision) d->ensure_collision();
 }
 
 int WorldView::pick(int sx, int sy, const WorldCamera& cam) const {
-    if (!d->layers[static_cast<int>(WorldLayer::Props)]) return -1;
+    if (!d->props_on()) return -1;
     float o[3], dir[3];
     world_camera_ray(cam, d->w, d->h, sx, sy, o, dir);
     // Sphere test first; candidates nearest-entry first, so the exact test
@@ -2622,7 +2856,7 @@ int WorldView::pick(int sx, int sy, const WorldCamera& cam) const {
     std::vector<std::pair<float, uint32_t>> cand;   // (sphere entry t, index into props)
     for (uint32_t i = 0; i < d->props.size(); ++i) {
         const InstCPU& in = d->props[i];
-        if (!in.ready || in.mesh >= d->previews.size() || !d->previews[in.mesh]) continue;
+        if (!in.ready || in.hide || in.mesh >= d->previews.size() || !d->previews[in.mesh]) continue;
         const float oc[3] = {in.centerW[0] - o[0], in.centerW[1] - o[1], in.centerW[2] - o[2]};
         const float tca = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
         const float d2 = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - tca * tca;
@@ -2639,7 +2873,7 @@ int WorldView::pick(int sx, int sy, const WorldCamera& cam) const {
         if (best >= 0 && enter > bestT) break;
         const InstCPU& in = d->props[i];
         // in.world holds the scene's column-major bytes as-is (colmajor_to_rowvec).
-        const float t = ray_model_hit(*d->previews[in.mesh], in.world.m, o, dir);
+        const float t = ray_model_hit(*d->previews[in.mesh], in.world.m, o, dir, d->swaps.hidden(in.mesh));
         if (t >= 0 && (best < 0 || t < bestT)) {
             best = static_cast<int>(in.source);
             bestT = t;
@@ -2672,6 +2906,20 @@ bool WorldView::layer(WorldLayer l) const {
 WorldViewStats WorldView::stats() const {
     WorldViewStats s = d->st;
     s.scrollingMaterials = d->scrollingMaterials;
+    s.effects = d->fx.on();
+    s.effectModels = d->fx.models();
+    s.lights = d->lights.known();
+    s.weather = d->weather.known();
+    s.weatherShown = d->fx.on() && d->materials_look() ? d->weather.shown() : 0;
+    s.lightsShown = d->fx.on() ? d->lights.shown() : 0;
+    s.effectPlacements = d->fx.stats().emitters;
+    const bool drawn = d->effects_drawn();
+    s.effectsShown = drawn ? d->fx.stats().places : 0;
+    s.particles = drawn ? d->fx.stats().particles : 0;
+    s.effectMs = drawn ? d->fx.stats().ms : 0;
+    s.effectFill = drawn ? d->fx.stats().fill : 0;
+    s.sharpTextures = d->textures.sharp();
+    s.sharpMB = static_cast<float>(static_cast<double>(d->textures.sharp_bytes()) / (1024.0 * 1024.0));
     s.textures = d->textures.ready();
     s.texturesFailed = d->textures.failed();
     s.textureMB = static_cast<float>(static_cast<double>(d->textures.bytes()) / (1024.0 * 1024.0));
@@ -2887,11 +3135,13 @@ bool WorldView::bench(const WorldCamera& cam, int frames, WorldViewBench& out) {
         FAILED(d->dev->CreateQuery(&qt, &tBegin)) || FAILED(d->dev->CreateQuery(&qt, &tEnd)))
         return false;
     const WorldViewStats keep = d->st;
+    const double clock = d->clock;
     // A quarter more frames first, unmeasured: the driver compiles a shader
     // on its first draw and the GPU clocks up.
     std::vector<float> cpu, gpu, wall;
     const int warm = std::max(1, frames / 4);
     for (int i = 0; i < warm + frames; ++i) {
+        if (d->motion) d->clock += 1.0 / 60;   // what moves is part of the frame's cost
         const auto t0 = std::chrono::steady_clock::now();
         d->ctx->Begin(disjoint.Get());
         d->ctx->End(tBegin.Get());
@@ -2926,6 +3176,7 @@ bool WorldView::bench(const WorldCamera& cam, int frames, WorldViewBench& out) {
     stat(gpu, out.gpuMedian, out.gpuMax);
     stat(wall, out.wallMedian, out.wallMax);
     d->st = keep;
+    d->clock = clock;
     return true;
 }
 void WorldView::set_sky_time(WorldSkyTime t) { d->skyTime = t; }
@@ -2942,11 +3193,23 @@ const WorldMaterialSettings& WorldView::material_settings() const { return d->ma
 
 void WorldView::set_motion(bool on) { d->motion = on; }
 bool WorldView::motion() const { return d->motion; }
+void WorldView::set_effects(bool on) { d->fx.set_on(on); }
+bool WorldView::effects() const { return d->fx.on(); }
+void WorldView::add_effects(const std::vector<WorldEffectLoad>& batch) {
+    for (const WorldEffectLoad& l : batch) {
+        if (!l.fx || l.model >= d->instOf.size()) continue;
+        d->place_effects(l.model, l.fx);
+        d->fxOf.insert_or_assign(l.model, l.fx);
+    }
+}
+bool WorldView::effect_sphere(const float from[3], int model, float centre[3], float& radius) const {
+    return d->fx.nearest(from, model, centre, radius);
+}
 void WorldView::set_time(double seconds) { d->clock = seconds; }
 double WorldView::time() const { return d->clock; }
 bool WorldView::animating() const {
     return d->materials_look() && d->motion &&
-           (d->scrollingMaterials > 0 || d->hasWater || d->st.animated > 0 ||
+           ((d->fx.on() && (d->lights.flickers() || d->weather.shown() > 0)) || (d->fx.showing() && d->effects_drawn()) || d->scrollingMaterials > 0 || d->hasWater || d->st.animated > 0 ||
             (world_shading_uses_game(d->shading) && d->game.scrolls()));
 }
 
@@ -3023,14 +3286,14 @@ std::vector<std::string> WorldView::warnings() const {
         w.push_back("shader: game shaders draw static props within " + std::to_string(static_cast<int>(d->mat.shaderRange)) +
                     " units, at most " + std::to_string(d->mat.shaderMaxInstances) +
                     " (castlemist's choice); terrain, water, animated props and the rest keep the Materials look");
-        w.push_back("shader: ModelColor = 0.5 (neutral of albedo * ModelColor * 2, UNPROVEN); wind, local lights, "
+        w.push_back("shader: ModelColor = 0.5 on props (neutral of albedo * ModelColor * 2, UNPROVEN), plants have their own; wind, local lights, "
                     "shadows and fog are off; env cube grey");
     }
     if (d->shading == WorldShading::InGame) {
         w.push_back("in-game: every prop in the far plane and frustum draws with its game shader every frame, LOD "
                     "by screen size; no range, cap or draw budget (game materials still build as they stream in, "
                     "nearest first, under a 4 ms per-frame build budget)");
-        w.push_back("in-game: ModelColor = 0.5 (UNPROVEN); wind, local lights, shadows, SSAO and post-processing are "
+        w.push_back("in-game: ModelColor = 0.5 on props (UNPROVEN), plants have their own; wind, local lights, shadows, SSAO and post-processing are "
                     "off; env cube grey (map-game-look-plan.md \xc2\xa7" "4)");
         w.push_back("in-game: animated props draw on their AMAT's game shaders: smooth-skinned meshes with the skinned "
                     "VS (variant 1) and the clip's pose as grbones (layout PROVEN from its DXBC), rigid attaches with "

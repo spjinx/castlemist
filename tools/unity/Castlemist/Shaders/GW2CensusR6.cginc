@@ -91,6 +91,7 @@ void CensusR6HairSurface(v2f i, inout CMSurface s)
 void CensusR6Surface(v2f i, inout CMSurface s)
 {
     if (_R6Proj > 0.5) CensusR6Projector(i, s);
+    else if (_UseColorLayers > 0.5) cm_R6ProjW = cm_LayerProjW;   // GW2ColorLayers.cginc drew the projector
     if (abs(_R6Lit - 602) < 0.5) CensusR6HairSurface(i, s);
 }
 

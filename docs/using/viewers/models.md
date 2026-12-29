@@ -31,6 +31,7 @@ On the right, the **Inspect** tab has the model's controls:
 | **Blend shapes** | the model's [blend shapes](#blend-shapes), with a slider for each. Only a few models have them. |
 | **Rig** | which light shines on the model. **Light turn** and **Light height** move the game's light in **Game 1:1** and **Shader**. **Reset light** puts it back. |
 | **Skeleton** | the bones and attach points, and which other files use the same skeleton |
+| **Similar models** | [models like this one](#similar-models), with a small picture of each |
 | **Submeshes & LOD** | show or hide [parts](#the-parts), or pick one level of detail (LOD 0 is the closest; the last ones are the far stand-ins the game uses at a distance) |
 | **Textures & Materials** | every texture the model uses. Click one to open it. |
 | **Transform** | move, turn and scale the model |
@@ -48,6 +49,7 @@ Under the counts is a list of the model's **parts**, each with a box.
 - Untick a part to hide it. Tick it to show it again.
 - **Hide all** hides every part, so you can tick just the ones you want.
 - **Reset parts** undoes your choices.
+- A part named **cloth** is a cape, a flag or hanging hair. It is shown at rest.
 
 Some clips show and hide parts as they play, like a door that breaks. The boxes follow the
 clip. A part you ticked or unticked yourself says **your choice**, and the clip leaves it alone.
@@ -85,6 +87,34 @@ Click a line to open that file. The list comes from the index, so you need one.
 
 **Try it:** base id 144557 (a skeleton that 37 files use), 730655 (a skeleton with helpers).
 
+### Similar models
+
+Want the same sword in other colours, or an older version of a statue? Open **Similar models**
+in the **Inspect** tab. Or right-click a model in the file list and choose **Similar models**.
+
+The closest ones come first. Each line has a small picture and says what it is:
+
+| It says | It means |
+| --- | --- |
+| **Same model, same textures** | a copy |
+| **Same mesh, other textures** | the same shape with other colours |
+| **Same mesh** | the same shape. The index does not know the textures of one of them. |
+| **Shares 2 of 5 meshes** | two of its five meshes are in this model too |
+| **Nearly the same shape, older file** or **newer file** | It may be an older or newer version, or just another variant. Older and newer come from the file IDs. |
+| **Looks much alike** | about the same size and shape |
+| **Same skeleton** | only the skeleton is the same |
+
+Click a line to open that model. **Show more** lists more of them.
+
+In the file list, the Menu key or Shift+F10 opens the same menu as a right-click.
+
+The last kinds are guesses. Two gloves can look alike only because the hand inside is the same.
+
+The list comes from the index. If it says your index is from an older version, choose
+**File > Build Index DB from .dat...** to update it.
+
+**Try it:** base id 36479 (an imp in three colours), 84471 (a model that shares meshes with others).
+
 ### Colour by
 
 **Colour by** helps find seams: where one part, material or UV island ends and
@@ -103,15 +133,15 @@ normals** shows which way each spot faces.
 in the **Shader** view and changes only what you see, not exports. **Reset**
 goes back to the material's own value.
 
-The colours are drawn on the model as it is posed, without cloth: no cloth
-movement, and pieces that cloth normally replaces are shown. Seams near cloth
-can sit a little apart from where the shaded view has them.
+The colours are drawn on the model as it is posed. Cloth is shown at rest, also
+while it moves in the shaded view.
 
 The toolbar also has:
 
 - **Effects**: show or hide sparks, smoke and glow. Works in every draw mode.
   Haze particles are not drawn.
   While a clip plays, each effect stays on its bone.
+- **Cloth**: let the cloth hang and move. Turn it off and it is back at rest.
 - **Dyes...**: try dye colours on the model.
 - **Materials...**: edit its materials. See [Materials](materials.md#the-materials-window).
 - **UV map...**: see how a part's texture wraps onto it.

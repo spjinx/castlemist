@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -88,6 +89,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct ExportPngs;   // png_cache.h
+
+/// @brief The scene root turn of a model that stands on its own (xyzw quaternion). GW2 models
+///        have their height along -Z: this stands them along glTF +Y, their front to +Z
+///        (Blender: up +Z, front -Y), as the character exports do.
+inline constexpr std::array<double, 4> kUprightRoot = {0.0, -0.70710678, 0.70710678, 0.0};
+/// @brief The turn plain models had up to 0.6.2 (-90 degrees about X): they hang upside down.
+///        Kept for files whose readers count on it: `gw2dat_cli model-export`'s folder (Unity's
+///        Pumpkins.cs and Waypoints.cs flip it back) and the emitter meshes beside an NPC or a skill.
+inline constexpr std::array<double, 4> kHangingRoot = {-0.70710678, 0.0, 0.0, 0.70710678};
+
 /// @brief Tunables for one export call.
 struct GltfExportOptions {
 
@@ -100,14 +112,23 @@ struct GltfExportOptions {
     /// most game-asset exporters do.
     int animFps = 30;
 
-    /// @brief The scene root's rotation (glTF xyzw quaternion). The default is
-    ///        the fixed -90-degrees-about-X Z-up -> Y-up turn every export has
-    ///        always used; the character assembler passes an upright-facing
-    ///        turn instead (GW2 characters are authored with height along -Z).
-    std::array<double, 4> rootRotation = {-0.70710678, 0.0, 0.0, 0.70710678};
+    /// @brief Set: when it becomes true the export stops (ok false, error "export cancelled")
+    ///        and writes no .glb.
+    const std::atomic<bool>* cancel = nullptr;
+
+    /// @brief The scene root's rotation (glTF xyzw quaternion).
+    std::array<double, 4> rootRotation = kUprightRoot;
     /// @brief Uniform scale on the scene root; 1 writes no scale at all.
     ///        0.0254 turns GW2's inch units into glTF metres.
     double rootScale = 1.0;
+
+    /// @brief GW2's data is left-handed: written as it is, a model is a mirror image, with its
+    ///        writing backwards and its left bones on its right. Set: meshes, shape keys, skeleton
+    ///        and clips are written mirrored in X (extract/mirror.h), which with kUprightRoot puts a
+    ///        GW2 point where @ref rootMatrix's map_to_gltf_root does. The particle side file keeps
+    ///        GW2's own coordinates either way. Every model export for people sets it. Leave it off
+    ///        for a model that is mirrored already (ripper) and with @ref rootMatrix (a reflection).
+    bool unmirror = false;
 
     /// @brief When set, the scene root is named `GW2_MapToGltf` and carries
     ///        this glTF (column-major) `matrix`; @ref rootRotation and
@@ -183,6 +204,9 @@ struct GltfExportOptions {
     ///        beside which a particle sidecar is still written). The bytes are the
     ///        ones the file would hold. Null (the default) writes the file.
     std::vector<uint8_t>* glbBytes = nullptr;
+    /// @brief PNGs already made from this very model (png_cache.h), so no picture is
+    ///        encoded twice. Null (the default): made here. The bytes written are the same.
+    std::shared_ptr<ExportPngs> pngs;
     uint32_t modelFileId = 0;   ///< For texture reports when the preview's source ID is unknown.
     bool writeTextureLog = false;  ///< Write <stem>_export.log if an image is missing.
 };

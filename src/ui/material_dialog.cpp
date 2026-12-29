@@ -19,6 +19,8 @@
 #include "detail/material_session.h"
 #include "detail/popup_host.h"
 
+#include "castlemist/render/device_maker.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -781,6 +783,13 @@ void render_frame() {
     // still dispatches WM_TIMER / WM_PAINT here: starting a second frame
     // inside the first only fails ImGui's checks again, and again.
     if (!g_host || !g_host->imgui || !g_host->rtv || g_host->inFrame) return;
+    if (castlemist::render::device_gone(g_host->dev.Get())) {
+        // ImGui makes its pictures and fonts on it unchecked. The edits are the session's: they stay.
+        g_host->rtv.Reset();
+        PostMessageW(g_host->wnd, WM_CLOSE, 0, 0);
+        popup_notice(GetWindow(g_host->wnd, GW_OWNER), L"The graphics card was reset. Open Materials again.", L"Materials", MB_ICONWARNING);
+        return;
+    }
     g_host->inFrame = true;
     ImGui::SetCurrentContext(g_host->imgui);
     ImGui_ImplDX11_NewFrame();

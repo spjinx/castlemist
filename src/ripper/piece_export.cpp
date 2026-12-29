@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/see_through.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/dye.h"
@@ -43,6 +45,61 @@ ImageRgba crop_at(const ImageRgba& tex, const composite::BlitRect& rect, float s
                     shifted.px.data() + static_cast<size_t>(y) * shifted.w * 4);
     return crop_piece(shifted, rect, scale);
 }
+
+// The see-through materials that read the atlas (a veil), baked while the UVs still address it: the
+// game's shaders cannot be asked after the remap.
+void bake_see_through(ModelPreview& model, const ImageRgba& base, float scale, const ModelTextureCPU* normal, float normal_scale,
+                      const AtlasRegion& placed) {
+    if (castlemist::extract::surfaces_to_bake(model).empty()) return;
+    const auto on_atlas = [&](const ImageRgba& im, float s) {
+        ImageRgba atlas{static_cast<int>(kAtlasSize), static_cast<int>(kAtlasSize), {}};
+        atlas.px.resize(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4);
+        blit(atlas, im, placed, s);
+        ModelTextureCPU t;
+        t.width = atlas.w;
+        t.height = atlas.h;
+        t.rgba = std::move(atlas.px);
+        return t;
+    };
+    const ModelTextureCPU d = on_atlas(base, scale);
+    std::optional<ModelTextureCPU> n;
+    if (normal) n = on_atlas(to_image(*normal), normal_scale);
+    castlemist::extract::bake_surfaces(model, &d, n ? &*n : nullptr);
+}
+
+} // namespace
+
+void detail::cut_surfaces(ModelPreview& model, const std::vector<size_t>& remapped, const composite::BlitRect& rect) {
+    const std::set<size_t> moves(remapped.begin(), remapped.end());
+    std::set<uint32_t> cut, stays;
+    for (size_t mi = 0; mi < model.meshes.size(); ++mi) (moves.count(mi) ? cut : stays).insert(model.meshes[mi].materialIndex);
+    for (const uint32_t i : cut) {
+        if (i >= model.materials.size() || model.materials[i].surfaceTex < 0) continue;
+        uint32_t own = i;
+        if (stays.count(i)) {   // the others keep the whole picture
+            own = static_cast<uint32_t>(model.materials.size());
+            model.materials.push_back(ModelMaterialCPU(model.materials[i]));
+            model.materials[own].index = own;
+            for (const size_t mi : remapped)
+                if (model.meshes[mi].materialIndex == i) model.meshes[mi].materialIndex = own;
+        }
+        ModelMaterialCPU& m = model.materials[own];
+        if (m.surfaceUv != 0) continue;   // on a UV set that does not move
+        ModelTextureCPU t = model.textures[static_cast<size_t>(m.surfaceTex)];
+        ImageRgba part = crop_at(to_image(t), rect, static_cast<float>(kAtlasSize) / static_cast<float>(t.width), 0, 0);
+        t.width = part.w;
+        t.height = part.h;
+        t.rgba = std::move(part.px);
+        if (own == i) {
+            model.textures[static_cast<size_t>(m.surfaceTex)] = std::move(t);
+        } else {
+            m.surfaceTex = static_cast<int>(model.textures.size());
+            model.textures.push_back(std::move(t));
+        }
+    }
+}
+
+namespace {
 
 PieceExportResult write(ModelPreview model, const std::string& glb_path, PieceExportResult r) {
     detail::mirror_x(model);  // GW2 is left-handed: un-mirror for glTF
@@ -130,6 +187,8 @@ PieceExportResult export_armor(const PieceContext& ctx, const character::Manifes
     int normal_idx = normal ? add_texture(*model, crop_at(to_image(*normal), *rect, baked->normal_scale, placed.ax, placed.ay),
                                           fd.texture_normal, true)
                             : -1;
+    bake_see_through(*model, to_image(base), baked->scale, normal ? &*normal : nullptr, baked->normal_scale, placed);
+    detail::cut_surfaces(*model, armor_meshes, *rect);
     for (size_t mi : armor_meshes) {
         ModelMeshCPU& mesh = model->meshes[mi];
         for (auto& v : mesh.vertices) {

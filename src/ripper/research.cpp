@@ -111,10 +111,9 @@ std::string trim(std::string s) {
 // Free text the sidecar may hold: only the canonical face slider names (a key the
 // user typed, e.g. a path, is counted instead).
 json known_sliders(const std::map<std::string, float>& in, size_t& withheld) {
-    const std::vector<std::string>& names = face_slider_names();
     json out = json::object();
     for (const auto& [k, v] : in) {
-        if (std::find(names.begin(), names.end(), k) != names.end()) out[k] = v;
+        if (face::known_slider_name(k)) out[k] = v;
         else ++withheld;
     }
     return out;
@@ -194,6 +193,7 @@ json research_manifest(const character::CharacterManifest& manifest, bool identi
     m.erase("name");
     m.erase("level");
     m.erase("tab");
+    if (m.contains("dress_up")) m["dress_up"].erase("look");   // the user's own words
     if (manifest.profession.empty()) m.erase("profession");
     for (json& p : m["pieces"]) p.erase("item_name");
     m["identity"] = false;
@@ -206,8 +206,8 @@ json research_cli_record(const std::map<std::string, std::string>& args, bool id
                                                  "no-outfit-helm"};
     static const std::set<std::string> kInts = {"face",       "hair",          "beard",       "ears",        "pattern",
                                                 "physique",   "skin-color",    "hair-color",  "hair-color2",
-                                                "eye-color",  "pattern-color", "glow-color",  "outfit"};
-    static const std::set<std::string> kFiles = {"manifest", "dat", "out", "index", "cmap"};
+                                                "eye-color",  "pattern-color", "glow-color",  "outfit",      "infusion"};
+    static const std::set<std::string> kFiles = {"manifest", "dat", "out", "index", "cmap", "dress-file"};
     json out = json::object();
     for (const auto& [key, value] : args) {
         if (kBools.count(key)) {
@@ -510,6 +510,7 @@ json research_sidecar(const ModelPreview& model, const AssemblyOptions& opt, con
         };
         add("diffuse", "baseColor", mt.diffuseTex, mt.diffuseUv);
         add("normal", "normal", mt.normalTex, mt.normalUv);
+        add("surface", "baseColor", mt.surfaceTex, mt.surfaceUv);   // a see-through material (extract/see_through.h)
         add("emissive", "emissive", mt.emissiveTex, 0);
         add("metalRough", "metallicRoughness", mt.metalRoughTex, 0);
         for (size_t e = 0; e < mt.extraTextures.size(); ++e) {

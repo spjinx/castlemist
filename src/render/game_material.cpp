@@ -766,7 +766,7 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 // game's VS+PS from the DXBC blobs, an input layout from the VS reflection, the
 // DYNAMIC cbuffers, and one SRV per PS sampler slot. Mirrors gw2gsviewer's
 // build_material (minus the debug prints). Reuses the model's g_vb/g_ib.
-void build_game_materials(const ModelPreview& model) {
+void build_game_materials(const ModelPreview& model, std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded) {
     g_game_mats.clear();
     g_game_any_ok = false;
     g_game_scrolls = false;
@@ -782,7 +782,7 @@ void build_game_materials(const ModelPreview& model) {
     // 1925381) doesn't blow out to a glaring white under the fixed exposure that's
     // tuned for dark models. See the exposure calc after the material loop.
     double albLumSum = 0.0, albWSum = 0.0;
-    std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded(model.textures.size());
+    uploaded.resize(model.textures.size());
 
     for (const auto& c : model.gameMaterials) {
         GameMatGPU g;

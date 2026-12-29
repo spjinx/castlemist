@@ -45,22 +45,40 @@ Star field files (`STAR`) are a sky's stars.
 
 | Control | Does |
 | --- | --- |
-| **Dome** | the sky seen from below. North is up. |
-| **Panorama** | the sky unrolled: N, E, S, W from left to right |
+| **2D** or **3D** | a flat map of the sky, or the real dome |
+| **Dome** (2D) | the sky seen from below. North is up. |
+| **Panorama** (2D) | the sky unrolled: N, E, S, W from left to right |
+| **Inside** (3D) | you stand on the ground. Drag to look around. |
+| **Outside** (3D) | you see the dome from outside. Drag to turn it. |
 | **Grid** | adds height and direction lines |
 | **Size** | makes the stars bigger or smaller |
 | **Export CSV...** | saves every star as a table |
+| **Save 3D model...** | saves the stars as a `.glb` for Blender or Unity |
 | **Open atlas** | opens the stars' picture sheet |
 
 Hover a star to see where it is. Zoom with the wheel or the + and - buttons
 (up to 6400 %), and drag to move around. Double-click or press **Reset** to see
 the whole sky again.
 
+In 3D, the wheel zooms your eye inside, and moves you closer or farther
+outside. In 3D the stars start at Size ×4.00, so you can see them in a small
+window. ×1.00 is about the size you see in the game.
+
+**The stars sit on a dome, all equally far away.** The game's file holds a
+direction and a size for each star. It holds no distance, so Castlemist can't
+show one star as nearer than another.
+
+The 3D model is a dome 100 m around you. North is -Z in the file, which Blender
+shows as +Y. The stars glow and face the middle, so put your camera there.
+
 ## Skies
 
 To save a map's sky as pictures for Unity, use **Export Skybox (Map)...**.
 A preview lets you pick what shows below the horizon first. See
 [Unity: skybox](../../unity/worlds.md#skybox).
+
+To get real 3D stars in a Unity map, see
+[Unity: 3D stars](../../unity/worlds.md#3d-stars).
 
 **See also:** [Map Window](../tools/map-window.md),
 [Unity: maps and worlds](../../unity/worlds.md),

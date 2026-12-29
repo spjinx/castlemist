@@ -29,7 +29,8 @@ void raw_half_px(const View& view, float scale, const Star& s, float& hu, float&
     if (!std::isfinite(hv)) hv = 0;
 }
 
-/// Bilinear atlas sample at (u, v), clamped to the edge; channels 0..1.
+} // namespace
+
 void sample(const Image& img, float u, float v, float out[3]) {
     const float x = std::clamp(u * img.width - 0.5f, 0.0f, static_cast<float>(img.width - 1));
     const float y = std::clamp(v * img.height - 0.5f, 0.0f, static_cast<float>(img.height - 1));
@@ -45,6 +46,8 @@ void sample(const Image& img, float u, float v, float out[3]) {
         out[c] = top + (bot - top) * fy;
     }
 }
+
+namespace {
 
 /// The map's centre and its unit lengths (ZoomPan's u and v) in pixels.
 struct MapUnits {

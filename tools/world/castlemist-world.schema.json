@@ -299,6 +299,16 @@
         "count": { "type": "integer", "minimum": 0 }
       }
     },
+    "propLooks": {
+      "description": "Optional (2026-12-22). There when the export knows models[].looks: how many looks the models have and how many instances name one, both 0 on a map without. An export without this key is from before; its instances' `blit` is all a reader has.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["looks", "instances"],
+      "properties": {
+        "looks": { "type": "integer", "minimum": 0 },
+        "instances": { "type": "integer", "minimum": 0 }
+      }
+    },
     "sharedMaterials": {
       "description": "Optional (Task 15d, world-foliage spec amendment 2026-10-17). One entry per material key, in first-use order over models[] (position, then materials.json order). A key is the SHA-1 (40 lower-case hex digits) of a canonical text of the material's look: its glTF material less its name, each texture as its image URI (textures/<fileId>.png or textures/gen/<sha1>.png, both content-named), and its materials.json entry less name, fileName, usedByMeshes and warnings (each map file a textures/gen name) with the model's dark-decal flag and uvScroll entry for it. The display name is not part of it. models[].materialKeys lists each materials.json entry's key, the same as that entry's key and its glTF material's extras.castlemistMaterialKey. name: the most common display name of the key's slots (the smallest on a tie); model, material: the first slot with usedByMeshes (else the first), the materials.json entry importers build the shared material from; slots: material slots with the key; models: models with it. generatedMaps: the content pool every generated image and Poiyomi map is written to once, as <sha1 of the PNG bytes>[_<Role>].png; bytes as written, bytesRequested as every material asked for them.",
       "type": "object",
@@ -612,6 +622,21 @@
             "density": { "$ref": "#/$defs/vec2" }
           }
         },
+        "stars": {
+          "description": "Only with the 3D stars option (world-export --stars-3d): the sky's stars (docs/research/gw2-sky.md §8), which the baked sky then leaves out. file: {format 'castlemist-stars', version, scale, stars [[azimuth, elevation, u0, u1, v0, v1]]}; texture: the atlas PNG; both relative to the folder. radius: the dome's, 0.5 x skyDistance, in GW2 units. density: StarDensity (day, night).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["starFileId", "atlasFileId", "file", "texture", "count", "radius", "density"],
+          "properties": {
+            "starFileId": { "type": "integer", "minimum": 1 },
+            "atlasFileId": { "type": "integer", "minimum": 1 },
+            "file": { "type": "string" },
+            "texture": { "type": "string" },
+            "count": { "type": "integer", "minimum": 1 },
+            "radius": { "type": "number" },
+            "density": { "$ref": "#/$defs/vec2" }
+          }
+        },
         "skyCards": {
           "description": "dataGlobal->skyCards (docs/research/gw2-sky.md §9). Raw, day and night attribute sets: latitude as stored (0..1 = horizon..zenith), azimuth radians, speed the spin (radians per second), scale (x, y), textureUV (uLeft, uRight, 1 - vTop, 1 - vBottom); flags and location as stored; materialFileId for material cards (no texture); texture is the written PNG (relative to the folder) or null.",
           "type": "array",
@@ -719,6 +744,10 @@
               "curve": { "description": "The light group's first flicker curve, as stored.", "type": "object" },
               "group": { "description": "WP07: the light group's guid (decimal string); laye lights[] names groups by it.", "type": "string" },
               "groupIndex": { "description": "WP07: index into mapLights.data.groups.", "type": "integer" },
+              "map": { "description": "2026-12-29: the position as stored, map space.", "$ref": "#/$defs/vec3" },
+              "mapDirection": { "description": "2026-12-29, spot: where it shines, map space.", "$ref": "#/$defs/vec3" },
+              "state": { "description": "2026-12-29: a group's two records are one light: 0 its day state, 1 its night state.", "type": "integer", "minimum": 0, "maximum": 1 },
+              "strength": { "description": "2026-12-29: the light's strength averaged over its flicker, 0 = off. intensity is stored one below it; (curve + intensity) x amplitude.", "type": "number" },
               "unityUp": { "description": "WP07, spot: map_to_unity(upDirection) as stored (absent when not finite).", "$ref": "#/$defs/vec3" },
               "texture": { "description": "WP07, spot: textureName fileId, or null.", "type": ["integer", "null"] },
               "shadowTexture": { "description": "WP07, spot: shadowData.shadowFilename fileId, or null.", "type": ["integer", "null"] },
@@ -835,7 +864,7 @@
       "items": { "type": "object" }
     },
     "decals": {
-      "description": "WP13 (optional; only with a dcal chunk): version, count (decals in the chunk), written (nodes in cell glbs, listed in cells[].decals), storedMeshes, extentsBoxes, outsideCells, propIdsMatched / propIdsUnmatched (propIds found / not found among the prp2 guids), status 'UNPROVEN', note.",
+      "description": "WP13 (optional; only with a dcal chunk): version, count (decals in the chunk), written (nodes in cell glbs, listed in cells[].decals), and those left out: outsideCells, startHidden, noSurface (set to print on neither terrain nor props), notDrawn (material not understood), reliefs (bump-only), nothingInBox; propIdsMatched / propIdsUnmatched (propIds found / not found among the prp2 guids), status, note.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "count", "written", "status"],
@@ -843,8 +872,13 @@
         "version": { "type": "integer", "minimum": 0 },
         "count": { "$ref": "#/$defs/count" },
         "written": { "$ref": "#/$defs/count" },
-        "storedMeshes": { "$ref": "#/$defs/count" },
-        "extentsBoxes": { "$ref": "#/$defs/count" },
+        "startHidden": { "$ref": "#/$defs/count" },
+        "noSurface": { "$ref": "#/$defs/count" },
+        "notDrawn": { "$ref": "#/$defs/count" },
+        "reliefs": { "$ref": "#/$defs/count" },
+        "nothingInBox": { "$ref": "#/$defs/count" },
+        "storedMeshes": { "description": "Older exports (0.6.2 and before).", "$ref": "#/$defs/count" },
+        "extentsBoxes": { "description": "Older exports (0.6.2 and before): decals written as plain boxes.", "$ref": "#/$defs/count" },
         "outsideCells": { "$ref": "#/$defs/count" },
         "propIdsMatched": { "$ref": "#/$defs/count" },
         "propIdsUnmatched": { "$ref": "#/$defs/count" },
@@ -1084,6 +1118,66 @@
           "description": "Task 15d (optional): the key (sharedMaterials) of each materials.json entry, in order.",
           "type": "array", "items": { "type": "string" }
         },
+        "looks": {
+          "description": "2026-12-22 (optional): what the map's placements draw this model with instead of its own materials (prp2 blitTextures and constants), one entry per different look; instances[].look names one. materials: [from, to] pairs of materials.json positions, for every mesh drawn with `from`. meshes: single meshes by glb node name (their _LOD<k> nodes too), over materials. The materials they name are at the end of materials.json, with `look`: {of: the model's own material}.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["materials", "meshes"],
+            "properties": {
+              "materials": { "type": "array", "items": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 } },
+              "meshes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["node", "material"],
+                  "properties": {
+                    "node": { "type": "string" },
+                    "material": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "permutation": { "description": "2026-12-22 (optional): the name of the MODL material set this entry has, when its placements ask for another than the first (prp2 permutation). The same fileId can be here once per set; folder models/<fileId>_<name>/.", "type": "string" },
+        "colorMaterials": { "description": "2026-12-22 (optional): the materials whose GW2 shader multiplies the whole texture by ModelColor, which instances[].color sets.", "type": "array", "items": { "type": "string" } },
+        "colorLayers": {
+          "description": "2026-12-29 (optional; docs/research/gw2-map-layers.md): the materials that draw more than one colour texture, as their GW2 shader adds them up. key: the material's (materialKeys). layers: bottom first, the first is the material's own base texture and has no weight. All numbers are the PNG's stored ones (no sRGB decode); colour = layers[0], then for each next one colour = lerp(colour, layer, w); at the end sRGB to linear. layer = rgb x color x every multiply (1 + fade x (2 rgb - 1)), and x 2 x instances[].color when placementColor. w = strength (1) x every weight entry x upFall's smoothstep(upFall[0], upFall[1], ((1 + up) / 2)^2), up = the world normal's upward part. texture: textures/<texture>.png, a file instances[].blit may swap. uv: the TEXCOORD set, x uvScale (1).",
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["material", "key", "layers"],
+            "properties": {
+              "material": { "type": "string" },
+              "key": { "type": "string" },
+              "layers": {
+                "type": "array", "minItems": 1,
+                "items": {
+                  "type": "object", "additionalProperties": false, "required": ["texture", "uv", "weight", "multiply", "placementColor"],
+                  "properties": {
+                    "texture": { "type": "integer" }, "uv": { "type": "integer", "minimum": 0, "maximum": 7 }, "uvScale": { "type": "number" },
+                    "weight": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["texture", "uv", "channel", "curve"], "properties": {
+                      "texture": { "type": "integer" }, "uv": { "type": "integer", "minimum": 0, "maximum": 7 }, "uvScale": { "type": "number" },
+                      "channel": { "enum": ["r", "g", "b", "a"] },
+                      "curve": { "description": "clamped to 0..1", "enum": ["2x", "x", "1-x", "2x-1", "2-2x"] } } } },
+                    "strength": { "type": "number" },
+                    "upFall": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "multiply": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["texture", "uv", "fade"], "properties": {
+                      "texture": { "type": "integer" }, "uv": { "type": "integer", "minimum": 0, "maximum": 7 }, "uvScale": { "type": "number" }, "fade": { "type": "number" } } } },
+                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "placementColor": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "hiddenParts": {
+          "description": "2026-12-22 (optional): per clip name ('' = no clip) the mesh nodes a placement with it never shows (the clips' visibility keys).",
+          "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
         "lods": {
           "description": "Task 15b (optional; docs/research/gw2-model-lods.md amendment 2026-10-17). levels: LOD0..LOD(levels-1) in the glb, each mesh's own LOD1 / LOD2 index sets on nodes '<LOD0 node>_LOD<k>' (a mesh without its own level repeats its coarser one: settings.lodMissingLevel). distances: the model's switch distances in model units (lodOverride[k] when > 0, else the client's 3500 / 7500; settings.lodDistances); the client switches at distance x the instance's largest axis scale. lodOverride: ModelFileData.lodOverride as stored, null when the MODL version has none. triangles: drawn at each level.",
           "type": "object",
@@ -1155,7 +1249,7 @@
         },
         "instances": { "type": "array", "items": { "$ref": "#/$defs/instance" } },
         "decals": {
-          "description": "WP13 (optional): the map decals (dcal) written as nodes of this cell's glb: [{id (decimal string), node (the glb node under 'Cell', 'Decal_<id>' or 'Decal_i<index>'), mesh 'stored' | 'extentsBox', map, unity, extents, rotation, uv0 / uv1 {scale, offset}, gridSize, material {amat (AMAT fileId) or null, textures [{fileId, path (textures/<fileId>.png) or null}], constants [{token, value}]}, flags, projection, surfaceBias, surfaceId, anim {translation, scaleRangeX, scaleRangeY, scaleSpeed, rotation}, propIds (prp2 guids, decimal strings)}]. Meanings UNPROVEN.",
+          "description": "WP13 (optional): the map decals (dcal) written as nodes of this cell's glb: [{id (decimal string), node (the glb node under 'Cell', 'Decal_<id>' or 'Decal_i<index>'), mesh 'projected' (cut out of the terrain and props), picture (textures/gen/<sha1>_Decal.png: colour, opacity in alpha), map, unity, extents, rotation, uv0 / uv1 {scale, offset}, gridSize, material {amat (AMAT fileId) or null, textures [{fileId, path (textures/<fileId>.png) or null}], constants [{token, value}]}, flags, projection, surfaceBias, surfaceId, anim {translation, scaleRangeX, scaleRangeY, scaleSpeed, rotation}, propIds (prp2 guids, decimal strings)}]. Rules: docs/research/gw2-map-decals.md.",
           "type": "array", "items": { "type": "object" }
         },
         "foliage": {
@@ -1167,7 +1261,8 @@
             "file": { "description": "foliage/<cellId>.bin; its size is records x foliage.recordBytes.", "type": "string" },
             "records": { "$ref": "#/$defs/count" },
             "colliderTrees": { "description": "Records with flag bit 0.", "$ref": "#/$defs/count" },
-            "triangles": { "description": "LOD0 triangles of the records' models; not in budget.triangles.", "$ref": "#/$defs/count" }
+            "triangles": { "description": "LOD0 triangles of the records' models; not in budget.triangles.", "$ref": "#/$defs/count" },
+            "colors": { "description": "Optional: foliage/<cellId>.colors.bin, 4 bytes per record in the records' order: r, g, b, which. The plant's texture is multiplied by 2 x the colour (128 changes nothing; linear: (2c)^2.2). which: 0 = no colour, 1 = on the model's tintMaterials, 3 = on all of its materials. Left out when no plant of the cell has a colour (docs/research/gw2-zone-tint.md).", "type": "string" }
           }
         }
       }
@@ -1255,7 +1350,8 @@
         "zoneTypes": { "description": "The types of the layers that name it.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "fadeFar": { "description": "The largest fadeRange[1] of those layers; null when none names it.", "type": ["number", "null"] },
         "wind": { "description": "A traced material's VS uniforms name VegPara (true), traced without it (false), not traced (null). Recorded, not acted on (foliageWind).", "type": ["boolean", "null"] },
-        "terrainDetail": { "description": "Eligible as a Unity detail: ok, one mesh, one material, a layer of type 1 or 2.", "type": "boolean" }
+        "terrainDetail": { "description": "Eligible as a Unity detail: ok, one mesh, one material, a layer of type 1 or 2.", "type": "boolean" },
+        "tintMaterials": { "description": "Optional: the names of the glTF materials a plant's colour (cells[].foliage.colors) is on; left out when none is.", "type": "array", "items": { "type": "string" } }
       }
     },
     "instance": {
@@ -1287,8 +1383,21 @@
           "description": "2026-10-25 (optional): the laye chunk's layer ids of this prop (by its prp2 guid), as stored; see the top-level layers.",
           "type": "array", "items": { "type": "integer", "minimum": 0 }
         },
-        "color": { "description": "2026-10-27 (optional): PackMapPropObj.color as stored (byte order UNPROVEN), when neither 0x80 x 4 nor 0 x 4.", "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 4, "maxItems": 4 },
+        "color": { "description": "2026-10-27 (optional): PackMapPropObj.color as stored (read as B, G, R, A: LIKELY), when neither 0x80 x 4 nor 0 x 4.", "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 4, "maxItems": 4 },
         "blit": { "description": "2026-11-10 (optional): prp2 blitTextures fileIds (0 = no swap), when any; textures/<fileId>.png.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "look": { "description": "2026-12-22 (optional): position in its model's looks[]. Absent: the model's own materials.", "type": "integer", "minimum": 0 },
+        "constants": {
+          "description": "2026-12-22 (optional): prp2 constants, the shader values this placement sets for itself; mesh = the mesh's number in the model's file.",
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "value", "mesh"],
+            "properties": {
+              "name": { "type": "string" },
+              "value": { "$ref": "#/$defs/vec4" },
+              "mesh": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
         "flags": { "description": "WP07 (optional): prp2 flags (MapPropFlags) as stored, when non-zero.", "type": "integer", "minimum": 0 },
         "guid": { "description": "WP07 (optional): prp2 guid as a decimal string (64-bit; the key laye props[] and havk propModels token use).", "type": "string" }
       }

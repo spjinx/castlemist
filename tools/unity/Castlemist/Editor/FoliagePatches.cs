@@ -42,6 +42,7 @@ namespace Castlemist
             public Mesh Mesh;
             public Matrix4x4 ToRoot;
             public Material[] Materials;
+            public bool[] Tinted;   // per material: a plant's colour is on it
         }
 
         public FoliagePatches(string root, WorldManifest m, ImportSummary sum, IDictionary<int, GameObject> modelPrefabs,
@@ -76,12 +77,14 @@ namespace Castlemist
                 Matrix4x4 toRoot = Matrix4x4.TRS(Vector3.zero, prefab.transform.localRotation, prefab.transform.localScale) *
                                    prefab.transform.worldToLocalMatrix;
                 ICollection<string> far = LodGroups.EffectiveFar(prefab, m.Models[model].FarMeshes, m.Models[model].HiddenMeshes);
+                m.Models[model].HiddenParts.TryGetValue("", out HashSet<string> off);   // a plant has no clip
                 foreach (MeshFilter mf in prefab.GetComponentsInChildren<MeshFilter>(true))
                 {
                     var mr = mf.GetComponent<MeshRenderer>();
                     if (mf.sharedMesh == null || mr == null) continue;
+                    if (off != null && off.Contains(WorldManifest.ObjectName(mf.name))) continue;
                     if (LodGroups.IsLodObject(mf.gameObject, far)) continue;   // Task 15b: patches keep LOD0 only, no stand-ins
-                    list.Add(new Part { Mesh = mf.sharedMesh, ToRoot = toRoot * mf.transform.localToWorldMatrix, Materials = mr.sharedMaterials });
+                    list.Add(new Part { Mesh = mf.sharedMesh, ToRoot = toRoot * mf.transform.localToWorldMatrix, Materials = owner.PatchMaterials(model, mr.sharedMaterials, out bool[] on), Tinted = on });
                 }
                 // A static model kept rigged (WorldImporter NeedsRig: a joint scale the FBX cannot
                 // bake) has a SkinnedMeshRenderer: its posed mesh, baked from an instance at the origin.
@@ -93,12 +96,13 @@ namespace Castlemist
                         inst.transform.position = Vector3.zero;   // its own rotation and scale kept (WorldImporter.Place)
                         foreach (SkinnedMeshRenderer smr in inst.GetComponentsInChildren<SkinnedMeshRenderer>(true))
                         {
+                            if (off != null && off.Contains(WorldManifest.ObjectName(smr.name))) continue;
                             if (smr.sharedMesh == null || LodGroups.IsLodObject(smr.gameObject, far)) continue;
                             var baked = new Mesh { name = smr.sharedMesh.name + "_baked" };
                             smr.BakeMesh(baked, false);   // the renderer's space without its scale
                             bakedMeshes.Add(baked);
                             Transform t = smr.transform;
-                            list.Add(new Part { Mesh = baked, ToRoot = Matrix4x4.TRS(t.position, t.rotation, Vector3.one), Materials = smr.sharedMaterials });
+                            list.Add(new Part { Mesh = baked, ToRoot = Matrix4x4.TRS(t.position, t.rotation, Vector3.one), Materials = owner.PatchMaterials(model, smr.sharedMaterials, out bool[] on), Tinted = on });
                         }
                     }
                     finally { Object.DestroyImmediate(inst); }
@@ -115,6 +119,7 @@ namespace Castlemist
             string folder = root + "/" + AssetFolder + "/" + cp.Cell.Id;
             EnsureFolder(folder);
             var built = new List<KeyValuePair<FoliagePatchPlan, Mesh>>();
+            foreach (FoliagePatchPlan pp in cp.Patches) PartsOf(pp.Model);   // may make material variants: not inside the edit
             AssetDatabase.StartAssetEditing();
             try
             {
@@ -158,6 +163,8 @@ namespace Castlemist
 
         readonly Dictionary<Mesh, Material[]> pending = new Dictionary<Mesh, Material[]>();
 
+        const float TintMark = -4096f;   // UV6.x of a coloured plant (GW2Core.cginc CM_PlantTint)
+
         /// The records' copies of the model's parts in one mesh, one sub-mesh per distinct material.
         Mesh Combine(FoliagePatchPlan pp, Part[] ps, out Material[] mats)
         {
@@ -165,6 +172,8 @@ namespace Castlemist
             var origin = new Vector3(first.T[0], first.T[1], first.T[2]);
             var byMat = new List<KeyValuePair<Material, List<CombineInstance>>>();
             var recs = new List<List<Matrix4x4>>();   // per byMat entry, each part's record (its plant)
+            var tints = new List<List<Vector4>>();    // and its colour (UV6; zero: none)
+            bool tinted = false;
             var index = new Dictionary<Material, int>();
             Material nullKey = null;
             foreach (FoliageRecord r in pp.Records)
@@ -188,9 +197,14 @@ namespace Castlemist
                             index[mat] = k;
                             byMat.Add(new KeyValuePair<Material, List<CombineInstance>>(mat, new List<CombineInstance>()));
                             recs.Add(new List<Matrix4x4>());
+                            tints.Add(new List<Vector4>());
                         }
                         byMat[k].Value.Add(new CombineInstance { mesh = p.Mesh, subMeshIndex = s, transform = rec * p.ToRoot });
                         recs[k].Add(rec);
+                        bool on = r.TintOn == FoliageRecord.TintAll ||
+                                  (r.TintOn == FoliageRecord.TintSome && p.Tinted.Length > 0 && p.Tinted[Mathf.Min(s, p.Tinted.Length - 1)]);
+                        tints[k].Add(on ? new Vector4(TintMark, 1f + r.TintR / 255f, r.TintG / 255f, r.TintB / 255f) : Vector4.zero);
+                        tinted |= on;
                     }
                 }
             }
@@ -206,7 +220,12 @@ namespace Castlemist
                     mats[k] = byMat[k].Key;
                     var t = new Mesh { indexFormat = IndexFormat.UInt32 };
                     t.CombineMeshes(byMat[k].Value.ToArray(), true, true);
-                    t.SetUVs(7, PlantChannel(byMat[k].Value, recs[k], t.vertexCount));
+                    t.SetUVs(7, PlantChannel(byMat[k].Value, t.vertexCount, i =>
+                    {
+                        Vector3 o = recs[k][i].MultiplyPoint3x4(Vector3.zero);
+                        return new Vector4(o.x, o.y, o.z, recs[k][i].MultiplyVector(Vector3.right).magnitude);
+                    }));
+                    if (tinted) t.SetUVs(6, PlantChannel(byMat[k].Value, t.vertexCount, i => tints[k][i]));
                     // No vertex colours (map 506592's pebbles 189628 / 189629): Unity would feed white, full
                     // bend weight to the vegetation wind; zero holds them still.
                     if (!t.HasVertexAttribute(VertexAttribute.Color)) t.colors32 = new Color32[t.vertexCount];
@@ -223,10 +242,10 @@ namespace Castlemist
             finally { foreach (Mesh t in temps) Object.DestroyImmediate(t); }
         }
 
-        /// UV7 per vertex, in CombineMeshes' order: its plant's origin (patch space, the record's unity.t
-        /// less the patch's) and scale (w), for the vegetation wind (GW2Core.cginc), which needs each plant.
+        /// @p of each part, per vertex, in CombineMeshes' order. UV7: its plant's origin (patch space, the record's unity.t
+        /// less the patch's) and scale (w), for the vegetation wind (GW2Core.cginc), which needs each plant. UV6: its colour.
         /// CombineMeshes copies a part's whole vertex buffer or its sub-mesh's range; `total` tells which.
-        static List<Vector4> PlantChannel(List<CombineInstance> parts, List<Matrix4x4> recs, int total)
+        static List<Vector4> PlantChannel(List<CombineInstance> parts, int total, System.Func<int, Vector4> of)
         {
             int whole = 0;
             foreach (CombineInstance c in parts) whole += c.mesh.vertexCount;
@@ -234,10 +253,9 @@ namespace Castlemist
             for (int i = 0; i < parts.Count; ++i)
             {
                 CombineInstance c = parts[i];
-                Vector3 o = recs[i].MultiplyPoint3x4(Vector3.zero);
-                float s = recs[i].MultiplyVector(Vector3.right).magnitude;
+                Vector4 value = of(i);
                 int n = whole == total ? c.mesh.vertexCount : c.mesh.GetSubMesh(c.subMeshIndex).vertexCount;
-                for (int v = 0; v < n; ++v) uv.Add(new Vector4(o.x, o.y, o.z, s));
+                for (int v = 0; v < n; ++v) uv.Add(value);
             }
             while (uv.Count < total) uv.Add(Vector4.zero);   // never expected: no plant, no wind
             if (uv.Count > total) uv.RemoveRange(total, uv.Count - total);

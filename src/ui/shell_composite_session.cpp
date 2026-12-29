@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/format/struct_template.h"
@@ -100,17 +101,7 @@ PartPreview compose_part_preview(const cmp::Composite& comp, const cmp::Composit
     ModelPreview m = *model;
     // Hanging hair and cloth can be cloth pieces only (no static mesh): drawn in their
     // authored rest shape, as the Character Ripper exports them.
-    size_t cloth = 0;
-    for (const ClothPieceCPU& cp : m.clothPieces) {
-        if (cp.vertices.empty() || cp.indices.size() < 3) continue;
-        ModelMeshCPU mesh;
-        mesh.vertices = cp.vertices;
-        mesh.indices = cp.indices;
-        mesh.materialIndex = cp.materialIndex;
-        mesh.meshName = "cloth";
-        m.meshes.push_back(std::move(mesh));
-        ++cloth;
-    }
+    const int cloth = castlemist::extract::append_rest_cloth(m);
     if (m.meshes.empty()) {
         out.mesh_note = "mesh " + std::to_string(fd.mesh_base) + " has no geometry";
         return out;

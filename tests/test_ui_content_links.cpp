@@ -159,6 +159,8 @@ CM_TEST(content_folders, search_finds_only_rows_that_show_the_folder_and_never_t
     rows[0].file_id = {1, 2};
     CHECK(search(L"mtx") == Ids({102, 105}));
     CHECK(search(L"armor") == Ids({101}));
+    // The highest file id given by the caller changes nothing.
+    CHECK(rows_matching_name(rows, {}, &f, kTestCodeNames, L"halloween", [](uint32_t) { return true; }, 8) == Ids({106}));
     CHECK(rows_matching_name(rows, {}, nullptr, kTestCodeNames, L"armor", [](uint32_t) { return true; }).empty());
 }
 
@@ -208,6 +210,12 @@ CM_TEST(content_links, name_match_ignores_case_and_finds_substrings) {
     CHECK_FALSE(name_matches("Bolt", q));
     CHECK_FALSE(name_matches("", q));
     CHECK(name_matches("Piñata Smashing", name_query_key(L"PIÑATA")));
+    // A plain key in a name with other letters, the other way round, and at the very end.
+    CHECK(name_matches("PIÑATA Smashing", name_query_key(L"smash")));
+    CHECK_FALSE(name_matches("Pinata Smashing", name_query_key(L"piñ")));
+    CHECK(name_matches("Bolt [Z]@", name_query_key(L"[z]@")));
+    CHECK_FALSE(name_matches("Bol", name_query_key(L"bolt")));
+    CHECK_FALSE(name_matches("Bolt", L""));
 }
 
 // ---- R10: the name cache file: a torn last record is cut off, never completed ----------------

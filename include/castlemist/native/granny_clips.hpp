@@ -12,7 +12,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "castlemist/native/granny_anim.hpp"
@@ -49,12 +52,19 @@ struct DecodedClips {
     std::vector<ClipFault> faults;
 };
 
-inline DecodedClips decodeClips(const std::vector<model::AnimClip>& clips) {
+// `each`, when given, decodes them on several threads (model::EachIndex); the result is the same.
+inline DecodedClips decodeClips(const std::vector<model::AnimClip>& clips, const model::EachIndex& each = {}) {
     DecodedClips out;
+    std::vector<std::optional<Anim>> ahead(each ? clips.size() : 0);
+    if (each)
+        each(clips.size(), [&](size_t i) {
+            try { if (!clips[i].rawGranny.empty()) ahead[i] = decodeClip(clips[i]); }
+            catch (const std::exception&) {}   // decoded again below, where it may throw
+        });
     for (size_t i = 0; i < clips.size(); ++i) {
         const model::AnimClip& c = clips[i];
         if (c.rawGranny.empty()) continue;
-        Anim a = decodeClip(c);
+        Anim a = i < ahead.size() && ahead[i] ? std::move(*ahead[i]) : decodeClip(c);
         if (a.valid) {
             out.playable.push_back(std::move(a));
             out.source.push_back(i);

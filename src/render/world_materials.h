@@ -40,6 +40,7 @@ enum class WorldAlpha : uint8_t {
     Multiply,        ///< DstColor / Zero (Multiplicative)
     Multiply2x,      ///< DstColor / SrcColor (Multiplicative2x)
     Unmapped,        ///< Custom or SoftAdditive: no exact factors, drawn in the AO look
+    Relief,          ///< DstColor / SrcColor of a normal map: light and shade on what is behind it (AMAT 157432)
     Count
 };
 
@@ -67,9 +68,13 @@ using castlemist::world::dark_coverage;   // moved to world/surface_rules.h
 /// Without a render state but with ModelMaterialCPU::blendWord (the Map window's
 /// load): a word that only adds light (destination One, or One / InvSrcColor) is
 /// Additive, weighted by the diffuse's alpha since no shader does it here; a word
-/// with no blend is never Additive; any other word leaves the rules above.
+/// with no blend is never Additive; one that fades (SrcAlpha or One / InvSrcAlpha) blends
+/// a cutout on its alpha (Blend or Premultiplied); any other word leaves the rules above.
 WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, bool diffuseLooksLikeEffect,
                             bool diffuseDarkCoverage = false);
+
+/// @brief ModelMaterialCPU::blendWord blends: a see-through layer or a glow, never a solid surface.
+bool word_blends(const ModelMaterialCPU& mat);
 
 /// @brief One prop material's diffuse, as the material pass samples it.
 struct PropMaterial {
@@ -162,8 +167,8 @@ using castlemist::world::water_depth_mix;   // moved to world/surface_rules.h
 /// @brief One line per setting of @p s: its name and value, "UNPROVEN" or
 ///        "castlemist's choice", and the note section
 ///        (docs/research/gw2-world-materials.md); then fixed lines for the
-///        UNPROVEN rules that are not settings (§5 clip start, §1.6
-///        pickerSolid order, §6 water preset pairing, §1.5 uvData).
+///        UNPROVEN rules that are not settings (§5 clip start, §6 water
+///        preset pairing, §1.5 uvData).
 std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& s);
 
 /// @brief fileId -> texture (spec "render/world_materials"). Each texture is
@@ -195,19 +200,38 @@ public:
     int failed() const { return failed_; }
     /// @brief GPU bytes of the Ready textures: the sum over their mips of w*h*4.
     size_t bytes() const { return bytes_; }
+    /// @brief Full-size textures near the camera, over the small ones add() took. plan_sharp: the ids of
+    ///        @p want (nearest first) to decode at full size, as many as fit @p budget bytes; those no
+    ///        longer wanted go back to the small one when room is needed. add_sharp takes the decoded
+    ///        one (a texture that is no larger, or failed, is not asked for again).
+    std::vector<uint32_t> plan_sharp(const std::vector<uint32_t>& want, size_t budget);
+    ///        One that would pass @p budget is left out, its size kept for the next plan_sharp.
+    void add_sharp(ID3D11Device* dev, const CappedTexture& t, size_t budget);
+    int sharp() const { return sharp_; }
+    size_t sharp_bytes() const { return sharpBytes_; }
     /// @brief Releases every texture; all counts back to 0.
     void clear();
 
 private:
-    struct Entry {
-        State state = State::Unknown;
+    struct Tex {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> unorm, srgb;
+        size_t bytes = 0;
+        bool make(ID3D11Device* dev, const CappedTexture& t);
+    };
+    struct Entry {
+        State state = State::Unknown;
+        Tex base, sharp;         ///< sharp.tex null: base is drawn
+        size_t sharpBytes = 0;   ///< what the full-size one takes, once seen
+        int size = 0;            ///< base's longer side
+        bool finest = false;     ///< there is none larger
         Info info;
     };
     std::unordered_map<uint32_t, Entry> map_;
     int ready_ = 0, failed_ = 0;
     size_t bytes_ = 0;
+    int sharp_ = 0;
+    size_t sharpBytes_ = 0;
 };
 
 } // namespace castlemist::render

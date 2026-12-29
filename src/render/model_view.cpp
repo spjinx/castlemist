@@ -123,6 +123,7 @@ Camera camera() {
     Camera c{};
     std::copy(std::begin(g_rot.m), std::end(g_rot.m), c.rotation);
     c.distance = g_dist;
+    std::copy(std::begin(g_focus), std::end(g_focus), c.focus);
     return c;
 }
 
@@ -134,6 +135,7 @@ bool grid_under_feet() { return g_grid_under_feet; }
 void set_camera(const Camera& camera) {
     std::copy(std::begin(camera.rotation), std::end(camera.rotation), g_rot.m);
     g_dist = std::clamp(camera.distance, 0.2f, 20.0f);   // zoom()'s own range
+    std::copy(std::begin(camera.focus), std::end(camera.focus), g_focus);
 }
 
 } // namespace castlemist::render

@@ -18,11 +18,14 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/render/model_view.h"
+#include "castlemist/render/photo.h"
 #include "castlemist/ui/preview_controls.h"
 
 namespace castlemist::ui {
@@ -101,6 +104,43 @@ public:
     void set_light(const preview::Light& light);
     const preview::Light& light() const { return light_; }
 
+    /// All a second view needs to show what this one shows.
+    struct Snapshot {
+        std::shared_ptr<const ModelPreview> model;
+        std::vector<MeshVertices> moved;   ///< what update_vertices() changed since
+        Mode mode = Mode::Full;
+        preview::Light light;
+        castlemist::render::Camera camera{};
+        bool home = true;                  ///< nobody turned or zoomed this view yet
+        int clip = -1;
+        float time = 0;
+        bool playing = false;
+    };
+    Snapshot snapshot() const;
+    void show(const Snapshot& what);
+    /// Grows with every model and every vertex change: a second view looks again then.
+    unsigned version() const { return version_; }
+
+    /// @name Photo mode (render/photo.h)
+    /// @{
+    void set_backdrop(const castlemist::render::Backdrop& backdrop);
+    /// The right button (or Shift with the left) moves the model across the frame, a drag
+    /// turns it about the middle of the frame, and keys go to on_key first.
+    void set_free_camera(bool on) { free_camera_ = on; }
+    std::function<bool(WPARAM key)> on_key;   ///< a key pressed over this view; true: taken
+    void turn(float yaw, float pitch);        ///< radians, as a drag to the right and down
+    void zoom(float factor);
+    void move(float right, float up);         ///< parts of the frame's height
+    /// Starts a picture of the view; the view stands still until it is done or dropped.
+    bool begin_photo(int width, int height, bool clear, std::string& error);
+    /// The next frame of it. False when it failed (@p error); it is dropped then.
+    bool step_photo(std::string& error);
+    bool photo_done() const { return shot_ && shot_->done(); }
+    float photo_progress() const { return shot_ ? shot_->progress() : 0.0f; }
+    castlemist::render::PhotoSums take_photo();   ///< and the view goes on
+    void drop_photo();
+    /// @}
+
     /// What the view shows, for a status line.
     struct Stats {
         int meshes = 0, triangles = 0, vertices = 0, joints = 0, clips = 0, textures = 0;
@@ -121,6 +161,7 @@ private:
     LRESULT handle(UINT msg, WPARAM wparam, LPARAM lparam);
     void sync_timer();
     void redraw();
+    void check_device();
 
     struct ViewDeleter {
         void operator()(void* view) const;
@@ -128,6 +169,11 @@ private:
     HWND hwnd_ = nullptr;
     std::unique_ptr<void, ViewDeleter> view_;   // castlemist::render::View
     std::shared_ptr<const ModelPreview> model_;
+    std::vector<MeshVertices> moved_;                      // over model_'s own vertices
+    std::unique_ptr<castlemist::render::PhotoShot> shot_;  // holds the view still; made on view_'s device
+    unsigned version_ = 0;
+    bool free_camera_ = false;
+    bool moving_ = false;                                  // the drag moves the view instead of turning it
     float aspect() const;   ///< the client area's width / height
     Mode mode_ = Mode::Full;
     preview::Light light_;
@@ -135,6 +181,8 @@ private:
     bool dragging_ = false;
     bool ticking_ = false;
     float speed_ = 1.0f;
+    ULONGLONG last_loss_ = 0;   // the graphics device was taken away (device_lost.cpp)
+    bool down_ = false;         // and none came back: tried again with the next model
     POINT drag_last_{};
     unsigned long long frames_ = 0;
 };

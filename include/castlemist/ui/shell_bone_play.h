@@ -9,18 +9,8 @@
 /// are named by such an object, and every one of those names a model.
 ///
 /// How the values apply.
-///   - A bone's change is its record times min(max(region value, min), max). Rotation is
-///     in degrees (x, then y, then z), scale is added to 1, the move is in the bone's own
-///     frame. Flag bit 2 puts a left bone's change on its right twin too. The Composite's
-///     presets have the same records (ripper/physique.h,
-///     docs/research/gw2-armor-skins-and-dyes.md).
-///   - Rotation and move carry to the child bones.
-///   - Size reaches the child bones unless flag bit 1 is set. Settled by the files: the
-///     bones of a chain (spine, hip, knee, shoulder) have the bit and each its own scale,
-///     while `root`, `cog` and `head` do not have it, and a scale on `root` that did not
-///     carry would do nothing.
-///   - ASSUMED: the size of a bone with that bit does not move its child bones' places
-///     either.
+///   - By the game's bone scale rule, which body types take too: ripper/bone_rule.h. The
+///     nine values are a turn in degrees and factors on the bone's size and place.
 ///   - ASSUMED: the region values stored in the file are the ones the game uses as they are.
 ///   - Morph weights are listed and not applied.
 ///
@@ -55,7 +45,7 @@ struct BoneTweak {
     uint8_t flags = 0;
     float min = -1, max = 1;
     float amount = 0;     ///< how much of `values` applies
-    std::array<float, 9> values{};  ///< rotate x y z (degrees), scale x y z (added to 1), move x y z
+    std::array<float, 9> values{};  ///< rotate x y z (degrees), scale x y z (added to 1), place x y z (added to 1)
     float file_amount = 0;
     std::array<float, 9> file_values{};
     bool changed() const { return amount != file_amount || values != file_values; }
@@ -78,7 +68,7 @@ public:
 
     /// A region's value: every bone of it takes its share again, its other values stay.
     void set_region(size_t region, float value);
-    /// How much of the bone's change applies, kept in the bone's own min and max.
+    /// How much of the bone's change applies, kept between -|min| and max.
     void set_amount(size_t bone, float amount);
     /// One of the nine values, kept in value_limit().
     void set_value(size_t bone, int which, float value);

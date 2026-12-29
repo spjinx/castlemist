@@ -6,7 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-#include <unordered_map>
+#include <map>
+#include <utility>
 
 namespace castlemist::world {
 
@@ -41,10 +42,10 @@ void build_props(const std::vector<castlemist::model::Extractor::MapProp>& in, W
     out.motion.animatedProps.clear();
     out.props.reserve(in.size());
 
-    std::unordered_map<uint32_t, uint32_t> modelIndex;
+    std::map<std::pair<uint32_t, uint64_t>, uint32_t> modelIndex;
     for (const auto& p : in) {
-        auto [it, added] = modelIndex.try_emplace(p.fileId, (uint32_t)out.models.size());
-        if (added) out.models.push_back(PropModel{p.fileId});
+        auto [it, added] = modelIndex.try_emplace({p.fileId, p.permutation}, (uint32_t)out.models.size());
+        if (added) out.models.push_back(PropModel{p.fileId, p.permutation});
 
         PropInstance inst;
         inst.model = it->second;

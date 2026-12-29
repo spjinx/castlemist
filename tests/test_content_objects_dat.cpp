@@ -233,7 +233,18 @@ CM_TEST(content_objects_dat, the_shipped_object_names_label_objects_of_the_archi
     // Listing every object must stay interactive (measured: well under a second each).
     CHECK(build_ms < 5000);
     CHECK(label_ms < 10000);
-    if (measured_archive(store)) CHECK_EQ(used.size(), index.names().size());
+    if (measured_archive(store)) {
+        CHECK_EQ(used.size(), index.names().size());
+        CHECK(used.size() > 41'000);
+        CHECK(index.proven_folders() > 7'400);
+    }
+    // Names the word model found, each borne out by what the game shows for the object: the
+    // colour "Cyanide", the skin "Plated Focus", the item "Mini Nature Spirit", the skill
+    // "Shredder Gyro".
+    std::set<std::string> found;
+    for (const std::string& name : used) found.insert(name.substr(name.find('\t') + 1));
+    for (const char* name : {"Dye Cyanide", "Skin Plated Focus", "Item Mini Nature Spirit", "Engineer Utility Shredder Gyro"})
+        CHECK(found.contains(name));
 
     // One object checked by hand: the region "Halloween" in Gw2.Common.Region.
     bool halloween = false;

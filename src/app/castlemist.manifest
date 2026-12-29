@@ -18,8 +18,13 @@
   <!-- Per-monitor v2 DPI awareness. Without it Windows bitmap-stretches the
        window on a high-DPI display and every texture preview is inspected
        through a blur. -->
+  <!-- File names in every alphabet: narrow text (fopen, std::ifstream, MessageBoxA, to_ansi) is
+       UTF-8, as in the command-line programs (tools/manifest/utf8.manifest). Text of an older
+       kind is read with core::text_code_page(), which this does not change. Windows before
+       10 1903 ignores it. -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,PerMonitor</dpiAwareness>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">True/PM</dpiAware>
     </windowsSettings>

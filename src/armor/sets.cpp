@@ -1,5 +1,7 @@
 #include "castlemist/armor/sets.h"
 
+#include "castlemist/format/content_text_names.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -267,6 +269,9 @@ std::vector<std::string> found_names(uint32_t found_by) {
 Inputs inputs_from_content_map(std::unordered_map<uint32_t, std::string> names) {
     Inputs in;
     in.names = std::move(names);
+    cmap::text_names()->each([&](uint32_t type, uint32_t id, const std::string& name) {
+        if (type == cmap::CONTENT_TYPE_SKIN) in.names.try_emplace(id, name);
+    });
     in.skins = cmap::armor_skins();
     in.lists = cmap::skin_lists();
     in.achievements = cmap::achievement_skins();

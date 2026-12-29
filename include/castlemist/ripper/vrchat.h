@@ -24,6 +24,8 @@
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/avatar_manifest.h"
 
+namespace castlemist::exportgltf { struct ExportPngs; }
+
 namespace castlemist::ripper {
 
 /// Unity humanoid name for a GW2 race-skeleton joint ("bone:COG" -> "Hips"),
@@ -56,9 +58,10 @@ extern const std::vector<std::string> kVrchatActionpoints;
 /// `written`, when given, receives (material name, file name) per file written
 /// successfully; a file that could not be written is not listed, and `error`, when
 /// given, receives the first such failure ("cannot write <path>"); empty = none.
+/// `shared`, when given, holds the PNGs the .glb of this model is written with.
 std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path,
                               std::vector<std::pair<std::string, std::string>>* written = nullptr,
-                              std::string* error = nullptr);
+                              std::string* error = nullptr, exportgltf::ExportPngs* shared = nullptr);
 
 /// Overrides for application exports. Empty paths use automatic executable detection
 /// and the bundled scripts. Explicit per-export arguments take precedence.

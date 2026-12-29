@@ -1,0 +1,548 @@
+// Tools > Manifests: the game's own load lists (castlemist/ui/shell_manifests.h).
+//
+// Left the groups, in the middle the files of the group picked, on the right the file
+// picked. Both lists ask C++ (src/shell/manifests_window.cpp) for a row when it comes into
+// view, so a group of 237,000 files costs what the rows on show cost.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, Badge, ProgressBar } from "widgets.slint";
+import { PButton, PFooter, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+export struct MfGroup {
+    name: string,
+    note: string,      // "Queensdale", "Language pack not installed", "12 missing"
+    files: string,
+    size: string,
+    dim: bool,
+}
+
+export struct MfFile {
+    name: string,      // of a missing file: why it is missing
+    type: string,
+    tone: int,
+    file-id: string,
+    asset-id: string,
+    size: string,
+    guess: bool,
+    missing: bool,
+    link: bool,        // it has a larger version
+}
+
+export struct MfTab {
+    category: int,
+    label: string,
+    count: string,
+}
+
+component Heading inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> ascending;
+    in property <bool> right;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label + (root.current ? (root.ascending ? " \u{2191}" : " \u{2193}") : "");
+        color: tap.has-hover || root.current ? Theme.accent : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Tab inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    callback clicked;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: 12px;
+    background: root.current ? Theme.accent.with-alpha(0.22) : touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: tab;
+    accessible-label: root.label + ", " + root.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        Text { text: root.label; color: root.current ? Theme.accent : Theme.text; font-size: Theme.small; vertical-alignment: center; }
+        Text { text: root.count; color: root.current ? Theme.accent : Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: Theme.body;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: root.font-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component GroupList inherits Rectangle {
+    in property <[MfGroup]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    callback picked(int);
+    property <length> row-h: 42px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    public function to-top() { list.content-y = 0; }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+
+    clip: true;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Groups";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.files + " files, " + row.note;
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { keys.focus(); root.picked(i); } }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                Text {
+                    x: 12px;
+                    y: row.note == "" ? 0px : 4px;
+                    width: parent.width - 152px;
+                    height: row.note == "" ? parent.height : 18px;
+                    text: row.name;
+                    color: row.dim ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Cell { x: 12px; y: 22px; width: parent.width - 152px; height: 16px; text: row.note; font-size: 11px; }
+                Cell { x: parent.width - 136px; width: 56px; height: parent.height; text: row.files; horizontal-alignment: right; }
+                Cell { x: parent.width - 76px; width: 64px; height: parent.height; text: row.size; horizontal-alignment: right; }
+            }
+        }
+    }
+    if root.rows.length == 0 : EmptyText { text: root.empty-text; }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component FileTable inherits Rectangle {
+    in property <[MfFile]> rows;
+    in property <int> current: -1;
+    in property <int> column;          // as FileColumn numbers them
+    in property <bool> ascending;
+    in property <string> empty-text;
+    callback picked(int);
+    callback opened(int);
+    callback sorted(int);
+    property <length> type-w: 150px;
+    property <length> id-w: 72px;
+    property <length> size-w: 74px;
+    property <length> gap: 10px;
+    property <length> name-w: max(80px, root.width - 26px - root.type-w - 2 * root.id-w - root.size-w - 4 * root.gap);
+    property <length> type-x: 12px + root.name-w + root.gap;
+    property <length> file-x: root.type-x + root.type-w + root.gap;
+    property <length> asset-x: root.file-x + root.id-w + root.gap;
+    property <length> size-x: root.asset-x + root.id-w + root.gap;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    function reveal(row: int) {
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            Heading { x: 12px; width: root.name-w; label: "Name"; current: root.column == 0; ascending: root.ascending; clicked => { root.sorted(0); } }
+            Heading { x: root.type-x; width: root.type-w; label: "Type"; current: root.column == 1; ascending: root.ascending; clicked => { root.sorted(1); } }
+            Heading { x: root.file-x; width: root.id-w; right: true; label: "File ID"; current: root.column == 2; ascending: root.ascending; clicked => { root.sorted(2); } }
+            Heading { x: root.asset-x; width: root.id-w; right: true; label: "Asset ID"; current: root.column == 3; ascending: root.ascending; clicked => { root.sorted(3); } }
+            Heading { x: root.size-x; width: root.size-w; right: true; label: "Size"; current: root.column == 4; ascending: root.ascending; clicked => { root.sorted(4); } }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    if e.text == Key.Return { if root.current >= 0 { root.opened(root.current); } return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Files";
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: "File " + row.file-id + ", " + row.type + ", " + row.name;
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => { keys.focus(); root.picked(i); }
+                            double-clicked => { root.opened(i); }
+                        }
+                        Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                        Text {
+                            x: 12px;
+                            width: root.name-w - (row.link ? 50px : 0px);
+                            height: parent.height;
+                            text: (row.guess ? "~ " : "") + row.name;
+                            color: row.guess || row.missing ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-italic: row.missing;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if row.link : Cell {
+                            x: 12px + root.name-w - 44px;
+                            width: 44px;
+                            height: parent.height;
+                            text: "+ larger";
+                            color: Theme.accent;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                        }
+                        if row.type != "" : Rectangle {
+                            x: root.type-x;
+                            width: root.type-w;
+                            height: parent.height;
+                            clip: true;
+                            Badge { x: 0; y: 4px; text: row.type; cat: row.tone; }
+                        }
+                        Cell { x: root.file-x; width: root.id-w; height: parent.height; text: row.file-id; horizontal-alignment: right; color: row.missing ? Theme.muted : Theme.text; }
+                        Cell { x: root.asset-x; width: root.id-w; height: parent.height; text: row.asset-id; horizontal-alignment: right; }
+                        Cell { x: root.size-x; width: root.size-w; height: parent.height; text: row.size; horizontal-alignment: right; }
+                    }
+                }
+            }
+            if root.rows.length == 0 : EmptyText { text: root.empty-text; }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+export component ManifestWindow inherits Window {
+    title: "Manifests";
+    preferred-width: 1280px;
+    preferred-height: 760px;
+    min-width: 1000px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[MfGroup]> groups;
+    in property <int> group-at: -1;
+    in property <int> group-order;           // as GroupOrder numbers them
+    in property <string> groups-empty;
+    in-out property <string> group-filter;
+    in property <bool> failed;               // Local.dat did not read
+
+    in property <string> group-name;
+    in property <string> group-line;
+    in property <[MfTab]> tabs;
+    in property <int> tab: -1;
+    in property <[MfFile]> files;
+    in property <int> file-at: -1;
+    in property <int> column: 2;
+    in property <bool> ascending: true;
+    in property <string> files-empty;
+    in-out property <string> file-filter;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-line;
+    in property <string> picked-ids;
+    in property <string> picked-note;
+    in property <string> picked-groups;
+    in property <string> picked-caption;
+    in property <string> picked-text;
+    in property <int> picture-state;         // 0 none, 1 loading, 2 there, 3 failed
+    in property <image> picture;
+    in property <bool> can-open;
+    in property <bool> can-open-larger;
+    in property <bool> can-play;
+
+    in property <string> status;
+    in property <bool> busy;
+
+    callback group-picked(int);
+    callback group-ordered(int);
+    callback group-filter-edited(string);
+    callback tab-picked(int);
+    callback file-picked(int);
+    callback file-opened(int);
+    callback file-sorted(int);
+    callback file-filter-edited(string);
+    callback open-larger();
+    callback play();
+    callback choose-file();
+    callback read-again();
+    callback close-window();
+    public function files-to-top() { files-table.to-top(); }
+    public function groups-to-top() { groups-list.to-top(); }
+    public function reveal-group(row: int) { groups-list.reveal(row); }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The groups.
+            Rectangle {
+                width: 320px;
+                background: Theme.panel;
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 10px;
+                        SearchBox {
+                            text <=> root.group-filter;
+                            placeholder: "Find a group or a map";
+                            name: "Find a group";
+                            edited(t) => { root.group-filter-edited(t); }
+                        }
+                    }
+                    Rectangle {
+                        height: 24px;
+                        Heading { x: 12px; width: 120px; label: "Group"; current: root.group-order == 0; ascending: true; clicked => { root.group-ordered(0); } }
+                        Heading { x: parent.width - 136px; width: 56px; right: true; label: "Files"; current: root.group-order == 1; clicked => { root.group-ordered(1); } }
+                        Heading { x: parent.width - 76px; width: 64px; right: true; label: "Size"; current: root.group-order == 2; clicked => { root.group-ordered(2); } }
+                        Line { y: parent.height - 1px; height: 1px; }
+                    }
+                    groups-list := GroupList {
+                        vertical-stretch: 1;
+                        rows: root.groups;
+                        current: root.group-at;
+                        empty-text: root.failed ? "" : root.groups-empty;
+                        picked(i) => { root.group-picked(i); }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            Rectangle {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    visible: !root.failed;
+                    // The files of the group picked.
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        VerticalLayout {
+                            HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: root.group-name; color: Theme.text; font-size: Theme.title; font-weight: 600; overflow: elide; }
+                                    Text { text: root.group-line; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                                }
+                                SearchBox {
+                                    width: 280px;
+                                    text <=> root.file-filter;
+                                    placeholder: "Name, file ID or asset ID";
+                                    name: "Find a file";
+                                    edited(t) => { root.file-filter-edited(t); }
+                                }
+                            }
+                            // As many rows as the kinds need.
+                            if root.tabs.length > 0 : FlexboxLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
+                                for t in root.tabs : Tab {
+                                    label: t.label;
+                                    count: t.count;
+                                    current: root.tab == t.category;
+                                    clicked => { root.tab-picked(t.category); }
+                                }
+                            }
+                            files-table := FileTable {
+                                vertical-stretch: 1;
+                                rows: root.files;
+                                current: root.file-at;
+                                column: root.column;
+                                ascending: root.ascending;
+                                empty-text: root.files-empty;
+                                picked(i) => { root.file-picked(i); }
+                                opened(i) => { root.file-opened(i); }
+                                sorted(c) => { root.file-sorted(c); }
+                            }
+                        }
+                    }
+                    Line { width: 1px; }
+                    // The file picked.
+                    Rectangle {
+                        width: 300px;
+                        background: Theme.panel;
+                        if !root.picked : EmptyText { text: "Pick a file to see it here."; }
+                        if root.picked : PScroll {
+                            content-height: side.preferred-height;
+                            side := VerticalLayout {
+                                width: parent.width;
+                                padding: 14px;
+                                spacing: 8px;
+                                alignment: start;
+                                Text { text: root.picked-title; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                                Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                                if root.picture-state != 0 : Rectangle {
+                                    height: 272px;
+                                    border-radius: Theme.radius;
+                                    background: Theme.raised;
+                                    clip: true;
+                                    if root.picture-state == 2 : Image {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: parent.width - 8px;
+                                        height: parent.height - 8px;
+                                        source: root.picture;
+                                        image-fit: contain;
+                                    }
+                                    if root.picture-state != 2 : EmptyText { text: root.picture-state == 1 ? "Loading..." : "No preview. Open it to see it."; font-size: Theme.small; }
+                                }
+                                if root.picked-text != "" : Rectangle {
+                                    height: min(260px, body.preferred-height + 16px);
+                                    border-radius: Theme.radius;
+                                    background: Theme.raised;
+                                    clip: true;
+                                    body := Text {
+                                        x: 8px;
+                                        y: 8px;
+                                        width: parent.width - 16px;
+                                        text: root.picked-text;
+                                        color: Theme.text;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if root.picked-caption != "" : Text { text: root.picked-caption; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                                if root.can-play : HorizontalLayout { alignment: start; PButton { text: "Play"; glyph: "\u{E768}"; clicked => { root.play(); } } }
+                                if root.can-open : HorizontalLayout {
+                                    alignment: start;
+                                    PButton { text: "Open in the viewer"; primary: true; clicked => { root.file-opened(root.file-at); } }
+                                }
+                                if root.picked-note != "" : Text { text: root.picked-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                                if root.can-open-larger : HorizontalLayout {
+                                    alignment: start;
+                                    PButton { text: "Open the larger version"; clicked => { root.open-larger(); } }
+                                }
+                                if root.picked-groups != "" : Text { text: "In manifests: " + root.picked-groups; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                                Text { text: root.picked-ids; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                }
+                // Local.dat did not read: why, and what to do.
+                if root.failed : Rectangle {
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 14px;
+                        padding: 40px;
+                        Text { text: root.groups-empty; color: Theme.text; font-size: Theme.title; horizontal-alignment: center; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            PButton { text: "Choose Local.dat..."; primary: true; clicked => { root.choose-file(); } }
+                            PButton { text: "Read again"; clicked => { root.read-again(); } }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: -1; }
+        }
+        PFooter {
+            status: root.status;
+            PButton { text: "Choose Local.dat..."; clicked => { root.choose-file(); } }
+            PButton { text: "Read again"; clicked => { root.read-again(); } }
+            PButton { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+}

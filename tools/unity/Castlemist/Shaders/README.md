@@ -19,6 +19,7 @@ since D3D11 allows only 16 samplers per pixel shader.
 | `GW2 Particle.shader` | `Castlemist/GW2 Particle`: every GW2 particle system, unlit; the families of GW2's particle pixel shaders (`_PtcShader`), plus a second pass for 1601524's add layer |
 | `GW2Particle.cginc` | its passes, built on `GW2Core.cginc` (`CM_PASS_PARTICLE`; the family formulas are in its header) |
 | `GW2 Distort.shader` | `Castlemist/GW2 Distort`: GW2's screen distortion (a GrabPass, which a material float cannot switch off). Queue 2900 + offset: the one shared grab then holds the opaque scene and sky, and transparents draw over the distortion instead of being pasted over |
+| `GW2 Stars.shader` | `Castlemist/GW2 Stars`: the live star dome of an export with 3D stars (`GW2Stars.cs`). Additive, follows the camera, drawn before the clouds |
 | `CastlemistLightVolumes.cginc` | includes VRC Light Volumes, or stubs (see below) |
 
 Unity 2022.3, `#pragma target 3.5`, GPU instancing, single-pass stereo instanced
@@ -62,6 +63,7 @@ keeps a block from before.
 | `reflectionTint` | `_ReflectionTint` | |
 | `specularTint` | `_SpecularTint` | |
 | `maps.extras[]` with `use` `"detail-multiply2x"` (role `mod`) | `_DetailMod`, `_DetailModUV`, `_UseDetailMod` 1 | albedo x 2 x mod (`unity_ColorSpaceDouble`); `_DetailModStrength` 1 |
+| manifest `models[].colorLayers` (0.6.3) | `_UseColorLayers` (how many layers), `_UseLayerTex` (how many textures), `_Layer<n>A/B/W/M/C`, `_LayerUVA/B`, `_LayerScaleA/B`, `_LayerSrgbA/B`, `_LayerShine` | the game's own sum of its colour textures (`GW2ColorLayers.cginc`, `CastlemistColorLayers.cs`). Takes the place of `_UseInterior` modes 2-4, `_UseScreenLayer` mode 1, `_UseDetailMod` and `_R6Proj`, which are switched off; the textures sit in those blocks' and the void / tar blocks' slots. `_Color` is then the placement's colour alone. Not for a material whose colour an effect block makes |
 | `maps.emissionMap` (else `emissionBaked`) | `_EmissionMap`, `_EmissionMapUV`, `_UseEmission` 1 | |
 | `maps.emissionMask` | `_EmissionMask`, `_EmissionMaskUV`, `_EmissionMaskChannel` (0 R) | |
 | `emission.color`, `emission.strength` | `_EmissionColor`, `_EmissionStrength` | strength <= 0: 1, as the Poiyomi path |

@@ -28,16 +28,6 @@ void update_parts() {
     for (size_t i = 0; i < g_subs.size(); ++i) g_subs[i].partShown = g_parts.shown(i);
 }
 
-bool material_parts_shown(uint32_t material) {
-    bool any = false;
-    for (const SubMesh& s : g_subs) {
-        if (s.matIndex != material) continue;
-        if (s.partShown) return true;
-        any = true;
-    }
-    return !any;   // no static part to go by: the piece is the only one with it
-}
-
 // ---- public API (model_renderer.h) ----------------------------------------
 
 uint32_t part_slot(int i) { return i >= 0 ? g_parts.slot(static_cast<size_t>(i)) : 0; }

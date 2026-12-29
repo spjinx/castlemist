@@ -1,12 +1,18 @@
 #include "castlemist/ripper/face_morphs.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
+
+#include "castlemist/format/content_schema.h"
+#include "castlemist/native/gw2dat.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::ripper {
 namespace {
@@ -48,7 +54,7 @@ Mat rotate_x(double degrees) {  // positive moves a point in front (-Y) upward (
     return m;
 }
 
-// One bone's part in a slider, at the slider's "+" end. Model axes: X = the
+// One bone's part in a face key (blinks and visemes). Model axes: X = the
 // character's left, -Y = forward (the face), -Z = up. `out` moves away from the
 // face's centre line (mirrored for left / right bones).
 struct Edit {
@@ -59,98 +65,16 @@ struct Edit {
     double out = 0;
 };
 
-struct Slider {
-    const char* name;
-    std::vector<Edit> edits;
-};
-
-const std::vector<Slider>& sliders() {
-    constexpr double up = -1, fwd = -1;  // -Z is up, -Y is forward
-    static const std::vector<Slider> k = {
-        // Head shape
-        {"Cheeks", {{"bone:CheekUpperL", {1.15, 1.15, 1.15}, 0, {0, 0.12 * fwd, 0}, 0.22},
-                    {"bone:CheekUpperR", {1.15, 1.15, 1.15}, 0, {0, 0.12 * fwd, 0}, 0.22},
-                    {"bone:CheekLowerL", {1.15, 1.15, 1.15}, 0, {0, 0.10 * fwd, 0}, 0.25},
-                    {"bone:CheekLowerR", {1.15, 1.15, 1.15}, 0, {0, 0.10 * fwd, 0}, 0.25}}},
-        {"Jaw Width", {{"bone:Jaw", {1.18, 1, 1}},
-                       {"bone:CheekLowerL", {1, 1, 1}, 0, {0, 0, 0}, 0.15},
-                       {"bone:CheekLowerR", {1, 1, 1}, 0, {0, 0, 0}, 0.15}}},
-        {"Chin Length", {{"bone:Chin", {1, 1, 1.1}, 0, {0, 0.05 * fwd, 0.35 * -up}}}},
-        {"Head Width", {{"bone:Head", {1.1, 1, 1}}}},
-        {"Head Size", {{"bone:Head", {1.1, 1.1, 1.1}}}},
-        // Mouth
-        {"Upper Lip Fullness", {{"bone:MouthTop", {1.2, 1.3, 1.3}, 0, {0, 0.1 * fwd, 0}},
-                                {"bone:LipMidTopL", {1.2, 1.3, 1.3}, 0, {0, 0.08 * fwd, 0}},
-                                {"bone:LipMidTopR", {1.2, 1.3, 1.3}, 0, {0, 0.08 * fwd, 0}}}},
-        {"Lower Lip Fullness", {{"bone:MouthBot", {1.2, 1.3, 1.3}, 0, {0, 0.1 * fwd, 0}},
-                                {"bone:LipMidBotL", {1.2, 1.3, 1.3}, 0, {0, 0.08 * fwd, 0}},
-                                {"bone:LipMidBotR", {1.2, 1.3, 1.3}, 0, {0, 0.08 * fwd, 0}}}},
-        {"Mouth Width", {{"bone:MouthL", {1, 1, 1}, 0, {0, 0, 0}, 0.25},
-                         {"bone:MouthR", {1, 1, 1}, 0, {0, 0, 0}, 0.25},
-                         {"bone:LipMidTopL", {1, 1, 1}, 0, {0, 0, 0}, 0.12},
-                         {"bone:LipMidTopR", {1, 1, 1}, 0, {0, 0, 0}, 0.12},
-                         {"bone:LipMidBotL", {1, 1, 1}, 0, {0, 0, 0}, 0.12},
-                         {"bone:LipMidBotR", {1, 1, 1}, 0, {0, 0, 0}, 0.12}}},
-        // Nose (one bone)
-        {"Nose Bridge Width", {{"bone:Nose", {1.15, 1, 1.05}}}},
-        {"Nose Width at Base", {{"bone:Nose", {1.25, 1, 0.95}}}},
-        {"Nose Bridge Height", {{"bone:Nose", {1, 1.1, 1}, 0, {0, 0.18 * fwd, 0}}}},
-        {"Nose Height", {{"bone:Nose", {1, 1, 1}, 0, {0, 0, 0.25 * up}}}},
-        {"Nose Length", {{"bone:Nose", {1, 1.2, 1.1}, 0, {0, 0.1 * fwd, 0.05 * -up}}}},
-        // Eyes -- small amounts: the eye region is a few units across, and a
-        // brow or lid moved by more than a fraction of that reads as droopy.
-        {"Eyebrow Placement", {{"bone:BrowInnerL", {1, 1, 1}, 0, {0, 0, 0.08 * up}},
-                               {"bone:BrowInnerR", {1, 1, 1}, 0, {0, 0, 0.08 * up}},
-                               {"bone:BrowOuterL", {1, 1, 1}, 0, {0, 0, 0.08 * up}},
-                               {"bone:BrowOuterR", {1, 1, 1}, 0, {0, 0, 0.08 * up}}}},
-        {"Eyebrow Angle", {{"bone:BrowOuterL", {1, 1, 1}, 0, {0, 0, 0.08 * up}},
-                           {"bone:BrowOuterR", {1, 1, 1}, 0, {0, 0, 0.08 * up}},
-                           {"bone:BrowInnerL", {1, 1, 1}, 0, {0, 0, 0.04 * -up}},
-                           {"bone:BrowInnerR", {1, 1, 1}, 0, {0, 0, 0.04 * -up}}}},
-        {"Brow Size", {{"bone:BrowInnerL", {1.1, 1.1, 1.1}},
-                       {"bone:BrowInnerR", {1.1, 1.1, 1.1}},
-                       {"bone:BrowOuterL", {1.1, 1.1, 1.1}},
-                       {"bone:BrowOuterR", {1.1, 1.1, 1.1}}}},
-        {"Iris Size", {{"bone:EyeL", {1.08, 1.08, 1.08}}, {"bone:EyeR", {1.08, 1.08, 1.08}}}},
-        {"Eyelid Shape", {{"bone:EyelidUpperL", {1.05, 1, 1}, 3}, {"bone:EyelidUpperR", {1.05, 1, 1}, 3},
-                          {"bone:EyelidBotmL", {1.05, 1, 1}, 2}, {"bone:EyelidBotmR", {1.05, 1, 1}, 2}}},
-        {"Eye Openness", {{"bone:EyelidUpperL", {1, 1, 1}, 7}, {"bone:EyelidUpperR", {1, 1, 1}, 7},
-                          {"bone:EyelidBotmL", {1, 1, 1}, -5}, {"bone:EyelidBotmR", {1, 1, 1}, -5}}},
-        {"Eye Width", {{"bone:EyeParentL", {1.06, 1, 1}}, {"bone:EyeParentR", {1.06, 1, 1}}}},
-        {"Eye Size", {{"bone:EyeParentL", {1.06, 1.06, 1.06}}, {"bone:EyeParentR", {1.06, 1.06, 1.06}}}},
-    };
-    return k;
-}
-
-// The edit at sign s (+1 / -1): scales invert, rotations and moves negate. A move grows with
-// the head (`size`), so a slider does as much on a big face as on a small one.
-Mat edit_matrix(const Edit& e, const ModelJoint& j, double centre_x, int s, double size) {
+// A move grows with the head (`size`), so a key does as much on a big face as on a small one.
+Mat edit_matrix(const Edit& e, const ModelJoint& j, double centre_x, double size) {
     const double cx = j.pos[0], cy = j.pos[1], cz = j.pos[2];
-    auto sc = [&](double v) { return s > 0 ? v : 1.0 / v; };
     const double side = j.pos[0] >= centre_x ? 1.0 : -1.0;
     Mat m = translate(-cx, -cy, -cz);
-    m = mul(m, scale(sc(e.scale[0]), sc(e.scale[1]), sc(e.scale[2])));
-    m = mul(m, rotate_x(s * e.rot_x));
-    m = mul(m, translate(cx + s * size * (e.move[0] + side * e.out), cy + s * size * e.move[1], cz + s * size * e.move[2]));
+    m = mul(m, scale(e.scale[0], e.scale[1], e.scale[2]));
+    m = mul(m, rotate_x(e.rot_x));
+    m = mul(m, translate(cx + size * (e.move[0] + side * e.out), cy + size * e.move[1], cz + size * e.move[2]));
     return m;
 }
-
-} // namespace
-
-const std::vector<std::string>& face_slider_names() {
-    static const std::vector<std::string> names = [] {
-        std::vector<std::string> n;
-        for (const Slider& s : sliders()) n.push_back(s.name);
-        return n;
-    }();
-    return names;
-}
-
-namespace {
-
-// Human, norn and sylvari men and the charr have no bone:EyeParentL/R: there the eye, its lids and its
-// brow hang from the head. The same edit on each of them about the eye does what the parent would.
-constexpr const char* kEyeParts[] = {"bone:Eye", "bone:EyelidUpper", "bone:EyelidBotm", "bone:BrowInner", "bone:BrowOuter"};
 
 // A shape key: every joint's effective deformation (its own edit, then its
 // parents'), and whether it moves at all.
@@ -161,14 +85,14 @@ struct Key {
     std::vector<bool> moved;
 };
 
-struct Rig {
+struct Joints {
     const ModelPreview& model;
     std::unordered_map<std::string, int> by_name;
     double centre_x = 0;
 };
 
-std::optional<Rig> rig_of(const ModelPreview& model) {
-    Rig r{model, {}, 0};
+std::optional<Joints> rig_of(const ModelPreview& model) {
+    Joints r{model, {}, 0};
     for (size_t i = 0; i < model.joints.size(); ++i) r.by_name.emplace(model.joints[i].name, static_cast<int>(i));
     const auto head = r.by_name.find("bone:Head");
     if (head == r.by_name.end()) return std::nullopt;
@@ -176,33 +100,18 @@ std::optional<Rig> rig_of(const ModelPreview& model) {
     return r;
 }
 
-Key make_key(const Rig& rig, std::string name, float weight, const std::vector<Edit>& edits, int sign) {
+Key make_key(const Joints& rig, std::string name, float weight, const std::vector<Edit>& edits) {
     const ModelPreview& model = rig.model;
     Key k{std::move(name), weight, std::vector<Mat>(model.joints.size(), identity()),
           std::vector<bool>(model.joints.size(), false)};
     std::vector<Mat> own(model.joints.size(), identity());
     std::vector<bool> has(model.joints.size(), false);
-    const auto joint = [&](const std::string& n) {
-        const auto it = rig.by_name.find(n);
-        return it == rig.by_name.end() ? -1 : it->second;
-    };
-    const auto edit = [&](int ji, const Edit& e, int pivot) {
-        const size_t j = static_cast<size_t>(ji);
-        own[j] = mul(own[j], edit_matrix(e, model.joints[static_cast<size_t>(pivot)], rig.centre_x, sign, model.headSize));
-        has[j] = true;
-    };
-    for (const Edit& e : edits) {
-        const std::string name_of = e.joint;
-        if (const int ji = joint(name_of); ji >= 0) {
-            edit(ji, e, ji);
-        } else if (name_of == "bone:EyeParentL" || name_of == "bone:EyeParentR") {
-            const std::string side = name_of.substr(name_of.size() - 1);
-            const int eye = joint("bone:Eye" + side);
-            if (eye < 0) continue;
-            for (const char* part : kEyeParts)
-                if (const int pj = joint(part + side); pj >= 0) edit(pj, e, eye);
+    for (const Edit& e : edits)
+        if (const auto it = rig.by_name.find(e.joint); it != rig.by_name.end()) {
+            const size_t j = static_cast<size_t>(it->second);
+            own[j] = mul(own[j], edit_matrix(e, model.joints[j], rig.centre_x, model.headSize));
+            has[j] = true;
         }
-    }
     std::vector<int> done(model.joints.size(), 0);
     std::function<void(size_t)> resolve = [&](size_t ji) {
         if (done[ji]) return;
@@ -222,41 +131,42 @@ Key make_key(const Rig& rig, std::string name, float weight, const std::vector<E
     return k;
 }
 
-// Bakes the keys through the skin weights into morph targets on every skinned
-// mesh they move (appended to existing targets). Returns meshes touched.
+// Bakes a key through the skin weights into a morph target of the mesh, after the ones it has.
+// False when it moves nothing there.
+bool bake_key(ModelMeshCPU& mesh, size_t joints, const Key& k) {
+    if (!mesh.hasSkin) return false;
+    MorphTargetCPU t{k.name, std::vector<float>(mesh.vertices.size() * 3, 0.0f), k.weight};
+    bool any = false;
+    for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+        const GVertex& v = mesh.vertices[vi];
+        double sum = 0, out[3] = {0, 0, 0};
+        bool moves = false;
+        for (int b = 0; b < 4; ++b) {
+            if (v.bwt[b] <= 0 || v.bidx[b] >= joints) continue;
+            if (k.moved[v.bidx[b]]) moves = true;
+            const Mat& m = k.eff[v.bidx[b]];
+            const double w = v.bwt[b];
+            out[0] += w * (v.px * m[0] + v.py * m[4] + v.pz * m[8] + m[12]);
+            out[1] += w * (v.px * m[1] + v.py * m[5] + v.pz * m[9] + m[13]);
+            out[2] += w * (v.px * m[2] + v.py * m[6] + v.pz * m[10] + m[14]);
+            sum += w;
+        }
+        if (!moves || sum <= 0) continue;
+        const double d[3] = {out[0] / sum - v.px, out[1] / sum - v.py, out[2] / sum - v.pz};
+        if (std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]) < 1e-6) continue;
+        for (int c = 0; c < 3; ++c) t.delta[vi * 3 + c] = static_cast<float>(d[c]);
+        any = true;
+    }
+    if (any) mesh.morphs.push_back(std::move(t));
+    return any;
+}
+
+// The same for every key and mesh. Returns meshes touched.
 size_t bake_keys(ModelPreview& model, const std::vector<Key>& keys) {
     size_t touched = 0;
     for (ModelMeshCPU& mesh : model.meshes) {
-        if (!mesh.hasSkin) continue;
         bool added = false;
-        for (const Key& k : keys) {
-            MorphTargetCPU t{k.name, std::vector<float>(mesh.vertices.size() * 3, 0.0f), k.weight};
-            bool any = false;
-            for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
-                const GVertex& v = mesh.vertices[vi];
-                double sum = 0, out[3] = {0, 0, 0};
-                bool moves = false;
-                for (int b = 0; b < 4; ++b) {
-                    if (v.bwt[b] <= 0 || v.bidx[b] >= model.joints.size()) continue;
-                    if (k.moved[v.bidx[b]]) moves = true;
-                    const Mat& m = k.eff[v.bidx[b]];
-                    const double w = v.bwt[b];
-                    out[0] += w * (v.px * m[0] + v.py * m[4] + v.pz * m[8] + m[12]);
-                    out[1] += w * (v.px * m[1] + v.py * m[5] + v.pz * m[9] + m[13]);
-                    out[2] += w * (v.px * m[2] + v.py * m[6] + v.pz * m[10] + m[14]);
-                    sum += w;
-                }
-                if (!moves || sum <= 0) continue;
-                const double d[3] = {out[0] / sum - v.px, out[1] / sum - v.py, out[2] / sum - v.pz};
-                if (std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]) < 1e-6) continue;
-                for (int c = 0; c < 3; ++c) t.delta[vi * 3 + c] = static_cast<float>(d[c]);
-                any = true;
-            }
-            if (any) {
-                mesh.morphs.push_back(std::move(t));
-                added = true;
-            }
-        }
+        for (const Key& k : keys) added |= bake_key(mesh, model.joints.size(), k);
         touched += added;
     }
     return touched;
@@ -316,45 +226,227 @@ const std::vector<NamedKey>& vrchat_keys() {
 
 namespace {
 
-// A slider's value (0..1, missing = 0.5) as the weight of its "+" (sign +1) or "-" key.
-float slider_weight(const std::map<std::string, float>& values, const std::string& slider, int sign) {
+constexpr double kLeastScale = 0.1;   // the smallest factor the game lets a region give a bone
+
+// The inverse of a matrix with no projection part; the identity when it has none.
+Mat inverse(const Mat& m) {
+    const auto minor = [&](int r0, int r1, int c0, int c1) { return m[r0 * 4 + c0] * m[r1 * 4 + c1] - m[r0 * 4 + c1] * m[r1 * 4 + c0]; };
+    const double det = m[0] * minor(1, 2, 1, 2) - m[1] * minor(1, 2, 0, 2) + m[2] * minor(1, 2, 0, 1);
+    if (std::fabs(det) < 1e-12) return identity();
+    Mat r = identity();
+    r[0] = minor(1, 2, 1, 2) / det, r[1] = -minor(0, 2, 1, 2) / det, r[2] = minor(0, 1, 1, 2) / det;
+    r[4] = -minor(1, 2, 0, 2) / det, r[5] = minor(0, 2, 0, 2) / det, r[6] = -minor(0, 1, 0, 2) / det;
+    r[8] = minor(1, 2, 0, 1) / det, r[9] = -minor(0, 2, 0, 1) / det, r[10] = minor(0, 1, 0, 1) / det;
+    for (int c = 0; c < 3; ++c) r[12 + c] = -(m[12] * r[c] + m[13] * r[4 + c] + m[14] * r[8 + c]);
+    return r;
+}
+
+// What the regions at these amounts do to each joint: the size and the place's factors, in the
+// joint's own local change. Two regions on one bone multiply.
+struct Factors {
+    std::array<double, 3> scale{1, 1, 1}, place{1, 1, 1};
+};
+
+using Amounts = std::vector<std::pair<uint64_t, float>>;   // region -> the slider's value
+
+std::unordered_map<size_t, Factors> factors_of(const std::vector<ModelJoint>& joints, const FaceRig& rig, const Amounts& amounts) {
+    const size_t n = joints.size();
+    std::unordered_map<uint64_t, size_t> by_token;
+    for (size_t j = 0; j < n; ++j) by_token.emplace(castlemist::model::tokenizeBoneName(joints[j].name), j);
+    std::unordered_map<size_t, Factors> change;
+    for (const auto& [region, value] : amounts)
+        for (const composite::BoneScaleGroup& g : rig.regions) {
+            if (g.token != region) continue;
+            for (const composite::BoneScaleSub& s : g.subs) {
+                const auto j = by_token.find(s.bone);
+                if (j == by_token.end()) continue;
+                Factors& f = change[j->second];
+                const double t = value * (value < 0 ? std::fabs(s.min) : s.max);
+                for (size_t k = 0; k < 3; ++k) {
+                    f.scale[k] = std::max(kLeastScale, f.scale[k] * (1 + t * s.values[3 + k]));
+                    f.place[k] = std::max(kLeastScale, f.place[k] * (1 + t * s.values[6 + k]));
+                }
+            }
+        }
+    return change;
+}
+
+std::vector<Mat> moved_worlds(const std::vector<ModelJoint>& joints, const std::vector<Mat>& world, const FaceRig& rig,
+                              const Amounts& amounts) {
+    const size_t n = joints.size();
+    const std::unordered_map<size_t, Factors> change = factors_of(joints, rig, amounts);
+    if (change.empty()) return world;
+    std::vector<Mat> out(n);
+    std::vector<bool> done(n, false);
+    std::function<void(size_t)> resolve = [&](size_t j) {
+        if (done[j]) return;
+        done[j] = true;
+        const int p = joints[j].parent;
+        const bool child = p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j;
+        if (child) resolve(static_cast<size_t>(p));
+        const auto it = change.find(j);
+        Mat local = child ? mul(world[j], inverse(world[static_cast<size_t>(p)])) : world[j];
+        if (it != change.end())
+            for (size_t r = 0; r < 3; ++r) {
+                for (size_t c = 0; c < 3; ++c) local[r * 4 + c] *= it->second.scale[r];
+                local[12 + r] *= it->second.place[r];
+            }
+        out[j] = child ? mul(local, out[static_cast<size_t>(p)]) : local;
+    };
+    for (size_t j = 0; j < n; ++j) resolve(j);
+    return out;
+}
+
+float position_of(const std::map<std::string, float>& values, const std::string& slider) {
     const auto v = values.find(slider);
-    const float value = v == values.end() ? 0.5f : std::clamp(v->second, 0.0f, 1.0f);
-    return std::max(0.0f, (value - 0.5f) * 2 * static_cast<float>(sign));
+    return v == values.end() ? 0.5f : std::clamp(v->second, 0.0f, 1.0f);
 }
 
-// The slider a morph is a key of and its sign, or -1.
-std::pair<int, int> slider_of(const std::string& morph) {
-    if (morph.empty() || (morph.back() != '+' && morph.back() != '-')) return {-1, 0};
-    const std::vector<std::string>& names = face_slider_names();
-    for (size_t i = 0; i < names.size(); ++i)
-        if (names[i].size() + 1 == morph.size() && morph.compare(0, names[i].size(), names[i]) == 0)
-            return {static_cast<int>(i), morph.back() == '+' ? 1 : -1};
-    return {-1, 0};
-}
+// One end of a slider as a shape key. `value` is the slider's value there, `sign` +1 or -1.
+struct End {
+    const face::Slider* slider;
+    int sign;
+    float value;
+    std::string name() const { return slider->name + (sign > 0 ? '+' : '-'); }
+};
 
-} // namespace
-
-std::vector<float> face_morph_weights(const ModelMeshCPU& mesh, const std::map<std::string, float>& values) {
-    std::vector<float> out;
-    for (const MorphTargetCPU& t : mesh.morphs) {
-        const auto [slider, sign] = slider_of(t.name);
-        out.push_back(slider < 0 ? t.weight : slider_weight(values, face_slider_names()[static_cast<size_t>(slider)], sign));
+std::vector<End> ends_of(const FaceRig& rig) {
+    std::vector<End> out;
+    for (const face::Slider& s : rig.set.sliders) {
+        if (s.high > 0) out.push_back({&s, +1, s.high});
+        if (s.low < 0) out.push_back({&s, -1, s.low});
     }
     return out;
 }
 
-std::vector<float> face_slider_reach(const ModelPreview& model) {
-    std::vector<float> out(face_slider_names().size(), 0.0f);
+// The weight (0..1) of that end's key with the slider at `position`.
+float end_weight(const End& e, float position) {
+    return std::max(0.0f, e.slider->value(position) / e.value);
+}
+
+// Every end by its key's name.
+std::unordered_map<std::string, End> ends_by_name(const FaceRig& rig) {
+    std::unordered_map<std::string, End> out;
+    for (End& e : ends_of(rig)) {
+        std::string name = e.name();
+        out.emplace(std::move(name), e);
+    }
+    return out;
+}
+
+} // namespace
+
+bool FaceRig::has_shape(uint64_t token) const {
+    return token && std::any_of(set.sliders.begin(), set.sliders.end(), [token](const face::Slider& s) {
+        return !s.region && (s.negative == token || s.positive == token);
+    });
+}
+
+FaceRig make_face_rig(face::SliderSet set, const composite::CompositeRace& race, int face_index) {
+    FaceRig rig;
+    rig.set = std::move(set);
+    if (face_index < 0 || static_cast<size_t>(face_index) >= race.face_bone_scales.size()) return rig;
+    for (const composite::BoneScaleGroup& g : race.face_bone_scales[static_cast<size_t>(face_index)].groups)
+        if (std::any_of(rig.set.sliders.begin(), rig.set.sliders.end(), [&](const face::Slider& s) { return s.region == g.token; }))
+            rig.regions.push_back(g);
+    return rig;
+}
+
+std::shared_ptr<const std::vector<face::SliderSet>> face_slider_sets(Gw2Dat& dat) {
+    using Sets = std::vector<face::SliderSet>;
+    static std::mutex mutex;
+    static std::string cached_for;
+    static std::shared_ptr<const Sets> cached;
+    std::error_code ec;   // the archive may be patched in place under the same path
+    const std::string& path = dat.file_info.file_path;
+    const std::u8string wide(path.begin(), path.end());
+    const std::filesystem::path file(wide);
+    const auto bytes = std::filesystem::file_size(file, ec);
+    const auto written = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+    const std::string key = path + '|' + std::to_string(bytes) + '|' + std::to_string(written);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cached && key == cached_for) return cached;
+    Sets found;
+    // They are in one of the content packs, whose file ids follow the first one's. The pack it
+    // was in when this was written goes first; after a game update the others are looked through.
+    constexpr uint32_t kLastSeen = 1282849, kPacks = 512;
+    const auto look_in = [&](uint32_t id) {
+        try {
+            const uint32_t entry = get_by_base_id(dat, id);
+            if (entry == 0 || entry > dat.mft_data_list.size()) return false;
+            const MftData& e = dat.mft_data_list[entry - 1];
+            found = face::parse_slider_sets(read_entry(dat.file_info.file_path, e));
+        } catch (const std::exception&) {
+        }
+        return !found.empty();
+    };
+    if (!look_in(kLastSeen))
+        for (uint32_t id = cschema::CONTENT_ROOT_FILE_ID; id < cschema::CONTENT_ROOT_FILE_ID + kPacks && !look_in(id); ++id) {}
+    cached = std::make_shared<const Sets>(std::move(found));
+    cached_for = key;
+    return cached;
+}
+
+std::shared_ptr<const FaceRig> load_face_rig(Gw2Dat& dat, const composite::CompositeRace& race, int face_index) {
+    const auto sets = face_slider_sets(dat);
+    for (const face::SliderSet& s : *sets)
+        if (s.race == race.name) return std::make_shared<const FaceRig>(make_face_rig(s, race, face_index));
+    return nullptr;
+}
+
+static Amounts amounts_of(const FaceRig& rig, const std::map<std::string, float>& values) {
+    Amounts amounts;
+    for (const face::Slider& s : rig.set.sliders)
+        if (const float v = s.value(position_of(values, s.name)); s.region && v != 0) amounts.emplace_back(s.region, v);
+    return amounts;
+}
+
+std::vector<std::array<double, 16>> face_worlds(const std::vector<ModelJoint>& joints, const std::vector<std::array<double, 16>>& world,
+                                                const FaceRig& rig, const std::map<std::string, float>& values) {
+    return moved_worlds(joints, world, rig, amounts_of(rig, values));
+}
+
+std::vector<std::array<double, 3>> face_place_factors(const std::vector<ModelJoint>& joints, const FaceRig& rig,
+                                                      const std::map<std::string, float>& values) {
+    std::vector<std::array<double, 3>> out(joints.size(), {1, 1, 1});
+    for (const auto& [joint, f] : factors_of(joints, rig, amounts_of(rig, values))) out[joint] = f.place;
+    return out;
+}
+
+std::vector<std::pair<uint64_t, float>> face_shape_weights(const FaceRig& rig, const std::map<std::string, float>& values) {
+    std::vector<std::pair<uint64_t, float>> out;
+    for (const face::Slider& s : rig.set.sliders) {
+        const float v = s.value(position_of(values, s.name));
+        if (s.region || v == 0) continue;
+        if (!s.positive) out.emplace_back(s.negative, v);
+        else out.emplace_back(v > 0 ? s.positive : s.negative, std::fabs(v));
+    }
+    return out;
+}
+
+std::vector<float> face_morph_weights(const ModelMeshCPU& mesh, const FaceRig& rig, const std::map<std::string, float>& values) {
+    const std::unordered_map<std::string, End> ends = ends_by_name(rig);
+    std::vector<float> out;
+    for (const MorphTargetCPU& t : mesh.morphs) {
+        const auto e = ends.find(t.name);
+        out.push_back(e == ends.end() ? t.weight : end_weight(e->second, position_of(values, e->second.slider->name)));
+    }
+    return out;
+}
+
+std::map<std::string, float> face_slider_reach(const ModelPreview& model, const FaceRig& rig) {
+    const std::unordered_map<std::string, End> ends = ends_by_name(rig);
+    std::map<std::string, float> out;
+    for (const face::Slider& s : rig.set.sliders) out[s.name] = 0.0f;
     for (const ModelMeshCPU& mesh : model.meshes) {
         if (mesh.uvDiscarded || mesh.morphs.empty()) continue;
         std::vector<bool> drawn(mesh.vertices.size(), false);
         for (const uint32_t i : mesh.indices)
             if (i < drawn.size()) drawn[i] = true;
         for (const MorphTargetCPU& t : mesh.morphs) {
-            const int slider = slider_of(t.name).first;
-            if (slider < 0 || t.delta.size() != mesh.vertices.size() * 3) continue;
-            float& best = out[static_cast<size_t>(slider)];
+            const auto e = ends.find(t.name);
+            if (e == ends.end() || t.delta.size() != mesh.vertices.size() * 3) continue;
+            float& best = out[e->second.slider->name];
             for (size_t v = 0; v < drawn.size(); ++v) {
                 if (!drawn[v]) continue;
                 const float* d = &t.delta[v * 3];
@@ -365,22 +457,69 @@ std::vector<float> face_slider_reach(const ModelPreview& model) {
     return out;
 }
 
-size_t add_face_morphs(ModelPreview& model, const std::map<std::string, float>& values) {
-    const std::optional<Rig> rig = rig_of(model);
-    if (!rig) return 0;
-    std::vector<Key> keys;
-    for (const Slider& sl : sliders()) {
-        keys.push_back(make_key(*rig, std::string(sl.name) + "+", slider_weight(values, sl.name, +1), sl.edits, +1));
-        keys.push_back(make_key(*rig, std::string(sl.name) + "-", slider_weight(values, sl.name, -1), sl.edits, -1));
+void keep_face_shapes(ModelPreview& model, const FaceRig* rig) {
+    for (ModelMeshCPU& mesh : model.meshes)
+        std::erase_if(mesh.morphs, [&](const MorphTargetCPU& t) { return t.token && (!rig || !rig->has_shape(t.token)); });
+}
+
+size_t add_face_morphs(ModelPreview& model, const FaceRig& rig, const std::map<std::string, float>& values, bool as_made) {
+    const std::vector<End> ends = ends_of(rig);
+    // Where a region has the joints, and what that does to a vertex on each of them.
+    std::vector<Mat> world;
+    for (const ModelJoint& j : model.joints) {
+        Mat inv;
+        std::copy(std::begin(j.invWorld), std::end(j.invWorld), inv.begin());
+        world.push_back(inverse(inv));
     }
-    return bake_keys(model, keys);
+    std::vector<Key> region_keys;
+    std::vector<size_t> key_of(ends.size(), SIZE_MAX);
+    const auto weight = [&](const End& e) { return as_made ? 0.0f : end_weight(e, position_of(values, e.slider->name)); };
+    for (size_t i = 0; i < ends.size(); ++i) {
+        const End& e = ends[i];
+        if (!e.slider->region) continue;
+        const std::vector<Mat> now = moved_worlds(model.joints, world, rig, {{e.slider->region, e.value}});
+        Key k{e.name(), weight(e), {}, {}};
+        for (size_t j = 0; j < world.size(); ++j) {
+            k.eff.push_back(mul(inverse(world[j]), now[j]));
+            k.moved.push_back(now[j] != world[j]);
+        }
+        key_of[i] = region_keys.size();
+        region_keys.push_back(std::move(k));
+    }
+    size_t touched = 0;
+    for (ModelMeshCPU& mesh : model.meshes) {
+        std::vector<MorphTargetCPU> game;   // the file's own shapes: each becomes a key or goes
+        for (MorphTargetCPU& t : mesh.morphs)
+            if (t.token) game.push_back(std::move(t));
+        std::erase_if(mesh.morphs, [](const MorphTargetCPU& t) { return t.token != 0; });
+        const size_t before = mesh.morphs.size();
+        for (size_t i = 0; i < ends.size(); ++i) {
+            const End& e = ends[i];
+            if (e.slider->region) {
+                bake_key(mesh, model.joints.size(), region_keys[key_of[i]]);
+                continue;
+            }
+            const bool pair = e.slider->positive != 0;
+            const uint64_t token = pair && e.sign > 0 ? e.slider->positive : e.slider->negative;
+            const float at = pair ? std::fabs(e.value) : e.value;
+            for (const MorphTargetCPU& t : game) {
+                if (t.token != token || t.delta.size() != mesh.vertices.size() * 3) continue;
+                MorphTargetCPU key{e.name(), t.delta, weight(e)};
+                for (float& d : key.delta) d *= at;
+                if (std::any_of(key.delta.begin(), key.delta.end(), [](float d) { return d != 0; })) mesh.morphs.push_back(std::move(key));
+                break;
+            }
+        }
+        touched += mesh.morphs.size() > before;
+    }
+    return touched;
 }
 
 size_t add_vrchat_face_keys(ModelPreview& model) {
-    const std::optional<Rig> rig = rig_of(model);
+    const std::optional<Joints> rig = rig_of(model);
     if (!rig) return 0;
     std::vector<Key> keys;
-    for (const NamedKey& nk : vrchat_keys()) keys.push_back(make_key(*rig, nk.name, 0, nk.edits, +1));
+    for (const NamedKey& nk : vrchat_keys()) keys.push_back(make_key(*rig, nk.name, 0, nk.edits));
     return bake_keys(model, keys);
 }
 

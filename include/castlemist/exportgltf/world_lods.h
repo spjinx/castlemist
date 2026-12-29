@@ -53,8 +53,21 @@ using castlemist::extract::mesh_is_lod_proxy;
 ///        meshes named "cloth" in their rest shape, as the client draws them (a vendor
 ///        curtain such as 3135444 is cloth plus a "lod" stand-in, nothing else). Normals
 ///        that disagree with the winding are flipped (the ripper's add_cloth_meshes rule).
+///        Cloth that is among the meshes already only gets its wave mask.
 ///        Returns the meshes added.
 int append_cloth_meshes(ModelPreview& m);
+
+/// @brief The parts of @p m (ModelMeshCPU::sourceIndex, ascending) a placement with clip
+///        @p animSequence (0: none) never shows. With no clip, or one the model lacks: what its
+///        rest pose hides (extract/clip_visibility.h). Playing: what stays hidden for the whole
+///        clip, so a part that comes and goes is kept. Far stand-ins are not listed.
+std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequence);
+
+/// @brief Leaves @p m with the meshes its placements draw up close: empty ones go, its far stand-ins go (they
+///        lie over the real meshes; a model of stand-ins only keeps the nearest), and so do the
+///        parts every placement hides. @p sequences: the placements' clips, each once, 0 for
+///        a placement without one. Sets ModelPreview::placedHidden. Returns the meshes taken out.
+int keep_placed_parts(ModelPreview& m, const std::vector<uint64_t>& sequences);
 
 /// @brief The cloth wave mask of a cloth mesh, in its vertex colour: R = 1 - w, w the vertex's
 ///        distance across the cloth from the pinned prefix (the first @p lockCount vertices,

@@ -640,8 +640,7 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
     model::AnimMachineSet set;
     try {
         const MftData& e = dat.mft_data_list[hits[0] - 1];
-        std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-        std::vector<uint8_t> bytes = e.compression_flag ? cmp::decompress_entry(raw) : std::move(raw);
+        const std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, e);
         set = model::Extractor(bytes, *tpl).parseAnimMachines();
     } catch (const std::exception& ex) {
         out.error = std::string("anic: ") + ex.what();
@@ -654,7 +653,7 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
         return out;
     }
 
-    std::optional<ModelPreview> rig = detail::load_model(dat, out.skeletonFile);
+    std::optional<ModelPreview> rig = detail::load_model(dat, out.skeletonFile, false);
     if (!rig || rig->animClips.empty()) {
         out.error = "the race's clips did not load";
         return out;
@@ -706,8 +705,7 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
         std::vector<model::EmoteAnimation> emotes;
         try {
             const MftData& e = dat.mft_data_list[emoc[0] - 1];
-            std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-            std::vector<uint8_t> bytes = e.compression_flag ? cmp::decompress_entry(raw) : std::move(raw);
+            const std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, e);
             emotes = model::Extractor(bytes, *tpl).parseEmotes();
         } catch (const std::exception&) {
         }

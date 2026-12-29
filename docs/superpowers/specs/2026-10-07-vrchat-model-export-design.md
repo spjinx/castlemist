@@ -308,7 +308,7 @@ Each rule records which source it used, so `materials.json` can say
     "name": "Mat_561567", "amat": 561567, "profile": "default",
     "renderPreset": "Opaque", "blend": {"srcRgb":..,"dstRgb":..,"srcA":..,"dstA":..,"op":..},
     "alphaCutoff": 0.25, "alphaCutoffIsDefault": true,
-    "renderQueueOffset": <sortLayer>, "cull": "Back" | "Off",
+    "thinPaint": <bool: baseColor alpha is a thickness, no depth write>, "renderQueueOffset": <sortLayer>, "cull": "Back" | "Off",
     "maps": {
       "baseColor":    {"file": "Textures/... - BaseColor.png", "uv": 0, "fileId": 1766516},
       "normal":       {...}, "packed": {..., "sources": {"metal":"none","smooth":"diffuseAlpha", ...}},

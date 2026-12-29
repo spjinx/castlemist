@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "castlemist/character/manifest.h"
+#include "castlemist/extract/mirror.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/format/composite.h"
 #include "castlemist/native/gw2dat.h"
@@ -35,7 +36,14 @@ size_t guessed_cloth(const ModelPreview& m);
 std::string guessed_cloth_warning(const std::string& part, size_t pieces);
 
 /// A model by fileId through the extract layer (external skeleton resolved), its cloth as meshes.
-std::optional<ModelPreview> load_model(Gw2Dat& dat, uint32_t file_id);
+/// @p shapes: with the file's own blend shapes (face_morphs.h turns them into slider keys).
+/// @p surfaces: with its see-through surfaces (extract/see_through.h), until @p stop.
+std::optional<ModelPreview> load_model(Gw2Dat& dat, uint32_t file_id, bool surfaces = true, const std::function<bool()>& stop = {},
+                                       bool shapes = false);
+
+/// Before meshes @p remapped have UV set 0 moved from the atlas to @p rect: their see-through surfaces
+/// (extract/see_through.h) are cut to it, exactly theirs. A material other meshes draw too is copied first.
+void cut_surfaces(ModelPreview& model, const std::vector<size_t>& remapped, const composite::BlitRect& rect);
 
 /// The piece's model through `load`: piece_model_file()'s, else the first other listed file
 /// that loads with meshes. `file` is the one taken, or the first tried when none loads.
@@ -69,19 +77,9 @@ std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFi
                                        const std::optional<ColorMatrix>& rest = std::nullopt,
                                        bool preview = false);  // reduced textures, no normal map (thumbnails)
 
+using castlemist::extract::mirror_x;  // extract/mirror.h
+
 /// The mesh's material is the body skin ("Skin", "SylvariSkin1", ...).
-// GW2 model space is left-handed (Z down, X/Y east/north); glTF is
-// right-handed, so a rotation alone exports a mirror image ("Left" bones on the
-// character's right). Reflects X in place: vertices, normals, tangent frames,
-// blend-shape deltas, triangle winding, and the skeleton's bind data (S*M*S).
-// Animation clips are dropped (not mirrored).
-void mirror_x(ModelPreview& model);
-
-// The same reflection for animation clips: every track's local position (x),
-// rotation (x,y,z,w -> x,-y,-z,w) and scale/shear (S*M*S), matching what
-// mirror_x does to the joints. Curves of an unexpected width are left as they are.
-void mirror_x(std::vector<castlemist::granny::Anim>& clips);
-
 bool is_skin_mesh(const ModelPreview& m, const ModelMeshCPU& mesh);
 
 /// Marks (value 1) every atlas pixel (w x h) the meshes' UV triangles cover,

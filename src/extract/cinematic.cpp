@@ -90,8 +90,9 @@ std::optional<CinematicGroupView::LightCurves> CinematicGroupView::lightCurves()
     return curves;
 }
 
-// Strong: linked tokens, or synchronized light channels in this group.
-// Tentative: group names, ranges and co-occurrence only. No axis or RGB order.
+// Strong: linked tokens, the client's own code (docs/research/gw2-cinematic-tracks.md,
+// 2026-12-23), or synchronized light channels in this group.
+// Tentative: group names, ranges and co-occurrence only.
 CinematicChannel cinematic_channel(int version, uint8_t group, uint8_t t,
                                    bool synchronized_light) {
     using enum CinematicGroupKind;
@@ -106,24 +107,28 @@ CinematicChannel cinematic_channel(int version, uint8_t group, uint8_t t,
     if (kind == Text && ((version <= 31 && version != 30 && t == 39) || (version >= 33 && t == 40)))
         return {"load text", "strong"};
     if (kind == AmbientLight || kind == DirectionalLight) {
-        if (t >= 7 && t <= 9) return {"light colour", synchronized_light ? "strong" : "tentative"};
+        static constexpr const char* kLight[] = {"light blue", "light green", "light red"};
+        if (t >= 7 && t <= 9) return {kLight[t - 7], synchronized_light ? "strong" : "tentative"};
+        if (t == 15 && kind == DirectionalLight) return {"strength", "strong"};
         if (t == 15 || (kind == AmbientLight && t == 16)) return {"intensity", "tentative"};
         if (kind == DirectionalLight && (t == 27 || t == 29)) return {"angle", "tentative"};
     }
     if (kind == Camera || kind == Model) {
-        if (t >= 24 && t <= 26) return {"position", "tentative"};
-        if (t >= 27 && t <= 29) return {"angle", "tentative"};
+        static constexpr const char* kPlace[] = {"position x", "position y", "position z", "pitch", "roll", "yaw"};
+        if (t >= 24 && t <= 29) return {kPlace[t - 24], "strong"};
     }
     if (kind == Camera) {
-        if (t == 13) return {"field of view", "tentative"};
+        if (t == 13) return {"field of view", "strong"};
         if ((version <= 31 && t == 48) || (version >= 33 && t == 49))
-            return {"camera flag", "tentative"};
+            return {"follow a target", "strong"};
     }
     if (kind == Audio && t == 4) return {"audio event", "tentative"};
     if (kind == Script && t == 34) return {"script event", "tentative"};
     if (kind == Volume && t == 50 && version >= 33) return {"gain", "tentative"};
-    if (kind == Model && t == 30) return {"scale", "tentative"};
-    if (kind == Model && (t == 3 || t == 4)) return {"model event", "tentative"};
+    if (kind == Model && t == 30) return {"size", "strong"};
+    if (kind == Model && t == 2) return {"clip speed", "strong"};
+    if (kind == Model && t == 3) return {"play a clip", "strong"};
+    if (kind == Model && t == 4) return {"model event", "tentative"};
     if (kind == Image || kind == Text || kind == Model || kind == Video) {
         if (t == 0) return {"visibility", "tentative"};
         if (kind != Video && t == 22) return {"opacity", "tentative"};
@@ -143,8 +148,7 @@ auto after_time(std::span<const Key> keys, double time) {
 }
 } // namespace
 
-double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time,
-                          CinematicTangents units) {
+double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time) {
     if (keys.empty()) return 0;
     const auto next = after_time(keys, time);
     if (next == keys.begin()) return keys.front().value;
@@ -152,10 +156,10 @@ double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time,
     const auto& a = *std::prev(next);
     const auto& b = *next;
     const double dt = double(b.time) - a.time; // strictly positive even across ties
-    const double s = (time - a.time) / dt, s2 = s * s, s3 = s2 * s;
-    const double scale = units == CinematicTangents::PerSecond ? dt : 1.0;
-    return (2 * s3 - 3 * s2 + 1) * a.value + (s3 - 2 * s2 + s) * scale * a.outTangent
-         + (-2 * s3 + 3 * s2) * b.value + (s3 - s2) * scale * b.inTangent;
+    const double u = (time - a.time) / dt;
+    const double c3 = 2.0 * a.value - 2.0 * b.value + a.outTangent + a.inTangent;
+    const double c2 = 3.0 * b.value - 3.0 * a.value - 2.0 * a.outTangent - a.inTangent;
+    return ((c3 * u + c2) * u + a.outTangent) * u + a.value;
 }
 
 float cinematic_flag_at(std::span<const CinematicFlagKey> keys, double time) {

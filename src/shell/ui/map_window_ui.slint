@@ -26,6 +26,7 @@ export struct MapItem {
     enabled: bool,
     checked: bool,
     text: string,
+    tip: string,       // why it is greyed, or what it does on this map ("" = the fixed tip)
 }
 
 // Control ids: castlemist/ui/shell_map_window.h, enum MapControl, in the same order.
@@ -48,11 +49,18 @@ export global MapCtl {
     out property <int> foliage: 15;
     out property <int> foliage-colliders: 16;
     out property <int> foliage-all: 17;
-    out property <int> warnings: 18;
-    out property <int> warnings-text: 19;
-    out property <int> status: 20;
-    out property <int> help: 21;
-    out property <int> count: 22;
+    out property <int> effects: 18;
+    out property <int> sounds: 19;
+    out property <int> warnings: 20;
+    out property <int> warnings-text: 21;
+    out property <int> status: 22;
+    out property <int> help: 23;
+    out property <int> homestead: 24;
+    out property <int> homestead-open: 25;
+    out property <int> homestead-frame: 26;
+    out property <int> homestead-off: 27;
+    out property <int> homestead-text: 28;
+    out property <int> count: 29;
 }
 
 // A group of toolbar buttons in one outline: a choice of one, or a set of switches.
@@ -74,6 +82,25 @@ component Caption inherits Text {
     font-size: Theme.small;
     font-weight: 600;
     vertical-alignment: center;
+}
+
+// A toolbar button whose tip shows (MapWindow, tip-text), greyed too: it says why.
+component TipButton inherits Rectangle {
+    in property <MapItem> item;
+    callback clicked;
+    callback pointed(bool, length);
+    property <bool> on-it: under.has-hover || button.hovered;
+    width: button.width;
+    height: button.height;
+    changed on-it => { root.pointed(root.on-it, root.absolute-position.x); }
+    under := TouchArea { }   // a greyed button lets the pointer through to this one
+    button := ToolButton {
+        text: root.item.label;
+        checked: root.item.checked;
+        enabled: root.item.enabled;
+        tip: root.item.tip;
+        clicked => { root.clicked(); }
+    }
 }
 
 component ToolRow inherits Rectangle {
@@ -152,6 +179,10 @@ export component MapWindow inherits Window {
     out property <length> host-w: host.width;
     out property <length> host-h: host.height;
 
+    // The tip of the TipButton the pointer is on (-1: none).
+    property <int> tip-id: -1;
+    property <length> tip-x;
+
     property <bool> warnings-shown: root.controls.length > MapCtl.warnings && root.controls[MapCtl.warnings].checked;
 
     VerticalLayout {
@@ -203,6 +234,13 @@ export component MapWindow inherits Window {
                 enabled: root.controls[MapCtl.sky-approx].enabled;
                 clicked => { root.click(MapCtl.sky-approx); }
             }
+            ToolSep { }
+            ToolButton {
+                text: root.controls[MapCtl.homestead-open].label;
+                enabled: root.controls[MapCtl.homestead-open].enabled;
+                tip: "Open a homestead layout: the .xml file the game saves. You can also drop it on this window.";
+                clicked => { root.click(MapCtl.homestead-open); }
+            }
             Rectangle { horizontal-stretch: 1; }
             Text {
                 text: root.heading;
@@ -247,6 +285,20 @@ export component MapWindow inherits Window {
                     clicked => { root.click(id); }
                 }
             }
+            ToolSep { }
+            ToolButton {
+                text: root.controls[MapCtl.homestead].label;
+                checked: root.controls[MapCtl.homestead].checked && root.controls[MapCtl.homestead].enabled;
+                enabled: root.controls[MapCtl.homestead].enabled;
+                tip: "The decorations of the open homestead layout";
+                clicked => { root.click(MapCtl.homestead); }
+            }
+            ToolSep { }
+            for id in [MapCtl.effects, MapCtl.sounds] : TipButton {
+                item: root.controls[id];
+                clicked => { root.click(id); }
+                pointed(on, x) => { root.tip-id = on ? id : root.tip-id == id ? -1 : root.tip-id; root.tip-x = on ? x : root.tip-x; }
+            }
             Rectangle { horizontal-stretch: 1; }
             ToolButton {
                 glyph: Glyph.info;
@@ -255,6 +307,25 @@ export component MapWindow inherits Window {
                 enabled: root.controls[MapCtl.warnings].enabled;
                 tip: "Show or hide the warnings pane";
                 clicked => { root.click(MapCtl.warnings); }
+            }
+        }
+
+        // Row 3, with a homestead layout or a word about one: what was placed, look at it, take it away.
+        if root.controls[MapCtl.homestead-text].text != "" : ToolRow {
+            Caption { text: "Homestead"; }
+            Text {
+                horizontal-stretch: 1;
+                text: root.controls[MapCtl.homestead-text].text;
+                color: Theme.text;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            for id in [MapCtl.homestead-frame, MapCtl.homestead-off] : ToolButton {
+                text: root.controls[id].label;
+                enabled: root.controls[id].enabled;
+                tip: id == MapCtl.homestead-frame ? "Look at the decorations" : "Show the map without the layout";
+                clicked => { root.click(id); }
             }
         }
 
@@ -408,7 +479,8 @@ export component MapWindow inherits Window {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: root.status-head;
+                        // While it loads, the first text on this row says the same.
+                        text: root.loading && root.stage != "" ? "" : root.status-head;
                         color: Theme.text;
                         font-size: Theme.small;
                         vertical-alignment: center;
@@ -429,6 +501,25 @@ export component MapWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // Above its button, over the first row: the native view would cover it below.
+    if root.tip-id >= 0 && root.controls[root.tip-id].tip != "" : Rectangle {
+        x: min(root.tip-x, root.width - self.width - 8px);
+        y: 14px;
+        width: tip-text.preferred-width + 16px;
+        height: 26px;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: Theme.raised;
+        tip-text := Text {
+            text: root.controls[root.tip-id].tip;
+            color: Theme.text;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }

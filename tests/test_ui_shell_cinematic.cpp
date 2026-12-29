@@ -140,15 +140,15 @@ CM_TEST(shell_cinematic, a_track_plot_joins_its_curve_keys) {
     CHECK(shell::cine_group_detail(v.sequence[0].trackGroup[0]).find("flags 0x1") != std::string::npos);
 }
 
-CM_TEST(shell_cinematic, track_plot_scales_tangents_per_second) {
+CM_TEST(shell_cinematic, track_plot_takes_tangents_over_the_whole_stretch) {
     ex::CinematicTrackView t;
     t.curveKey = {{0, 0, 0, 0.5f}, {4, 1, 0, 0}};
     shell::CinePalette pal;
     const auto plot = shell::cine_paint_track(t, 0, 4, 101, 54, pal);
-    // Column 50 samples 2 s. With plot rows 44..4, the midpoint value 0.75
-    // lands at row 14. Normalized tangents would put 0.5625 near row 22.
-    CHECK_EQ(plot.at(50, 14) & 0x00FFFFFFu, pal.curve & 0x00FFFFFFu);
-    CHECK_EQ(plot.at(50, 22), 0u);
+    // Column 50 samples 2 s. With plot rows 44..4, the midpoint value 0.5625
+    // lands near row 22. Tangents per second would put 0.75 at row 14.
+    CHECK_EQ(plot.at(50, 22) & 0x00FFFFFFu, pal.curve & 0x00FFFFFFu);
+    CHECK_EQ(plot.at(50, 14), 0u);
 }
 
 CM_TEST(shell_cinematic, dialogue_rows_take_the_inline_text_else_the_voice_line) {
@@ -556,15 +556,16 @@ CM_TEST(shell_cinematic, light_swatches_require_unambiguous_synchronized_keys) {
     auto check_channels = [&](const std::string& confidence) {
         const auto tracks = shell::cine_track_rows(g, 36, false);
         CHECK_EQ(tracks.size(), g.track.size());
-        for (const auto& row : tracks)
-            CHECK_EQ(row.channel, "light colour (" + confidence + ")");
+        const char* const names[] = {"light red", "light green", "light blue"};  // tracks 9, 8, 7
+        for (size_t i = 0; i < tracks.size(); ++i)
+            CHECK_EQ(tracks[i].channel, names[i % 3] + (" (" + confidence + ")"));
     };
     check_channels("strong");
     const auto rows = shell::cine_light_swatches(g);
     CHECK_EQ(rows.size(), 2u);
-    CHECK_EQ(rows.at(0).swatch, 0xff070809u);
+    CHECK_EQ(rows.at(0).swatch, 0xff090807u);
     CHECK_EQ(rows.at(1).swatch, 0xffffffffu);
-    CHECK(rows.at(0).values.find("uncertain") != std::string::npos);
+    CHECK_EQ(rows.at(0).fields, std::string("Red, green, blue  9  8  7"));
     g.kind = ex::CinematicGroupKind::Model;
     CHECK(shell::cine_light_swatches(g).empty());
     g.type = 0;

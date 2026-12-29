@@ -197,7 +197,7 @@ export component GalleryPopup inherits Window {
                 height: tg-grid.cell-h - 4px;
                 border-radius: 5px;
                 border-width: c.selected || c.anchor ? 1px : 0px;
-                border-color: c.selected ? Theme.accent : Theme.hairline.brighter(60%);
+                border-color: c.selected ? Theme.accent : Theme.edge(60%);
                 background: c.selected ? Theme.selected : c.pos == tg-grid.hover ? Theme.hover : transparent;
                 property <float> fit: min(tg-grid.box / (max(1, c.tw) * 1px), tg-grid.box / (max(1, c.th) * 1px));
                 // Downscaled smoothly; small art scales up by a whole factor, unblurred.

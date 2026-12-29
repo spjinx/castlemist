@@ -45,17 +45,17 @@ PagedImage paged_image_of(const PimgAtlas& a, bool full_atlas) {
     // Each side first: the product of two sides read from a file can overflow.
     const int64_t across = int64_t(x1) - x0 + 1, down = int64_t(y1) - y0 + 1;
     if (across > kPagedMaxCells || down > kPagedMaxCells || across * down > kPagedMaxCells) return out;
+    // Layers stand side by side (PimgAtlas::isData; at most 64 of them are read).
+    const int layers = a.shownLayers();
+    if (across * down * layers > kPagedMaxCells) return out;
     out.page_w = a.tileW;
     out.page_h = a.tileH;
-    out.cols = x1 - x0 + 1;
+    out.cols = int(across) * layers;
     out.rows = y1 - y0 + 1;
     out.grid_x0 = x0;
     out.grid_y0 = y0;
-    char fourcc[5] = {0};
-    std::memcpy(fourcc, &a.format, 4);
-    for (int i = 0; i < 4; ++i)
-        if (fourcc[i] < 32) fourcc[i] = '?';
-    out.format = fourcc;
+    out.format = a.formatLabel();
+    out.data = a.isData();
     out.cells.assign(size_t(out.cols) * out.rows, -1);
     // Every page of a cell, in the order composite_pimg draws them: the solid ones,
     // then the textured ones, each in file order.
@@ -64,7 +64,7 @@ PagedImage paged_image_of(const PimgAtlas& a, bool full_atlas) {
         for (const auto& pg : a.pages) {
             if ((pg.fileId != 0) != (pass == 1)) continue;
             if (pg.cx < x0 || pg.cx > x1 || pg.cy < y0 || pg.cy > y1) continue;
-            const size_t cell = size_t(pg.cy - y0) * out.cols + (pg.cx - x0);
+            const size_t cell = size_t(pg.cy - y0) * out.cols + size_t(across) * a.shownLayer(pg) + (pg.cx - x0);
             PagedImage::Page p;
             p.file_id = pg.fileId;
             std::memcpy(p.rgba, pg.rgba, 4);
@@ -219,7 +219,8 @@ namespace {
 
 // @p src (sw x sh RGBA8) as dw x dh: each output pixel is the mean of the source
 // pixels it covers (the nearest one when enlarging).
-void resample(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
+// With @p data the four channels are unrelated values, each averaged on its own.
+void resample(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh, bool data) {
     if (sw == dw && sh == dh) {
         std::memcpy(dst, src, size_t(dw) * dh * 4);
         return;
@@ -235,11 +236,13 @@ void resample(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) 
             for (int yy = y0; yy < y1 && yy < sh; ++yy)
                 for (int xx = x0; xx < x1 && xx < sw; ++xx, ++n) {
                     const uint8_t* s = src + (size_t(yy) * sw + xx) * 4;
-                    sum[0] += uint32_t(s[0]) * s[3]; sum[1] += uint32_t(s[1]) * s[3]; sum[2] += uint32_t(s[2]) * s[3];
+                    const uint32_t weight = data ? 1 : s[3];
+                    for (int k = 0; k < 3; ++k) sum[k] += s[k] * weight;
                     alpha += s[3];
                 }
             uint8_t* d = dst + (size_t(y) * dw + x) * 4;
-            for (int k = 0; k < 3; ++k) d[k] = uint8_t(alpha ? (sum[k] + alpha / 2) / alpha : 0);
+            const uint32_t total = data ? n : alpha;
+            for (int k = 0; k < 3; ++k) d[k] = uint8_t(total ? (sum[k] + total / 2) / total : 0);
             d[3] = uint8_t(n ? (alpha + n / 2) / n : 0);
         }
     }
@@ -247,7 +250,7 @@ void resample(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) 
 
 } // namespace
 
-bool PagedSource::decode(const PagedImage::Page& page, int w, int h, uint8_t* rgba) const {
+bool PagedSource::decode(const PagedImage::Page& page, int w, int h, uint8_t* rgba, bool data) const {
     if (page.file_id == 0 || page.size == 0 || w <= 0 || h <= 0) return false;
     try {
         MftData entry;
@@ -267,7 +270,7 @@ bool PagedSource::decode(const PagedImage::Page& page, int w, int h, uint8_t* rg
             ++level;
         const castlemist::atex::Image im = castlemist::atex::decode(t, level);
         if (im.width <= 0 || im.height <= 0 || im.rgba.size() < size_t(im.width) * im.height * 4) return false;
-        resample(im.rgba.data(), im.width, im.height, rgba, w, h);
+        resample(im.rgba.data(), im.width, im.height, rgba, w, h, data);
         return true;
     } catch (const std::exception&) {
         return false;
@@ -279,15 +282,16 @@ PagedSource::CellCount PagedSource::render_cell(const PagedImage& image, int col
     CellCount count;
     const size_t n = size_t(w) * h;
     std::memset(rgba, 0, n * 4);
+    auto draw = [&](uint8_t* o, const uint8_t* s) { image.data ? (void)std::memcpy(o, s, 4) : paged_blend(o, s); };
     int guard = 0;  // a damaged chain cannot loop
     for (const PagedImage::Page* p = image.at(col, row); p && guard <= int(image.pages.size()); ++guard) {
         if (p->file_id == 0) {
-            for (size_t k = 0; k < n; ++k) paged_blend(rgba + k * 4, p->rgba);
+            for (size_t k = 0; k < n; ++k) draw(rgba + k * 4, p->rgba);
         } else {
             ++count.textured;
             scratch.resize(n * 4);
-            if (decode(*p, w, h, scratch.data())) {
-                for (size_t k = 0; k < n; ++k) paged_blend(rgba + k * 4, scratch.data() + k * 4);
+            if (decode(*p, w, h, scratch.data(), image.data)) {
+                for (size_t k = 0; k < n; ++k) draw(rgba + k * 4, scratch.data() + k * 4);
             } else {
                 ++count.missing;
                 paged_missing_block(w, h, rgba);

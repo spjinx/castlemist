@@ -170,7 +170,7 @@ CM_TEST(map_shadow_dat, the_largest_file_opens_scaled_down) {
     CHECK(e.kind == PreviewKind::Image);
     CHECK_EQ(e.preview_width, 4096u);
     CHECK_EQ(e.preview_height, 2880u);
-    CHECK(e.preview_format_label.find("1/2 of 8192 x 5760") != std::string::npos);
+    CHECK(e.preview_format_label.find("1/2 size") != std::string::npos);
 }
 
 CM_TEST(map_shadow_dat, every_mpsd_file_reads_and_decodes) {

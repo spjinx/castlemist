@@ -2,7 +2,10 @@
 /// @brief The menu bar and the three window procedures.
 
 #include "detail/app_state.h"
+#include "detail/atlas_export.h"
+#include "detail/background_open.h"
 #include "detail/content_links.h"
+#include "detail/homestead_open.h"
 #include "detail/index_build.h"
 #include "detail/map_window.h"
 #include "detail/model_view_input.h"
@@ -38,6 +41,7 @@ HMENU build_menu() {
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_LOAD_TEMPLATE, L"Load Struct &JSON... (gw2_packfile.json)");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_LOAD_KEYS, L"Load String &Keys... (textkeys.csv)");
     AppendMenuW(g_file_menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_PNG, L"Export Picture as P&NG...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_COMPRESSED, L"Export &Compressed (Before)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_DECOMPRESSED, L"Export &Decompressed (After)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_GLTF_MODEL, L"Export &glTF (Model)...");
@@ -49,10 +53,13 @@ HMENU build_menu() {
     // A map export option, on by default. Torches, waterfalls and rain keep their sound.
     AppendMenuW(g_file_menu, MF_STRING | (map_export_sounds() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_MAP_SOUNDS,
                 L"&Prop and Weather Sounds in Map Exports");
+    AppendMenuW(g_file_menu, MF_STRING | (map_export_stars_3d() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_STARS_3D,
+                L"3D &Stars in Map Exports (Unity)");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_UNITY, L"Export to &Unity Project...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_UNITY_PROJECT, L"Choose Unity Pro&ject...");
     AppendMenuW(g_file_menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXIT, L"E&xit");
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_PNG, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_COMPRESSED, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_DECOMPRESSED, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL, MF_GRAYED | MF_DISABLED);
@@ -68,10 +75,13 @@ HMENU build_menu() {
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_NPC_CATALOGUE, L"&NPC catalogue...");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_ARMOR_SETS, L"&Armor sets...");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_CHARACTER_EDITOR, L"Character C&reation (Game 1:1)...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DOWNLOAD_NAMES, L"Download all game &names (GW2 API)");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DOWNLOAD_NAMES, L"Download all game &names (GW2 API, optional)");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_TOKEN,
                 L"Decode &Token / Filename Bytes...");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_MAP_WINDOW, L"&Map Window... (fly / walk a map)");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_HOMESTEAD, L"Open &homestead layout...");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_WHATS_NEW, L"What's ne&w in the last game update...");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_MANIFESTS, L"Man&ifests... (the game's load lists)");
     AppendMenuW(tools_menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_SETUP, L"Set &up castlemist... (game folder, template, index)");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DATA_STATUS, L"Data &status... (is everything current?)");
@@ -157,8 +167,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         if (g_app == nullptr) {
             break;
         }
-        int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        zoom_by(std::pow(1.1f, static_cast<float>(notches)));
+        zoom_by(std::pow(1.1f, wheel_notches(wparam)));
         return 0;
     }
     case WM_LBUTTONDOWN:
@@ -189,6 +198,10 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             g_app->preview_dragging = false;
             ReleaseCapture();
         }
+        return 0;
+    case WM_CAPTURECHANGED:
+        // Taken away with no WM_LBUTTONUP (BgfxWndProc says when).
+        if (g_app != nullptr) g_app->preview_dragging = false;
         return 0;
     case WM_LBUTTONDBLCLK:
         fit_view();
@@ -248,6 +261,8 @@ void sync_bgfx_view() {
         // playhead and whether it plays (R36), so switching surfaces mid-clip lands on the
         // same frame, and a clip playing in Shader keeps playing here.
         carry_anim_to_bgfx();
+        if (g_app->bgfx_turn_kept) castlemist::gw2bgfxview::set_view_turn(*g_app->bgfx_turn_kept);
+        g_app->bgfx_turn_kept.reset();
         // The effects come from the preview, which has them decoded with their textures.
         const std::shared_ptr<ModelPreview>& preview = g_app->current_entry().kind == PreviewKind::Content
                                                            ? g_app->content_sub.model : g_app->current_entry().model;
@@ -277,6 +292,18 @@ void open_armor_sets(HWND owner) {
     if (const auto& open = castlemist::ui::shell::tool_openers().armor) return open(owner);
     MessageBoxW(owner, L"Armor sets is a window of the browser shell: start castlemist without --classic (a build with the shell).",
                 L"Armor sets", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_whats_new(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().whats_new) return open(owner);
+    MessageBoxW(owner, L"What's new is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"What's new", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_manifests(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().manifests) return open(owner);
+    MessageBoxW(owner, L"Manifests is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Manifests", MB_OK | MB_ICONINFORMATION);
 }
 
 bool open_character_editor(HWND owner) {
@@ -326,8 +353,7 @@ LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         castlemist::gw2bgfxview::on_resize(LOWORD(lparam), HIWORD(lparam));
         return 0;
     case WM_MOUSEWHEEL: {
-        int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        castlemist::gw2bgfxview::zoom(std::pow(0.9f, static_cast<float>(notches)));
+        castlemist::gw2bgfxview::zoom(std::pow(0.9f, wheel_notches(wparam)));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -415,8 +441,7 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         if (g_app == nullptr) {
             break;
         }
-        int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        zoom_by_wheel(notches); // wheel up -> closer
+        zoom_by_wheel(wheel_notches(wparam)); // wheel up -> closer
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -482,6 +507,17 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             }
         }
         return 0;
+    case WM_CAPTURECHANGED:
+        // Taken away with no WM_LBUTTONUP (BgfxWndProc says when): the drag ends where it is.
+        if (g_app != nullptr) {
+            g_app->model_dragging = false;
+            if (g_app->gizmo_dragging) {
+                g_app->gizmo_dragging = false;
+                castlemist::render::gizmo_end();
+                update_gizmo_readout();
+            }
+        }
+        return 0;
     case WM_RBUTTONUP:
         // Right-click clears the map inset preview.
         if (g_app != nullptr && castlemist::render::scene_active() && castlemist::render::scene_focus() >= 0) {
@@ -496,6 +532,35 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         break;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+std::wstring running_export_question() {
+    if (unity_export_running())
+        return L"A Unity export is still running.\n\nQuit anyway? Castlemist will stop Blender "
+               L"and wait for any file updates to finish before closing.";
+    if (world_export_running())
+        return L"A world export is still running.\n\nQuit anyway? The export stops and its folder "
+               L"is left incomplete (no manifest.json, or no .fbx files if Blender was converting).";
+    if (skybox_export_running())
+        return L"A skybox export is still running.\n\nQuit anyway? The export stops and its folder "
+               L"is left marked incomplete: export it again.";
+    if (const std::vector<ExportJobView> jobs = export_job_views(); !jobs.empty())
+        return utf8_to_wide(jobs.front().title) +
+               L" is still running.\n\nQuit anyway? The export stops and its files may be left incomplete: export it again.";
+    return {};
+}
+
+void start_picture_view(HWND hwnd) {
+    if (!castlemist::gfx::initialize(g_app->hwnd_preview))
+        MessageBoxW(hwnd, L"Failed to initialize Direct3D 11. Image preview will be unavailable.", L"castlemist",
+                    MB_ICONWARNING);
+}
+
+void start_model_view(HWND hwnd) {
+    if (!castlemist::render::initialize(g_app->hwnd_model))
+        MessageBoxW(hwnd, L"Failed to initialize Direct3D 11 for the model viewer. 3D preview will be unavailable.",
+                    L"castlemist", MB_ICONWARNING);
+    castlemist::render::set_grid_under_feet(true);   // models open standing up (home_view)
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -1106,16 +1171,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                              0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DATA_BADGE)), g_hinstance,
                              nullptr);
         SetTimer(hwnd, TIMER_DATA_STATUS, kDataStatusPollMs, nullptr);
+        SetTimer(hwnd, TIMER_LOST_VIEWS, kLostViewsMs, nullptr);
 
-        if (!castlemist::gfx::initialize(g_app->hwnd_preview)) {
-            MessageBoxW(hwnd, L"Failed to initialize Direct3D 11. Image preview will be unavailable.",
-                        L"castlemist", MB_ICONWARNING);
+        // The browser shell makes the two views next, one at a time (shell::start_core_view).
+        if (!g_app->embedded) {
+            start_picture_view(hwnd);
+            start_model_view(hwnd);
         }
-        if (!castlemist::render::initialize(g_app->hwnd_model)) {
-            MessageBoxW(hwnd, L"Failed to initialize Direct3D 11 for the model viewer. 3D preview will be unavailable.",
-                        L"castlemist", MB_ICONWARNING);
-        }
-        castlemist::render::set_grid_under_feet(true);   // models open standing up (home_view)
         // The struct template (gw2_packfile.json) is no longer auto-loaded here:
         // it's a multi-megabyte JSON parse that used to run synchronously on
         // every startup whether or not the user ever opens the Structure tab or
@@ -1344,9 +1406,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         on_index_build_done(hwnd, wparam);
         return 0;
     case WM_APP_GLTF_EXPORT_DONE:
-        // lparam != 0: Export World (Map)'s report; 0: a model glTF export.
-        if (lparam != 0) on_world_export_done(hwnd, lparam);
-        else on_gltf_export_done(hwnd);
+        // wparam 0: Export World (Map)'s report; 1: a model glTF export.
+        if (wparam == 0) on_world_export_done(hwnd, lparam);
+        else on_gltf_export_done(hwnd, lparam);
         return 0;
     case WM_APP_VRCHAT_MODEL_DONE:
         on_vrchat_model_done(hwnd, wparam != 0, lparam);
@@ -1355,6 +1417,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         on_skybox_export_done(hwnd, lparam);
         return 0;
     case WM_APP_CMAP_DONE:
+        on_content_map_renewed(hwnd);
         on_main_cmap_done(hwnd);
         return 0;
     case WM_APP_DATA_STATUS_REFRESH:
@@ -1372,11 +1435,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_NAME_GUESSES_DONE:
         on_name_guesses_done();
         return 0;
+    case WM_APP_SURFACES_DONE:
+        on_surfaces_done(static_cast<uint64_t>(wparam));
+        return 0;
     case WM_APP_ASSET_AGES_DONE:
         on_asset_ages_done(wparam, lparam);
+        if (renewing_content_map()) renew_content_map(hwnd);   // its line stays over the dating's
         return 0;
     case WM_APP_VIDEO_SUBS_DONE:
         on_video_subtitles_done(lparam);
+        return 0;
+    case WM_APP_BACKGROUND_READ:
+        on_background_read(wparam);
         return 0;
     case WM_APP_MAP_NAMES_DONE:
         on_map_names_done();
@@ -1466,6 +1536,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_TOOLS_ARMOR_SETS:
             open_armor_sets(hwnd);
             return 0;
+        case ID_TOOLS_MANIFESTS:
+            open_manifests(hwnd);
+            return 0;
+        case ID_TOOLS_WHATS_NEW:
+            open_whats_new(hwnd);
+            return 0;
         case ID_TOOLS_CHARACTER_EDITOR:
             open_character_editor(hwnd);
             return 0;
@@ -1480,6 +1556,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_TOOLS_MAP_WINDOW:
             prompt_map_window(hwnd);
+            return 0;
+        case ID_TOOLS_HOMESTEAD:
+            ask_homestead_layout(hwnd);
             return 0;
         case ID_VIEW_TEXTURE_GALLERY:
             open_texture_gallery(hwnd);
@@ -1507,6 +1586,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_FILE_LOAD_KEYS:
             do_load_keys(hwnd);
+            return 0;
+        case ID_FILE_EXPORT_PNG:
+            do_export_png(hwnd);
             return 0;
         case ID_FILE_EXPORT_COMPRESSED:
             do_export(hwnd, true);
@@ -1537,6 +1619,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             SetWindowTextW(g_app->hwnd_status_label,
                            map_export_sounds() ? L"Map exports now include prop and weather sounds."
                                                : L"Map exports now leave prop and weather sounds out.");
+            return 0;
+        case ID_FILE_EXPORT_STARS_3D:
+            set_map_export_stars_3d(!map_export_stars_3d());
+            if (g_file_menu)
+                CheckMenuItem(g_file_menu, ID_FILE_EXPORT_STARS_3D,
+                              MF_BYCOMMAND | (map_export_stars_3d() ? MF_CHECKED : MF_UNCHECKED));
+            SetWindowTextW(g_app->hwnd_status_label,
+                           map_export_stars_3d() ? L"Map exports now give Unity real 3D stars. The sky pictures have none."
+                                                 : L"Map exports now have the stars in the sky pictures.");
             return 0;
         case ID_FILE_EXPORT_UNITY:
             do_export_unity(hwnd);
@@ -1799,7 +1890,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // keyframed motion (character/boss/weapon models); mounts/props embed only a
             // static zeropose, so there's nothing to auto-play there.
             if (playing && castlemist::render::current_animation() == -1) {
-                int motion = castlemist::render::first_motion_animation();
+                int own = 0;   // its own clips come first, then the shared banks'
+                if (g_app->has_loaded_entry && g_app->current_entry().model)
+                    for (const uint32_t bank : g_app->current_entry().model->animClipBank) {
+                        if (bank) break;
+                        ++own;
+                    }
+                int motion = castlemist::render::first_motion_animation(own);
                 if (motion >= 0) {
                     SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, motion + 1, 0); // item0 = bind
                     castlemist::render::set_animation(motion);
@@ -1947,6 +2044,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             request_data_status_refresh();
             return 0;
         }
+        if (wparam == TIMER_LOST_VIEWS) {
+            check_lost_views();
+            return 0;
+        }
         // The two surfaces are alternate modes on the same pane, and each advances its clip
         // from its own clock while it paints: the one on screen is repainted, and only while
         // the next frame can differ. A repaint that cannot change the picture -- Play left on
@@ -1981,20 +2082,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // Closing during Export World would leave a half-written folder and,
         // before the job object, an orphaned Blender: ask first (review I5).
         // A skybox export likewise (R24 M1): it may be waiting out a file
-        // another program holds.
-        if (world_export_running() || skybox_export_running() || unity_export_running()) {
-            const wchar_t* q =
-                unity_export_running()
-                    ? L"A Unity export is still running.\n\nQuit anyway? Castlemist will stop Blender "
-                      L"and wait for any file updates to finish before closing."
-                : world_export_running()
-                    ? L"A world export is still running.\n\nQuit anyway? The export stops and its folder "
-                      L"is left incomplete (no manifest.json, or no .fbx files if Blender was "
-                      L"converting)."
-                    : L"A skybox export is still running.\n\nQuit anyway? The export stops and its folder "
-                      L"is left marked incomplete: export it again.";
-            const int a = MessageBoxW(hwnd, q, L"castlemist", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+        // another program holds. And a model's, a character's or an NPC's.
+        if (const std::wstring q = running_export_question(); !q.empty()) {
+            const int a = MessageBoxW(hwnd, q.c_str(), L"castlemist", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
             if (a != IDYES) return 0;
+            for (const ExportJobView& job : export_job_views()) cancel_export_job(job.id);
             cancel_world_export();
             cancel_skybox_export();
             cancel_unity_export();
@@ -2009,6 +2101,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // with it: close it first, so its worker generation is bumped (and its
         // threads start stopping) before the message loop exits.
         close_map_window();
+        stop_homestead();
         close_texture_gallery();
         close_particle_browser();
         KillTimer(hwnd, TIMER_ANIM);
@@ -2019,6 +2112,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         castlemist::snd::shutdown();
         castlemist::gfx::shutdown();
         castlemist::render::shutdown();
+        stop_atlas_export();   // its view goes first
         castlemist::gw2bgfxview::shutdown();
         // The guess worker posts to this window and reads the archive: stop it and
         // wait for it (its read in flight is bounded and cancelled) before g_app goes.
@@ -2026,11 +2120,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // The release-dating job reads the index and posts here: cancel it, wait briefly,
         // and free a result still queued (one still in a step is joined after the loop).
         stop_asset_ages();
+        stop_background_reads();
         stop_struct_reads();
         {
             // Embedded in the browser shell, the shell's loop is the one to end: it does,
             // then runs the same tail as the classic loop (shell_bridge.h, shutdown_core).
             const bool embedded = g_app->embedded;
+            next_names_epoch();   // a search in slices ends here
             delete g_app;
             g_app = nullptr;
             if (embedded) shell::notify(shell::Event{shell::EventKind::CoreClosed});

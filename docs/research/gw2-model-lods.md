@@ -453,3 +453,38 @@ traced, so this is `settings.lodFarMeshes`, UNPROVEN.
 included. Its last level culls below 1% of the screen height, divided by the
 importer's Distance option (`settings.lodPropCullHeight` 0.01, castlemist's
 choice). GW2's prop fade distance is still not traced.
+
+## Amendment 2026-12-29: all 201,165 models counted
+
+`tools/sweep/sweep.py --types MODL --lods`; 178,029 models have a mesh. The era is the estimate from the lowest
+file id (`era_of_min_file_id`).
+
+**The flags are right.** 7,502 meshes in 6,617 models have flag 4 (4,962) or flag 1 (2,540). 7,471 of them (99.6 %)
+use one of twelve materials: AMAT 27352 (5,688), 512093, 57606, 72532, 415464, 72583, 75035, 47469, 79748, 81779,
+512112, 2597500. 7,230 have "lod" in the mesh name or the visibility bone. Flag 1 is not only "the second one":
+most models with it have no flag-4 mesh, above all in the core game.
+
+**The way levels are stored changed after the core game.** Share of the models with 2 to 5 ordinary meshes:
+
+| Era | Index sets in the mesh (`lods[]`) | Marked stand-in |
+|---|---|---|
+| Core | 55 % | 16 % |
+| Heart of Thorns | 69 % | 9 % |
+| Path of Fire | 73 % | 10 % |
+| End of Dragons | 81 % | 3 % |
+| Secrets of the Obscure | 84 % | 6 % |
+| Janthir Wilds | 85 % | 6 % |
+| Visions of Eternity | 75 % | 9 % |
+
+The MODL chunk version (65 to 70) does not tell the era: old files were written again.
+
+**Stand-ins without a flag are rare.** 14 meshes in 10 models have "lod" in the name or bone, one of the twelve
+materials and no flag; in two of the models (1917659, 1676402) it is the only mesh. The other eight: 81039, 526023,
+1769316, 2202263, 3135489, 3374302, 3730978, 3806917. Two more are called "airshiplow" (905457, 1307353). The material alone is no
+proof: 527442 or 3377090 use 27352 for meshes that are no copy. Nor is the name alone: "snowyowlflod" (27218) is the owl
+with folded wings.
+
+**A mesh in the same place with far fewer vertices is no proof either.** 912 models have an unmarked one that is on
+show together with the larger mesh. The ones looked at are layers, not copies: the body under fur (3372465), a rock
+creature's core under its plates (3443043), a blade under its wrapping (218037), ropes (740656), the second side of
+ribbons, glows. Hiding by shape would take parts away.

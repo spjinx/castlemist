@@ -71,6 +71,9 @@ struct WorldFolderOptions {
     /// Bake the approximate sky (sky_export.h SkyExportOptions::approximate);
     /// off by default, recorded as the manifest setting skyApproximate.
     bool skyApproximate = false;
+    /// "3D stars" (star_export.h): the sky is baked without its stars and they go out as
+    /// environment.stars, which the Unity importer builds as a live dome. CLI --stars-3d.
+    bool stars3d = false;
     /// Foliage records (world-foliage spec D7). All is also File > Export World (Map)...'s choice.
     FoliageExport foliage = FoliageExport::All;
     /// The unityTerrain tiles (world-foliage spec D7, world_unity_terrain.h); CLI --no-unity-terrain clears it.
@@ -123,19 +126,31 @@ struct ManifestModel { uint32_t index = 0, fileId = 0; bool ok = false;
                        uint64_t triangles = 0, textureBytes = 0; std::vector<std::string> clips, darkDecalMaterials;
                        nlohmann::json uvScroll = nlohmann::json::array();
                        int meshes = 0, materialCount = 0; nlohmann::json wind;
+                       std::vector<std::string> tintMaterials;   ///< foliage.models[].tintMaterials
                        /// world_lods.h model_lods_json, written as models[].lods; null = left out.
                        nlohmann::json lods;
                        /// Task 15d: per materials.json entry, its material key
                        /// (models[].materialKeys, left out when empty).
-                       std::vector<std::string> materialKeys; };
+                       std::vector<std::string> materialKeys;
+                       /// world_looks.h model_looks_json, written as models[].looks; empty = left out.
+                       nlohmann::json looks;
+                       /// The named set of materials this entry has (world::PropModel::permutation as a
+                       /// word), "" = the model's first; written as models[].permutation when set.
+                       std::string permutation;
+                       /// models[].colorMaterials: the materials that take instances[].color.
+                       std::vector<std::string> colorMaterials;
+                       /// models[].colorLayers: the materials with more than one colour texture (gw2-map-layers.md).
+                       nlohmann::json colorLayers = nlohmann::json::array();
+                       /// models[].hiddenParts: clip name ("" = none) -> the mesh nodes it hides; null = left out.
+                       nlohmann::json hiddenParts; };
 
 /// @brief One written cell. Empty albedo / water paths are written as null.
 ///        An empty foliageFile writes `foliage: null`; else {file, records,
-///        colliderTrees, triangles} (world-foliage spec "manifest.json additions").
+///        colliderTrees, triangles, colors when it has any} (world-foliage spec "manifest.json additions").
 struct ManifestCell { const castlemist::world::Cell* cell = nullptr; std::string glb, albedo, water; int albedoW = 0, albedoH = 0;
                       size_t colliderParts = 0, colliderTriangles = 0;
                       std::vector<uint32_t> propColliders;   ///< props with their own PropCollider_<prop> node
-                      std::string foliageFile; size_t foliageRecords = 0, colliderTrees = 0; uint64_t foliageTriangles = 0; };
+                      std::string foliageFile, foliageColors; size_t foliageRecords = 0, colliderTrees = 0; uint64_t foliageTriangles = 0; };
 
 /// @brief Everything world_manifest_json needs. `sky` and `spawn` are null or
 ///        their spec objects; only the schema's keys are copied (sky: json,
@@ -162,6 +177,8 @@ struct WorldManifestInput {
     /// model, material, slots, models, usedByMeshes}]}, written as sharedMaterials; null = left out.
     nlohmann::json sharedMaterials;
     std::function<std::string(uint32_t propIndex)> clipOf;   ///< "" = null
+    /// instances[].look: a prop's position in its model's looks, -1 = the model as it is.
+    std::function<int(uint32_t propIndex)> lookOf;
     /// The decoded colour lookup texture: {fileId, path (relative to the folder),
     /// layout} or null; environment.effect.clut is set only when fileId matches.
     nlohmann::json environmentClut;
@@ -171,6 +188,8 @@ struct WorldManifestInput {
     nlohmann::json cloudTextures;
     /// The texture sky cards' textures written: {"<fileId>": path relative to the folder} or null.
     nlohmann::json cardTextures;
+    /// environment.stars as write_live_stars() returned it (star_export.h), or null = left out.
+    nlohmann::json liveStars;
     /// The water preset's textures written (fileId string -> "environment/water_<fileId>.png"), 2026-10-25.
     nlohmann::json waterTextures;
     /// WP07: the cube chunk's cubemap files written: {"<fileId>": {file: path relative to the folder or null,

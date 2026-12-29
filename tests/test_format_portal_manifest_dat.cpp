@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -60,6 +61,9 @@ CM_TEST(portal_manifest_dat, every_prlt_reads_and_model_types_match_the_files) {
     std::unordered_map<uint32_t, std::string> facts;
     db::load_entry_facts([&](uint32_t base, const char* kind, uint32_t, uint32_t) { facts.emplace(base, kind ? kind : ""); });
 
+    const db::ContainerTable containers = db::load_containers();
+    std::unordered_map<uint32_t, std::optional<std::string>> classes_of;   // by file id; nullopt: not in the archive
+
     size_t files = 0, failed = 0, maps = 0, starts = 0, models = 0, null_models = 0, missing = 0, redirectors = 0;
     size_t biggest = 0;
     std::map<uint16_t, size_t> versions;
@@ -93,15 +97,22 @@ CM_TEST(portal_manifest_dat, every_prlt_reads_and_model_types_match_the_files) {
                         ++null_models;
                         continue;
                     }
-                    uint32_t mbase = 0, mrow = 0;
-                    if (!mft_row_of_file_id(dat, pm.file_id, mbase, mrow)) {
+                    // The files name the same models over and over: each is looked up once.
+                    const auto [known, first] = classes_of.try_emplace(pm.file_id);
+                    if (first) {
+                        uint32_t mbase = 0, mrow = 0;
+                        if (mft_row_of_file_id(dat, pm.file_id, mbase, mrow)) {
+                            const auto f = facts.find(mbase);
+                            const std::string& container = containers[mbase];
+                            known->second = container != "MODL" ? "not a model (" + container + ")"
+                                                                : model_class(f == facts.end() ? std::string() : f->second);
+                        }
+                    }
+                    if (!known->second) {
                         ++missing;
                         continue;
                     }
-                    const auto f = facts.find(mbase);
-                    const std::string container = db::lookup(mbase).container;
-                    const std::string cls = container != "MODL" ? "not a model (" + container + ")"
-                                                                : model_class(f == facts.end() ? std::string() : f->second);
+                    const std::string& cls = *known->second;
                     by_type[pm.type][cls]++;
                     by_flags[pm.flags][cls]++;
                 }

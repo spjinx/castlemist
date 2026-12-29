@@ -32,7 +32,52 @@ metadata:
 **World export `environment` block (2026-10-22).** manifest.json gains `environment` (contract: lights / haze / effect / zones, schema `tools/world/castlemist-world.schema.json`). `parseMapEnv` now also keeps every light of the preset in stored order (`MapEnvLight::lights`), `shadowInfluence` and `backlightColor`/`backlightIntensity` (byte3 read B,G,R like the lights; backlight order UNPROVEN). `parseMapSky` reads `dataGlobal->effect[]` (ptr_array_ptr of PackMapEnvDataEffectV*, `MapSky::effect`, `has` bits per field: V29 has glow, tintColor, saturation, tintAmount, glowLevel, glowAmplify; V50 adds tintTargetColor, tintFocus, focalDepth, focalRange; V76 the ssao*, flags, clutTexturePath). Effect byte4 colours read B,G,R,A like haze (UNPROVEN for effect). Light colours: since c8e3791 (2026-10-14) parseMapEnv already reads byte 2 as red, as the client does; the gw2-sky.md §A.3 sentence "reads them in stored order" predates that fix and is stale (sky_export.cpp copies sunColor unswapped, correctly). **CLUTs:** a scan of all 287 mapc files found 24 distinct `clutTexturePath` files; every one is a plain uncompressed DDS, 256 x 16, BGRA8 (pf flags 0x41 or 0x40), no depth, no mips: a 16-slice strip of 16 x 16 — red along x within a slice, green down the rows (row 0 = green 0), blue = slice index. Most are near-identity. Slot 2 (alternate) never has one; e.g. Mists vault 3560860 has 3560857 in slots 0/1 only, Queensdale 192711 has none. The export writes `environment/clut_<id>.png` flipped vertically (green 0 on the bottom row: Unity LUT-strip convention) and says so in `clutLayout.greenZero`. How the client samples the CLUT is not traced (UNPROVEN). Height: map z maps to the GW2_<id> root's local y as y = -z, no offset (cells sit at map_to_unity(origin)), so `heightRangeUnity` = sorted (-h0, -h1).
 
 **World export `mapLights`: every `lght` field (WP07, 2026-11-19).** Template PackMapLights_4E620 (lght v19, the version of the test maps); read by field name in `Extractor::parseMapLights`, written by `world_manifest.cpp` `map_lights_json` / `map_lights_extra_json`. Everything is as stored; meanings beyond the field names are UNPROVEN unless said.
-- Per light (`mapLights.lights[]`, point and spot): `unity` (map_to_unity(position), map units), `color` (bytes 2, 1, 0 as R, G, B, the env lights' order; LIKELY for lght, 2026-12-22: of the 2,550 coloured point lights that sit within 60 units of a torch or campfire prop on 215 maps, 2,080 (82%) have byte 2 above byte 0, against 57% of the lights far from one, and fire light is red, not blue: [gw2-proofs.md](gw2-proofs.md)) and `colorBytes` (file order), `intensity` (negative = subtractive in the data; 552 of 1048 on Lowland Shore), `near` / `far` (nearDistance / farDistance, map units), `flags` (raw; values 4, 5, 8, 9, 40, 72, 73 seen, meaning UNPROVEN), `spot`, `layers` (laye ids of the light's group), `curve` (the group's first flicker curve: gust, gustFreq, noise, phase, offset, amplitude, type). WP07 adds `group` (the group's guid as a decimal string: laye lights[] names groups by it) and `groupIndex` (into `data.groups`). Spots also have `unityDirection`, `innerAngle` / `outerAngle` (radians, read as half angles, UNPROVEN) and, from WP07, `unityUp` (map_to_unity(upDirection); all zero on Syntri's spots), `texture` (textureName fileId or null: a projected cookie, inference), `shadowTexture` (shadowData->shadowFilename or null) and `lods` (lodData[2] inline: distance, flags, lightFlags, colorBytes, intensity, near, far, innerAngle, outerAngle).
+- Per light (`mapLights.lights[]`, point and spot): `unity` (map_to_unity(position), map units), `color` (bytes 2, 1, 0 as R, G, B: "The light maths" below) and `colorBytes` (file order), `intensity` (one less than the strength: "The light maths"), `near` / `far` (nearDistance / farDistance, map units), `flags` (raw; values 4, 5, 8, 9, 40, 72, 73 seen, meaning UNPROVEN), `spot`, `layers` (laye ids of the light's group), `curve` (the group's first flicker curve: gust, gustFreq, noise, phase, offset, amplitude, type). WP07 adds `group` (the group's guid as a decimal string: laye lights[] names groups by it) and `groupIndex` (into `data.groups`). Spots also have `unityDirection`, `innerAngle` / `outerAngle` (radians, read as half angles, UNPROVEN) and, from WP07, `unityUp` (map_to_unity(upDirection); all zero on Syntri's spots), `texture` (textureName fileId or null: a projected cookie, inference), `shadowTexture` (shadowData->shadowFilename or null) and `lods` (lodData[2] inline: distance, flags, lightFlags, colorBytes, intensity, near, far, innerAngle, outerAngle).
 - `mapLights.data` (WP07): `groups[]` {guid, spot, broadId, lights, curves[] (every curve of the group, not just the first)} in reading order (point groups, then spot groups); `portals[]` {guid, broadId, points (x,y,z map), data[] {fadeCamera, fadeLight, lighten, darken}}; `volumes[]` {guid, name, position (map) + unity, extents, rotation, intensities[2], pack[4], flags, broadId, floodPoints, images[] {file, dims, format, bytes}} (the image pixels are not exported); `maxBroadId`, `maxLightVsConstants`.
 - Counts on the WP07 re-exports: Lowland Shore 1048 lights in 524 groups, 1 portal light, 0 volume lights; Janthir Syntri 326 lights in 163 groups, 0 portal, 0 volume.
-- Still not read from the game: what the flag bits, curve units, broadId, portal and volume records and spot LODs do in the client; time-of-day behaviour of map lights.
+- Still not read from the game: broadId, portal and volume records and spot LODs; what moves a light between its two states.
+
+## The light maths
+
+2026-12-29. Read from Gw2-64.exe and its built-in shaders, nothing run. `world_lights.cpp` and `map_light.h` do it.
+
+**A point light** (pixel shader 1586), per pixel:
+
+    amount = saturate((far - distance) * w) * saturate(N . L) * colour
+
+The falloff is a straight line: full up to `nearDistance`, 0 at `farDistance`. w = 1 / (far - near): it must have that
+unit, but the code that sets it was not found. The sum goes into the light buffer x 0.25, with no shine. The game's
+forward shader (vertex shader 1435) does the same sum.
+
+**A spot light** (pixel shader 1592) takes that x saturate(cos(angle) * x + y), full inside `innerAngle` and 0 at
+`outerAngle` (`FUN_140afca50`: half angles, radians). It also has shine, and a picture on 65% of them. We draw neither.
+
+**Two records are one light** (`FUN_140c8ea60`, `FUN_140c8d050`). Each `lght` group is exactly two records, the two
+states of one light, and one curve. The client mixes them by a weight. Which moves it was not read. Over all maps
+1,657 lights are off in the first and on in the second, 38 the other way round, and 110,068 are on in both. So the
+second is taken as night: LIKELY.
+
+**Strength.** `intensity` is stored one lower than it is: -1 is off, 0 is 1. So the "negative" lights are just dim.
+
+    strength = (curve(t) + intensity) * amplitude        flag 0x2: intensity + 1, no curve
+
+**The flicker curve**: `phase` is the period in seconds, `offset` a shift, `curveType` one bit of 18, the same shapes as
+the effects' (`fx::curve_preset`). `noise` adds sin(2a) cos(a + 0.7) noise / 2, with a = pi x the share of the period.
+`gust` and `gustFreq` add a slow wander. Type 0x40000 is another kind, a random walk between waves (`FUN_140e1e3c0`):
+`gust` is its speed, `phase` how even it is, and strength = value x amplitude + intensity. Fires use it.
+
+**Colour bytes** are B, G, R, in `lght` and in a model's `lightData` (`FUN_140cde5c0`; castlemist read the model lights
+the wrong way round before). The mean of all placed lights is then 163, 149, 118: warm, as fire is.
+
+**A model's lights** sit on a bone, colour x `intensity`, reach not scaled by the prop's size. The game shows up to 27 at
+once, picked by brightness, reach and distance; `light_score` is its sum.
+
+**Counts** (289 maps): 113,262 placed lights on 280 maps, 9,138 of them spots; the median map has 224, the most 2,409.
+Strength median 0.39 + 1, reach median 600. 227 model lights, 96 of them off.
+
+**castlemist's choices**: the 48 best lights in view (the last ones fade), no shadows, spot shine and pictures left out.
+
+**Unity** (2026-12-29, `GW2Lights.cs`): one Light per pair, in its day state (the night state on the maps that start at
+night), with `strength` as its intensity. Baked as before, or VRC Light Volumes point lights as before. The flicker runs
+only there, in `GW2LightFlicker` (Udon), with the curves above; a baked light holds its mean. An export without `strength`
+imports as before. A model's light still has its reach scaled by the prop's size, unlike the game.

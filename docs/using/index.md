@@ -31,3 +31,4 @@ Windows that do one job. [All tools](tools/index.md).
 | [Character Ripper](tools/character-ripper.md) | [Character Creation](tools/character-creation.md) | [Armor sets](tools/armor-sets.md) |
 | [NPC catalogue](tools/npc-catalogue.md) | [Map Window](tools/map-window.md) | [Particle Browser](tools/particle-browser.md) |
 | [Texture Gallery](tools/texture-gallery.md) | [Chat links and tokens](tools/chat-links.md) | [Themes and window](tools/settings.md) |
+| [Photo mode](tools/photo-mode.md) | | |

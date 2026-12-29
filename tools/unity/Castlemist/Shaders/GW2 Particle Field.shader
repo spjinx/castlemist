@@ -6,19 +6,24 @@
 //   particle drifts along the field direction, wobbles by the deviation, and is wrapped around the
 //   camera; the tile sits ahead of the camera (T / 2 + 65 units along the view). Alpha = opacity x
 //   twinkle x the tile-edge fade 1 - (2p - 1)^4, capped at |map z| / 100, on for lifetime and off for
-//   period. Colour = 2 x the frame; alpha x the texture's. Soft against the scene over 120 units.
+//   period (both 0: always on; the client's 0 / 0 saturates to it). Colour = 2 x the frame; alpha x the
+//   texture's. Soft against the scene over 120 units.
 // Vertex streams (ParticleFields.cs builds them): COLOR = (corner u, corner v, seed, opacity),
 // TEXCOORD0 = half size (x, y) GW2 units, TEXCOORD1 = (angle, spin rad/s),
 // TEXCOORD2 = (frame, corner tag).
-// Blend: additive (flag 0x20, MAP_ENV_PFIELD_BLEND; its state 0x141d84b28 read as SrcAlpha One,
-// UNPROVEN). Cutouts (clipAA..FC) are not ported: map 3811773 has none.
+// Type 0 (rain, 0x141d78280): no wobble; the quad lies along the fall and turns to the eye.
+// Blend: flag 0x20 adds (its state 0x141d84b28 read as SrcAlpha One, UNPROVEN), 0x40 lies over (likely).
+// When it shows (0x140ca5de0): flag 0x2 by day, 0x4 by night, both only with the camera above the water; 0x8 with
+// the camera under it. All x (camera height / 10, at most 1)^2. _ShowIn holds the three, GW2DayNight turns
+// _DayWeight. _ShowIn -1: a material from before 2026-12-29, drawn as it was until the map is imported again.
+// Cutouts (clipAA..FC): up to 6 boxes that hide the particles inside.
 Shader "Castlemist/GW2 Particle Field"
 {
     Properties
     {
         _MainTex ("Texture (texPath)", 2D) = "white" {}
         [Header(PackMapEnvDataPField)]
-        _FieldType ("type (1: horizontal wobble, 2: full)", Float) = 2
+        _FieldType ("type (0: rain, 1: horizontal wobble, 2: full)", Float) = 2
         _Extent ("extent: tile size, GW2 units", Float) = 54464
         _Deviation ("deviation, GW2 units", Float) = 0
         _Speed ("speed (min, max), deviationSpeed (min, max)", Vector) = (1, 1, 1, 1)
@@ -26,6 +31,29 @@ Shader "Castlemist/GW2 Particle Field"
         _Life ("period (min, max), lifetime (min, max) s", Vector) = (0, 0, 0, 0)
         _Frames ("frame offset, cols, rows, fps", Vector) = (0, 1, 1, 0)
         _Visibility ("Visibility", Range(0, 1)) = 1
+        _ShowIn ("shows by day, by night, under water", Vector) = (-1, -1, -1, 0)
+        _WaterZ ("the water's height, map z", Float) = 1000000000
+        _DayWeight ("Day (1) or night (0)", Range(0, 1)) = 1
+        [Enum(Add, 1, Over, 10)] _DstBlend ("Blend", Float) = 1
+        _Cuts ("cutout boxes (0..6)", Float) = 0
+        [HideInInspector] _Cut0X ("cutout 0 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut0Y ("cutout 0 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut0Z ("cutout 0 z", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut1X ("cutout 1 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut1Y ("cutout 1 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut1Z ("cutout 1 z", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut2X ("cutout 2 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut2Y ("cutout 2 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut2Z ("cutout 2 z", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut3X ("cutout 3 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut3Y ("cutout 3 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut3Z ("cutout 3 z", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut4X ("cutout 4 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut4Y ("cutout 4 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut4Z ("cutout 4 z", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut5X ("cutout 5 x", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut5Y ("cutout 5 y", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _Cut5Z ("cutout 5 z", Vector) = (0, 0, 0, 0)
         [Header(Map frame)]
         _UnityScale ("Unity units per GW2 unit", Float) = 0.0254
         [ToggleUI] _SoftFade ("Soft against the scene (needs a depth texture)", Float) = 1
@@ -35,7 +63,7 @@ Shader "Castlemist/GW2 Particle Field"
         Tags { "Queue" = "Transparent" "RenderType" = "Transparent" "IgnoreProjector" = "True" "PreviewType" = "Plane" }
         Pass
         {
-            Blend SrcAlpha One
+            Blend SrcAlpha [_DstBlend]
             ZWrite Off
             Cull Off
             CGPROGRAM
@@ -49,7 +77,9 @@ Shader "Castlemist/GW2 Particle Field"
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             float4 _CameraDepthTexture_TexelSize;
             float _FieldType, _Extent, _Deviation, _Visibility, _UnityScale, _SoftFade;
-            float4 _Speed, _Direction, _Life, _Frames;
+            float4 _Speed, _Direction, _Life, _Frames, _ShowIn;
+            float _DayWeight, _WaterZ, _Cuts;
+            float4 _Cut0X, _Cut0Y, _Cut0Z, _Cut1X, _Cut1Y, _Cut1Z, _Cut2X, _Cut2Y, _Cut2Z, _Cut3X, _Cut3Y, _Cut3Z, _Cut4X, _Cut4Y, _Cut4Z, _Cut5X, _Cut5Y, _Cut5Z;
             // the object is a child of the map root at identity (ParticleFields.cs): its matrices are the map frame
 
             struct appdata
@@ -92,7 +122,16 @@ Shader "Castlemist/GW2 Particle Field"
                 float r0 = dot(p, p);
                 float3 q;
                 float tw;
-                if (_FieldType < 1.5)
+                bool old = _ShowIn.x < 0;
+                float height = saturate(abs(cam.z) / 10);
+                float seen = _Visibility * (old ? 1 : height * height * (cam.z > _WaterZ ? _ShowIn.z : lerp(_ShowIn.y, _ShowIn.x, _DayWeight)));
+                if (_FieldType < 0.5)
+                {
+                    // type 0: drift by speed x time x 2000 / T, no wobble
+                    q = p + _Direction.xyz * (lerp(_Speed.x, _Speed.y, s) * t * (2000 / T));
+                    tw = min(Wave(r0 * s) * seen * 4, 1);
+                }
+                else if (_FieldType < 1.5)
                 {
                     // type 1: drift by speed x time x 100 / T, wobble in x and y only
                     float h = r0 * s;
@@ -104,7 +143,7 @@ Shader "Castlemist/GW2 Particle Field"
                     float x = ph - w1.x;   // r0.x = ph - wave(a)
                     float3 w2 = Wave(float3(x, a * 2.223, a * 3.223 + 0.1234));
                     q.xy += float2(w1.y * w2.x, w2.y + w2.z) * (_Deviation / T);
-                    tw = min(w1.z * _Visibility * 4, 1);
+                    tw = min(w1.z * seen * 4, 1);
                 }
                 else
                 {
@@ -116,7 +155,7 @@ Shader "Castlemist/GW2 Particle Field"
                     float4 w = float4(Wave(float3(x + 0.5, x * 0.5, 2 * x + 0.5)), Wave(h * 100 + ph * 4));
                     q += w.xyz * (_Deviation / T);
                     tw = w.w * w.w; tw *= tw;
-                    tw *= _Visibility;
+                    tw *= seen;
                 }
                 float3 wrapped = frac(q - camT);
                 float3 g = (wrapped + camT) * T;                         // map units
@@ -125,6 +164,15 @@ Shader "Castlemist/GW2 Particle Field"
                 float sn, cs;
                 sincos(ang, sn, cs);
                 float3 right = UNITY_MATRIX_V[0].xyz, up = UNITY_MATRIX_V[1].xyz;
+                if (_FieldType < 0.5)
+                {
+                    // the streak along the fall, turned to the eye (its width falls to 0 where one looks along it)
+                    float3x3 o2w = (float3x3)unity_ObjectToWorld;
+                    float3 fall = mul(o2w, MapToLocal(_Direction.xyz)), eye = mul(o2w, MapToLocal(g - cam));
+                    fall /= max(length(fall), 1e-6);
+                    right = cross(fall, eye / max(length(eye), 1e-6));
+                    up = -fall;
+                }
                 float3 ax = (cs * right + sn * up) * v.size.x, ay = (cs * up - sn * right) * v.size.y;
                 float2 c = v.color.xy * 2 - 1;
                 float3 world = mul(unity_ObjectToWorld, float4(MapToLocal(g), 1)).xyz + (ax * c.x + ay * c.y) * _UnityScale;
@@ -134,13 +182,22 @@ Shader "Castlemist/GW2 Particle Field"
                 float alpha = min(min(edge.x, edge.y), edge.z) * tw * v.color.w;
                 float life = lerp(_Life.z, _Life.w, s), period = lerp(_Life.x, _Life.y, s);
                 float cycle = (life + period) * 0.999995;
-                if (cycle > 0)
+                if (cycle > 0)   // both 0: always on
                 {
                     float ph = frac((s * cycle + t) / cycle);
                     alpha *= 1 - ceil(saturate(ph * cycle - life));
                 }
-                else alpha = 0;
+                else if (old) alpha = 0;
                 alpha = min(abs(g.z) * 0.01, alpha);
+                float4 cut[18] = { _Cut0X, _Cut0Y, _Cut0Z, _Cut1X, _Cut1Y, _Cut1Z, _Cut2X, _Cut2Y, _Cut2Z, _Cut3X, _Cut3Y, _Cut3Z, _Cut4X, _Cut4Y, _Cut4Z, _Cut5X, _Cut5Y, _Cut5Z };
+                float clear = 1;
+                for (int k = 0; k < min((int)_Cuts, 6); ++k)
+                {
+                    float4 h1 = float4(g, 1);
+                    float3 b = min(abs(float3(dot(cut[k * 3], h1), dot(cut[k * 3 + 1], h1), dot(cut[k * 3 + 2], h1)) * 0.85), 1);
+                    clear *= any(b >= 1) ? 1 : max(max(b.x, b.y), b.z);
+                }
+                alpha *= pow(clear, 16);
                 world *= alpha > 0 ? 1 : 0;   // the client collapses an invisible particle
                 o.pos = UnityWorldToClipPos(world);
                 // flipbook: frame + offset over cols x rows, the next frame for the blend

@@ -4,9 +4,13 @@
 
 #include "world_draw.h"
 
+#include "world_ingame.h"
+
+#include "castlemist/world/zone_tint.h"
 #include "detail/mesh_bake.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -32,7 +36,7 @@ bool is_pass2(WorldAlpha a) {
 /// world_shaders::kPropMat's MatCB (register b1).
 struct MatCB {
     float uvOffset[2]; float uvSet; float alphaMode;
-    float textured;    float _pad[3];
+    float textured;    float tint[3];
 };
 static_assert(sizeof(MatCB) == kMatCBBytes, "the owner creates MatCB's buffer with kMatCBBytes");
 
@@ -42,13 +46,9 @@ struct SkinCB {
 };
 static_assert(sizeof(SkinCB) == kSkinCBBytes, "the owner creates SkinCB's buffer with kSkinCBBytes");
 
-/// The props' LOD rule: by the sphere's screen size (radius / distance).
-int screen_lod(float radiusW, float d2, const MeshGPU& m) {
-    const int maxLod = static_cast<int>(m.lodRanges.size()) - 1;
-    if (maxLod <= 0) return 0;
-    const float sr = radiusW / std::sqrt(std::max(d2, 1e-4f));   // ~ tan(angular radius)
-    const int lod = (sr > 0.20f) ? 0 : (sr > 0.06f ? 1 : (sr > 0.02f ? 2 : 3));
-    return std::min(lod, maxLod);
+/// The props' LOD rule, the In-game look's too (game_lod).
+int screen_lod(float radiusW, float d2, const MeshGPU& m, const float* switchAt = nullptr) {
+    return game_lod(radiusW, d2, static_cast<int>(m.lodRanges.size()), switchAt);
 }
 
 } // namespace
@@ -84,6 +84,11 @@ bool upload_mesh(ID3D11Device* dev, const PreparedModel& p, MeshGPU& out) {
         sd.pSysMem = p.skinVerts.data();
         if (FAILED(dev->CreateBuffer(&bd, &sd, &m.vbSkin))) return false;
     }
+    if (!p.uv23.empty() && p.uv23.size() == nv) {
+        bd.ByteWidth = static_cast<UINT>(p.uv23.size() * sizeof(p.uv23[0]));
+        sd.pSysMem = p.uv23.data();
+        if (FAILED(dev->CreateBuffer(&bd, &sd, &m.vbUv23))) return false;
+    }
     bd.ByteWidth = static_cast<UINT>(p.indices.size() * sizeof(uint32_t));
     bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     sd.pSysMem = p.indices.data();
@@ -100,12 +105,58 @@ bool upload_mesh(ID3D11Device* dev, const PreparedModel& p, MeshGPU& out) {
 void swap_diffuses(MeshGPU& mesh, const ModelPreview& preview, const castlemist::world::PropBlit& blit) {
     for (size_t i = 0; i < mesh.materials.size() && i < preview.materials.size(); ++i) {
         PropMatGPU& pm = mesh.materials[i];
+        if (pm.layers) {
+            pm.layers = std::make_shared<PropLayers>(*pm.layers);
+            for (uint32_t& f : pm.layers->files)
+                f = castlemist::world::swapped_texture(preview.materials[i].blitSlots, f, blit);
+        }
         const uint32_t own = pm.m.diffuseFileId;
         const uint32_t to = castlemist::world::swapped_texture(preview.materials[i].blitSlots, own, blit);
         if (to == own) continue;
         pm.m.diffuseFileId = to;
         pm.ownFileId = own;
     }
+}
+
+void recolour(MeshGPU& mesh, const ModelPreview& preview, const std::array<uint8_t, 4>& color) {
+    if (color == std::array<uint8_t, 4>{}) return;
+    const std::array<float, 4> c = castlemist::world::model_color(color);
+    for (size_t i = 0; i < mesh.materials.size() && i < preview.materials.size(); ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const float by = std::pow(c[static_cast<size_t>(k)] * 2.0f, 2.2f);
+            mesh.materials[i].layerTint[k] = by;
+            if (preview.materials[i].placement_tints()) mesh.materials[i].tint[k] = by;
+        }
+    }
+}
+
+void own_falloff(ID3D11Device* dev, MeshGPU& mesh, const std::vector<castlemist::world::PropConstant>& constants) {
+    for (const castlemist::world::PropConstant& c : constants) {
+        if (c.name != "prkfall") continue;
+        uint32_t from = UINT32_MAX;
+        for (const std::vector<SubRange>& subs : mesh.subRanges)
+            for (const SubRange& s : subs)
+                if (s.mesh == static_cast<int>(c.mesh)) from = s.material;
+        if (from >= mesh.materials.size() || !mesh.materials[from].layers) continue;
+        PropMatGPU own = mesh.materials[from];
+        own.layers = std::make_shared<PropLayers>(*own.layers);
+        for (size_t n = 0; n < own.layers->data.count[0]; ++n) std::copy_n(c.value, 2, own.layers->data.b[n]);
+        if (!upload_layers(dev, *own.layers)) continue;
+        const auto to = static_cast<uint32_t>(mesh.materials.size());
+        mesh.materials.push_back(std::move(own));
+        for (std::vector<SubRange>& subs : mesh.subRanges)
+            for (SubRange& s : subs)
+                if (s.mesh == static_cast<int>(c.mesh)) s.material = to;
+    }
+}
+
+void hide_parts(MeshGPU& mesh, const std::vector<int>& hidden) {
+    for (std::vector<SubRange>& subs : mesh.subRanges)
+        for (SubRange& s : subs)
+            if (std::binary_search(hidden.begin(), hidden.end(), s.mesh)) {
+                s.count = 0;
+                mesh.partsHidden = true;
+            }
 }
 
 uint32_t prop_diffuse(const PropMatGPU& pm, const TextureCache& textures) {
@@ -158,7 +209,7 @@ int InstancedBatch::cull_into(const std::vector<InstCPU>& insts, const std::vect
     const bool useSkip = skip && skip->size() == insts.size();
     for (size_t ii = 0; ii < insts.size(); ++ii) {
         const InstCPU& in = insts[ii];
-        if (!in.ready || in.mesh >= meshes.size()) continue;   // model not streamed in yet
+        if (!in.ready || in.hide || in.mesh >= meshes.size()) continue;   // model not streamed in yet, or its layer is off
         if (useSkip && (*skip)[ii]) continue;
         if ((which == CullSkin::Static && in.clip >= 0) || (which == CullSkin::Skinned && in.clip < 0)) continue;
         const MeshGPU& m = meshes[in.mesh];
@@ -172,7 +223,7 @@ int InstancedBatch::cull_into(const std::vector<InstCPU>& insts, const std::vect
             out = planes[p][0] * in.centerW[0] + planes[p][1] * in.centerW[1] + planes[p][2] * in.centerW[2] +
                       planes[p][3] < -in.radiusW;
         if (out) continue;
-        const int lod = screen_lod(in.radiusW, d2, m);
+        const int lod = screen_lod(in.radiusW, d2, m, in.lodAt);
         int* slot;
         if (which == CullSkin::Skinned) {   // (mesh, clip, LOD)
             const uint64_t key = (static_cast<uint64_t>(in.mesh) << 34) |
@@ -184,7 +235,7 @@ int InstancedBatch::cull_into(const std::vector<InstCPU>& insts, const std::vect
         }
         if (*slot < 0) {
             *slot = static_cast<int>(buckets_.size());
-            Bucket nb{&m, lod, tint, alpha, {}, {}, d2};
+            Bucket nb{&m, lod, tint, alpha, {}, {}, {}, d2};
             nb.meshIndex = in.mesh;
             nb.clip = which == CullSkin::Skinned ? in.clip : -1;
             buckets_.push_back(std::move(nb));
@@ -287,9 +338,16 @@ int InstancedBatch::draw_uploaded(ID3D11DeviceContext* ctx, const InstPipeline& 
             blending = true;
         }
         bind_streams(ctx, b);
-        ctx->DrawIndexedInstanced(range.second, static_cast<UINT>(bk.worlds.size()), range.first, 0, 0);
-        ++draws;
-        tris += static_cast<size_t>(range.second / 3) * bk.worlds.size();
+        auto issue = [&](uint32_t first, uint32_t count) {
+            if (count == 0) return;
+            ctx->DrawIndexedInstanced(count, static_cast<UINT>(bk.worlds.size()), first, 0, 0);
+            ++draws;
+            tris += static_cast<size_t>(count / 3) * bk.worlds.size();
+        };
+        if (bk.mesh->partsHidden && static_cast<size_t>(bk.lod) < bk.mesh->subRanges.size())
+            for (const SubRange& s : bk.mesh->subRanges[static_cast<size_t>(bk.lod)]) issue(s.first, s.count);
+        else
+            issue(range.first, range.second);
     }
     if (blending) {
         ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -311,6 +369,7 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
         ID3D11ShaderResourceView* srv = pl.textures->srv(file, pl.srgb);
         if (!srv) return nullptr;
         a = pm.alphaBy[prop_alpha_index(pl.textures->info(file))];
+        if (a == WorldAlpha::Relief) return pl.textures->srv(file, false);   // directions, not a colour
         return a == WorldAlpha::Unmapped ? nullptr : srv;
     };
     auto lod_ok = [](const Bucket& bk) {
@@ -327,12 +386,16 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
         ++draws;
         tris += static_cast<size_t>(count / 3) * bk.worlds.size();
     };
-    bool boundMat = false;
+    bool boundMat = false, boundLayers = false;
+    auto use_shaders = [&](bool layers) {
+        ctx->IASetInputLayout(layers ? pl.ilLayers : pl.il);
+        ctx->VSSetShader(layers ? pl.vsLayers : pl.vs, nullptr, 0);
+        ctx->PSSetShader(layers ? pl.psLayers : pl.ps, nullptr, 0);
+        boundLayers = layers;
+    };
     auto use_mat = [&] {
         if (boundMat) return;
-        ctx->IASetInputLayout(pl.il);
-        ctx->VSSetShader(pl.vs, nullptr, 0);
-        ctx->PSSetShader(pl.ps, nullptr, 0);
+        use_shaders(false);
         ctx->VSSetConstantBuffers(1, 1, &pl.cbMat);
         ctx->PSSetConstantBuffers(1, 1, &pl.cbMat);
         ctx->PSSetSamplers(0, 1, &pl.sampler);
@@ -341,20 +404,33 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
     // One MatCB write, one SRV bind and one draw per textured sub-range.
     auto draw_textured = [&](const Bucket& bk, const SubRange& r, ID3D11ShaderResourceView* srv, WorldAlpha a) {
         const PropMatGPU& pm = bk.mesh->materials[r.material];
+        // Its other colour textures too, once all are there.
+        ID3D11ShaderResourceView* more[kMaxLayerTextures];
+        const bool layers = pm.layers && pl.psLayers && pl.srgb && layer_views(*pm.layers, *pl.textures, more);
         MatCB c{};
         c.uvSet = static_cast<float>(pm.m.uvSet);
         c.alphaMode = static_cast<float>(static_cast<int>(a));
         c.textured = 1.0f;
+        for (int k = 0; k < 3; ++k) c.tint[k] = layers ? pm.layerTint[k] : pm.blends && a == WorldAlpha::Opaque ? 1.0f : pm.tint[k];
         if (pm.m.scroll >= 0) {   // added to the diffuse's own UV set only (the shader's uUvSet pick)
             ModelTexTransformCPU t;
             t.scroll[0] = pm.m.scrollRate[0];
             t.scroll[1] = pm.m.scrollRate[1];
             uv_scroll_offset(t, pl.time, pl.scrollUnitSeconds, c.uvOffset);
         }
+        if (pm.takesTint && !(pm.blends && a == WorldAlpha::Opaque)) c.textured = 2.0f;
         D3D11_MAPPED_SUBRESOURCE ms;
         if (FAILED(ctx->Map(pl.cbMat, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
         std::memcpy(ms.pData, &c, sizeof c);
         ctx->Unmap(pl.cbMat, 0);
+        if (layers != boundLayers) use_shaders(layers);
+        if (layers) {
+            srv = pl.textures->srv(prop_diffuse(pm, *pl.textures), false);   // as stored: the shader decodes the sum
+            ctx->PSSetShaderResources(kLayerTextureSlot, static_cast<UINT>(kMaxLayerTextures), more);
+            ctx->PSSetConstantBuffers(kLayerCBSlot, 1, pm.layers->cb.GetAddressOf());
+            const UINT uvStride = 4 * sizeof(float), zero = 0;
+            ctx->IASetVertexBuffers(kLayerUvStream, 1, bk.mesh->vbUv23.GetAddressOf(), &uvStride, &zero);
+        }
         ctx->PSSetShaderResources(0, 1, &srv);
         issue(bk, r.first, r.count);
     };
@@ -379,6 +455,8 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
             for (const SubRange& r : *subs) {
                 WorldAlpha a = WorldAlpha::Opaque;
                 if (r.count == 0 || resolve(*bk.mesh, r, a)) continue;
+                if (r.material < bk.mesh->materials.size() && bk.mesh->materials[r.material].blends &&
+                    !bk.mesh->materials[r.material].m.textured) continue;
                 if (!bound) { bind_streams(ctx, b, pl.cbSkin); bound = true; }
                 issue(bk, r.first, r.count);
                 ++untextured;
@@ -441,8 +519,9 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
         }
     }
     if (boundMat) {
-        ID3D11ShaderResourceView* none = nullptr;
-        ctx->PSSetShaderResources(0, 1, &none);
+        ID3D11ShaderResourceView* none[kMaxLayerTextures] = {};
+        ctx->PSSetShaderResources(0, 1, none);
+        ctx->PSSetShaderResources(kLayerTextureSlot, static_cast<UINT>(kMaxLayerTextures), none);
     }
     return draws;
 }
@@ -465,13 +544,14 @@ int FoliageBatch::cull_into(const std::vector<FoliageVisible>& vis, const Foliag
         int& slot = bucketOf_[static_cast<size_t>(mi) * 4 + static_cast<size_t>(lod)];
         if (slot < 0) {
             slot = static_cast<int>(buckets_.size());
-            Bucket nb{&m, lod, nullptr, 1.0f, {}, {}, d2};
+            Bucket nb{&m, lod, nullptr, 1.0f, {}, {}, {}, d2};
             nb.meshIndex = mi;
             buckets_.push_back(std::move(nb));
         }
         Bucket& bk = buckets_[static_cast<size_t>(slot)];
         bk.worlds.push_back(&g.world[static_cast<size_t>(i) * 16]);
         bk.fade.push_back(v.fade);
+        bk.plantTint.push_back(i < g.tint.size() ? g.tint[i] : 0);
         bk.nearD2 = std::min(bk.nearD2, d2);
         ++n;
     }
@@ -498,7 +578,10 @@ bool FoliageBatch::upload(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
             for (int c = 0; c < 3; ++c)
                 for (int r = 0; r < 4; ++r) cols[c][r] = m[r * 4 + c];
             o.fade = k < bk.fade.size() ? bk.fade[k] : 1.0f;
-            o._pad[0] = o._pad[1] = o._pad[2] = 0;
+            const uint32_t tint = k < bk.plantTint.size() ? bk.plantTint[k] : 0;
+            if (tint & castlemist::world::kZoneTintAll) o.fade += 2.0f;
+            const std::array<float, 3> rgb = castlemist::world::zone_tint_linear(tint);
+            std::copy(rgb.begin(), rgb.end(), o.tint);
         }
     }
     ctx->Unmap(instVB_.Get(), 0);

@@ -87,9 +87,15 @@ struct MapTool {
                  ids.get_props() == static_cast<int>(MC::Props) && ids.get_collision() == static_cast<int>(MC::Collision) &&
                  ids.get_water() == static_cast<int>(MC::Water) && ids.get_foliage() == static_cast<int>(MC::Foliage) &&
                  ids.get_foliage_colliders() == static_cast<int>(MC::FoliageColliders) &&
-                 ids.get_foliage_all() == static_cast<int>(MC::FoliageAll) && ids.get_warnings() == static_cast<int>(MC::Warnings) &&
+                 ids.get_foliage_all() == static_cast<int>(MC::FoliageAll) && ids.get_effects() == static_cast<int>(MC::Effects) &&
+                 ids.get_sounds() == static_cast<int>(MC::Sounds) &&
+                 ids.get_warnings() == static_cast<int>(MC::Warnings) &&
                  ids.get_warnings_text() == static_cast<int>(MC::WarningsText) && ids.get_status() == static_cast<int>(MC::Status) &&
-                 ids.get_help() == static_cast<int>(MC::Help);
+                 ids.get_help() == static_cast<int>(MC::Help) && ids.get_homestead() == static_cast<int>(MC::Homestead) &&
+                 ids.get_homestead_open() == static_cast<int>(MC::HomesteadOpen) &&
+                 ids.get_homestead_frame() == static_cast<int>(MC::HomesteadFrame) &&
+                 ids.get_homestead_off() == static_cast<int>(MC::HomesteadOff) &&
+                 ids.get_homestead_text() == static_cast<int>(MC::HomesteadText);
         for (int i = 0; i < cm::kMapControlCount; ++i) {
             mui::MapItem it{};
             it.label = cm::map_control_label(static_cast<MC>(i));
@@ -175,6 +181,7 @@ struct MapTool {
             // show the desktop through the window (shell_win32.h, make_window_opaque).
             SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_CLIPCHILDREN);
             make_window_opaque(hwnd);
+            cm::map_accept_drops(hwnd);   // on the view the drop lands on its own window (map_window.cpp)
             dress_tool_window(hwnd, app.top, hwnd != placed);
             placed = hwnd;
             host_pending();
@@ -238,6 +245,7 @@ struct MapTool {
             it.enabled = s.enabled;
             it.checked = s.checked;
             it.text = ss(s.text);
+            it.tip = ss(s.tip);
             if (!(it == old)) controls->set_row_data(i, it);
         }
         const cm::MapStatus st = cm::map_status();
@@ -455,6 +463,36 @@ void install_map_tool(App& app) {
 
 void map_tool_names_changed() {
     if (g_map) g_map->names_changed();
+}
+
+bool save_map_controls(const std::string& path, RECT& screen) {
+    if (!g_map || !g_map->hwnd) return false;
+    const auto px = g_map->win->window().take_snapshot();
+    if (!px) return false;
+    const LONG w = static_cast<LONG>(px->width()), h = static_cast<LONG>(px->height());
+    POINT at{0, 0};
+    ClientToScreen(g_map->hwnd, &at);
+    screen = {at.x, at.y, at.x + w, at.y + h};
+    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
+    size_t i = 0;
+    for (const slint::Rgba8Pixel& p : *px) {
+        bgra[i++] = p.b; bgra[i++] = p.g; bgra[i++] = p.r; bgra[i++] = 255;
+    }
+    BITMAPFILEHEADER f{};
+    BITMAPINFOHEADER b{};
+    f.bfType = 0x4D42;
+    f.bfOffBits = sizeof f + sizeof b;
+    f.bfSize = f.bfOffBits + static_cast<DWORD>(bgra.size());
+    b.biSize = sizeof b;
+    b.biWidth = w;
+    b.biHeight = -h;
+    b.biPlanes = 1;
+    b.biBitCount = 32;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&f), sizeof f);
+    out.write(reinterpret_cast<const char*>(&b), sizeof b);
+    out.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
+    return static_cast<bool>(out);
 }
 
 void close_map_tool() {

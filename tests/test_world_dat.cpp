@@ -10,6 +10,8 @@
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/world/load_world.h"
+#include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/world_scene.h"
 #include "castlemist/world/zone_scatter.h"
 
@@ -307,7 +309,7 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
                 CHECK_EQ(hits, size_t(1));
             }
             for (const auto& w : warnings)
-                if (w.find("ramp") == std::string::npos) CHECK(w.find("UNPROVEN") != std::string::npos);
+                if (w.find("ramp") == std::string::npos && w.find("solid-colour") == std::string::npos) CHECK(w.find("UNPROVEN") != std::string::npos);
         }
 
         // The terrain's paged image, read independently of resolve_terrain_materials.
@@ -332,7 +334,9 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
                                        std::tuple{p1, c.material.picker2FileId, c.material.picker2Solid}}) {
                 if (pg->fileId) { noPage += fid != pg->fileId; continue; }
                 ++solid;
-                noPage += fid != 0 || std::memcmp(sc, pg->solidColor, 4) != 0;
+                // Stored B, G, R, A; kept R, G, B, A.
+                const uint8_t* s = pg->solidColor;
+                noPage += fid != 0 || sc[0] != s[2] || sc[1] != s[1] || sc[2] != s[0] || sc[3] != s[3];
                 CHECK((pg->solidColor[0] | pg->solidColor[1] | pg->solidColor[2] | pg->solidColor[3]) != 0);
             }
             CHECK_NEAR(c.material.pickerScale, 0.25, 1e-6);
@@ -424,6 +428,36 @@ CM_TEST(world_dat, props_match_reference) {
         CHECK(compared > 0);
         CHECK_EQ(bad, size_t(0));
     }
+}
+
+// Map 1957526: the copies of a propInstanceArray record have its colour. Map 2773298 places a
+// model with its "winter" set of materials, which is not the first.
+CM_TEST(world_dat, placements_keep_colour_and_material_set) {
+    Gw2Dat& dat = shared_dat();
+    ensure_template();
+    const auto scene = LOAD_MAP(dat, 1957526);
+    size_t copies = 0;
+    for (const auto& p : scene.props)
+        copies += p.group == "propInstanceArray" && castlemist::world::placed_color(p.color) != std::array<uint8_t, 4>{};
+    std::printf("    1957526: %zu coloured copies\n", copies);
+    CHECK(copies > 6350);
+    const auto winter = LOAD_MAP(dat, 2773298);
+    int sets = 0;
+    for (const auto& m : winter.models) {
+        if (!m.permutation) continue;
+        ++sets;
+        ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+        const auto plain = load_model_by_fileid(dat, m.fileId, opts);
+        opts.permutation = m.permutation;
+        const auto own = load_model_by_fileid(dat, m.fileId, opts);
+        CHECK(plain && own);
+        if (!plain || !own) continue;
+        bool other = plain->materials.size() != own->materials.size();
+        for (size_t i = 0; !other && i < own->materials.size(); ++i)
+            other = own->materials[i].materialFile != plain->materials[i].materialFile;
+        CHECK(other);
+    }
+    CHECK_EQ(sets, 1);
 }
 
 // §5: at least 99% of prop positions fall inside the terrain's union of chunk rects.
@@ -599,8 +633,7 @@ Box model_box(uint32_t file_id) {
     if (base == 0 || base > dat.mft_data_list.size()) return b;
     try {
         const MftData& e = dat.mft_data_list[base - 1];
-        std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-        std::vector<uint8_t> bytes = e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
+        const std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, e);
         castlemist::model::Model mdl = castlemist::model::Extractor(bytes, *castlemist::tpl::get()).extract();
         for (const auto& mesh : mdl.meshes)
             for (const auto& v : mesh.vertices) {

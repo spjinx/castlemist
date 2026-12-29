@@ -18,7 +18,7 @@ namespace {
 
 /// @brief Build a flat grid of vertices in the XY plane at a range of Z heights.
 ///
-/// GW2 is Z-up, so the highest-Z band is the one the bridge pins.
+/// Up is -Z, so the lowest-Z band is the one the bridge pins.
 ModelMeshCPU make_sheet(int nx = 8, int nz = 8) {
     ModelMeshCPU m;
     for (int z = 0; z < nz; ++z) {
@@ -42,10 +42,16 @@ ModelMeshCPU make_sheet(int nx = 8, int nz = 8) {
     return m;
 }
 
-float max_z(const std::vector<GVertex>& v) {
-    float m = -1e30f;
-    for (const GVertex& g : v) m = g.pz > m ? g.pz : m;
+float min_z(const std::vector<GVertex>& v) {
+    float m = 1e30f;
+    for (const GVertex& g : v) m = g.pz < m ? g.pz : m;
     return m;
+}
+
+float mean_z(const std::vector<GVertex>& v) {
+    float sum = 0;
+    for (const GVertex& g : v) sum += g.pz;
+    return sum / float(v.size());
 }
 
 } // namespace
@@ -98,7 +104,7 @@ CM_TEST(cloth, clamps_an_out_of_range_pin_fraction) {
     CHECK(high.lockedCount() > low.lockedCount());
 }
 
-// An invalid axis falls back to Z (GW2 is Z-up), rather than reading past the end.
+// An invalid axis falls back to Z, rather than reading past the end.
 CM_TEST(cloth, an_out_of_range_pin_axis_falls_back_to_z) {
     ModelMeshCPU sheet = make_sheet();
     castlemist::cloth::ClothSim a, b;
@@ -149,14 +155,14 @@ CM_TEST(cloth, the_pinned_band_never_moves_under_gravity) {
     ModelMeshCPU sheet = make_sheet(8, 8);
     if (!sim.buildFromMesh(sheet, 2, 0.2f)) SKIP("solver rejected the synthetic sheet");
 
-    const float pinned_z = max_z(sheet.vertices);
+    const float pinned_z = min_z(sheet.vertices);
 
     std::vector<GVertex> verts = sheet.vertices;
     for (int step = 0; step < 60; ++step) sim.update(1.0f / 60.0f);
     sim.writeBack(verts);
 
     // The anchors stay exactly where they were; nothing rises above them.
-    CHECK_NEAR(max_z(verts), pinned_z, 1e-3);
+    CHECK_NEAR(min_z(verts), pinned_z, 1e-3);
 
     // ...and every position stayed finite (a NaN here silently blanks the mesh).
     for (const GVertex& v : verts) {
@@ -164,6 +170,90 @@ CM_TEST(cloth, the_pinned_band_never_moves_under_gravity) {
         CHECK(v.py == v.py);
         CHECK(v.pz == v.pz);
     }
+}
+
+// A model's up is -Z (docs/research/gw2-asset-path-conventions.md). A sheet held out flat by one edge falls to
+// +Z; it once fell to -Z, and every cape flew up.
+CM_TEST(cloth, cloth_falls_down_not_up) {
+    ClothPieceCPU piece;
+    ModelMeshCPU sheet = make_sheet(6, 6);
+    for (GVertex& v : sheet.vertices) v.py = v.pz, v.pz = -50.0f;
+    piece.vertices = sheet.vertices;
+    piece.indices = sheet.indices;
+    piece.lockCount = 6;
+    for (uint16_t i = 0; i + 6 < 36; ++i) piece.edges.push_back({i, uint16_t(i + 6), 1, 1.0f});
+    for (float gravity : {1.0f, 0.0f}) {
+        piece.gravity = gravity;
+        castlemist::cloth::ClothSim sim;
+        CHECK(sim.buildFromPieces({piece}));
+        for (int i = 0; i < 60; ++i) sim.update(1.0f / 60.0f);
+        sim.writeBackProxy();
+        const float fell = mean_z(sim.proxyVertices()) + 50.0f;
+        if (gravity > 0) CHECK(fell > 1.0f);
+        else CHECK_NEAR(fell, 0.0f, 1e-3f);   // weightless in the file: it stays
+    }
+}
+
+// The file's welds: the first vertex is the second one's double along a seam and has no link of its own (28,825
+// welds of 100 models). Copied the other way, the double falls free and takes the cloth with it.
+CM_TEST(cloth, a_seam_stays_closed_and_holds) {
+    ClothPieceCPU piece;
+    for (int i = 0; i < 6; ++i) {
+        GVertex v{};
+        v.py = float(i < 4 ? i : 3);   // 0 to 3 in a row, 4 and 5 on 3
+        piece.vertices.push_back(v);
+    }
+    piece.lockCount = 1;
+    piece.indices = {0, 1, 2, 1, 2, 3};
+    piece.edges = {{0, 1, 1, 1.0f}, {1, 2, 1, 1.0f}, {2, 3, 1, 1.0f}, {5, 4, 2, 0.0f}, {4, 3, 2, 0.0f}};   // 5 on 4, 4 on 3
+    castlemist::cloth::ClothSim sim;
+    CHECK(sim.buildFromPieces({piece}));
+    for (int i = 0; i < 180; ++i) sim.update(1.0f / 60.0f);
+    sim.writeBackProxy();
+    const auto& v = sim.proxyVertices();
+    CHECK(v[3].pz > 1.0f);
+    CHECK(v[3].pz < 5.0f);   // three links of 1, and some stretch
+    for (size_t k : {size_t(4), size_t(5)}) {
+        CHECK_NEAR(v[k].py, v[3].py, 1e-4f);
+        CHECK_NEAR(v[k].pz, v[3].pz, 1e-4f);
+    }
+}
+
+CM_TEST(cloth, more_than_65535_points_do_not_tangle) {
+    ClothPieceCPU big, chain;
+    big.vertices.resize(65500);
+    big.lockCount = 65500;
+    big.indices = {0, 1, 2};
+    for (int i = 0; i < 60; ++i) {
+        GVertex v{};
+        v.pz = float(i);
+        chain.vertices.push_back(v);
+        if (i) chain.edges.push_back({uint16_t(i - 1), uint16_t(i), 1, 1.0f});
+    }
+    chain.lockCount = 1;
+    chain.indices = {0, 1, 2};
+    castlemist::cloth::ClothSim sim;
+    CHECK(sim.buildFromPieces({big, chain}));
+    for (int i = 0; i < 90; ++i) sim.update(1.0f / 30.0f);
+    sim.writeBackProxy();
+    CHECK(sim.proxyVertices().back().pz < 59.0f * 1.6f);   // its links once wrapped round to other points, and it fell
+}
+
+CM_TEST(cloth, a_long_cloth_keeps_its_length) {
+    ClothPieceCPU piece;
+    for (int i = 0; i <= 24; ++i) {   // 24 links, held at the top
+        GVertex v{};
+        v.pz = 0.5f * float(i);
+        piece.vertices.push_back(v);
+        if (i) piece.edges.push_back({uint16_t(i - 1), uint16_t(i), 1, 0.5f});
+    }
+    piece.lockCount = 1;
+    piece.indices = {0, 1, 2};
+    castlemist::cloth::ClothSim sim;
+    CHECK(sim.buildFromPieces({piece}));
+    for (int i = 0; i < 300; ++i) sim.update(1.0f / 30.0f);
+    sim.writeBackProxy();
+    CHECK(sim.proxyVertices().back().pz < 12.0f * 1.6f);   // ten passes let it hang to several times its length
 }
 
 CM_TEST(cloth, wind_displaces_the_free_vertices) {

@@ -341,6 +341,7 @@ def semantic(m, root):
     _check_foliage(m, root, models, cells, errors)
     _check_unity_terrain(m, root, models, cells, errors)
     _check_shared_materials(m, root, models, errors)
+    _check_looks(m, root, models, errors)
 
     cnt = m.get("counts") or {}
     try:
@@ -422,6 +423,34 @@ def _map_files(entry):
         if isinstance(b, dict) and isinstance(b.get("file"), str):
             out.append(b["file"])
     return out
+
+
+def _check_looks(m, root, models, errors):
+    """models[].looks and instances[].look: every position they name exists, and propLooks counts them."""
+    looks = instances = 0
+    for i, mod in enumerate(models):
+        mine = mod.get("looks") or []
+        looks += len(mine)
+        mats = _read_materials_json(root, mod) if mine else None
+        if mats is None:
+            continue
+        for k, look in enumerate(mine):
+            pairs = [(a, b) for a, b in look["materials"]] + [(None, e["material"]) for e in look["meshes"]]
+            for a, b in pairs:
+                of = (mats[b].get("look") or {}).get("of") if b < len(mats) else None
+                if of is None or (a is not None and of != a):
+                    errors.append("ERROR models[%d].looks[%d]: material %d is no look of %s in %s"
+                                  % (i, k, b, "a material" if a is None else "material %d" % a, mod["materials"]))
+    for c in m.get("cells") or []:
+        for i in c.get("instances") or []:
+            if "look" not in i:
+                continue
+            instances += 1
+            if 0 <= i["model"] < len(models) and i["look"] >= len(models[i["model"]].get("looks") or []):
+                errors.append("ERROR cell %s, prop %s: look %d is not one of its model's" % (c.get("id"), i.get("prop"), i["look"]))
+    want = m.get("propLooks") or {"looks": 0, "instances": 0}
+    if (want["looks"], want["instances"]) != (looks, instances):
+        errors.append("ERROR propLooks: %r, the manifest has %d looks and %d instances with one" % (want, looks, instances))
 
 
 def _check_shared_materials(m, root, models, errors):
@@ -575,6 +604,13 @@ def _check_foliage(m, root, models, cells, errors):
         if size != n * rb:
             errors.append("ERROR %s.file: foliage size: %s (%d bytes, %d records x %d)" % (p, rel, size, n, rb))
             continue
+        colors = f.get("colors")
+        if isinstance(colors, str):
+            cpath = os.path.join(root, colors)
+            if not os.path.isfile(cpath):
+                errors.append("ERROR %s.colors: missing file: %s" % (p, colors))
+            elif os.path.getsize(cpath) != n * 4:
+                errors.append("ERROR %s.colors: %s (%d bytes, %d records x 4)" % (p, colors, os.path.getsize(cpath), n))
         bits = 0
         prev = None
         for i, r in enumerate(read_foliage_records(path)):
@@ -1059,6 +1095,9 @@ def self_test(export_dir, schema_path):
              lambda d: edit(d, lambda j: j["cells"][0]["instances"][0].__setitem__("model", 9999)))
         case("extra", "unexpected property: map.extra",
              lambda d: edit(d, lambda j: j["map"].__setitem__("extra", 1)))
+
+        case("look", "is not one of its model's",
+             lambda d: edit(d, lambda j: j["cells"][0]["instances"][0].__setitem__("look", 9999)))
 
         # Shared materials (Task 15d), when the export has them.
         sm = base.get("sharedMaterials")

@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -70,6 +71,15 @@ std::shared_ptr<const Conn> g_conn;
 std::string g_bound;                // the archive revision lookups must match; empty = none
 std::atomic<uint64_t> g_next_serial{0};   // Conn::serial of the next open()
 
+thread_local sqlite3* t_own = nullptr;       // OwnConnection's, for t_own_serial's index
+thread_local uint64_t t_own_serial = 0;
+thread_local const std::atomic<bool>* t_stop = nullptr;   // StopReads'
+
+/// SQLite asks on the thread that reads, every few thousand steps (well under a millisecond).
+void end_when_stopped(sqlite3* db) {
+    sqlite3_progress_handler(db, 5000, [](void*) { return t_stop && t_stop->load() ? 1 : 0; }, nullptr);
+}
+
 std::shared_ptr<const Conn> current() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_conn;
@@ -101,6 +111,9 @@ struct Answer {
     bool bound = false;
     explicit operator bool() const { return c != nullptr; }
     const Conn* operator->() const { return c.get(); }
+    /// What the big readers use: this thread's own connection to the same index
+    /// (OwnConnection), else the shared one.
+    sqlite3* handle() const { return t_own && t_own_serial == c->serial ? t_own : c->db; }
     const std::string& guard() const {
         static const std::string kAlways = "1";
         return bound ? c->guard : kAlways;
@@ -188,27 +201,27 @@ std::vector<std::string> distinct(const char* col) {
     return out;
 }
 
+std::string utf8_of(const std::wstring& s) {
+    std::string out;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (n > 0) {
+        out.resize((size_t)n);
+        WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n, nullptr, nullptr);
+    }
+    return out;
+}
+
 } // namespace
 
 bool open(const std::wstring& db_path, std::string& err) {
     close();
     // sqlite3 creates a missing file, so refuse before it runs.
     if (GetFileAttributesW(db_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::string narrow;
-        int n = WideCharToMultiByte(CP_UTF8, 0, db_path.c_str(), (int)db_path.size(), nullptr, 0, nullptr, nullptr);
-        if (n > 0) {
-            narrow.resize((size_t)n);
-            WideCharToMultiByte(CP_UTF8, 0, db_path.c_str(), (int)db_path.size(), narrow.data(), n, nullptr, nullptr);
-        }
+        const std::string narrow = utf8_of(db_path);
         err = "no such file: " + narrow;
         return false;
     }
-    std::string utf8;
-    int n = WideCharToMultiByte(CP_UTF8, 0, db_path.c_str(), (int)db_path.size(), nullptr, 0, nullptr, nullptr);
-    if (n > 0) {
-        utf8.resize((size_t)n);
-        WideCharToMultiByte(CP_UTF8, 0, db_path.c_str(), (int)db_path.size(), utf8.data(), n, nullptr, nullptr);
-    }
+    const std::string utf8 = utf8_of(db_path);
     // Built and checked privately, then published whole: no other thread sees a half-open Conn.
     auto c = std::make_shared<Conn>();
     if (sqlite3_open_v2(utf8.c_str(), &c->db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
@@ -216,6 +229,7 @@ bool open(const std::wstring& db_path, std::string& err) {
         return false;
     }
     sqlite3_exec(c->db, "PRAGMA query_only=1;", nullptr, nullptr, nullptr);
+    end_when_stopped(c->db);
     // sanity: the entries table must exist
     sqlite3_stmt* st = nullptr;
     bool ok = sqlite3_prepare_v2(c->db, "SELECT COUNT(*) FROM entries", -1, &st, nullptr) == SQLITE_OK;
@@ -249,6 +263,28 @@ bool open(const std::wstring& db_path, std::string& err) {
     }
     return true;   // `old` (another open() racing this one) is released outside the lock
 }
+
+OwnConnection::OwnConnection() {
+    const auto c = current();
+    if (!c || t_own) return;
+    if (sqlite3_open_v2(utf8_of(c->path).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK ||
+        sqlite3_exec(db_, "PRAGMA query_only=1;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close_v2(std::exchange(db_, nullptr));
+        return;
+    }
+    end_when_stopped(db_);
+    t_own = db_;
+    t_own_serial = c->serial;
+}
+
+OwnConnection::~OwnConnection() {
+    if (!db_) return;
+    t_own = nullptr;
+    sqlite3_close_v2(db_);
+}
+
+StopReads::StopReads(const std::atomic<bool>& stop) { t_stop = &stop; }
+StopReads::~StopReads() { t_stop = nullptr; }
 
 void close() {
     std::shared_ptr<const Conn> old;
@@ -408,11 +444,28 @@ void load_meta_map(const std::function<void(uint32_t, const char*, const char*)>
     if (!c) return;
     sqlite3_stmt* st = nullptr;
     const std::string sql = "SELECT base_id,type,container FROM entries WHERE " + c.guard();
-    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c.handle(), sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW)
             cb(static_cast<uint32_t>(sqlite3_column_int64(st, 0)), col_text(st, 1), col_text(st, 2));
     }
     sqlite3_finalize(st);
+}
+
+ContainerTable load_containers() {
+    ContainerTable t;
+    t.of_.reserve(entry_count() + 2);
+    std::unordered_map<std::string, uint16_t> places{{"", 1}};
+    std::string name;
+    load_meta_map([&](uint32_t base_id, const char*, const char* container) {
+        // A damaged index can name any base id and any container: no archive has this many.
+        if (base_id > 1u << 26 || t.names_.size() > 0xFFFF) return;
+        name = container ? container : "";
+        const auto [it, fresh] = places.try_emplace(name, static_cast<uint16_t>(t.names_.size()));
+        if (fresh) t.names_.push_back(name);
+        if (base_id >= t.of_.size()) t.of_.resize(size_t{base_id} + 1, 0);
+        t.of_[base_id] = it->second;
+    });
+    return t;
 }
 
 void load_magics(const std::vector<std::string>& types,
@@ -437,7 +490,7 @@ void load_size_map(const std::function<void(uint32_t, long long)>& cb) {
     if (!c) return;
     const std::string sql = std::string("SELECT base_id,") + usize_col(*c.c) + " FROM entries WHERE " + c.guard();
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c.handle(), sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW)
             cb(static_cast<uint32_t>(sqlite3_column_int64(st, 0)), sqlite3_column_int64(st, 1));
     }
@@ -502,7 +555,7 @@ bool load_catalog_entries(const std::function<void(const CatalogEntryRow&)>& cb)
                             ", CASE WHEN e.type = 'packfile' AND e.container = 'MODL' THEN EXISTS (SELECT 1 FROM "
                             "chunks k WHERE k.base_id = e.base_id AND k.fourcc = 'GEOM') ELSE 0 END FROM entries e "
                             "WHERE " + c.guard() + " ORDER BY e.base_id";
-    Statement st(c->db, sql);
+    Statement st(c.handle(), sql);
     CatalogEntryRow r;
     return st.each([&](sqlite3_stmt* s) {
         r.base_id = col_u32(s, 0);
@@ -515,11 +568,33 @@ bool load_catalog_entries(const std::function<void(const CatalogEntryRow&)>& cb)
     });
 }
 
+void load_list_columns(const std::function<void(uint32_t, const char*, const char*, long long)>& cb) {
+    const auto c = answering();
+    if (!c) return;
+    Statement st(c->db, std::string("SELECT base_id,type,container,") + usize_col(*c.c) + " FROM entries WHERE " + c.guard());
+    st.each([&](sqlite3_stmt* s) {
+        cb(static_cast<uint32_t>(sqlite3_column_int64(s, 0)), col_text(s, 1), col_text(s, 2), sqlite3_column_int64(s, 3));
+    });
+}
+
 bool load_entry_facts(const std::function<void(uint32_t, const char*, uint32_t, uint32_t)>& cb) {
     const auto c = answering();
     if (!c || !c->gen.fact_tables) return true;
     Statement st(c->db, "SELECT base_id,kind,width,height FROM entry_facts WHERE " + c.guard() + " ORDER BY base_id");
-    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_text(s, 1), col_u32(s, 2), col_u32(s, 3)); });
+    std::string parts;
+    return st.each([&](sqlite3_stmt* s) {
+        const char* kind = col_text(s, 1);
+        if (const char* words = std::strchr(kind, ' ')) kind = parts.assign(kind, words).c_str();
+        cb(col_u32(s, 0), kind, col_u32(s, 2), col_u32(s, 3));
+    });
+}
+
+bool load_model_words(const std::function<void(uint32_t, const char*)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.fact_tables) return true;
+    Statement st(c.handle(), "SELECT base_id, substr(kind, instr(kind, ' ') + 1) FROM entry_facts WHERE instr(kind, ' ') > 0 AND " +
+                        c.guard() + " ORDER BY base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_text(s, 1)); });
 }
 
 bool load_font_glyph_files(const std::function<void(uint32_t)>& cb) {
@@ -566,7 +641,7 @@ void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb
                             " ORDER BY m.base_id, m.ordinal";
     sqlite3_stmt* st = nullptr;
     // An index from before cmaC has the original clue tables only.
-    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c.handle(), sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW)
             cb(static_cast<uint32_t>(sqlite3_column_int64(st, 0)), col_text(st, 1));
     }
@@ -884,6 +959,66 @@ std::optional<std::vector<MaterialModel>> material_models(uint32_t material_base
         }))
         return std::nullopt;
     if (why) why->clear();
+    return out;
+}
+
+bool load_model_shapes(const std::function<void(uint32_t, std::span<const uint8_t>, uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables || clue_revision_of(c->gen.clue_provenance) < kModelShapeClueRevision) return true;
+    if (!c->clue) return false;
+    // The worker connection, as material_models(): a scan must not stall the window's lookups.
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    if (session.begin(*c.c) != ClueAnswer::Answered) return false;
+    Statement st(cc.db, "SELECT s.base_id, s.shape, (SELECT f.base_id FROM entry_links l JOIN file_ids f ON"
+                        " f.file_id = l.file_id WHERE l.base_id = s.base_id AND l.tag = " +
+                        std::to_string(kModelRigLinkTag) + " LIMIT 1) FROM model_shapes s ORDER BY s.base_id");
+    return st.each([&](sqlite3_stmt* s) {
+        const void* bytes = sqlite3_column_blob(s, 1);
+        const int n = sqlite3_column_bytes(s, 1);
+        if (bytes && n > 0)
+            cb(col_u32(s, 0), {static_cast<const uint8_t*>(bytes), static_cast<size_t>(n)}, col_u32(s, 2));
+    });
+}
+
+namespace {
+
+/// Runs @p sql, whose ?1 is a base id, for each of @p base_ids on the clue connection.
+template <class Row>
+bool per_base(const std::vector<uint32_t>& base_ids, const char* sql, Row&& row) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables || !c->clue) return false;
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    if (session.begin(*c.c) != ClueAnswer::Answered) return false;
+    Statement st(cc.db, sql);
+    if (!st.get()) return false;
+    for (size_t i = 0; i < base_ids.size(); ++i) {
+        if (sqlite3_reset(st.get()) != SQLITE_OK || sqlite3_bind_int64(st.get(), 1, base_ids[i]) != SQLITE_OK) return false;
+        if (!st.each([&](sqlite3_stmt* s) { row(i, col_u32(s, 0)); })) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+std::optional<std::vector<std::vector<uint32_t>>> model_texture_bases(const std::vector<uint32_t>& base_ids) {
+    std::vector<std::vector<uint32_t>> out(base_ids.size());
+    // A file id of no entry stands for itself, above every base id.
+    if (!per_base(base_ids, "SELECT DISTINCT ifnull(f.base_id, t.texture_file_id | 2147483648) AS b FROM model_textures t "
+                            "LEFT JOIN file_ids f ON f.file_id = t.texture_file_id WHERE t.base_id = ?1 ORDER BY b",
+                  [&](size_t i, uint32_t v) { out[i].push_back(v); }))
+        return std::nullopt;
+    return out;
+}
+
+std::optional<std::vector<uint32_t>> lowest_file_ids(const std::vector<uint32_t>& base_ids) {
+    std::vector<uint32_t> out(base_ids.size());
+    if (!per_base(base_ids, "SELECT ifnull(min(file_id), 0) FROM file_ids WHERE base_id = ?1",
+                  [&](size_t i, uint32_t v) { out[i] = v; }))
+        return std::nullopt;
     return out;
 }
 

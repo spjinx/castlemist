@@ -971,6 +971,18 @@ CM_TEST(granny_anim, decode_clips_keeps_order_and_names_the_bad_clip) {
         CHECK(!f.message.empty());
         CHECK_EQ(gr::describe(f), "clip 0x0000000000002222 (bank 77): " + f.message);
     }
+    // Decoded on several threads (here: out of order): the same lists.
+    const gr::DecodedClips p = gr::decodeClips(clips, [](size_t n, const std::function<void(size_t)>& fn) {
+        for (size_t i = n; i-- > 0;) fn(i);
+    });
+    CHECK(p.source == d.source);
+    CHECK_EQ(p.playable.size(), d.playable.size());
+    for (size_t i = 0; i < p.playable.size() && i < d.playable.size(); ++i) {
+        CHECK_EQ(p.playable[i].name, d.playable[i].name);
+        CHECK_EQ(p.playable[i].tracks.size(), d.playable[i].tracks.size());
+    }
+    CHECK_EQ(p.faults.size(), size_t{1});
+    if (p.faults.size() == 1 && d.faults.size() == 1) CHECK_EQ(gr::describe(p.faults[0]), gr::describe(d.faults[0]));
     // decodeClip is the width-forwarding adapter itself.
     CHECK(gr::decodeClip(clips[0]).valid);
     AnimClip narrowed = clips[0]; narrowed.ptrSize = 4;

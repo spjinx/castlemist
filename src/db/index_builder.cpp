@@ -27,12 +27,7 @@
 #endif
 #include <windows.h>
 
-#if defined(__x86_64__)
-#include <nmmintrin.h>
-#endif
-
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -51,7 +46,6 @@
 #include <span>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -94,6 +88,7 @@ struct EntryResult {
     std::string fact_kind;                  // entry_facts (EntryClues::kind, width, height)
     uint32_t fact_width = 0, fact_height = 0;
     std::vector<ClueLink> links;            // entry_links (EntryClues::links)
+    std::vector<uint8_t> shape;             // model_shapes (EntryClues::shape)
     TextureInfo texture;  // type "texture": its decoded surface (texture_metadata, texture_mips)
 };
 
@@ -158,74 +153,6 @@ std::string fingerprint_of(const MftData& e) {
     std::snprintf(fp, sizeof fp, "%llu|%u|%u|%u",
                   (unsigned long long)e.offset, e.size, e.crc, e.compression_flag);
     return fp;
-}
-
-// ---- the archive's own integrity check: CRC32C framing (review R20 #5)
-
-uint32_t crc32c_soft(const uint8_t* p, size_t n) {
-    static const std::array<uint32_t, 256> tab = [] {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? (c >> 1) ^ 0x82F63B78u : (c >> 1);
-            t[i] = c;
-        }
-        return t;
-    }();
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = (c >> 8) ^ tab[(c ^ p[i]) & 0xFF];
-    return c ^ 0xFFFFFFFFu;
-}
-
-#if defined(__x86_64__)
-__attribute__((target("sse4.2"))) uint32_t crc32c_sse42(const uint8_t* p, size_t n) {
-    uint64_t c = 0xFFFFFFFFu;
-    for (; n >= 8; p += 8, n -= 8) {
-        uint64_t v;
-        std::memcpy(&v, p, 8);
-        c = _mm_crc32_u64(c, v);
-    }
-    uint32_t c32 = static_cast<uint32_t>(c);
-    for (; n > 0; ++p, --n) c32 = _mm_crc32_u8(c32, *p);
-    return c32 ^ 0xFFFFFFFFu;
-}
-#endif
-
-/// CRC-32C (Castagnoli), as cmp::crc32c(); the SSE4.2 instruction when there is one.
-uint32_t crc32c(const uint8_t* p, size_t n) {
-#if defined(__x86_64__)
-    static const bool hw = __builtin_cpu_supports("sse4.2");
-    if (hw) return crc32c_sse42(p, n);
-#endif
-    return crc32c_soft(p, n);
-}
-
-/// Gw2.dat stores every payload with a CRC32C after each 0xFFFC content bytes (so one
-/// every 0x10000 bytes on disk) and one more after the final, partial chunk -- the rule
-/// cmp::add_crc32_framing() writes. Measured against the retail archive (2026-12-05):
-/// all 820,758 framed payloads verify, including the 10 whose size is a multiple of
-/// 0x10000.
-bool framing_ok(const std::vector<uint8_t>& raw) {
-    const size_t n = raw.size();
-    auto word = [&](size_t at) {
-        uint32_t w;
-        std::memcpy(&w, raw.data() + at, 4);
-        return w;
-    };
-    size_t pos = 0;
-    while (n - pos > 0x10000) {
-        if (crc32c(raw.data() + pos, 0xFFFC) != word(pos + 0xFFFC)) return false;
-        pos += 0x10000;
-    }
-    if (n - pos < 4) return false;
-    return crc32c(raw.data() + pos, n - 4 - pos) == word(n - 4);
-}
-
-/// The archive's own structures are not framed: row 0 (the archive header), the file-id
-/// table (row MFT_ENTRY_INDEX_NUM) and the row that holds the MFT itself.
-bool is_framed(const Gw2Dat& dat, size_t row) {
-    if (row == 0 || row == MFT_ENTRY_INDEX_NUM) return false;
-    return dat.mft_data_list[row].offset != dat.dat_header.mft_offset;
 }
 
 /// One worker's own handle on the archive (opened while the build's pin is held, so it
@@ -308,7 +235,8 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
                           c.links.end());
             if (c.textures.size() > kMaxClueTextures || c.placements.size() > kMaxCluePlacements ||
                 c.manifest_models.size() > kMaxClueManifestModels || c.links.size() > kMaxClueLinks ||
-                c.materials.size() > kMaxClueMaterials || c.kind.size() > kMaxClueKindBytes) {
+                c.materials.size() > kMaxClueMaterials || c.kind.size() > kMaxClueKindBytes ||
+                c.shape.size() > kMaxClueShapeBytes) {
                 r.clue_status = ClueRead::Failed;
                 return;
             }
@@ -328,6 +256,7 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
             r.fact_width = c.width;
             r.fact_height = c.height;
             r.links = std::move(c.links);
+            r.shape = std::move(c.shape);
         }
     } catch (...) {
         r.clue_status = ClueRead::Failed;
@@ -338,6 +267,7 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
         r.fact_kind.clear();
         r.fact_width = r.fact_height = 0;
         r.links.clear();
+        r.shape.clear();
     }
 }
 
@@ -356,7 +286,7 @@ ReadFailure process_entry(ArchiveReader& rd, const MftData& e, bool framed, uint
 
     std::vector<uint8_t> raw;
     if (!rd.read(e.offset, e.size, raw, why)) return ReadFailure::Io;
-    if (framed && !framing_ok(raw)) {
+    if (framed && castlemist::cmp::first_bad_block(raw) != castlemist::cmp::no_bad_block) {
         why = "its CRC32C framing does not match its bytes";
         return ReadFailure::Crc;
     }
@@ -383,11 +313,12 @@ ReadFailure process_entry(ArchiveReader& rd, const MftData& e, bool framed, uint
             // Flagged compressed but the payload is not a valid Method0 stream.
             r.actually_compressed = 0;
             r.error = "flagged-compressed-but-not";
-            final_bytes = castlemist::cmp::strip_crc32(raw); // index what it actually is
+            final_bytes = castlemist::cmp::strip_in_place(std::move(raw)); // index what it actually is
         }
     } else {
-        final_bytes = castlemist::cmp::strip_crc32(raw);
+        final_bytes = castlemist::cmp::strip_in_place(std::move(raw));
     }
+    std::vector<uint8_t>().swap(raw);  // the readers below use final_bytes: no worker needs to hold both
     r.size_final = (uint32_t)final_bytes.size();
 
     classify(final_bytes, r);
@@ -627,6 +558,11 @@ bool set_full_sync(Db& d) {
     if (!d.scalar("PRAGMA synchronous", sync, "synchronous")) return false;
     return sync == "2" || d.fail("synchronous", "synchronous is " + sync + ", not FULL (2)");
 }
+
+/// SQLite's page cache for a connection that writes or checks a whole index. Its default (2 MB)
+/// reads the 400 MB file from disk many times over; 96 MB is nearly as fast as 256. Freed when the
+/// connection closes.
+bool set_page_cache(Db& d) { return d.exec("PRAGMA cache_size=-98304", "page_cache"); }
 
 // SQL equivalent of cmp::unframed_size(): 0xFFFC payload bytes per full
 // 0x10000-byte block, plus any tail bytes after accounting for its CRC.
@@ -1303,7 +1239,7 @@ bool count_uncovered_textures(Db& d, const std::string& revision, int64_t& uncov
 }
 
 bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, bool texture_tables,
-                             bool fact_tables, bool material_table) {
+                             bool fact_tables, bool material_table, bool shape_table) {
     struct Table {
         const char* name;
         const char* columns;
@@ -1343,13 +1279,16 @@ bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, b
     static constexpr Table materials[] = {
         {"model_materials", "SELECT base_id,slot,material_file_id,texture_count FROM model_materials LIMIT 0"},
     };
+    static constexpr Table shapes[] = {
+        {"model_shapes", "SELECT base_id,shape FROM model_shapes LIMIT 0"},
+    };
     static constexpr Table facts[] = {
         {"entry_facts", "SELECT base_id,kind,width,height FROM entry_facts LIMIT 0"},
         {"entry_links", "SELECT base_id,file_id,tag FROM entry_links LIMIT 0"},
     };
     return verify(core) && (!clue_tables || verify(clues)) && (!has_manifest_table || verify(manifest)) &&
            (!texture_tables || verify(textures)) && (!fact_tables || verify(facts)) &&
-           (!material_table || verify(materials));
+           (!material_table || verify(materials)) && (!shape_table || verify(shapes));
 }
 
 ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
@@ -1371,7 +1310,7 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
             return static_cast<const std::atomic<bool>*>(context)->load() ? 1 : 0;
         }, const_cast<std::atomic<bool>*>(cancel));
     }
-    if (!d.exec("BEGIN", site) || !read_generation(d, out.g, site)) return failure();
+    if (!set_page_cache(d) || !d.exec("BEGIN", site) || !read_generation(d, out.g, site)) return failure();
     const GenerationInfo& g = out.g.gen;
     if (g.generation_id.empty()) {
         out.kind = Probe::Damaged;
@@ -1427,7 +1366,18 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         out.why = "the index is missing model_materials for its clue revision";
         return out;
     }
-    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables, fact_tables, materials) ||
+    const bool shapes = g.clue_tables && clue_revision_of(g.clue_provenance) >= kModelShapeClueRevision;
+    int64_t has_shapes = 0;
+    if (shapes && !d.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_shapes'",
+                                has_shapes, "candidate_schema"))
+        return failure();
+    if (shapes && !has_shapes) {
+        out.kind = Probe::Damaged;
+        out.why = "the index is missing model_shapes for its clue revision";
+        return out;
+    }
+    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables, fact_tables, materials,
+                                 shapes) ||
         !d.scalar(verify_rows ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)", integrity,
                   "candidate_integrity"))
         return failure();
@@ -1739,10 +1689,35 @@ BuildResult publish_working(const Paths& P, const std::string& dat_path, const B
 // creating the table on resume, or in the same transaction as copying the record.
 constexpr const char* kForgetMaterialReads =
     "DELETE FROM main.clue_reads WHERE base_id IN (SELECT base_id FROM main.entries WHERE container='MODL');";
+/// The same for model_shapes.
+constexpr const char* kForgetShapeReads = kForgetMaterialReads;
 constexpr const char* kForgetManifestReads =
     "DELETE FROM main.clue_reads WHERE base_id IN (SELECT base_id FROM main.entries WHERE container='cmaC');";
 /// The same for the fact tables: without them no clue read stands, whatever it claims.
 constexpr const char* kForgetFactReads = "DELETE FROM main.clue_reads;";
+
+/// The indexes on the entries, made (like kReadIndexes) once every row is written, but before
+/// complete_generation() looks up entries by type.
+constexpr const char* kEntryIndexes =
+    "CREATE INDEX IF NOT EXISTS ix_entries_type ON entries(type);"
+    "CREATE INDEX IF NOT EXISTS ix_entries_container ON entries(container);";
+
+/// The indexes only the app's queries use. Kept while the rows are written, each row costs
+/// a write at a random place in every one of them; made once at the end
+/// (complete_generation), each is one sort. A working file that already has them (an older
+/// builder's) keeps them.
+constexpr const char* kReadIndexes =
+    "CREATE INDEX IF NOT EXISTS ix_fileids_base ON file_ids(base_id);"
+    "CREATE INDEX IF NOT EXISTS ix_chunks_fourcc ON chunks(fourcc);"
+    "CREATE INDEX IF NOT EXISTS ix_model_materials_file ON model_materials(material_file_id);"
+    "CREATE INDEX IF NOT EXISTS ix_entry_links_file ON entry_links(file_id);"
+    "CREATE INDEX IF NOT EXISTS ix_manifest_models_file ON manifest_models(model_file_id, base_id, ordinal);"
+    // Covering indexes, so the guess worker's queries (index_db.cpp) read only the rows they
+    // need, in order, and stop (review R25 M5).
+    "CREATE INDEX IF NOT EXISTS ix_model_textures_tex_base ON model_textures(texture_file_id, base_id);"
+    "CREATE INDEX IF NOT EXISTS ix_map_models_model_map ON map_models(model_file_id, base_id, placements);"
+    "CREATE INDEX IF NOT EXISTS ix_texture_fourcc ON texture_metadata(fourcc);"
+    "CREATE INDEX IF NOT EXISTS ix_texture_flags ON texture_mips(flags);";
 
 bool init_schema(Db& w) {
     if (!w.exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
@@ -1754,11 +1729,7 @@ bool init_schema(Db& w) {
                 "CREATE TABLE IF NOT EXISTS file_ids(file_id INTEGER PRIMARY KEY, base_id INTEGER);"
                 "CREATE TABLE IF NOT EXISTS chunks(base_id INTEGER, seq INTEGER, fourcc TEXT, version INTEGER,"
                 " struct_variant TEXT, chunk_size INTEGER);"
-                "CREATE INDEX IF NOT EXISTS ix_fileids_base ON file_ids(base_id);"
                 "CREATE INDEX IF NOT EXISTS ix_chunks_base ON chunks(base_id);"
-                "CREATE INDEX IF NOT EXISTS ix_chunks_fourcc ON chunks(fourcc);"
-                "CREATE INDEX IF NOT EXISTS ix_entries_type ON entries(type);"
-                "CREATE INDEX IF NOT EXISTS ix_entries_container ON entries(container);"
                 // The clue tables (index_builder.h, ClueReader). Rows belong to their
                 // entry (base_id) and live and die with it, as chunk rows do.
                 // clue_reads.fingerprint is the entry's when its clues were read: a builder
@@ -1776,9 +1747,14 @@ bool init_schema(Db& w) {
                       materials, "schema") ||
         (!materials && !w.exec(kForgetMaterialReads, "schema")) ||
         !w.exec("CREATE TABLE IF NOT EXISTS model_materials(base_id INTEGER, slot INTEGER,"
-                " material_file_id INTEGER, texture_count INTEGER, PRIMARY KEY(base_id,slot)) WITHOUT ROWID;"
-                "CREATE INDEX IF NOT EXISTS ix_model_materials_file ON model_materials(material_file_id);",
+                " material_file_id INTEGER, texture_count INTEGER, PRIMARY KEY(base_id,slot)) WITHOUT ROWID;",
                 "schema"))
+        return false;
+    int64_t shapes = 0;
+    if (!w.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_shapes'",
+                      shapes, "schema") ||
+        (!shapes && !w.exec(kForgetShapeReads, "schema")) ||
+        !w.exec("CREATE TABLE IF NOT EXISTS model_shapes(base_id INTEGER PRIMARY KEY, shape BLOB);", "schema"))
         return false;
     // The fact tables (index_builder.h, EntryClues::kind and links), clue rows like the
     // rest. A working file from before them holds no clue_reads row of a revision that
@@ -1791,8 +1767,7 @@ bool init_schema(Db& w) {
         !w.exec("CREATE TABLE IF NOT EXISTS entry_facts(base_id INTEGER PRIMARY KEY, kind TEXT, width INTEGER,"
                 " height INTEGER);"
                 "CREATE TABLE IF NOT EXISTS entry_links(base_id INTEGER, file_id INTEGER, tag INTEGER,"
-                " PRIMARY KEY(base_id, file_id)) WITHOUT ROWID;"
-                "CREATE INDEX IF NOT EXISTS ix_entry_links_file ON entry_links(file_id);",
+                " PRIMARY KEY(base_id, file_id)) WITHOUT ROWID;",
                 "schema"))
         return false;
     int64_t manifest_table = 0;
@@ -1802,17 +1777,13 @@ bool init_schema(Db& w) {
         return false;
     if (!w.exec("CREATE TABLE IF NOT EXISTS manifest_models(base_id INTEGER, ordinal INTEGER, model_file_id INTEGER,"
                 " collision_file_id INTEGER, asset_path TEXT, PRIMARY KEY(base_id, ordinal));"
-                "CREATE INDEX IF NOT EXISTS ix_manifest_models_file ON manifest_models(model_file_id, base_id, ordinal);"
-                // Covering indexes, so the guess worker's queries (index_db.cpp) read only
-                // the rows they need, in order, and stop (review R25 M5). They replace the
-                // single-column ones an earlier build of this branch made.
+                // The single-column indexes an earlier build made; ix_model_textures_base_tex
+                // and kReadIndexes replace them.
                 "DROP INDEX IF EXISTS ix_model_textures_base;"
                 "DROP INDEX IF EXISTS ix_model_textures_texture;"
                 "DROP INDEX IF EXISTS ix_map_models_model;"
                 "CREATE INDEX IF NOT EXISTS ix_model_textures_base_tex ON model_textures(base_id, texture_file_id);"
-                "CREATE INDEX IF NOT EXISTS ix_model_textures_tex_base ON model_textures(texture_file_id, base_id);"
                 "CREATE INDEX IF NOT EXISTS ix_map_models_base ON map_models(base_id);"
-                "CREATE INDEX IF NOT EXISTS ix_map_models_model_map ON map_models(model_file_id, base_id, placements);"
                 // The texture tables (index_builder.h). Rows belong to their entry, like
                 // the clue rows. texture_metadata.fingerprint and .provenance are the
                 // entry's fingerprint and the texture revision (kIndexTextureRevision)
@@ -1824,9 +1795,7 @@ bool init_schema(Db& w) {
                 " provenance TEXT);"
                 "CREATE TABLE IF NOT EXISTS texture_mips("
                 " base_id INTEGER, level INTEGER, width INTEGER, height INTEGER, flags INTEGER,"
-                " surface_bytes INTEGER, PRIMARY KEY(base_id,level)) WITHOUT ROWID;"
-                "CREATE INDEX IF NOT EXISTS ix_texture_fourcc ON texture_metadata(fourcc);"
-                "CREATE INDEX IF NOT EXISTS ix_texture_flags ON texture_mips(flags);",
+                " surface_bytes INTEGER, PRIMARY KEY(base_id,level)) WITHOUT ROWID;",
                 "schema"))
         return false;
     // texture_metadata as the first texture indexer wrote it, without fingerprint and
@@ -1881,7 +1850,7 @@ bool open_working(Db& w, const fs::path& working) {
     std::string mode;
     if (!w.scalar("PRAGMA journal_mode=WAL", mode, "journal_wal")) return false;
     if (mode != "wal") return w.fail("journal_wal", "journal_mode is " + mode + ", not wal");
-    return set_full_sync(w) && init_schema(w);
+    return set_page_cache(w) && set_full_sync(w) && init_schema(w);
 }
 
 bool put_meta(Db& w, const std::vector<std::pair<std::string, std::string>>& kv) {
@@ -1974,6 +1943,15 @@ void seed_working(Db& w, const fs::path& out) {
                             "SELECT base_id,slot,material_file_id,texture_count FROM src.model_materials;", "seed");
         else if (ok)
             ok = probe.exec(kForgetMaterialReads, "seed");
+        int64_t shapes = 0;
+        if (ok && clue_tables == 3 && clue_fp == 2)
+            ok = probe.scalar_int("SELECT COUNT(*) FROM src.sqlite_master WHERE type='table' AND name='model_shapes'",
+                                  shapes, "seed");
+        if (ok && shapes)
+            ok = probe.exec("INSERT INTO main.model_shapes(base_id,shape) SELECT base_id,shape FROM src.model_shapes;",
+                            "seed");
+        else if (ok)
+            ok = probe.exec(kForgetShapeReads, "seed");
         // The fact tables, when the published index has them. One that does not was
         // read by a clue revision from before them, so its rows are all read again
         // anyway (adopt_working()); if it claims otherwise its reads are forgotten.
@@ -2090,7 +2068,7 @@ struct Adopted {
 std::string delete_rows_in(const char* temp_table) {
     std::string out;
     for (const char* t : {"entries", "chunks", "clue_reads", "model_textures", "map_models", "manifest_models",
-                          "model_materials", "entry_facts", "entry_links", "texture_metadata", "texture_mips"})
+                          "model_materials", "model_shapes", "entry_facts", "entry_links", "texture_metadata", "texture_mips"})
         out += std::string("DELETE FROM ") + t + " WHERE base_id IN (SELECT base_id FROM temp." + temp_table + ");";
     return out;
 }
@@ -2126,7 +2104,7 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
         const RowReuse reuse = row_reuse(g.parser_version, want.parser);
         if (reuse == RowReuse::None) {
             if (!w.exec("DELETE FROM entries; DELETE FROM chunks; DELETE FROM clue_reads; DELETE FROM model_textures;"
-                        "DELETE FROM model_materials; DELETE FROM map_models; DELETE FROM manifest_models;"
+                        "DELETE FROM model_materials; DELETE FROM model_shapes; DELETE FROM map_models; DELETE FROM manifest_models;"
                         "DELETE FROM entry_facts; DELETE FROM entry_links; DELETE FROM texture_metadata;"
                         "DELETE FROM texture_mips;",
                         "adopt"))
@@ -2250,6 +2228,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
             b(sqlite3_bind_int64(st.st, 1, n));
             if (!w.bound(b, "reconcile_rows") || !w.done(st, "reconcile_rows")) return false;
         }
+        if (!w.exec(kEntryIndexes, "read_indexes")) return false;
         // Clue rows past the end, orphaned, or of an entry that
         // a patch turned into something else.
         const std::string clue_entries = "(SELECT e.base_id FROM entries e WHERE " +
@@ -2259,6 +2238,8 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
                      ";DELETE FROM entry_links WHERE base_id NOT IN (SELECT base_id FROM entries"
                      " WHERE type = 'packfile' AND container IN ('AFNT','txtm','MODL'));"
                      "DELETE FROM model_materials WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container = 'MODL');"
+                     "DELETE FROM model_shapes WHERE base_id NOT IN (SELECT base_id FROM entries"
                      " WHERE type = 'packfile' AND container = 'MODL');"
                      "DELETE FROM model_textures WHERE base_id NOT IN (SELECT base_id FROM entries"
                      " WHERE type = 'packfile' AND container = 'MODL');"
@@ -2279,7 +2260,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
         // The mapping, wholesale from this archive's canonical file-id table (gw2dat.h:
         // one pair per fileId). Per-row resume cannot see a
         // fileId move between two unchanged entries; this can.
-        if (!w.exec("DELETE FROM file_ids", "reconcile_file_ids")) return false;
+        if (!w.exec("DROP INDEX IF EXISTS ix_fileids_base;DELETE FROM file_ids", "reconcile_file_ids")) return false;
         size_t pairs = 0;
         {
             Stmt st;
@@ -2298,6 +2279,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
                 ++step;
             }
         }
+        if (!w.exec(kReadIndexes, "read_indexes")) return false;
         // Check the rows seeded from an older index or resumed from an older run.
         if (!verify_entries(w, dat, "verify", stop_requested, [&] { ++step; })) return false;
         if (injected(w.hooks, "verify")) return w.fail("verify", "injected failure");
@@ -2372,7 +2354,8 @@ size_t payload_bytes(const EntryResult& r) {
     size_t n = sizeof(EntryResult) + r.magic.size() + r.type.size() + r.container.size() + r.error.size() +
                r.fingerprint.size() + r.file_ids.size() * sizeof(uint32_t) + r.textures.size() * sizeof(uint32_t) +
                r.placements.size() * sizeof(r.placements[0]) + r.fact_kind.size() +
-               r.links.size() * sizeof(ClueLink) + r.materials.size() * sizeof(ModelMaterialClue);
+               r.links.size() * sizeof(ClueLink) + r.materials.size() * sizeof(ModelMaterialClue) +
+               r.shape.size();
     for (const ChunkInfo& c : r.chunks) n += sizeof(ChunkInfo) + c.fourcc.size() + c.variant.size();
     for (const auto& model : r.manifest_models) n += sizeof(model) + model.asset_path.size();
     n += r.texture.fourcc.size() + r.texture.error.size() + r.texture.mips.size() * sizeof(MipInfo);
@@ -2432,7 +2415,7 @@ struct RowWriter {
     const std::string clue_prov;     // Provenance::clue
     const std::string texture_prov;  // Provenance::texture
     Stmt ins_entry, del_chunks, ins_chunk;
-    Stmt del_materials, ins_material;
+    Stmt del_materials, ins_material, del_shape, ins_shape;
     Stmt del_clue_read, del_textures, del_placements, del_manifest_models, del_fact, del_links;
     Stmt ins_clue_read, ins_texture, ins_placement, ins_manifest_model, ins_fact, ins_link;
     Stmt del_texture_meta, del_texture_mips, ins_texture_meta, ins_texture_mip;
@@ -2451,6 +2434,8 @@ struct RowWriter {
                w.prepare("DELETE FROM model_materials WHERE base_id=?", del_materials, "prepare") &&
                w.prepare("INSERT INTO model_materials(base_id,slot,material_file_id,texture_count) VALUES(?,?,?,?)",
                          ins_material, "prepare") &&
+               w.prepare("DELETE FROM model_shapes WHERE base_id=?", del_shape, "prepare") &&
+               w.prepare("INSERT INTO model_shapes(base_id,shape) VALUES(?,?)", ins_shape, "prepare") &&
                w.prepare("DELETE FROM model_textures WHERE base_id=?", del_textures, "prepare") &&
                w.prepare("DELETE FROM map_models WHERE base_id=?", del_placements, "prepare") &&
                w.prepare("DELETE FROM manifest_models WHERE base_id=?", del_manifest_models, "prepare") &&
@@ -2526,11 +2511,12 @@ struct RowWriter {
     /// its fingerprint and provenance) and the payload rows are written in one batch
     /// transaction; each insert is its own checked site ("insert_clue_read",
     /// "insert_clue_texture", "insert_clue_placement", "insert_clue_manifest_model",
-    /// "insert_clue_fact", "insert_clue_link", "insert_clue_material") for failure injection.
+    /// "insert_clue_fact", "insert_clue_link", "insert_clue_material",
+    /// "insert_clue_shape") for failure injection.
     bool write_clues(const EntryResult& r) {
         if (!is_clue_entry(r.type, r.container)) return true;
         for (Stmt* del : {&del_clue_read, &del_textures, &del_placements, &del_manifest_models, &del_fact,
-                          &del_links, &del_materials}) {
+                          &del_links, &del_materials, &del_shape}) {
             sqlite3_reset(del->st);
             Binds d;
             d(sqlite3_bind_int64(del->st, 1, r.base_id));
@@ -2554,6 +2540,13 @@ struct RowWriter {
             b(sqlite3_bind_int64(ins_material.st, 3, m.material_file_id));
             b(sqlite3_bind_int64(ins_material.st, 4, m.texture_count));
             if (!w.bound(b, "bind_clues") || !w.done(ins_material, "insert_clue_material")) return false;
+        }
+        if (!r.shape.empty()) {
+            sqlite3_reset(ins_shape.st);
+            Binds b;
+            b(sqlite3_bind_int64(ins_shape.st, 1, r.base_id));
+            b(sqlite3_bind_blob(ins_shape.st, 2, r.shape.data(), static_cast<int>(r.shape.size()), SQLITE_TRANSIENT));
+            if (!w.bound(b, "bind_clues") || !w.done(ins_shape, "insert_clue_shape")) return false;
         }
         for (uint32_t t : r.textures) {
             sqlite3_reset(ins_texture.st);
@@ -3038,15 +3031,16 @@ BuildResult build_index(const BuildOptions& opt,
     if (!opt.full && !repair_stored_sizes(w)) return failed(w.err, gen_id);
 
     // Resumable: rows whose MFT fingerprint is unchanged are not re-read.
-    std::unordered_map<uint32_t, std::string> existing;
+    std::vector<uint8_t> unchanged(N, 0);  // by MFT row
     if (!opt.full) {
         Stmt st;
         if (!w.prepare("SELECT base_id, fingerprint FROM entries", st, "load_fingerprints")) return failed(w.err, gen_id);
         int rc;
         while ((rc = sqlite3_step(st.st)) == SQLITE_ROW) {
-            const unsigned char* fp = sqlite3_column_text(st.st, 1);
-            existing[static_cast<uint32_t>(sqlite3_column_int64(st.st, 0))] =
-                fp ? reinterpret_cast<const char*>(fp) : "";
+            const sqlite3_int64 base_id = sqlite3_column_int64(st.st, 0);
+            const auto* fp = reinterpret_cast<const char*>(sqlite3_column_text(st.st, 1));
+            if (fp && base_id >= 1 && static_cast<uint64_t>(base_id) <= N)
+                unchanged[base_id - 1] = fingerprint_of(dat.mft_data_list[base_id - 1]) == fp;
         }
         if (rc != SQLITE_DONE) {
             w.sql_fail("load_fingerprints", rc);
@@ -3054,9 +3048,10 @@ BuildResult build_index(const BuildOptions& opt,
         }
     }
 
-    const int nthreads = opt.threads > 0
-                       ? opt.threads
-                       : (int)std::max(2u, std::thread::hardware_concurrency());
+    // An eighth of the processor stays free for whoever is using the PC, and the workers give
+    // way to every normal thread (the app's own window included).
+    const unsigned cores = std::thread::hardware_concurrency();
+    const int nthreads = opt.threads > 0 ? opt.threads : (int)std::max(2u, cores - (cores + 7) / 8);
 
     Queue queue;
     if (hooks && hooks->queue_bytes) queue.cap = hooks->queue_bytes;
@@ -3067,6 +3062,7 @@ BuildResult build_index(const BuildOptions& opt,
     std::string archive_error;
     std::atomic<size_t> cursor{0}, processed{0}, skipped{0};
     auto worker = [&]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         ArchiveReader rd(opt.dat_path);
         for (;;) {
             if (cancelled() || writer_failed.load() || archive_failed.load()) break;
@@ -3074,12 +3070,10 @@ BuildResult build_index(const BuildOptions& opt,
             if (i >= N) break;
             const MftData& e = dat.mft_data_list[i];
             uint32_t base_id = (uint32_t)(i + 1);
-            std::string fp = fingerprint_of(e);
-            auto it = existing.find(base_id);
-            if (it != existing.end() && it->second == fp) { skipped.fetch_add(1); continue; }
+            if (unchanged[i]) { skipped.fetch_add(1); continue; }
             EntryResult r;
             std::string rwhy;
-            const bool framed = is_framed(dat, i);
+            const bool framed = dat.mft_data_list[i].framed;
             ReadFailure f = process_entry(rd, e, framed, base_id, tpl, clues, r, rwhy);
             if (f != ReadFailure::None) {  // once more, on a fresh handle: a transient error
                 rd.reopen();

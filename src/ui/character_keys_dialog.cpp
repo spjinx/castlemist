@@ -13,6 +13,7 @@
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
 #include "castlemist/character/key_vault.h"
+#include "castlemist/ui/owner_listeners.h"
 #include "castlemist/ui/shell_tools.h"
 
 namespace castlemist::ui {
@@ -25,7 +26,7 @@ HWND g_ck_list = nullptr;
 HWND g_ck_name = nullptr;
 HWND g_ck_key = nullptr;
 ch::KeyStore g_ck_store;
-std::function<void()> g_ck_on_changed;
+OwnerListeners g_ck_on_changed;
 
 std::wstring window_text(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -77,7 +78,7 @@ bool persist() {
         MessageBoxW(g_ck_wnd, (utf8_to_wide(err) + note).c_str(), L"castlemist", MB_ICONERROR);
         return false;
     }
-    if (g_ck_on_changed) g_ck_on_changed();
+    g_ck_on_changed.tell();
     request_data_status_refresh();
     return true;
 }
@@ -151,7 +152,7 @@ LRESULT CALLBACK CharacterKeysWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         g_ck_wnd = g_ck_list = g_ck_name = g_ck_key = nullptr;
-        g_ck_on_changed = nullptr;
+        g_ck_on_changed.clear();
         g_ck_store.clear();   // wiped; reloaded from the file when the dialog opens again
         return 0;
     }
@@ -239,6 +240,7 @@ bool prepare_api_keys(HWND owner) {
 void open_character_keys_dialog(HWND owner, std::function<void()> on_changed) {
     if (const auto& open = shell::tool_openers().keys) return open(owner, std::move(on_changed));   // the shell draws its own
     if (g_ck_wnd) {
+        g_ck_on_changed.set(owner, std::move(on_changed));
         SetForegroundWindow(g_ck_wnd);
         return;
     }
@@ -249,7 +251,6 @@ void open_character_keys_dialog(HWND owner, std::function<void()> on_changed) {
                     L"castlemist", MB_ICONERROR);
         return;
     }
-    g_ck_on_changed = std::move(on_changed);
 
     static bool registered = false;
     if (!registered) {
@@ -267,6 +268,7 @@ void open_character_keys_dialog(HWND owner, std::function<void()> on_changed) {
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner,
                                nullptr, g_hinstance, nullptr);
     if (!g_ck_wnd) return;
+    g_ck_on_changed.set(owner, std::move(on_changed));
 
     HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, UINT_PTR id) {

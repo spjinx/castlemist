@@ -82,6 +82,10 @@ void map_place(const RECT& r);
 void map_hide();
 /// Gives the world view the keyboard (WASD, Tab, Space, F).
 void map_focus_view();
+/// Opens the homestead layout at @p path (detail/homestead_open.h). Returns at once.
+void map_open_layout(const std::wstring& path);
+/// Layouts dropped on the shell's Map window @p host open; again for each new native window.
+void map_accept_drops(HWND host);
 /// The screenshot tour: frames the view on the map's props from nearby, as
 /// GW2_MAPWIN_FOCUS=props frames the headless capture. False with nothing to frame.
 bool map_frame_props();
@@ -115,8 +119,12 @@ enum class MapControl : int {
     Fog, Motion, Sky, SkyApprox,
     // Layers
     Terrain, Props, Collision, Water, Foliage, FoliageColliders, FoliageAll,
+    // What the props do
+    Effects, Sounds,
     // Panes
     Warnings, WarningsText, Status, Help,
+    // A homestead layout: its layer, open one, look at it, take it away, what was placed
+    Homestead, HomesteadOpen, HomesteadFrame, HomesteadOff, HomesteadText,
     Count,
     None = -1  ///< classic_map_controls(): no shell control of its own
 };
@@ -151,6 +159,7 @@ struct MapControlState {
     bool enabled = false;
     bool checked = false;  ///< toggles; the four looks: the current one
     std::wstring text;     ///< Sky: "Sky: Day"; Foliage: "Foliage: Colliders"; the panes: their text
+    std::wstring tip;      ///< a tooltip that depends on the map (Effects, Sounds); else empty
 };
 MapControlState map_control_state(MapControl c);
 /// What one click on the shell control does: the classic click (or clicks) behind it.

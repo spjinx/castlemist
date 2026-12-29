@@ -10,8 +10,11 @@
 // The object sits under the map root at identity, so its matrices are the map frame; it is not
 // static (batching would bake the tile).
 //
-// 2026-10-23: from the client's code and shaders; the blend (additive) and the lifetime / period
-// order are readings (the research note's UNPROVEN list).
+// 2026-10-23: from the client's code and shaders; the blends and the lifetime / period order are
+// readings (the research note's UNPROVEN list).
+// 2026-12-29: 1,293 of the game's 1,506 fields store lifetime and period 0, which means always on; the
+// shader hid them. With them come rain (type 0), when a field shows (by day, by night, under water), the
+// blend that lies over (0x40) and the cutout boxes.
 
 using System;
 using System.Collections.Generic;
@@ -26,13 +29,17 @@ namespace Castlemist
     {
         public const string GroupName = "GW2 Particle Fields";
         const string ShaderName = "Castlemist/GW2 Particle Field";
+        const int MaxCutouts = 6;   // the client's
+        const float NoWater = 1e9f;
 
         /// Builds every field of @p fields (environment.particleFields, as the manifest or
         /// `gw2dat_cli world --particle-fields` writes them) under @p mapRoot, replacing an earlier
         /// build. @p texturePath maps a field to its texture asset path (null: none). Meshes and
-        /// materials go to @p assetFolder (updated in place). Returns the fields built.
+        /// materials go to @p assetFolder (updated in place). @p cutouts: environment.particleFieldCutouts, the
+        /// boxes without particles (null: none). @p waterZ: the height of the map's water, map z (none: far below).
+        /// Returns the fields built.
         public static int Build(GameObject mapRoot, List<object> fields, Func<Dictionary<string, object>, string> texturePath,
-                                string assetFolder, float unityScale, List<string> warnings)
+                                string assetFolder, float unityScale, List<string> warnings, List<object> cutouts = null, float waterZ = NoWater)
         {
             Shader shader = Shader.Find(ShaderName);
             if (shader == null) { warnings.Add("particle fields: no " + ShaderName + " shader: not built"); return 0; }
@@ -58,13 +65,19 @@ namespace Castlemist
                     warnings.Add("particle field " + name + ": flag 0x10 (the client's second shader table, not read): not built");
                     continue;
                 }
+                // 0x80 (smoke, ash, "Dark"): its blend is not read, and added up smoke would glow.
+                if (((int)Num(f, "flags", 0) & 0xE0) == 0x80)
+                {
+                    warnings.Add("particle field " + name + ": flag 0x80 (a darkening blend, not read): not built");
+                    continue;
+                }
                 string tex = texturePath(f);
                 Texture2D texture = tex != null ? AssetDatabase.LoadAssetAtPath<Texture2D>(tex) : null;
                 if (texture == null) { warnings.Add("particle field " + name + ": texture " + (tex ?? "null") + " not found: not built"); continue; }
                 string safe = Safe(name);
                 while (!names.Add(safe)) safe += "_";
                 Mesh mesh = SaveMesh(BuildMesh(f, count), assetFolder + "/" + safe + ".asset");
-                Material mat = SaveMaterial(shader, f, texture, unityScale, assetFolder + "/" + safe + ".mat");
+                Material mat = SaveMaterial(shader, f, texture, unityScale, cutouts, waterZ, assetFolder + "/" + safe + ".mat");
                 var go = new GameObject("GW2 Field " + name);
                 go.transform.SetParent(group.transform, false);
                 go.AddComponent<MeshFilter>().sharedMesh = mesh;
@@ -158,7 +171,7 @@ namespace Castlemist
             return existing;
         }
 
-        static Material SaveMaterial(Shader shader, Dictionary<string, object> f, Texture2D texture, float unityScale, string path)
+        static Material SaveMaterial(Shader shader, Dictionary<string, object> f, Texture2D texture, float unityScale, List<object> cutouts, float waterZ, string path)
         {
             var mat = AssetDatabase.LoadAssetAtPath<Material>(path);
             if (mat == null) { mat = new Material(shader); AssetDatabase.CreateAsset(mat, path); }
@@ -177,10 +190,40 @@ namespace Castlemist
             int flags = (int)Num(f, "flags", 0);
             float fps = (flags & 0x200) != 0 ? (float)Num(f, "texFPS", 0) : 0f;
             mat.SetVector("_Frames", new Vector4(0, cr.Length > 0 ? (float)cr[0] : 1, cr.Length > 1 ? (float)cr[1] : 1, fps));
-            mat.SetFloat("_Visibility", 1f);   // flags 0x2 / 0x4 (time of day) and the camera height: not ported
+            mat.SetFloat("_Visibility", 1f);
+            mat.SetVector("_ShowIn", new Vector4((flags & 2) != 0 ? 1 : 0, (flags & 4) != 0 ? 1 : 0, (flags & 8) != 0 ? 1 : 0));   // day, night, under water
+            mat.SetFloat("_WaterZ", waterZ);
+            mat.SetFloat("_DayWeight", 1f);
+            mat.SetFloat("_DstBlend", (float)((flags & 0x60) == 0x40 ? BlendMode.OneMinusSrcAlpha : BlendMode.One));
+            int cuts = 0;
+            foreach (object o in cutouts ?? new List<object>())
+            {
+                var c = o as Dictionary<string, object>;
+                double[] x = c != null ? Arr(c, "x") : new double[0], y = c != null ? Arr(c, "y") : x, z = c != null ? Arr(c, "z") : x;
+                if (cuts == MaxCutouts || x.Length < 4 || y.Length < 4 || z.Length < 4) continue;
+                mat.SetVector("_Cut" + cuts + "X", V4(x)); mat.SetVector("_Cut" + cuts + "Y", V4(y)); mat.SetVector("_Cut" + cuts + "Z", V4(z));
+                ++cuts;
+            }
+            mat.SetFloat("_Cuts", cuts);
             mat.SetFloat("_UnityScale", unityScale);
             EditorUtility.SetDirty(mat);
             return mat;
+        }
+
+        /// The materials under @p mapRoot that show only by day or only by night, for GW2DayNight's _DayWeight.
+        public static List<Material> DayNightMaterials(GameObject mapRoot)
+        {
+            var mats = new List<Material>();
+            Transform group = mapRoot.transform.Find(GroupName);
+            if (group == null) return mats;
+            foreach (Renderer r in group.GetComponentsInChildren<Renderer>(true))
+            {
+                Material m = r.sharedMaterial;
+                if (m == null || !m.HasProperty("_ShowIn")) continue;
+                Vector4 v = m.GetVector("_ShowIn");
+                if (v.x != v.y) mats.Add(m);
+            }
+            return mats;
         }
 
         static void EnsureFolder(string path)
@@ -209,6 +252,7 @@ namespace Castlemist
             for (int i = 0; i < l.Count; ++i) r[i] = l[i] is double x ? x : 0;
             return r;
         }
+        static Vector4 V4(double[] a) { return new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]); }
         static Vector2 V2(Dictionary<string, object> d, string k)
         {
             var a = Arr(d, k);

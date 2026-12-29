@@ -120,6 +120,7 @@ CM_TEST(model_load, options_default_decode_everything) {
     ModelLoadOptions o;
     CHECK(o.wantGame && o.decodeTextures);
     CHECK(!o.blendShapes);   // maps, worlds and the character ripper take none
+    CHECK(!o.clothMeshes);   // they add it themselves
 }
 
 CM_TEST(model_load, blend_shapes_by_name_at_rest) {

@@ -525,10 +525,27 @@ struct appdata
     float2 uv4 : TEXCOORD4;
     float4 ptcCenter : TEXCOORD5;   // a mesh particle's centre (_MeshParticle), world space
     float4 uv7 : TEXCOORD7;   // a foliage patch's plant origin (xyz, object space) and scale (w > 0); else 0
-    float2 uv6 : TEXCOORD6;   // castlemist's merged outfit: x = the piece's number (1..8), 0 = not a piece
+    float4 uv6 : TEXCOORD6;   // castlemist's merged outfit: x = the piece's number (1..8), 0 = not a piece.
+                              // A foliage patch: x = -4096, y = 1 + red, z = green, w = blue of its plant's colour; else none
     half4 color : COLOR;
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };
+
+// A plant's own colour (its zone layer's hslRanges; GW2's ModelColor): the base texture x 2 x the colour. The plants
+// placed as objects have it in _Color (PropColors), those of a patch in the mesh.
+static half3 cm_PlantTint = half3(1, 1, 1);
+// The mark in x: a mesh without a UV6 does not read zero here, Unity feeds it another of its UV sets (map 1957526's
+// girders and floors came out blue: 2026-12-23).
+half3 CM_PlantTint(float4 uv6)
+{
+    if (uv6.x > -4000.0) return half3(1, 1, 1);
+    float3 c = 2.0 * saturate(float3(uv6.y - 1.0, uv6.zw));
+    #if defined(UNITY_COLORSPACE_GAMMA)
+        return c;
+    #else
+        return pow(c, 2.2);
+    #endif
+}
 
 // The merged outfit's piece toggles (GW2Outfits): a hidden piece's vertices go to NaN, so its triangles
 // are dropped (one mesh, one draw, the pieces still switch on and off; animated as material._OutfitHide<n>).
@@ -758,6 +775,8 @@ half CM_Mask(float4 uv01, float4 uv23, float2 perturb, float ch)
     return dot(m, half4(ch < 0.5, abs(ch - 1) < 0.5, abs(ch - 2) < 0.5, ch > 2.5));
 }
 
+#include "GW2ColorLayers.cginc"   // a map object's other colour textures (_UseColorLayers)
+
 // Colour and alpha before the alpha shaping: the base colour or the parallax layer, the interior
 // lerp, the mod. viewTS: the view direction in the tangent frame; tnXY: the normal map's xy.
 half4 CM_Colour(float4 uv01, float4 uv23, float2 viewTS, float2 tnXY)
@@ -780,7 +799,13 @@ half4 CM_Colour(float4 uv01, float4 uv23, float2 viewTS, float2 tnXY)
             c.a = UNITY_SAMPLE_TEX2D(_MainTex, TRANSFORM_TEX((buv + perturb * _BasePtrb), _MainTex)).a * _Color.a;
         }
         else
-            c = UNITY_SAMPLE_TEX2D(_MainTex, TRANSFORM_TEX((buv + perturb * _BasePtrb), _MainTex)) * _Color;
+        {
+            half4 t0 = UNITY_SAMPLE_TEX2D(_MainTex, TRANSFORM_TEX((buv + perturb * _BasePtrb), _MainTex));
+            c = t0 * _Color;
+            // the whole sum of the colour textures: the interior, screen, mod and projector blocks are off with it
+            if (_UseColorLayers > 0.5) return half4(CM_ColorLayers(t0, uv01, uv23, _Color.rgb * cm_PlantTint), c.a);
+        }
+        c.rgb *= cm_PlantTint;
     }
     if (_UseInterior > 0.5)
     {
@@ -1103,6 +1128,7 @@ struct v2f
     half4 color : TEXCOORD11;
     float4 uv4 : TEXCOORD12;   // xy: GW2's UV4 (the tar's mask); zw: a mesh particle's object data xy
     float4 ptcA : TEXCOORD13;  // a mesh particle's object origin (xyz, world) and object data z
+    half3 plantTint : TEXCOORD14;   // CM_PlantTint
     #if defined(CM_PASS_FORWARDBASE)
         float4 lmap : TEXCOORD9;
         half3 vlight : TEXCOORD10;
@@ -1134,6 +1160,7 @@ v2f vert(appdata v)
     o.worldTangent = float4(UnityObjectToWorldDir(v.tangent.xyz), v.tangent.w * unity_WorldTransformParams.w);
     CM_AnimatedUVs(v, o.uv01, o.uv23);
     o.uv4 = float4(CM_Animate(v.uv4, _UVAnim4), 0, 0);
+    o.plantTint = CM_PlantTint(v.uv6);
     o.ptcA = 0;
     if (_MeshParticle > 0.5)
     {
@@ -1383,7 +1410,10 @@ CMSurface CM_Surface(v2f i, float facing, float3 viewDir)
         base.a = saturate(base.a);   // GW2's UNORM target clamps 1.8 K / premult > 1
     }
     else
+    {
+        if (_UseColorLayers > 0.5) cm_LayerUp = normalize(tn.x * t + tn.y * b + tn.z * n).y * facing;   // s.normal below
         base = CM_Colour(i.uv01, i.uv23, viewTS, tn.xy);
+    }
     if (_UseDye > 0.5 && _R4DyeForm < 899.5) base.rgb = _R4DyeForm >= 400 && _R4DyeForm < 500 ? CM_R4Dye(base.rgb, i.uv01, i.uv23) : CM_Dye(base.rgb, i.uv01, i.uv23);   // census phase 3: 900+ dye after the light
     if (_UseVertexColor > 0.5) base *= i.color;
     if (_IgnoreBaseAlpha > 0.5) base.a = 1;   // GW2 189632: the alpha is its mask's R alone
@@ -1417,6 +1447,7 @@ CMSurface CM_Surface(v2f i, float facing, float3 viewDir)
     s.reflMask = p.b;
     s.specMask = p.a;
     if (cm_DecalSpec >= 0) s.specMask = cm_DecalSpec;   // GW2 69887's decal-blended gloss
+    if (_UseColorLayers > 0.5) s.specMask = s.specMask * cm_LayerShineMul + cm_LayerShineAdd;   // a decal's, a projector's own shine
     if (cm_DecalReflW >= 0) s.reflMask = lerp(s.reflMask, cm_DecalSpec * _InteriorAddRefl, cm_DecalReflW);   // GW2 74575: gloss x envcp.w
     s.specMask *= CensusR5HiResSpec(p.g);   // census phase 3: B52-PBR's gloss gate (1 unless _R5HiRes 2)
     if (_UseTar > 0.5)
@@ -1516,6 +1547,7 @@ half3 CM_Water(v2f i, float3 n, float3 v)
 half4 fragBaseInner(v2f i, fixed facing)
 {
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+    cm_PlantTint = i.plantTint;
     if (_CxLoadIn > 0.5)
     {
         // 1764156 (census batch 06, ps read 2026-11-07): GW2's world-triplanar "load-in" dissolve on a lit prop: discard where
@@ -4371,6 +4403,7 @@ half4 fragBase(v2f i, fixed facing : VFACE) : SV_Target
 half4 fragAdd(v2f i, fixed facing : VFACE) : SV_Target
 {
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+    cm_PlantTint = i.plantTint;
     if (_Unlit > 0.5 || _UseHolo > 0.5) return 0;  // an unlit effect takes no added lights
     float3 viewDir = normalize(UnityWorldSpaceViewDir(i.worldPos));
     CMSurface s = CM_Surface(i, facing > 0 ? 1.0 : -1.0, viewDir);
@@ -4460,6 +4493,7 @@ half4 fragMeta(v2fMeta i) : SV_Target
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
     UnityMetaInput m;
     UNITY_INITIALIZE_OUTPUT(UnityMetaInput, m);
+    cm_LayerUp = normalize(i.wn).y;   // the layers that lie on upward faces, with the vertex normal
     half4 c = CM_Colour(i.uv01, i.uv23, float2(0, 0), float2(0, 0));
     m.Albedo = c.rgb;
     if (_R6Proj > 0.5)

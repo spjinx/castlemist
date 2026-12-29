@@ -147,6 +147,9 @@ struct Image {
     }
 };
 
+/// Bilinear atlas sample at (u, v), clamped to the edge; channels 0..1. @p img is ok().
+void sample(const Image& img, float u, float v, float out[3]);
+
 /// @brief Draw the stars into @p bgra (view.layout.width x height, top row
 ///        first, 0xAARRGGBB), black first.
 ///

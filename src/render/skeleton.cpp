@@ -216,7 +216,7 @@ float animation_duration(int i) {
 // Note: a static "zeropose" can still encode a few multi-knot spline curves whose
 // control values are all identical (no real motion), so knots.size()>1 alone is not
 // enough -- we must check that the samples actually change.
-static bool curve_has_motion(const castlemist::granny::Curve& c) {
+static bool curve_has_motion(const castlemist::granny::Curve& c, float least) {
     if (c.knots.size() <= 1 || c.dim <= 0) return false;
     int nk = static_cast<int>(c.controls.size()) / c.dim;
     if (nk <= 1) return false;
@@ -226,7 +226,7 @@ static bool curve_has_motion(const castlemist::granny::Curve& c) {
             float v = c.controls[(size_t)k * c.dim + d];
             if (v < mn) mn = v; if (v > mx) mx = v;
         }
-        if (mx - mn > 1e-4f) return true;
+        if (mx - mn > least) return true;
     }
     return false;
 }
@@ -235,11 +235,18 @@ static bool curve_has_motion(const castlemist::granny::Curve& c) {
 // embed many real keyframed clips that actually move the rig.
 // A clip that moves only material state (UVs, constants; clip_material_anim.h) counts too:
 // 564426's SandL slides its tentacles' mask and fades its cloud and poses no bone.
+// With @p visibly, only a move big enough to see counts.
+static bool clip_moves_bones(int i, bool visibly = false) {
+    if (i < 0 || i >= static_cast<int>(g_clips.size())) return false;
+    const float turn = visibly ? 0.03f : 1e-4f, move = visibly ? 0.5f : 1e-4f;
+    for (const castlemist::granny::Track& tr : g_clips[i].tracks)
+        if (curve_has_motion(tr.ori, turn) || curve_has_motion(tr.pos, move) || curve_has_motion(tr.sca, turn))
+            return true;
+    return false;
+}
 static bool clip_moves(int i) {
     if (i < 0 || i >= static_cast<int>(g_clips.size())) return false;
-    for (const castlemist::granny::Track& tr : g_clips[i].tracks)
-        if (curve_has_motion(tr.ori) || curve_has_motion(tr.pos) || curve_has_motion(tr.sca))
-            return true;
+    if (clip_moves_bones(i)) return true;
     const size_t c = static_cast<size_t>(i);
     static const std::vector<ModelUvAnimCPU> kNoUvs;
     static const std::vector<ModelMatConstAnimCPU> kNoConsts;
@@ -248,7 +255,10 @@ static bool clip_moves(int i) {
 }
 // So does a clip that only shows and hides parts.
 bool animation_has_motion(int i) { return clip_moves(i) || g_parts.clip_toggles(i, animation_duration(i), g_fxSim != nullptr); }
-int first_motion_animation() {
+int first_motion_animation(int own) {
+    // 118599's first own clip, "Invis", hides the tree and moves no bone by more than 0.05.
+    for (int i = 0; i < own && i < static_cast<int>(g_clips.size()); ++i)
+        if (g_clips[i].duration > 0.15f && clip_moves_bones(i, true)) return i;
     // Prefer a substantial clip: the static "zeropose" can carry a couple of
     // barely-varying curves over its ~1-frame (0.033s) duration, so require both
     // real motion and a non-trivial length to land on an actual animation.

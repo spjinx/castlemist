@@ -63,7 +63,8 @@ export component Badge inherits Rectangle {
     background: self.tone.with-alpha(0.16);
     label := Text {
         text: root.text;
-        color: root.tone.brighter(15%);
+        // The tones are made for the dark theme: on white they need to be much darker to read.
+        color: Theme.dark ? root.tone.brighter(15%) : root.tone.mix(#000000, 48%);
         font-size: Theme.small;
         font-weight: 600;
         vertical-alignment: center;
@@ -98,7 +99,7 @@ export component TextButton inherits Rectangle {
             text: root.glyph;
             font-family: Theme.icons;
             font-size: 12px;
-            color: root.enabled ? Theme.muted : Theme.hairline.brighter(30%);
+            color: root.enabled ? Theme.muted : Theme.edge(30%);
             vertical-alignment: center;
         }
         Text {
@@ -165,7 +166,7 @@ export component IconButton inherits Rectangle {
         text: root.glyph;
         font-family: Theme.icons;
         font-size: 14px;
-        color: root.enabled ? (touch.has-hover ? Theme.text : Theme.muted) : Theme.hairline.brighter(30%);
+        color: root.enabled ? (touch.has-hover ? Theme.text : Theme.muted) : Theme.edge(30%);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -195,7 +196,7 @@ export component SearchBox inherits Rectangle {
     border-radius: Theme.radius;
     background: input.has-focus ? Theme.bg : Theme.raised;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : (hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline);
+    border-color: input.has-focus ? Theme.accent : (hover.has-hover ? Theme.edge(25%) : Theme.hairline);
     animate border-color, background { duration: Theme.fade; }
 
     hover := TouchArea {

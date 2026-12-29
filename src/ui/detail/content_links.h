@@ -47,6 +47,16 @@ std::wstring name_query_key(const std::wstring& text);
 
 /// Whether the UTF-8 game name contains `key` (from name_query_key), ignoring case.
 bool name_matches(const std::string& name, const std::wstring& key);
+/// name_matches() for one key and many names.
+class NameKey {
+public:
+    explicit NameKey(const std::wstring& key);
+    bool operator()(const std::string& name) const;
+
+private:
+    std::wstring wide_;
+    std::string ascii_;  ///< the key when it is plain ASCII, else empty
+};
 
 /// The name cache file (content_names.tsv, "type<TAB>id<TAB>name" lines): every
 /// complete line of @p path into @p names; a last line without its newline is a

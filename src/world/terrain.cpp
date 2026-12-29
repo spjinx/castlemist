@@ -528,7 +528,7 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
                 }
                 (layer == 0 ? mat.pickerFileId : mat.picker2FileId) = it->second->fileId;
                 if (!it->second->fileId) {
-                    std::memcpy(layer == 0 ? mat.pickerSolid : mat.picker2Solid, it->second->solidColor, 4);
+                    solid_page_rgba(it->second->solidColor, layer == 0 ? mat.pickerSolid : mat.picker2Solid);
                     ++solidPages;
                 }
                 // §4.3: page-image UV, u from the west column, v from the north (first) row.
@@ -564,7 +564,7 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
     if (solidPages)
         warnings.push_back("terrain materials: " + std::to_string(solidPages) +
                            " chunk blend pages are solid-colour; their solidColor is kept in pickerSolid / "
-                           "picker2Solid as stored, channel order UNPROVEN (note §4.2)");
+                           "picker2Solid (note §4.2)");
     if (withUvData)
         warnings.push_back("terrain materials: " + std::to_string(withUvData) +
                            " chunks have a uvData (kept as stored in TerrainMaterial::uvData; not animated: which ground UV it "

@@ -36,10 +36,12 @@
 //            -- every MODL's blend shapes (ModelMeshData.morphTargets) and every clip's morph track groups
 //   humanoid-census --dat <path> --index <db> [--template <json>] [--file-id F | --offset N --count N --step N --examples N --all]
 //            -- every MODL vertex buffer's FVF: bit counts, bits 24-31, stride fit
-//   cloth-census --dat <path> --index <db> [--template <json>] [--offset N --count N --examples N --rows 1]
+//   cloth-census --dat <path> --index <db> [--template <json>] [--offset N --count N --examples N --rows 1 --parts 1]
 //            [--bases-file <txt>]
 //            -- every MODL cloth piece's own bone weights (ModelClothData.groups): how many, do the bones resolve
 //   terrain-census --dat <path> --index <db> [--template <json>] [--value V, default 10000]
+//   map-layers --dat <path> --index <db> [--template <json>] [--map <fileId>]
+//   map-overrides --dat <path> --index <db> [--template <json>] [--examples N] [--map <fileId>]
 //            -- every map's highest height and its samples at exactly V, against the cut hole tiles
 //   cinematic-tracks --dat <path> (--index N | --base-id N | --file-id N) [--details]
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N) [--template <json>]
@@ -48,7 +50,7 @@
 //   sniff-census --dat <path> --index <db> [--template <json>] [--stride N] [--offset N --count N]
 //            [--examples N] [--jobs N]
 //            -- this program's answer for every entry beside the catalogue's, from the index
-//   star-field --dat <path> (--index N | --base-id N | --file-id N)
+//   star-field --dat <path> (--index N | --base-id N | --file-id N) [--out <stars.glb>]
 //            -- a sky's star field (STAR packfile, docs/research/gw2-sky.md §8.2): scale S,
 //            count, atlasFileId, the azimuth / elevation {min, max} (radians) and every star
 //            {index, azimuth, elevation, u0, u1, v0, v1}; a malformed file is an error
@@ -85,8 +87,10 @@
 //   character-export --manifest <json> --dat <path> --out <dir> [--index <db>]
 //            -- one .glb per equipped piece (race model, dyes baked), plus a report
 //   character-vrchat --manifest <json> --dat <path> --out <dir> [--weapons ..] [--blender <exe>]
-//            [--outfit ID [--no-outfit-helm]]
+//            [--dress NAME [--dress-file FILE]] [--outfit ID [--no-outfit-helm]]
 //            -- VRChat avatar (.glb + .fbx via Blender + setup notes), with the saved look
+//   manifests [--local-dat <Local.dat>] [--dat <path>] [--group NAME [--offset K] [--limit N] [--missing] | --file-id N]
+//            -- the game's own load lists: the groups, one group's files, or the groups that hold a file
 //   armor-sets [--dat <path> --index <db>] [--weight W] [--complete] [--filter TEXT] [--set KEY] ...
 //            -- the game's armor sets (castlemist::armor): full and partial sets and town
 //            clothes, each with how it was found (name, internal name, box, list, achievement)
@@ -113,7 +117,7 @@
 //   character-assemble --manifest <json> --dat <path> --out <dir | file.glb with --combined>
 //            [--combined [--hide-under-armor]] [--weapons stowed|hands|none] [--face N] [--hair N] [--beard N] [--metres] [--index <db>]
 //            [--skin-color ID] [--hair-color ID] [--hair-color2 ID] [--no-look] [--aquatic]
-//            [--outfit ID [--no-outfit-helm]]
+//            [--dress NAME [--dress-file FILE]] [--outfit ID [--no-outfit-helm]]
 //            [--animations [--clips all|locomotion|<prefix,...>] [--stance u,w,g]]
 //            [--research [--record-identity]]
 //            -- body.glb + one .glb per piece on one skeleton (default), or one combined .glb
@@ -174,6 +178,7 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/format/dds.h"
+#include "castlemist/format/infusions.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/gw2_audio.hpp"
 #include "castlemist/media/audio_player.h"
@@ -186,6 +191,7 @@
 #include "castlemist/core/packfile.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/cmp_compress_method0.hpp"
+#include "castlemist/native/decoder_check.h"
 #include "castlemist/native/gw2_atex.hpp"
 #include "castlemist/native/gw2_atex_encode.hpp"
 #include "castlemist/native/BinaryParser.h"
@@ -197,9 +203,13 @@
 #include "castlemist/format/sdk_image.h"
 #include "castlemist/format/collision_manifest.h"
 #include "castlemist/format/star_field.h"
+#include "castlemist/exportgltf/star_export.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/content_professions.h"
+#include "castlemist/format/content_text_names.h"
 #include "castlemist/format/content_object_store.h"
 #include "castlemist/format/content_objects.h"
+#include "castlemist/extract/model_similar.h"
 #include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/content_names.h"
 #include "castlemist/extract/content_types.h"
@@ -207,11 +217,14 @@
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
 #include "castlemist/character/key_vault.h"
+#include "castlemist/character/dress_store.h"
 #include "castlemist/character/look_store.h"
 #include "castlemist/character/manifest_json.h"
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/asset_age.h"
+#include "castlemist/db/whats_new.h"
+#include "castlemist/extract/content_snapshot.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/npc/catalogue.h"
 #include "castlemist/npc/export.h"
@@ -231,6 +244,7 @@
 #include "castlemist/extract/cinematic_view.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/entry_identity.h"
+#include "castlemist/extract/load_lists.h"
 #include "castlemist/db/entry_kind.h"
 #include "castlemist/db/sniff.h"
 #include "castlemist/exportgltf/vrchat_export.h"
@@ -245,17 +259,22 @@
 #include "castlemist/exportgltf/shader_profiles.h"
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/exportgltf/world_folder.h"
+#include "castlemist/world/prop_swaps.h"
+#include "castlemist/extract/clip_visibility.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/exportgltf/world_splats.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/format/template_generator.h"
+#include "castlemist/armor/dress.h"
 #include "castlemist/armor/set_assembly.h"
 #include "castlemist/armor/sets.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/research.h"
 #include "castlemist/ripper/shader_dye.h"
 #include "castlemist/character/gw2_api.h"
+#include "castlemist/ripper/infusion.h"
 #include "castlemist/ripper/look.h"
 #include "castlemist/ripper/vrchat.h"
 #include "castlemist/ripper/vrchat_avatar.h"
@@ -264,7 +283,7 @@
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/world/anim.h"
 #include "castlemist/world/dat_read.h"
-#include "castlemist/world/homestead.h"
+#include "castlemist/world/homestead_lookup.h"
 #include "castlemist/world/load_world.h"
 #include "castlemist/world/map_sounds.h"
 #include "castlemist/world/terrain.h"
@@ -297,18 +316,34 @@ using json = nlohmann::json;
 // ---------------------------------------------------------------------------
 namespace {
 
+// JSON as text. A path or a name that is not UTF-8 gets replacement characters: plain dump()
+// throws on it, and from fail() that ended the program with no output at all.
+std::string to_text(const json& j, int indent = -1) {
+    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+}
+
 [[noreturn]] void fail(const std::string& msg) {
     json j;
     j["ok"] = false;
     j["error"] = msg;
-    std::fputs(j.dump().c_str(), stdout);
+    std::fputs(to_text(j).c_str(), stdout);
     std::fputc('\n', stdout);
     std::exit(1);
 }
 
 void emit(const json& j) {
-    std::fputs(j.dump().c_str(), stdout);
+    std::fputs(to_text(j).c_str(), stdout);
     std::fputc('\n', stdout);
+}
+
+// Writes a whole output file; fails with its name when any step does (a full disk can show
+// only at the close).
+void write_out(const std::filesystem::path& out, const void* data, size_t size, const std::string& shown) {
+    std::ofstream of(out, std::ios::binary);
+    if (!of) fail("cannot write output file: " + shown);
+    of.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    of.close();
+    if (!of) fail("could not write all of " + shown + " (is the disk full?)");
 }
 
 using Args = std::map<std::string, std::string>;
@@ -381,7 +416,71 @@ std::string bare_switch_error(const std::vector<char*>& args) {
     return {};
 }
 
-uint64_t to_u64(const std::string& s) { return std::stoull(s); }
+// The whole text as a decimal number. std::stoull took "-1" (as 2^64 - 1), "12abc" and "0x1F" (as 0),
+// and its error for "abc" was the one word "stoull".
+uint64_t to_u64(const std::string& s) {
+    uint64_t v = 0;
+    const char* end = s.data() + s.size();
+    const auto r = std::from_chars(s.data(), end, v);
+    if (r.ec == std::errc::result_out_of_range) fail("\"" + s + "\" is too large a number");
+    if (r.ec != std::errc{} || r.ptr != end) fail("\"" + s + "\" is not a whole number (digits 0 to 9 only)");
+    return v;
+}
+
+// A number without the spaces around it and one + before it: those are fine, as they always were.
+std::string bare_number(const std::string& given) {
+    const size_t from = given.find_first_not_of(" \t");
+    if (from == std::string::npos) return {};
+    std::string s = given.substr(from, given.find_last_not_of(" \t") - from + 1);
+    if (s.size() > 1 && s[0] == '+' && s[1] != '-' && s[1] != '+') s.erase(0, 1);
+    return s;
+}
+
+// The whole text as an integer that may be negative, or as a number with a fraction. std::stoi and
+// std::stod took "3x" as 3, and their error for "abc" was the one word "stoi".
+int to_int(const std::string& given) {
+    const std::string s = bare_number(given);
+    int v = 0;
+    const char* end = s.data() + s.size();
+    const auto r = std::from_chars(s.data(), end, v);
+    if (r.ec != std::errc{} || r.ptr != end) fail("\"" + given + "\" is not a whole number");
+    return v;
+}
+
+double to_number(const std::string& given) {
+    const std::string s = bare_number(given);
+    double v = 0;
+    const char* end = s.data() + s.size();
+    const auto r = std::from_chars(s.data(), end, v);
+    if (r.ec != std::errc{} || r.ptr != end || !std::isfinite(v)) fail("\"" + given + "\" is not a number");
+    return v;
+}
+
+bool same_word(std::string_view a, std::string_view b) {
+    const auto low = [](unsigned char c) { return std::tolower(c); };
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [&](char x, char y) { return low(x) == low(y); });
+}
+
+// --race and --gender as the game's data spells them ("Human", "Female"), typed in any case. A race
+// that no player can pick (the data has a few) must be typed as it is.
+std::string race_arg(const Args& a) {
+    const std::string s = need(a, "race");
+    for (const char* r : {"Asura", "Charr", "Human", "Norn", "Sylvari"})
+        if (same_word(s, r)) return r;
+    return s;
+}
+std::string gender_arg(const Args& a) {
+    const std::string s = need(a, "gender");
+    for (const char* g : {"Male", "Female"})
+        if (same_word(s, g)) return g;
+    return s;
+}
+
+[[noreturn]] void model_not_loaded(uint32_t file_id) {
+    const std::string what = "model " + std::to_string(file_id) + " did not load";
+    fail(castlemist::tpl::available() ? what : what + ": there is no struct template (dumps/packfile/gw2_packfile.json; "
+                                                     "gen-template makes one)");
+}
 
 std::optional<int> beard_arg(const Args& a) {
     if (!has(a, "beard")) return std::nullopt;
@@ -626,7 +725,7 @@ void cmd_list(const Args& a) {
     size_t offset = has(a, "offset") ? to_u64(a.at("offset")) : 0;
     size_t limit = has(a, "limit") ? to_u64(a.at("limit")) : 100;
     size_t total = dat.mft_data_list.size();
-    size_t end = std::min(total, offset + limit);
+    size_t end = offset < total ? offset + std::min(limit, total - offset) : total;
     json entries = json::array();
     for (size_t i = offset; i < end; ++i) {
         const MftData& e = dat.mft_data_list[i];
@@ -682,6 +781,82 @@ void cmd_lookup(const Args& a) {
     emit(j);
 }
 
+// manifests [--local-dat <Local.dat>] [--dat <Gw2.dat>] [--group NAME [--offset K] [--limit N] [--missing] | --file-id N]
+void cmd_manifests(const Args& a) {
+    namespace ex = castlemist::extract;
+    std::filesystem::path local = ex::default_local_dat();
+    if (has(a, "local-dat")) {
+        const std::string p = utf8_arg("--local-dat");
+        local = std::filesystem::path(std::u8string(p.begin(), p.end()));
+    }
+    const ex::LoadLists lists = ex::read_load_lists(local);
+    if (lists.status != ex::LoadListsStatus::Ok) fail(ex::load_lists_message(lists.status));
+
+    std::optional<ex::FileTable> table;
+    std::vector<ex::Coverage> coverage;
+    if (has(a, "dat")) {
+        Gw2Dat dat;
+        load_dat_file(dat, a.at("dat"));
+        table.emplace(dat.mft_file_id_data_list, dat.mft_data_list.size());
+        coverage = ex::load_list_coverage(lists, *table);
+    }
+    const auto group_json = [&](size_t i) {
+        const ex::LoadGroup& g = lists.groups[i];
+        json j = {{"name", g.head.name}, {"id", g.head.asset_id}, {"files", g.files.size()}, {"bytes", g.bytes},
+                  {"textureLinks", g.streams.size()}, {"language", g.head.language()}};
+        if (!g.ok) j["error"] = "this list does not read";
+        if (table) {
+            j["found"] = coverage[i].found;
+            j["otherVersion"] = coverage[i].other_version;
+            if (g.head.language()) j["notInstalled"] = ex::language_not_installed(lists, coverage, i);
+        }
+        return j;
+    };
+    json out = {{"ok", true}, {"build", lists.build}};
+    if (has(a, "file-id")) {
+        const uint32_t id = id_arg(a, "file-id");
+        out["fileId"] = id;
+        out["groups"] = json::array();
+        for (size_t i : ex::groups_with(lists, std::span(&id, 1))) out["groups"].push_back(lists.groups[i].head.name);
+        return emit(out);
+    }
+    if (!has(a, "group")) {
+        out["fileCount"] = lists.file_count;
+        out["unreadLists"] = lists.unread;
+        out["groups"] = json::array();
+        for (size_t i = 0; i < lists.groups.size(); ++i) out["groups"].push_back(group_json(i));
+        return emit(out);
+    }
+    const std::string wanted = utf8_arg("--group");
+    const auto same = [&](const std::string& name) {
+        return std::ranges::equal(name, wanted, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+    };
+    size_t at = 0;
+    while (at < lists.groups.size() && !same(lists.groups[at].head.name)) ++at;
+    if (at == lists.groups.size()) fail("no group is called " + wanted + " (run manifests without --group for the names)");
+    const bool missing_only = has(a, "missing");
+    if (missing_only && !table) fail("--missing needs --dat");
+    const size_t offset = has(a, "offset") ? id_arg(a, "offset") : 0, limit = has(a, "limit") ? id_arg(a, "limit") : 100;
+    const ex::LoadGroup& g = lists.groups[at];
+    out["group"] = group_json(at);
+    std::unordered_map<uint32_t, uint32_t> larger;
+    for (const auto& s : g.streams) larger.emplace(s.parent, s.stream);
+    json files = json::array();
+    size_t matched = 0;
+    for (const auto& f : g.files) {
+        const uint32_t base = table ? table->base(f.file_id) : 0;
+        if (missing_only && base) continue;
+        if (matched++ < offset || files.size() >= limit) continue;
+        json j = {{"assetId", f.asset_id}, {"fileId", f.file_id}, {"size", f.size}, {"flags", f.flags}};
+        if (table) j["baseId"] = base ? json(base) : json(nullptr);
+        if (const auto it = larger.find(f.asset_id); it != larger.end()) j["largerAssetId"] = it->second;
+        files.push_back(std::move(j));
+    }
+    out["matched"] = matched;
+    out["files"] = std::move(files);
+    emit(out);
+}
+
 // Extract + decompress by explicit MFT index; returns describe() or an error
 // object (never throws) -- used by `resolve` to probe both interpretations.
 json probe_index(Gw2Dat& dat, uint64_t idx, const Args& a) {
@@ -693,8 +868,7 @@ json probe_index(Gw2Dat& dat, uint64_t idx, const Args& a) {
     }
     try {
         const MftData& e = dat.mft_data_list[idx];
-        std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-        std::vector<uint8_t> data = decompress_entry(raw, e.compression_flag);
+        const std::vector<uint8_t> data = read_entry(dat.file_info.file_path, e);
         j = describe(data, a);
         j["valid"] = true;
         j["mftIndex"] = idx;
@@ -753,13 +927,12 @@ void cmd_resolve(const Args& a) {
     emit(j);
 }
 
-// Extract + decompress one entry, returning the decompressed file bytes.
+// Extract + decompress one entry, returning the decompressed file bytes. A wrong checksum
+// or an archive that ends early is an error (read_entry), never a silent bad file.
 std::vector<uint8_t> extract_bytes(Gw2Dat& dat, const Args& a, uint32_t& idx_out) {
     uint32_t idx = resolve_index(dat, a);
     idx_out = idx;
-    const MftData& e = dat.mft_data_list[idx];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    return decompress_entry(raw, e.compression_flag);
+    return read_entry(dat.file_info.file_path, dat.mft_data_list[idx]);
 }
 
 void cmd_cinematic_tracks(const Args& a) {
@@ -834,6 +1007,45 @@ void cmd_cinematic_tracks(const Args& a) {
     emit(result);
 }
 
+// A stored movie (up to 104 MB, the largest stored files) is copied piece by piece instead
+// of being held in memory: its header is all put_identity needs. Empty for any other entry.
+std::vector<uint8_t> stored_movie_head(const Gw2Dat& dat, const MftData& e) {
+    if (e.compression_flag != 0 || e.size < 0x100000) return {};
+    std::vector<uint8_t> head = read_entry(dat.file_info.file_path, e, 4096);
+    uint32_t rest = 0;   // the file size the movie records, less 8
+    std::memcpy(&rest, head.data() + 4, 4);
+    if (uint64_t{rest} + 8 > castlemist::cmp::unframed_size(e.size)) return {};
+    // The sniffer compares that size with the bytes it is given: give the head its own.
+    const uint32_t own = static_cast<uint32_t>(head.size()) - 8;
+    std::memcpy(head.data() + 4, &own, 4);
+    return castlemist::db::sniff_payload(head).type == "bink" ? head : std::vector<uint8_t>();
+}
+
+// Writes stored entry @p e to @p out through "<out>.part", so a damaged entry leaves no file
+// and an older one in its place stays.
+void write_stored(const Gw2Dat& dat, const MftData& e, const std::filesystem::path& out, const std::string& shown) {
+    std::filesystem::path part = out;
+    part += ".part";
+    std::ofstream of(part, std::ios::binary);
+    if (!of) fail("cannot write output file: " + shown);
+    std::error_code ec;
+    try {
+        read_stored_entry(dat.file_info.file_path, e, [&](std::span<const uint8_t> piece) {
+            of.write(reinterpret_cast<const char*>(piece.data()), static_cast<std::streamsize>(piece.size()));
+        });
+    } catch (const std::exception&) {
+        of.close();
+        std::filesystem::remove(part, ec);
+        throw;
+    }
+    of.close();
+    const bool written = static_cast<bool>(of);
+    if (written) std::filesystem::rename(part, out, ec);
+    if (written && !ec) return;
+    std::filesystem::remove(part, ec);
+    fail(written ? "cannot write output file: " + shown : "could not write all of " + shown + " (is the disk full?)");
+}
+
 // extract: one entry's decompressed bytes, as they are. --out <file> is written as given;
 // --out-dir <dir> names the file <baseId><extension>, the extension following the
 // entry's type (put_identity: ".bk2", ".mp3", ".js", ".png", ".modl", ...).
@@ -847,8 +1059,11 @@ void cmd_extract(const Args& a) {
         fail(to_dir ? "--out-dir needs a folder" : "--out needs a file name");
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    uint32_t idx = 0;
-    std::vector<uint8_t> data = extract_bytes(dat, a, idx);
+    uint32_t idx = resolve_index(dat, a);
+    const MftData& entry = dat.mft_data_list[idx];
+    std::vector<uint8_t> data = has(a, "convert") ? std::vector<uint8_t>() : stored_movie_head(dat, entry);
+    const bool in_pieces = !data.empty();
+    if (!in_pieces) data = read_entry(dat.file_info.file_path, entry);
     const castlemist::extract::EntryIdentity id = identify(data, a, false);
     json j;
     put_identity(j, id);
@@ -882,18 +1097,114 @@ void cmd_extract(const Args& a) {
     }
     std::error_code exists_ec;
     const bool replaced = std::filesystem::is_regular_file(out, exists_ec);
-    std::ofstream of(out, std::ios::binary);
-    if (!of) fail("cannot write output file: " + shown);
-    of.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    of.close();  // a full disk can show only here
-    if (!of) fail("could not write all of " + shown + " (is the disk full?)");
+    if (in_pieces) write_stored(dat, entry, out, shown);
+    else write_out(out, data.data(), data.size(), shown);
     if (replaced) j["replaced"] = true;
     j["ok"] = true;
     j["index"] = idx;
     j["baseId"] = idx + 1;
     j["out"] = shown;
-    j["bytesWritten"] = data.size();
+    j["bytesWritten"] = in_pieces ? castlemist::cmp::unframed_size(entry.size) : data.size();
     emit(j);
+}
+
+// check-decoders: unpacks entries with every decoder we have and with the slow reference
+// one (native/decoder_check.h), and says whether all bytes are the same. One entry, the
+// base ids in --base-ids (one per line), or --sample N entries spread evenly over the
+// archive. "different" has the first byte where a decoder and the reference part;
+// "damaged" the entries whose checksum is wrong or that the archive cuts off; "notPacked"
+// those no decoder can unpack (all agree on that, so it is not a difference).
+// The exit code is 1 when anything is in "different" or "damaged".
+void cmd_check_decoders(const Args& a) {
+    namespace cmp = castlemist::cmp;
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    std::vector<uint32_t> rows;
+    const bool single = has(a, "index") || has(a, "base-id") || has(a, "file-id");
+    if (int(single) + int(has(a, "base-ids")) + int(has(a, "sample")) != 1)
+        fail("give one entry (--file-id, --base-id or --index), --base-ids <file> or --sample N");
+    if (single) {
+        rows.push_back(resolve_index(dat, a));
+        if (!dat.mft_data_list[rows[0]].framed) fail("this row is one of the archive's own tables, not a file");
+    } else if (has(a, "base-ids")) {
+        std::ifstream in(std::filesystem::u8path(utf8_arg("--base-ids")));
+        if (!in) fail("cannot open file: " + utf8_arg("--base-ids"));
+        for (std::string line; std::getline(in, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.empty()) continue;
+            uint32_t row = 0;
+            if (!mft_row_of_base_id(dat, parse_id(line, "--base-ids"), row)) fail("--base-ids: base id " + line + " is not in this archive");
+            rows.push_back(row);
+        }
+    } else {
+        std::vector<uint32_t> files;
+        for (uint32_t r = 0; r < dat.mft_data_list.size(); ++r)
+            if (dat.mft_data_list[r].framed && dat.mft_data_list[r].size) files.push_back(r);
+        const size_t n = std::min<size_t>(id_arg(a, "sample"), files.size());
+        for (size_t i = 0; i < n; ++i) rows.push_back(files[i * files.size() / n]);
+    }
+    if (rows.empty()) fail("no entries to check");
+
+    struct Row { cmp::DecoderCheck check; std::string damaged; };
+    std::vector<Row> done(rows.size());
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        for (size_t i = next++; i < rows.size(); i = next++) {
+            const MftData& e = dat.mft_data_list[rows[i]];
+            if (e.size == 0) continue;
+            try {
+                std::vector<cmp::NamedDecoder> decoders = cmp::entry_decoders(e.compression_flag != 0);
+                decoders.push_back({"disk", [&](std::span<const uint8_t>) { return read_entry(dat.file_info.file_path, e); }});
+                const std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
+                if (const size_t bad = e.framed ? cmp::first_bad_block(raw) : cmp::no_bad_block; bad != cmp::no_bad_block)
+                    throw cmp::entry_damaged(bad, (raw.size() + CHUNK_SIZE - 1) / CHUNK_SIZE);
+                done[i].check = cmp::check_decoders(raw, e.compression_flag != 0, decoders);
+            } catch (const std::exception& ex) {
+                done[i].damaged = ex.what();
+            }
+        }
+    };
+    const uint32_t threads = std::clamp<uint32_t>(has(a, "threads") ? id_arg(a, "threads") : 4, 1, 64);
+    std::vector<std::thread> pool;
+    for (uint32_t t = 1; t < std::min<size_t>(threads, rows.size()); ++t) pool.emplace_back(work);
+    work();
+    for (std::thread& t : pool) t.join();
+
+    json different = json::array(), damaged = json::array(), refused = json::array();
+    uint64_t bytes = 0;
+    size_t packed = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const uint32_t base = rows[i] + 1;
+        const Row& r = done[i];
+        packed += dat.mft_data_list[rows[i]].compression_flag != 0;
+        bytes += r.check.size;
+        if (!r.damaged.empty()) damaged.push_back({{"baseId", base}, {"error", r.damaged}});
+        if (!r.check.refused.empty()) refused.push_back({{"baseId", base}, {"error", r.check.refused}});
+        for (const cmp::DecoderDifference& d : r.check.differences) {
+            json row{{"baseId", base}, {"decoder", d.decoder}, {"expectedSize", d.expected_size}, {"gotSize", d.got_size}};
+            if (d.error.empty()) {
+                row["offset"] = d.offset;
+                row["expected"] = d.expected < 0 ? json(nullptr) : json(d.expected);
+                row["got"] = d.got < 0 ? json(nullptr) : json(d.got);
+            } else {
+                row["error"] = d.error;
+            }
+            different.push_back(std::move(row));
+        }
+    }
+    json j;
+    j["ok"] = different.empty() && damaged.empty();
+    if (!different.empty()) j["error"] = "a decoder gives other bytes than the reference decoder";
+    else if (!damaged.empty()) j["error"] = "damaged entries in this archive";
+    j["checked"] = rows.size();
+    j["packed"] = packed;
+    j["stored"] = rows.size() - packed;
+    j["bytes"] = bytes;
+    j["different"] = std::move(different);
+    j["damaged"] = std::move(damaged);
+    j["notPacked"] = std::move(refused);
+    emit(j);
+    if (!j["ok"].get<bool>()) std::exit(1);
 }
 
 // The audio of each --file-ids (comma separated) as <out-dir>/<fileId>.<mp3|mp2|mp1|ogg|wav|flac> (ASND / ABNK:
@@ -907,10 +1218,16 @@ void cmd_audio_extract(const Args& a) {
     std::string all = need(a, "file-ids"), cur;
     std::vector<std::string> ids;
     for (char ch : all + ",") { if (ch == ',') { if (!cur.empty()) ids.push_back(cur); cur.clear(); } else cur.push_back(ch); }
+    size_t saved = 0;
+    bool unwritten = false;
     for (const std::string& id : ids) {
         Args one = a;
         one["file-id"] = id;
-        uint32_t idx = 0;
+        uint32_t idx = 0, base = 0;
+        if (!mft_row_of_file_id(dat, parse_id(id, "--file-ids"), base, idx)) {   // the others are still written
+            files.push_back({{"fileId", id}, {"error", "file-id not found"}});
+            continue;
+        }
         std::vector<uint8_t> data;
         try { data = extract_bytes(dat, one, idx); } catch (const std::exception& ex) { files.push_back({{"fileId", id}, {"error", ex.what()}}); continue; }
         const std::vector<castlemist::audio::Clip> clips = castlemist::audio::extract(data.data(), data.size());
@@ -921,9 +1238,17 @@ void cmd_audio_extract(const Args& a) {
         const std::filesystem::path out = dir / (id + ext);
         std::ofstream of(out, std::ios::binary);
         of.write(reinterpret_cast<const char*>(c->data.data()), static_cast<std::streamsize>(c->data.size()));
+        of.close();
+        if (!of) { unwritten = true; files.push_back({{"fileId", id}, {"error", "cannot write " + out.generic_string()}}); continue; }
         files.push_back({{"fileId", id}, {"path", out.generic_string()}, {"bytes", c->data.size()}});
+        ++saved;
     }
-    emit({{"ok", true}, {"files", files}});
+    // One bad id is only named in its row; no sound at all, or a file that could not be saved, is a failure.
+    json j{{"ok", saved != 0 && !unwritten}, {"files", files}};
+    if (saved == 0) j["error"] = files.size() == 1 ? files[0]["error"] : json("no sound was saved");
+    else if (unwritten) j["error"] = "not every sound could be saved";
+    emit(j);
+    if (!j["ok"].get<bool>()) std::exit(1);
 }
 
 // music-list --dat <dat> --template <json> [--file-id <amsp>] [--contains a,b]: every music playlist of the global
@@ -1145,6 +1470,8 @@ void cmd_amsp_token(const Args& a) {
 // star-field: a STAR packfile's stars as JSON (format/star_field.h star_field_json), with the
 // entry's index, baseId and fileIds. Not a STAR packfile, or one whose chunk does not hold
 // together (count x 24 bytes past the chunk, the atlas reference outside it, ...): an error.
+// --out: also the stars as a 3D model (exportgltf/star_export.h).
+std::string utf8_arg(const char* flag);  // below: --flag value as UTF-8
 void cmd_star_field(const Args& a) {
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
@@ -1158,7 +1485,16 @@ void cmd_star_field(const Args& a) {
     j["ok"] = true;
     j["index"] = row;
     j["baseId"] = row + 1;
-    j["fileIds"] = get_by_file_id(dat, row + 1);
+    const std::vector<uint32_t> fileIds = get_by_file_id(dat, row + 1);
+    j["fileIds"] = fileIds;
+    if (has(a, "out")) {
+        namespace eg = castlemist::exportgltf;
+        const std::string out = utf8_arg("--out").empty() ? need(a, "out") : utf8_arg("--out");
+        const eg::StarAtlas atlas = field.atlas ? eg::load_star_atlas(dat, field.atlas) : eg::StarAtlas{};
+        const eg::StarDomeReport rep = eg::write_star_dome_glb(field, atlas, out);
+        if (!rep.error.empty()) fail("cannot write " + out + ": " + rep.error);
+        j["model"] = {{"file", out}, {"stars", rep.stars}, {"radiusMetres", eg::kStarModelRadius}, {"picture", atlas.ok()}};
+    }
     emit(j);
 }
 
@@ -1502,9 +1838,8 @@ void cmd_parse(const Args& a) {
     j["tree"] = std::move(tree);
 
     if (has(a, "out")) {
-        std::ofstream of(a.at("out"), std::ios::binary);
-        if (!of) fail("cannot write --out: " + a.at("out"));
-        of << j.dump();
+        const std::string text = to_text(j);
+        write_out(a.at("out"), text.data(), text.size(), a.at("out"));
         json meta;
         meta["ok"] = true;
         if (from_dat) meta["index"] = idx;
@@ -1545,13 +1880,13 @@ void cmd_amat(const Args& a) {
             arr.push_back({{"token", b.token}, {"textureIndex", b.textureIndex}, {"textureSlot", b.textureSlot}});
         return arr;
     };
+    if (has(a, "out-dir")) std::filesystem::create_directories(utf8_arg("--out-dir"));
     auto dump = [&](int idx, const std::string& key) {
         if (idx < 0 || idx >= (int)set.shaders.size()) return;
         const auto& s = set.shaders[idx];
         if (has(a, "out-dir") && !s.dxbc.empty()) {
             std::string fn = a.at("out-dir") + "/" + key + "_" + std::to_string(idx) + ".bgfxsh";
-            std::ofstream of(fn, std::ios::binary);
-            of.write(reinterpret_cast<const char*>(s.dxbc.data()), (std::streamsize)s.dxbc.size());
+            write_out(fn, s.dxbc.data(), s.dxbc.size(), fn);
         }
     };
     dump(set.vsIndex, "vs");
@@ -1671,8 +2006,7 @@ void cmd_amat_census(const Args& a) {
         if (!outDir.empty() && written.insert(h).second) {
             const std::string fn = outDir + "/" + hex(h) + ".bgfxsh";
             if (!std::filesystem::exists(fn)) {
-                std::ofstream of(fn, std::ios::binary);
-                of.write(reinterpret_cast<const char*>(d.data()), (std::streamsize)d.size());
+                write_out(fn, d.data(), d.size(), fn);
             }
         }
     };
@@ -1687,12 +2021,10 @@ void cmd_amat_census(const Args& a) {
         // Skip non-AMAT entries before paying for a full decode.
         std::vector<uint8_t> data;
         try {
-            const auto raw = read_entry_bytes(dat.file_info.file_path, e);
-            const bool compressed = e.compression_flag != 0;
-            const auto head = castlemist::cmp::decode_entry(raw, compressed, 16);
+            const auto head = read_entry(dat.file_info.file_path, e, 16);
             if (head.size() < 16 || head[0] != 'P' || head[1] != 'F' || tag_at(head, 8) != "AMAT")
                 continue;
-            data = castlemist::cmp::decode_entry(raw, compressed);
+            data = read_entry(dat.file_info.file_path, e);
         } catch (...) { continue; }
         ++amats;
         json j;
@@ -1964,9 +2296,11 @@ void cmd_model_export(const Args& a) {
     const uint32_t fileId = id_arg(a, "file-id");
     ModelLoadOptions lo;
     lo.blendShapes = true;
+    lo.clothMeshes = true;
+    lo.parallel = true;
     std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, fileId, lo);
     if (!m) fail("model " + std::to_string(fileId) + " has no usable geometry");
-    castlemist::exportgltf::append_cloth_meshes(*m);
+    castlemist::exportgltf::append_cloth_meshes(*m);   // it is in: this adds the wave mask
     castlemist::exportgltf::append_lightning_meshes(*m);
     if (m->meshes.empty() && !m->hasEffects()) fail("model " + std::to_string(fileId) + " has no drawable meshes or effects");
     // --dyes c1,c2,c3,c4 (colour ids, 0 = as authored) [--dye-material fur]: a shader-dyed model
@@ -1999,6 +2333,7 @@ void cmd_model_export(const Args& a) {
     }
     if (unity) return model_export_unity(a, *unity, dat, *m, fileId, dyed);
     castlemist::exportgltf::VrchatFolderOptions vo;
+    vo.gltf.rootRotation = castlemist::exportgltf::kHangingRoot;   // the Unity map tools flip these models
     vo.gltf.uv1CopyToUv4 = true;
     vo.gltf.vertexColors = true;
     const std::string id = std::to_string(fileId);
@@ -2176,6 +2511,8 @@ void cmd_model(const Args& a) {
         load_cli_dat(pdat, a.at("dat"));
         ModelLoadOptions lo;
         lo.blendShapes = true;
+        lo.clothMeshes = true;
+        lo.parallel = true;
         pv = load_model_by_fileid(pdat, modelFileId, lo);
     }
     if (!pv && (has(a, "glb") || has(a, "vrchat"))) {
@@ -2200,6 +2537,7 @@ void cmd_model(const Args& a) {
         if (has(a, "glb")) {  // the same .glb the app's "Export glTF (Model)..." writes
             castlemist::exportgltf::GltfExportOptions opts;
             opts.writeTextureLog = true;
+            opts.unmirror = true;
             auto r = castlemist::exportgltf::export_model_gltf(*pv, a.at("glb"), opts);
             j["glb"] = r.ok ? json(r.glbPath) : json{{"error", r.error}};
             if (r.ok) {  // the humanoid bone map beside it, or why there is none
@@ -2557,9 +2895,8 @@ void cmd_animmach(const Args& a) {
     j["machines"] = std::move(machines);
 
     if (has(a, "out")) {
-        std::ofstream of(a.at("out"), std::ios::binary);
-        if (!of) fail("cannot write --out: " + a.at("out"));
-        of << j.dump();
+        const std::string text = to_text(j);
+        write_out(a.at("out"), text.data(), text.size(), a.at("out"));
         json meta;
         meta["ok"] = true;
         if (from_dat) meta["index"] = idx;
@@ -3070,10 +3407,10 @@ void cmd_skybox(const Args& a) {
     uint32_t idx = 0;
     std::vector<uint8_t> data = extract_bytes(dat, a, idx);
     sky::SkyInputs in = sky::load_sky_inputs(dat, data, tpl, fileId, opt.approximate);
+    if (has(a, "no-stars")) in.sky.starFile = 0;   // for a star dome beside it (star-field --out)
     sky::SkyExportReport rep = sky::write_skybox(in, out, name, opt);
     json j = sky::report_json(rep);
-    std::fputs(j.dump().c_str(), stdout);
-    std::fputc('\n', stdout);
+    emit(j);
     if (!rep.ok) std::exit(1);
 }
 
@@ -3151,10 +3488,8 @@ void cmd_skel(const Args& a) {
     // Optional: dump the selected clip's raw Granny blob + fixup table for offline analysis.
     if (has(a, "anim-out") && !model.anim.clips.empty()) {
         const auto& c = model.anim.clips[clipIdx];
-        std::ofstream ob(a.at("anim-out"), std::ios::binary);
-        ob.write(reinterpret_cast<const char*>(c.rawGranny.data()), c.rawGranny.size());
-        std::ofstream of(a.at("anim-out") + ".fixups", std::ios::binary);
-        of.write(reinterpret_cast<const char*>(c.fixups.data()), c.fixups.size() * 4);
+        write_out(a.at("anim-out"), c.rawGranny.data(), c.rawGranny.size(), a.at("anim-out"));
+        write_out(a.at("anim-out") + ".fixups", c.fixups.data(), c.fixups.size() * 4, a.at("anim-out") + ".fixups");
     }
 
     // Decode clip[0]'s Granny animation and verify: composing its per-bone local
@@ -3363,9 +3698,7 @@ void cmd_compress(const Args& a) {
         fail(std::string("compress failed: ") + ex.what());
     }
 
-    std::ofstream of(out, std::ios::binary);
-    if (!of) fail("cannot write output file: " + out);
-    of.write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(packed.size()));
+    write_out(out, packed.data(), packed.size(), out);
 
     json j;
     j["ok"] = true;
@@ -3390,9 +3723,7 @@ void cmd_decompress(const Args& a) {
     } catch (const std::exception& ex) {
         fail(std::string("decompress failed: ") + ex.what());
     }
-    std::ofstream of(out, std::ios::binary);
-    if (!of) fail("cannot write output file: " + out);
-    of.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    write_out(out, data.data(), data.size(), out);
     json j;
     j["ok"] = true;
     j["out"] = out;
@@ -3441,9 +3772,7 @@ void cmd_encode_texture(const Args& a) {
         fail(std::string("encode produced an ATEX that failed to decode: ") + ex.what());
     }
 
-    std::ofstream of(out, std::ios::binary);
-    if (!of) fail("cannot write output file: " + out);
-    of.write(reinterpret_cast<const char*>(atex.data()), static_cast<std::streamsize>(atex.size()));
+    write_out(out, atex.data(), atex.size(), out);
 
     json j;
     j["ok"] = true;
@@ -3531,7 +3860,7 @@ void cmd_history(const std::vector<char*>& args, const Args& a) {
     std::set<std::string_view> flags;
     for (size_t i = 1; i < args.size(); i += 2) {
         const std::string_view flag = args[i];
-        if (flag != "--history" && !((record || backfill) && flag == "--index") &&
+        if (flag != "--history" && !((record || backfill) && (flag == "--index" || flag == "--cmap")) &&
             !(backfill && flag == "--observed-at") && !(events && flag == "--since"))
             fail("unexpected argument for history " + std::string(operation) + ": " + std::string(flag));
         if (i + 1 == args.size() || std::string_view(args[i + 1]).starts_with("--") || !*args[i + 1])
@@ -3578,6 +3907,14 @@ void cmd_history(const std::vector<char*>& args, const Args& a) {
         if (!history->record(index, observed_at, error, &added)) fail(error);
         const auto revisions = history->revisions(error);
         if (!error.empty()) fail(error);
+        if (has(a, "cmap")) {
+            // The items and skins of that version. The map must say it is of the index's revision.
+            if (!castlemist::cmap::load(path_arg("cmap").wstring())) fail("cannot read the content map --cmap");
+            auto snapshot = castlemist::extract::content_snapshot();
+            if (snapshot.revision != db::index_archive_revision(index, error))
+                fail("the content map --cmap is of another game version than --index");
+            if (!history->record_content(std::move(snapshot), error)) fail(error);
+        }
         emit({{"ok", true}, {"added", added}, {"revisionCount", revisions.size()}});
     } else if (list) {
         const auto recorded = history->revisions(error);
@@ -3599,6 +3936,142 @@ void cmd_history(const std::vector<char*>& args, const Args& a) {
         }
         emit({{"ok", true}, {"events", std::move(changes)}});
     }
+}
+
+// The name of what uses file @p f, from the content map in memory; "" without one.
+std::string file_name_of(uint32_t f) {
+    const auto names = castlemist::cmap::text_names();
+    for (const auto& user : castlemist::cmap::users_of(f))
+        if (const std::string& n = names->name(user.type, user.id); !n.empty()) return n;
+    const auto minor = names->of_file(f);
+    return minor.empty() ? std::string() : names->text(minor.front());
+}
+
+json whats_new_entry(const castlemist::db::NewsEntry& n) {
+    namespace db = castlemist::db;
+    json j{{"category", db::news_category_name(n.category)}, {"change", db::change_name(n.change)}};
+    const auto files = [](const std::array<uint32_t, 3>& ids) {
+        json out = json::array();
+        for (uint32_t f : ids)
+            if (f) out.push_back(f);
+        return out;
+    };
+    if (n.is_content()) {
+        const auto* kind = castlemist::cmap::content_kind(n.content_type);
+        j["kind"] = kind ? kind->name : "";
+        j["id"] = n.content_id;
+        if (n.change != db::Change::Gone) {
+            j["name"] = n.name;
+            j["files"] = files(n.files);
+        }
+        if (n.change != db::Change::New) {
+            j["oldName"] = n.old_name;
+            j["oldFiles"] = files(n.old_files);
+        }
+        return j;
+    }
+    j["fileId"] = n.file_id;
+    if (n.change != db::Change::Gone) {
+        j["name"] = file_name_of(n.file_id);
+        j["baseId"] = n.base_id;
+        j["kind"] = n.kind;
+        j["size"] = n.size ? json(n.size) : json(nullptr);
+    }
+    if (n.change != db::Change::New) {
+        if (n.change == db::Change::Gone) j["oldName"] = n.old_name;
+        j["oldBaseId"] = n.old_base_id;
+        j["oldKind"] = n.old_kind;
+        j["oldSize"] = n.old_size ? json(n.old_size) : json(nullptr);
+    }
+    return j;
+}
+
+// whats-new: what one game update brought, from the history kept beside the index.
+void cmd_whats_new(const Args& a) {
+    namespace db = castlemist::db;
+    namespace fs = std::filesystem;
+    const auto path_arg = [](const char* flag) {
+        const auto value = utf8_arg(flag);
+        if (value.empty() || value.starts_with("--")) fail(std::string(flag) + " needs a file name");
+        return fs::path(std::u8string(value.begin(), value.end()));
+    };
+    const fs::path path = has(a, "history") ? path_arg("--history")
+                          : db::ArchiveHistory::default_path(
+                                has(a, "index") ? path_arg("--index")
+                                                : castlemist::character::find_castlemist_root(exe_dir()) / "dumps" / "index" /
+                                                      "gw2_index.db");
+    const fs::path out = has(a, "out") ? path_arg("--out") : fs::path();
+    std::string change, category;
+    if (has(a, "change")) {
+        change = a.at("change");
+        if (change != "new" && change != "changed" && change != "gone") fail("--change is new, changed or gone");
+    }
+    if (has(a, "category")) {
+        for (size_t c = 0; c < db::kNewsCategories; ++c) {
+            const std::string name = db::news_category_name(static_cast<db::NewsCategory>(c));
+            if (_stricmp(name.c_str(), a.at("category").c_str()) == 0) category = name;
+        }
+        if (category.empty()) fail("--category is Skins, Items, Models, Textures, Maps, Sounds, Text or Other");
+    }
+
+    std::string error;
+    std::vector<db::ArchiveRevision> revisions;
+    std::unique_ptr<db::ArchiveHistory> history;
+    if (fs::exists(path)) {
+        history = db::ArchiveHistory::open(path, error);
+        if (!history) fail(error);
+        revisions = history->revisions(error);
+        if (!error.empty()) fail(error);
+    }
+    json updates = json::array();
+    for (const auto& r : revisions)
+        if (!r.baseline) updates.push_back({{"update", r.index}, {"seen", db::utc_day(r.observed_at_utc)}});
+    json result{{"ok", true}, {"updates", updates}};
+    if (const std::string why = db::nothing_to_compare(revisions); !why.empty()) {
+        result["message"] = why;
+        result["entries"] = json::array();
+    } else {
+        int update = revisions.back().index;
+        if (has(a, "update")) {
+            const auto& value = a.at("update");
+            const char* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, update);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) fail("--update is a number from the list of updates");
+        }
+        db::WhatsNew news;
+        if (!db::load_whats_new(*history, update, news, error)) fail(error);
+        // Names of files, when there is a content map of that very version.
+        castlemist::cmap::load((has(a, "cmap") ? path_arg("--cmap") : exe_dir() / "content_map.bin").wstring(),
+                               revisions[static_cast<size_t>(update)].revision);
+        json counts = json::object();
+        for (size_t c = 0; c < db::kNewsCategories; ++c)
+            counts[db::news_category_name(static_cast<db::NewsCategory>(c))] = {
+                {"new", news.counts[c][0]}, {"changed", news.counts[c][1]}, {"gone", news.counts[c][2]}};
+        json entries = json::array();
+        for (const auto& n : news.entries)
+            if ((change.empty() || change == db::change_name(n.change)) &&
+                (category.empty() || category == db::news_category_name(n.category)))
+                entries.push_back(whats_new_entry(n));
+        result["update"] = update;
+        result["seen"] = db::utc_day(news.seen_utc);
+        result["comparedWith"] = db::utc_day(news.before_utc);
+        result["counts"] = std::move(counts);
+        result["movedOnly"] = news.moved;
+        result["copies"] = news.copies;
+        result["itemsAndSkinsCompared"] = news.content_known;
+        if (const std::string note = db::content_note(news); !note.empty()) result["message"] = note;
+        result["entries"] = std::move(entries);
+    }
+    if (!out.empty()) {
+        std::ofstream file(out, std::ios::binary);
+        file << result.dump(2) << '\n';
+        file.close();
+        if (!file) fail("cannot write --out");
+        result["entryCount"] = result["entries"].size();
+        result.erase("entries");
+        result["out"] = utf8_arg("--out");
+    }
+    emit(result);
 }
 
 void cmd_gen_template(const Args& a) {
@@ -3627,25 +4100,32 @@ std::filesystem::path exe_dir() {
 // With --dat it fails closed (R20 #8): the index stays open only if it is a complete
 // build of that archive's revision -- the revision of the instance a load_cli_dat()
 // already bound, else read from the file now (a later load_cli_dat re-checks it against
-// the instance the command reads). An archive whose identity cannot be read closes it.
+// the instance the command reads). Fails when the archive's identity cannot be read.
 void open_index(const Args& a) {
     if (castlemist::db::is_open()) return;
     std::filesystem::path p = has(a, "index") ? std::filesystem::path(utf8_arg("--index"))
                                               : castlemist::character::find_castlemist_root(exe_dir()) / "dumps" /
                                                     "index" / "gw2_index.db";
     std::error_code ec;
-    if (!std::filesystem::exists(p, ec) || std::filesystem::file_size(p, ec) == 0) return;
+    // Why the index the user named is not used goes to stderr: the command itself can only say
+    // "no index DB: pass --index", which they did.
+    const bool given = has(a, "index");
+    if (!std::filesystem::exists(p, ec) || std::filesystem::file_size(p, ec) == 0) {
+        if (given) std::fprintf(stderr, "gw2dat_cli: --index %s: no such file, or it is empty\n", utf8_arg("--index").c_str());
+        return;
+    }
     std::string err;
-    if (!castlemist::db::open(p.wstring(), err)) return;
+    if (!castlemist::db::open(p.wstring(), err)) {
+        if (given) std::fprintf(stderr, "gw2dat_cli: --index %s: %s\n", utf8_arg("--index").c_str(), err.c_str());
+        return;
+    }
     if (!has(a, "dat")) return;  // offline inspection: no archive to check against
     if (castlemist::db::bound_archive().empty()) {
         std::string ierr;
         const auto id = castlemist::db::read_archive_identity(a.at("dat"), ierr);
         if (!id) {
-            std::fprintf(stderr, "gw2dat_cli: index not used: cannot identify %s: %s\n", a.at("dat").c_str(),
-                         ierr.c_str());
             castlemist::db::close();
-            return;
+            fail(ierr);
         }
         castlemist::db::bind_archive(id->to_string());
     }
@@ -3696,14 +4176,13 @@ void cmd_collision_manifest(const Args& a) {
 }
 
 // The revision a content map must have for this command: the bound archive's, else
-// --dat's read now; empty without --dat (offline: any cached map). A --dat whose identity
-// cannot be read gets a revision no map has.
+// --dat's read now; empty without --dat (offline: any cached map). Fails when --dat cannot be read.
 std::string cli_revision(const Args& a) {
     if (!has(a, "dat")) return {};
     if (!castlemist::db::bound_archive().empty()) return castlemist::db::bound_archive();
     std::string ierr;
     const auto id = castlemist::db::read_archive_identity(a.at("dat"), ierr);
-    if (!id) return "unidentified-archive";
+    if (!id) fail(ierr);   // every use of --dat would fail the same way, or blame --index or --cmap for it
     castlemist::db::bind_archive(id->to_string());
     return castlemist::db::bound_archive();
 }
@@ -3732,7 +4211,8 @@ void ensure_cmap(const Args& a) {
         std::vector<uint32_t> f = get_by_file_id(dat, b);
         file_ids.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
     }
-    castlemist::cmap::build(dat.file_info.file_path, entries, file_ids, nullptr);
+    const castlemist::cmap::TextSource texts = castlemist::cmap::text_source_of(dat);
+    castlemist::cmap::build(dat.file_info.file_path, entries, file_ids, nullptr, &texts);
     castlemist::cmap::set_revision(castlemist::db::bound_archive());
     castlemist::cmap::save(cmap_file.wstring());
 }
@@ -3746,9 +4226,11 @@ std::filesystem::path npc_cache_path(const Args& a) {
 castlemist::npc::Catalogue ensure_npc(const Args& a) {
     namespace npc = castlemist::npc;
     std::filesystem::path cache = npc_cache_path(a);
-    if (std::optional<npc::Catalogue> c = npc::load(cache)) return std::move(*c);
+    if (std::optional<npc::Catalogue> c = npc::load(cache, cli_revision(a))) return std::move(*c);
     ensure_cmap(a);
-    if (!castlemist::cmap::built()) fail("no content map: pass --cmap, or --dat with an index DB");
+    if (!castlemist::cmap::built())
+        fail(std::string(npc::load(cache) ? "the saved NPC list is from other game data and must be made again: " : "no content map: ") +
+             "pass --cmap, or --dat with an index DB");
     open_index(a);
     if (!castlemist::db::is_open()) fail("no index DB: pass --index");
     Gw2Dat dat;
@@ -3761,11 +4243,13 @@ castlemist::npc::Catalogue ensure_npc(const Args& a) {
         std::vector<uint32_t> f = get_by_file_id(dat, b);
         file_ids.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
     }
-    auto container_of = [&](uint32_t fid) {
-        uint32_t b = get_by_base_id(dat, fid);
-        return b ? castlemist::db::lookup(b).container : std::string();
-    };
+    const castlemist::db::ContainerTable containers = castlemist::db::load_containers();
+    const npc::ContainerOf container_of = npc::catalogue_containers([&](uint32_t fid) -> std::optional<std::string> {
+        const uint32_t b = get_by_base_id(dat, fid);
+        return b ? containers.find(b) : std::string();
+    });
     npc::Catalogue cat = npc::build_catalogue(dat.file_info.file_path, entries, file_ids, container_of, nullptr);
+    npc::keep_names(cat, cache);
     if (!cat.npcs.empty()) npc::save(cat, cache);  // never cache an empty (failed) build
     return cat;
 }
@@ -4032,7 +4516,125 @@ void cmd_fx_census(const Args& a) {
     emit(out);
 }
 
-// cloth-census --dat D --index I [--template T --offset N --count N --examples N --rows 1]: every cloth piece
+// The share of @p points that lie on the triangles of @p tris (3 corners each), closer than @p reach.
+double share_on_surface(const std::vector<std::array<float, 3>>& points, const std::vector<std::array<float, 3>>& tris, float reach) {
+    if (points.empty()) return 0;
+    using V = std::array<float, 3>;
+    const auto sub = [](const V& a, const V& b) { return V{a[0] - b[0], a[1] - b[1], a[2] - b[2]}; };
+    const auto dot = [](const V& a, const V& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const auto dist2 = [&](const V& p, const V& a, const V& b, const V& c) {   // Ericson, closest point on a triangle
+        const V ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+        const auto from = [&](float v, float w) {
+            const V q{ap[0] - v * ab[0] - w * ac[0], ap[1] - v * ab[1] - w * ac[1], ap[2] - v * ab[2] - w * ac[2]};
+            return dot(q, q);
+        };
+        const float d1 = dot(ab, ap), d2 = dot(ac, ap);
+        if (d1 <= 0 && d2 <= 0) return from(0, 0);
+        const V bp = sub(p, b);
+        const float d3 = dot(ab, bp), d4 = dot(ac, bp);
+        if (d3 >= 0 && d4 <= d3) return from(1, 0);
+        const float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) return from(d1 / (d1 - d3), 0);
+        const V cp = sub(p, c);
+        const float d5 = dot(ab, cp), d6 = dot(ac, cp);
+        if (d6 >= 0 && d5 <= d6) return from(0, 1);
+        const float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0 && d2 >= 0 && d6 <= 0) return from(0, d2 / (d2 - d6));
+        const float va = d3 * d6 - d5 * d4;
+        if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+            const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return from(1 - w, w);
+        }
+        const float den = 1.0f / (va + vb + vc);
+        return from(vb * den, vc * den);
+    };
+    size_t on = 0;
+    for (const V& p : points)
+        for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+            bool away = false;
+            for (int k = 0; k < 3 && !away; ++k) {
+                const auto [lo, hi] = std::minmax({tris[t][k], tris[t + 1][k], tris[t + 2][k]});
+                away = p[k] < lo - reach || p[k] > hi + reach;
+            }
+            if (away || dist2(p, tris[t], tris[t + 1], tris[t + 2]) > reach * reach) continue;
+            ++on;
+            break;
+        }
+    return static_cast<double>(on) / static_cast<double>(points.size());
+}
+
+// cloth-census --parts 1: what the model's fixed meshes have where each cloth piece hangs. Per piece: the
+// vertices of the drawn meshes with its material, and the share of its free (not pinned) vertices that lie
+// on those meshes, on any drawn mesh, and on another cloth piece ("on": closer than a tenth of its mean edge).
+json cloth_parts_json(const castlemist::model::Model& m) {
+    using V = std::array<float, 3>;
+    std::vector<uint32_t> flags;
+    for (const auto& mesh : m.meshes) flags.push_back(mesh.flags);
+    std::vector<bool> shown = castlemist::extract::lod_view_default_shown(flags);
+    // At rest: what the "zeropose" clip hides is not there.
+    castlemist::extract::PartVisibility rest;
+    std::vector<castlemist::extract::ClipVisTracks> clips;
+    std::set<uint64_t> keyed;
+    for (const auto& clip : m.anim.clips) {
+        clips.emplace_back();
+        for (const auto& t : clip.visTracks) clips.back().emplace_back(t.bone, t.keys), keyed.insert(t.bone);
+    }
+    for (const auto& mesh : m.meshes) rest.add(0, mesh.visBone, castlemist::extract::mesh_flags_lod_proxy(mesh.flags));
+    for (const auto& cp : m.clothPieces) rest.add(0, cp.visBone, false);
+    rest.set_clips(std::move(clips), castlemist::extract::rest_visibility_clip(m.anim.clips.size(), [&](size_t i) {
+        return m.anim.clips[i].token == castlemist::model::tokenizeBoneName("zeropose") ? std::string("zeropose") : std::string();
+    }));
+    rest.update(-1, 0.0f);
+    for (size_t i = 0; i < shown.size(); ++i) shown[i] = shown[i] && rest.shown(i);
+    std::vector<V> all;
+    std::map<uint32_t, std::vector<V>> ofMat;
+    std::map<uint32_t, uint32_t> vertsOfMat;
+    for (size_t i = 0; i < m.meshes.size(); ++i) {
+        const auto& mesh = m.meshes[i];
+        if (!shown[i]) continue;
+        vertsOfMat[mesh.materialIndex] += static_cast<uint32_t>(mesh.vertices.size());
+        for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+            if (std::max({mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]}) >= mesh.vertices.size()) continue;
+            for (size_t k = 0; k < 3; ++k) {
+                const auto& v = mesh.vertices[mesh.indices[t + k]];
+                all.push_back({v.px, v.py, v.pz});
+                ofMat[mesh.materialIndex].push_back(all.back());
+            }
+        }
+    }
+    json out = json::array();
+    for (size_t c = 0; c < m.clothPieces.size(); ++c) {
+        const auto& cp = m.clothPieces[c];
+        double edge = 0;
+        size_t edges = 0;
+        for (const auto& e : cp.edges) {
+            if (e.relationship == 2 || e.a >= cp.verts.size() || e.b >= cp.verts.size()) continue;
+            const auto &a = cp.verts[e.a], &b = cp.verts[e.b];
+            edge += std::sqrt((a.px - b.px) * (a.px - b.px) + (a.py - b.py) * (a.py - b.py) + (a.pz - b.pz) * (a.pz - b.pz));
+            ++edges;
+        }
+        const float reach = edges ? static_cast<float>(edge / static_cast<double>(edges)) * 0.1f : 0.0f;
+        std::vector<V> free;
+        const size_t n = cp.verts.size(), first = std::min<size_t>(cp.lockCount, n), step = std::max<size_t>((n - first) / 150, 1);
+        for (size_t i = first; i < n; i += step) free.push_back({cp.verts[i].px, cp.verts[i].py, cp.verts[i].pz});
+        std::vector<V> others;
+        for (size_t o = 0; o < m.clothPieces.size(); ++o)
+            if (o != c && rest.shown(m.meshes.size() + o))
+                for (uint32_t i : m.clothPieces[o].indices)
+                    if (i < m.clothPieces[o].verts.size())
+                        others.push_back({m.clothPieces[o].verts[i].px, m.clothPieces[o].verts[i].py, m.clothPieces[o].verts[i].pz});
+        out.push_back({{"material", cp.materialIndex}, {"verts", n}, {"tris", cp.indices.size() / 3}, {"lockCount", cp.lockCount},
+                       {"edges", cp.edges.size()}, {"free", free.size()}, {"reach", reach}, {"visBone", cp.visBone ? castlemist::model::labelName64(cp.visBone) : ""},
+                       {"visKeyed", keyed.count(cp.visBone) != 0}, {"shownAtRest", rest.shown(m.meshes.size() + c)},
+                       {"fvf", cp.fvf}, {"hasColor", cp.hasColor}, {"barycentric", cp.barycentricCount}, {"baryCoords", cp.barycentricCoordCount}, {"lod1Verts", cp.lod1VertexCount}, {"staticVerts", vertsOfMat.count(cp.materialIndex) ? vertsOfMat[cp.materialIndex] : 0},
+                       {"onOwnMaterial", share_on_surface(free, ofMat[cp.materialIndex], reach)}, {"halfEdgeOwnMaterial", share_on_surface(free, ofMat[cp.materialIndex], reach * 5)},
+                       {"twoEdgesOwnMaterial", share_on_surface(free, ofMat[cp.materialIndex], reach * 20)},
+                       {"onAnyMesh", share_on_surface(free, all, reach)}, {"onOtherCloth", share_on_surface(free, others, reach)}});
+    }
+    return out;
+}
+
+// cloth-census --dat D --index I [--template T --offset N --count N --examples N --rows 1 --parts 1]: every cloth piece
 // (ModelFileData.clothData) of every MODL entry, read by Extractor::extractCloth. Counts, per MODL version, the
 // pieces whose `groups` give one weight list per vertex, how many bones a vertex names, weight sums, and whether
 // the bone tokens are in the model's skeleton (its own, or the one it points at). docs/research/gw2-cloth-weights.md.
@@ -4059,7 +4661,7 @@ void cmd_cloth_census(const Args& a) {
     const size_t count = has(a, "count") ? to_u64(a.at("count")) : bases.size();
     const size_t end = offset >= bases.size() ? offset : offset + std::min(count, bases.size() - offset);
     const size_t maxEx = has(a, "examples") ? to_u64(a.at("examples")) : 6;
-    const bool wantRows = has(a, "rows") && a.at("rows") != "0";
+    const bool wantRows = has(a, "rows") && a.at("rows") != "0", wantParts = has(a, "parts") && a.at("parts") != "0";
     namespace cmm = castlemist::model;
     auto read_base = [&](uint32_t b, std::vector<uint8_t>& data) {
         if (b == 0 || b - 1 >= dat.mft_data_list.size()) return false;
@@ -4116,6 +4718,16 @@ void cmd_cloth_census(const Args& a) {
         ++clothModels;
         std::vector<uint32_t> fids = get_by_file_id(dat, b);
         const uint32_t fid = fids.empty() ? 0 : *std::min_element(fids.begin(), fids.end());
+        if (wantParts) {
+            try {
+                const cmm::Model whole = cmm::Extractor(data, tpl).extract();
+                size_t meshVerts = 0;
+                for (const auto& mesh : whole.meshes) meshVerts += mesh.vertices.size();
+                rows.push_back({{"fileId", fid}, {"baseId", b}, {"version", ver}, {"meshes", whole.meshes.size()},
+                                {"meshVerts", meshVerts}, {"parts", cloth_parts_json(whole)}});
+            } catch (const std::exception&) { ++failed; }
+            continue;
+        }
         Ver& v = vers[ver];
         ++v.models;
         const bool ownRig = !m.skeleton.bones.empty();
@@ -4262,7 +4874,7 @@ void cmd_cloth_census(const Args& a) {
     j["fewerGroupsThanVertices"] = {{"pieces", fewer.pieces}, {"verts", fewer.verts}, {"vertsWithoutGroup", fewer.vertsWithout},
                                     {"groupCountIsLockCount", fewer.groupsAreTheLocked}, {"groupCountBelowLockCount", fewer.fewerThanLocked},
                                     {"groupIsSameNumberedVertex", side(0)}, {"groupsAreTheLastVertices", side(1)}};
-    if (wantRows) j["rows"] = std::move(rows);
+    if (wantRows || wantParts) j["rows"] = std::move(rows);
     emit(j);
 }
 
@@ -4302,7 +4914,7 @@ void cmd_humanoid_census(const Args& a) {
         lo.decodeTextures = false;  // the rig alone
         lo.resolveAnimImports = false;
         std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, fid, lo);
-        if (!m) fail("model " + std::to_string(fid) + " did not load");
+        if (!m) model_not_loaded(fid);
         json out = humanoid_json(castlemist::exportgltf::humanoid_map(m->joints));
         out["ok"] = true;
         out["joints"] = m->joints.size();
@@ -5042,11 +5654,439 @@ void cmd_terrain_census(const Args& a) {
           {"chunkFlagMaps", std::move(fm)}, {"perMap", std::move(rows)}});
 }
 
+// map-overrides --dat D [--template T --index I --examples N --map M]: what every map puts on the objects it places, or
+// has for itself, that changes how they look: prp2's textures, constants, permutation, colour, layers; zon2's
+// layer material, tints and permutations; dcal; shor. Per kind: how many maps, placements and models have it, and
+// for the kinds that name something in the model, how many reach it (docs/research/gw2-map-overrides.md).
+void cmd_map_overrides(const Args& a) {
+    namespace cm = castlemist::model;
+    namespace cw = castlemist::world;
+    std::filesystem::path tpl_path = has(a, "template") ? std::filesystem::path(utf8_arg("--template"))
+        : castlemist::character::find_castlemist_root(exe_dir()) / "dumps" / "packfile" / "gw2_packfile.json";
+    std::ifstream tin(tpl_path, std::ios::binary);
+    if (!tin) fail("cannot open template: " + tpl_path.string());
+    json tpl; try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB: pass --index");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const size_t examples = has(a, "examples") ? id_arg(a, "examples") : 12;
+    const uint32_t only = has(a, "map") ? id_arg(a, "map") : 0;   // one map's fileId
+
+    auto bytes_of_file = [&](uint32_t fileId) -> std::vector<uint8_t> {
+        const uint32_t b = get_by_base_id(dat, fileId);
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) return {};
+        const MftData& e = dat.mft_data_list[b - 1];
+        try { return decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag); } catch (...) { return {}; }
+    };
+    struct ModelInfo { bool ok = false; std::vector<uint64_t> permutations; std::map<uint64_t, cm::Model> sets; bool modelColor = false, colorRead = false; };
+    std::map<uint32_t, ModelInfo> models;
+    auto model_of = [&](uint32_t fileId, uint64_t permutation) -> std::pair<ModelInfo*, const cm::Model*> {
+        ModelInfo& mi = models[fileId];
+        auto it = mi.sets.find(permutation);
+        if (it == mi.sets.end()) {
+            cm::Model m;
+            try {
+                const std::vector<uint8_t> d = bytes_of_file(fileId);
+                if (!d.empty()) { m = cm::Extractor(d, tpl).extractMaterials(permutation); mi.ok = !m.materials.empty(); }
+            } catch (...) {}
+            if (permutation == 0) mi.permutations = m.permutations;
+            it = mi.sets.emplace(permutation, std::move(m)).first;
+        }
+        return {&mi, &it->second};
+    };
+    std::map<std::pair<uint32_t, uint64_t>, bool> amatColor;   // (AMAT, material token) -> its picked shaders read ModelColor
+    auto reads_model_color = [&](uint32_t fileId) {
+        auto [mi, m] = model_of(fileId, 0);
+        if (mi->colorRead) return mi->modelColor;
+        mi->colorRead = true;
+        for (const cm::Material& mat : m->materials) {
+            if (!mat.materialFile) continue;
+            auto [it, fresh] = amatColor.try_emplace({mat.materialFile, mat.token}, false);
+            if (fresh) try {
+                const std::vector<uint8_t> d = bytes_of_file(mat.materialFile);
+                if (!d.empty()) {
+                    const cm::AmatSet s = cm::Extractor(d, tpl).extractAmat(mat.token);
+                    static constexpr std::string_view kName = "ModelColor";   // in the bgfx blob's uniform table
+                    for (int i : {s.vsIndex, s.psIndex, s.transVsIndex, s.transPsIndex})
+                        if (i >= 0 && static_cast<size_t>(i) < s.shaders.size()) {
+                            const std::vector<uint8_t>& x = s.shaders[static_cast<size_t>(i)].dxbc;
+                            it->second = it->second || std::search(x.begin(), x.end(), kName.begin(), kName.end()) != x.end();
+                        }
+                }
+            } catch (...) {}
+            mi->modelColor = mi->modelColor || it->second;
+        }
+        return mi->modelColor;
+    };
+
+    struct Kind { std::set<uint32_t> maps; std::map<uint32_t, uint64_t> models; uint64_t uses = 0; std::map<uint32_t, uint64_t> perMap; };
+    std::map<std::string, Kind> kinds;
+    uint32_t map = 0;
+    auto add = [&](const std::string& kind, uint32_t model, uint64_t n = 1) {
+        if (!n) return;
+        Kind& k = kinds[kind];
+        k.maps.insert(map); k.uses += n; k.perMap[map] += n;
+        if (model) k.models[model] += n;
+    };
+    auto count_json = [](const auto& m) { json j = json::object(); for (const auto& [k, n] : m) j[k] = n; return j; };
+    std::map<std::string, uint64_t> permNames, zonePermNames, decalAmats, decalKinds, shoreAmats, zoneMaterials, constantNames, flagBits, sortLayers, propBytes, colours, slotMisses;
+    std::map<std::string, std::set<uint32_t>> missModels;
+    std::map<uint32_t, std::map<std::pair<uint32_t, uint64_t>, uint64_t>> placedOf;   // model -> (map, clip) -> placements
+    json permRows = json::array();
+    std::set<std::tuple<uint32_t, uint32_t, uint64_t>> permSeen;
+    auto diff_of = [&](uint32_t fileId, uint64_t token) {   // how the named set differs from the first
+        const auto [mi, named] = model_of(fileId, token);
+        const cm::Model* base = model_of(fileId, 0).second;
+        json d{{"model", fileId}, {"name", cm::labelName64(token)}, {"found", named->permutation == token}, {"first", base->permutations.empty() ? "" : cm::labelName64(base->permutations[0])},
+               {"materials", {base->materials.size(), named->materials.size()}}};
+        size_t amat = 0, tex = 0, konst = 0;
+        for (size_t i = 0; i < std::min(base->materials.size(), named->materials.size()); ++i) {
+            const cm::Material &x = base->materials[i], &y = named->materials[i];
+            amat += x.materialFile != y.materialFile;
+            tex += x.textureFileIds() != y.textureFileIds();
+            konst += !std::equal(x.constants.begin(), x.constants.end(), y.constants.begin(), y.constants.end(),
+                                 [](const auto& p, const auto& q) { return p.name == q.name && std::equal(std::begin(p.value), std::end(p.value), std::begin(q.value)); });
+        }
+        d["otherAmat"] = amat; d["otherTextures"] = tex; d["otherConstants"] = konst;
+        return d;
+    };
+
+    std::vector<uint32_t> bases = castlemist::db::query_base_ids("", "mapc", 0, false, false, 1000000);
+    std::sort(bases.begin(), bases.end());
+    size_t maps = 0, failed = 0;
+    uint64_t placements = 0;
+    for (uint32_t b : bases) {
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) continue;
+        const MftData& e = dat.mft_data_list[b - 1];
+        std::vector<uint8_t> data;
+        try { data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag); }
+        catch (...) { ++failed; continue; }
+        const std::vector<uint32_t> fids = get_by_file_id(dat, b);
+        map = fids.empty() ? 0u : *std::min_element(fids.begin(), fids.end());
+        if (only && map != only) continue;
+        ++maps;
+        try {
+            cm::Extractor ex(data, tpl);
+            std::set<uint64_t> layered;
+            for (const auto& [g, ids] : ex.parseMapLayers().props)   // a value with bit 31 set is no layer id (MapLayers.cs)
+                if (g && std::any_of(ids.begin(), ids.end(), [](uint32_t id) { return !(id >> 31); })) layered.insert(g);
+            uint64_t baseGuid = 0; bool baseColour = false;
+            for (const auto& p : ex.parseMapProps()) {
+                ++placements;
+                add("placement", p.fileId);
+                ++placedOf[p.fileId][{map, p.animSequence}];
+                const bool colour = std::any_of(p.color, p.color + 4, [](uint8_t c) { return c != 0x80; }) && std::any_of(p.color, p.color + 4, [](uint8_t c) { return c != 0; });
+                if (p.group == "propInstanceArray") {
+                    if (!p.guid || p.guid != baseGuid) { baseGuid = p.guid; baseColour = colour; }   // the base comes first
+                    else if (baseColour) add("colour of the instances' base", p.fileId);
+                }
+                if (colour) {
+                    add("colour", p.fileId);
+                    if (reads_model_color(p.fileId)) {
+                        add("colour, a shader reads it", p.fileId);
+                        char hex[9];
+                        std::snprintf(hex, sizeof hex, "%02x%02x%02x%02x", p.color[0], p.color[1], p.color[2], p.color[3]);
+                        ++colours[std::to_string(p.fileId) + " " + hex];
+                    }
+                }
+                if (p.guid && layered.count(p.guid)) add("layers (festival, story)", p.fileId);
+                if (cm::Extractor::MapProp q = p; q.flags & 0x10000 && (q.lod1 || q.lod2)) add("LOD distances", p.fileId);
+                if (p.animSequence) add("clip", p.fileId);
+                if (p.sortLayer) { add("sortLayer", p.fileId); ++sortLayers[std::to_string(p.sortLayer)]; }
+                if (p.byteValue) { add("byte", p.fileId); ++propBytes[std::to_string(p.byteValue)]; }
+                if (p.layerMask) add("layerMask", p.fileId);
+                for (int k = 0; k < 32; ++k) if (p.flags >> k & 1) ++flagBits[std::to_string(k)];
+                if (p.permutation) {
+                    add("permutation", p.fileId);
+                    ++permNames[cm::labelName64(p.permutation)];
+                    if (permSeen.insert({map, p.fileId, p.permutation}).second) { json d = diff_of(p.fileId, p.permutation); d["map"] = map; permRows.push_back(std::move(d)); }
+                }
+                if (std::any_of(p.blit, p.blit + 8, [](uint32_t f) { return f != 0; })) {
+                    add("textures", p.fileId);
+                    const cm::Model* m = model_of(p.fileId, 0).second;
+                    bool hit = false, same = false, amats = false;
+                    for (const cm::Material& mat : m->materials)
+                        for (const cm::MatTexture& t : mat.textures)
+                            if (t.blitId) {
+                                const std::string n = cm::detokenizeName64(t.blitId);
+                                for (int k = 0; k < 7; ++k)
+                                    if (n == cw::kPropBlitSlots[k] && p.blit[k]) (p.blit[k] == t.fileId ? same : hit) = true;
+                            }
+                    if (hit) {
+                        add("textures, a slot takes one", p.fileId);
+                        // The same file in a texture entry without a slot name: does it change too?
+                        for (const cm::Material& mat : m->materials)
+                            for (const cm::MatTexture& t : mat.textures)
+                                if (t.blitId && !amats)
+                                    for (const cm::Material& o : m->materials)
+                                        for (const cm::MatTexture& u : o.textures) amats = amats || (!u.blitId && u.fileId == t.fileId && u.fileId);
+                        if (amats) add("textures, the model has the same file outside a slot", p.fileId);
+                    } else {
+                        add(same ? "textures, the model's own again" : "textures, no slot for them", p.fileId);
+                        if (!same) {   // the slots it fills and the names the model has
+                            std::string s;
+                            for (int k = 0; k < 7; ++k) if (p.blit[k]) s += (s.empty() ? "" : "+") + std::string(cw::kPropBlitSlots[k]);
+                            std::set<std::string> has;
+                            for (const cm::Material& mat : m->materials) for (const cm::MatTexture& t : mat.textures) if (t.blitId) has.insert(cm::labelName64(t.blitId));
+                            s += " / model:";
+                            for (const std::string& n : has) s += " " + n;
+                            if (m->permutations.size() > 1) s += " (more permutations)";
+                            ++slotMisses[s];
+                            if (missModels[s].size() < 5) missModels[s].insert(p.fileId);
+                        }
+                    }
+                }
+                if (!p.constants.empty()) {
+                    add("constants", p.fileId);
+                    for (const auto& c : p.constants) ++constantNames[cm::decodeToken23(c.token)];
+                }
+            }
+            const auto z = ex.parseZon2();
+            for (const auto& d : z.defs)
+                for (const auto& L : d.layers) {
+                    const uint32_t m0 = L.models.empty() ? 0 : L.models[0].fileId;
+                    add("zone layer", m0);
+                    if (L.materialFileId) { add("zone layer material", m0); ++zoneMaterials[std::to_string(L.materialFileId)]; }
+                    bool hsl = false, off = false;
+                    for (const auto& r : L.hslRanges) hsl = hsl || r[0] || r[1];
+                    if (hsl) add("zone layer hslRanges", m0);
+                    auto model = [&](const auto& M) {
+                        off = off || M.hslOffset[0] || M.hslOffset[1] || M.hslOffset[2];
+                        if (M.permutation) {
+                            add("zone model permutation", M.fileId);
+                            ++zonePermNames[cm::labelName64(M.permutation)];
+                            if (permSeen.insert({map, M.fileId, M.permutation}).second) { json q = diff_of(M.fileId, M.permutation); q["map"] = map; q["zone"] = true; permRows.push_back(std::move(q)); }
+                        }
+                    };
+                    for (const auto& M : L.models) model(M);
+                    if (L.hasSubModel) { add("zone layer subModel", L.subModel.fileId); model(L.subModel); }
+                    if (off) add("zone layer hslOffset", m0);
+                }
+            for (const auto& d : ex.parseMapDecals().decals) {
+                add("decal", 0);
+                if (!d.propIds.empty()) add("decal, on props", 0);
+                if (!d.positions.empty()) add("decal, with its own mesh", 0);
+                if (!d.constants.empty()) add("decal, with constants", 0);
+                if (d.animTranslation[0] || d.animTranslation[1] || d.animRotation || d.animScaleSpeed[0] || d.animScaleSpeed[1]) add("decal, moving texture", 0);
+                ++decalAmats[std::to_string(d.material)];
+                ++decalKinds["projection " + std::to_string(d.projection) + " flags " + std::to_string(d.flags)];
+            }
+            for (const auto& c : ex.parseShore().chains) { add("shore strip", 0); ++shoreAmats[std::to_string(c.materialFileId)]; }
+        } catch (const std::exception&) { ++failed; }
+    }
+    // The parts of the placed models: far stand-ins beside the real meshes, meshes a clip's keys hide, cloth.
+    {
+        std::string tplError;
+        if (!castlemist::tpl::load_from_file(need(a, "template"), tplError)) fail(tplError);
+        std::vector<uint32_t> ids;
+        for (const auto& [id, _] : placedOf) ids.push_back(id);
+        std::atomic<size_t> next{0};
+        std::mutex mu;
+        std::vector<std::thread> pool;
+        for (int w = 0; w < 8; ++w)
+            pool.emplace_back([&] {
+                for (size_t i; (i = next.fetch_add(1)) < ids.size();) {
+                    const uint32_t id = ids[i];
+                    const auto& placed = placedOf.at(id);
+                    bool ordinary = false, standIn = false, vis = false, cloth = false;
+                    try {
+                        const std::vector<uint8_t> d = bytes_of_file(id);
+                        if (d.empty()) continue;
+                        cm::Extractor ex(d, tpl);
+                        for (const cm::GeosetRaw& g : ex.extractGeosetsRaw()) {
+                            const bool s = castlemist::extract::mesh_flags_lod_proxy(g.flags);
+                            (s ? standIn : ordinary) = true;
+                            vis = vis || (!s && g.visBone);
+                        }
+                    } catch (...) { continue; }
+                    std::map<uint64_t, bool> hides;   // clip -> some real mesh is hidden at its start
+                    {
+                        std::shared_ptr<ModelPreview> pv;
+                        try { pv = load_model_by_fileid(dat, id, ModelLoadOptions{false, false}); } catch (...) {}
+                        if (!pv) continue;
+                        cloth = !pv->clothPieces.empty();
+                        castlemist::extract::PartVisibility parts;
+                        for (const ModelMeshCPU& m : pv->meshes) parts.add(0, m.visBone, castlemist::extract::mesh_is_lod_proxy(m));
+                        parts.set_clips(pv->animClipVis, castlemist::extract::rest_visibility_clip(pv->animClips.size(), [&](size_t c) { return pv->animClips[c].name; }));
+                        for (const auto& [key, n] : placed) {
+                            if (hides.count(key.second)) continue;
+                            parts.update(castlemist::world::resolve_prop_clip(pv->animClipTokens, key.second), 0.0f);
+                            bool h = false;
+                            for (size_t m = 0; m < pv->meshes.size(); ++m) h = h || (!parts.shown(m) && !castlemist::extract::mesh_is_lod_proxy(pv->meshes[m]));
+                            hides[key.second] = h;
+                        }
+                    }
+                    const std::lock_guard<std::mutex> lock(mu);
+                    for (const auto& [key, n] : placed) {
+                        map = key.first;
+                        if (ordinary && standIn) add("model with a far stand-in beside its meshes", id, n);
+                        if (cloth) add("model with cloth", id, n);
+                        if (!ordinary && !standIn) add(cloth ? "model of cloth only" : "model with no mesh (effects, sounds)", id, n);
+                        if (vis) add("model with parts a clip shows and hides", id, n);
+                        if (const auto h = hides.find(key.second); h != hides.end() && h->second) add("a part is hidden at the start of its clip", id, n);
+                    }
+                }
+            });
+        for (std::thread& t : pool) t.join();
+    }
+    json kj = json::object();
+    for (const auto& [name, k] : kinds) {
+        std::vector<std::pair<uint64_t, uint32_t>> top;
+        for (const auto& [m, n] : k.perMap) top.push_back({n, m});
+        std::sort(top.rbegin(), top.rend());
+        json t = json::array();
+        for (size_t i = 0; i < top.size() && i < examples; ++i) t.push_back({top[i].second, top[i].first});
+        std::vector<std::pair<uint64_t, uint32_t>> byUse;
+        for (const auto& [m, n] : k.models) byUse.push_back({n, m});
+        std::sort(byUse.rbegin(), byUse.rend());
+        json tm = json::array();
+        for (size_t i = 0; i < byUse.size() && i < examples; ++i) tm.push_back({byUse[i].second, byUse[i].first});
+        kj[name] = {{"maps", k.maps.size()}, {"uses", k.uses}, {"models", k.models.size()}, {"topMaps", std::move(t)}, {"topModels", std::move(tm)}};
+    }
+    emit({{"ok", true}, {"maps", maps}, {"failed", failed}, {"placements", placements}, {"kinds", std::move(kj)},
+          {"permutationNames", count_json(permNames)}, {"zonePermutationNames", count_json(zonePermNames)}, {"permutations", std::move(permRows)},
+          {"zoneMaterials", count_json(zoneMaterials)}, {"decalMaterials", count_json(decalAmats)}, {"decalKinds", count_json(decalKinds)},
+          {"shoreMaterials", count_json(shoreAmats)}, {"constantNames", count_json(constantNames)}, {"flagBits", count_json(flagBits)},
+          {"sortLayers", count_json(sortLayers)}, {"propBytes", count_json(propBytes)}, {"colours", count_json(colours)}, {"slotMisses", count_json(slotMisses)}, {"slotMissModels", count_json(missModels)}});
+}
+
+/// The colour layers of a material file in one line: "0 | 2 by 2.a:2a 6.r:a | up 7 by 7.a:2a", or why there are none.
+std::string layer_rule_text(const MaterialBlendWords::Word& w) {
+    if (!w.layers) return "not read";
+    if (!w.layers->why.empty()) return "- " + w.layers->why;
+    std::string s;
+    for (const auto& l : w.layers->layers) {
+        s += (s.empty() ? "" : " | ") + std::string(l.facing ? "up " : "") + std::to_string(l.texture);
+        for (size_t i = 0; i < l.weight.size(); ++i)
+            s += (i ? " " : " by ") + std::to_string(l.weight[i].texture) + "." + "rgba"[l.weight[i].channel] + ":" + castlemist::extract::layer_curve_name(l.weight[i].curve);
+        for (const std::string& c : l.scale) s += " " + c;
+        for (const std::string& c : l.tints) s += " tint " + c + (l.gain > 1 ? "x2" : "");
+        for (const auto& t : l.times) s += " x2 " + std::to_string(t.texture) + (t.fade.empty() ? "" : "(" + t.fade + ")");
+        if (l.modelColor) s += " x ModelColor";
+    }
+    for (const auto& [t, by] : w.layers->uvScale) s += " (uv " + std::to_string(t) + " x " + by + ")";
+    return s;
+}
+
+// map-layers --dat D [--template T --index I --map M]: the texture slots of every material on the objects the maps place,
+// one row per (AMAT, slots): placements, models, maps, how much surface they cover, and the colour layer the Map Window
+// and the exports lay over the first texture (docs/research/gw2-map-layers.md).
+void cmd_map_layers(const Args& a) {
+    namespace cm = castlemist::model;
+    namespace eg = castlemist::exportgltf;
+    std::string tplError;
+    if (has(a, "template") && !castlemist::tpl::load_from_file(utf8_arg("--template"), tplError)) fail(tplError);
+    const auto tpl = castlemist::tpl::get_or_auto_load();
+    if (!tpl) fail("no template: pass --template");
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB: pass --index");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const uint32_t only = has(a, "map") ? id_arg(a, "map") : 0;   // one map's fileId
+
+    struct Placed { uint64_t n = 0; double scale2 = 0; std::set<uint32_t> maps; };
+    std::map<std::pair<uint32_t, uint64_t>, Placed> placed;   // (model, permutation)
+    size_t maps = 0, failed = 0;
+    uint64_t placements = 0;
+    for (uint32_t b : castlemist::db::query_base_ids("", "mapc", 0, false, false, 1000000)) {
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) continue;
+        const std::vector<uint32_t> fids = get_by_file_id(dat, b);
+        const uint32_t map = fids.empty() ? 0u : *std::min_element(fids.begin(), fids.end());
+        if (only && map != only) continue;
+        ++maps;
+        try {
+            const MftData& e = dat.mft_data_list[b - 1];
+            const std::vector<uint8_t> data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag);
+            for (const auto& p : cm::Extractor(data, *tpl).parseMapProps()) {
+                Placed& x = placed[{p.fileId, p.permutation}];
+                ++x.n; ++placements;
+                x.scale2 += static_cast<double>(p.scale) * p.scale;
+                x.maps.insert(map);
+            }
+        } catch (const std::exception&) { ++failed; }
+    }
+
+    struct Row { uint64_t uses = 0; double area = 0; std::set<uint32_t> models, maps; std::map<uint32_t, double> top; json layer; };
+    std::map<std::pair<uint32_t, std::string>, Row> rows;
+    std::vector<std::pair<std::pair<uint32_t, uint64_t>, const Placed*>> work;
+    for (const auto& [k, v] : placed) work.push_back({k, &v});
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    MaterialBlendWords words;
+    std::vector<std::thread> pool;
+    for (int w = 0; w < 8; ++w)
+        pool.emplace_back([&] {
+            for (size_t i; (i = next.fetch_add(1)) < work.size();) {
+                const auto& [key, pl] = work[i];
+                std::shared_ptr<ModelPreview> pv;
+                ModelLoadOptions o{false, false};
+                o.permutation = key.second;
+                o.blendWords = &words;
+                try { pv = load_model_by_fileid(dat, key.first, o); } catch (...) {}
+                if (!pv) continue;
+                std::vector<double> area(pv->materials.size(), 0.0);
+                for (const ModelMeshCPU& m : pv->meshes) {
+                    if (m.materialIndex >= area.size() || castlemist::extract::mesh_is_lod_proxy(m)) continue;
+                    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+                        const GVertex *p = &m.vertices[m.indices[t]], *q = &m.vertices[m.indices[t + 1]], *r = &m.vertices[m.indices[t + 2]];
+                        const double u[3] = {q->px - p->px, q->py - p->py, q->pz - p->pz}, v[3] = {r->px - p->px, r->py - p->py, r->pz - p->pz};
+                        const double c[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+                        area[m.materialIndex] += 0.5 * std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+                    }
+                }
+                std::map<std::pair<uint32_t, std::string>, std::pair<double, json>> mine;
+                for (size_t k = 0; k < area.size(); ++k) {
+                    if (!(area[k] > 0) || !std::isfinite(area[k])) continue;
+                    const ModelMaterialCPU& mat = pv->materials[k];
+                    std::string slots = mat.diffuseTex >= 0 ? "diffuse" + std::to_string(mat.diffuseUv) : "";
+                    for (const auto& x : mat.extraTextures) slots += (slots.empty() ? "" : " ") + (x.role.empty() ? "?" : x.role) + std::to_string(x.uvIndex);
+                    auto& r = mine[{mat.materialFile, slots}];
+                    r.first += area[k];
+                    if (!r.second.is_null()) continue;
+                    const eg::ProfileMatch pm = eg::profile_match(mat, mat.blendWord.value_or(0));
+                    r.second = {{"profile", pm.p->name}, {"how", eg::profile_how_name(pm.how)}, {"decalMode", eg::profile_field_value(*pm.p, "decalMode")},
+                                {"decalMask", pm.p->decalMaskRole}, {"projector", pm.p->projectorRole}, {"interior", pm.p->interiorRole},
+                                {"layers", layer_rule_text(words.get(dat, mat.materialFile, 0))}, {"used", !mat.colorLayers.empty()},
+                                {"blends", mat.blendWord && ((*mat.blendWord >> 12) & 0xffffu)}};
+                }
+                const std::lock_guard<std::mutex> lock(mu);
+                for (auto& [k, v] : mine) {
+                    Row& r = rows[k];
+                    r.uses += pl->n;
+                    r.area += v.first * pl->scale2;
+                    r.models.insert(key.first);
+                    r.maps.insert(pl->maps.begin(), pl->maps.end());
+                    r.top[key.first] += v.first * pl->scale2;
+                    if (r.layer.is_null()) r.layer = std::move(v.second);
+                }
+            }
+        });
+    for (std::thread& t : pool) t.join();
+    json out = json::array();
+    for (auto& [k, r] : rows) {
+        std::vector<std::pair<double, uint32_t>> top;
+        for (const auto& [id, x] : r.top) top.push_back({x, id});
+        std::sort(top.rbegin(), top.rend());
+        json t = json::array();
+        for (size_t i = 0; i < top.size() && i < 5; ++i) t.push_back(top[i].second);
+        out.push_back({{"amat", k.first}, {"slots", k.second}, {"uses", r.uses}, {"area", r.area}, {"models", r.models.size()},
+                       {"maps", r.maps.size()}, {"topModels", std::move(t)}, {"rule", std::move(r.layer)}});
+    }
+    emit({{"ok", true}, {"maps", maps}, {"failed", failed}, {"placements", placements}, {"materials", std::move(out)}});
+}
+
 // fx-sim --dat D --file-id N [--template T --seconds 4 --dt 0.0166667 --seed 1 --frames K --rest-pose]: runs the reference
 // particle sim (fxsim) on a model's baked effects; prints its stats, the approximations it ran
 // with, and the particles of the last K steps.
 void cmd_fx_sim(const Args& a) {
     namespace fs = castlemist::fxsim;
+    const float seconds = has(a, "seconds") ? static_cast<float>(to_number(a.at("seconds"))) : 4.0f;
+    const float dt = has(a, "dt") ? static_cast<float>(to_number(a.at("dt"))) : 1.0f / 60.0f;
+    const uint32_t seed = has(a, "seed") ? static_cast<uint32_t>(to_u64(a.at("seed"))) : 1u;
+    const size_t keep = has(a, "frames") ? to_u64(a.at("frames")) : 0;
+    if (!(dt > 0) || !(seconds >= 0) || !std::isfinite(dt) || !std::isfinite(seconds))
+        fail("--dt must be a finite number > 0 and --seconds a finite number >= 0");
     if (has(a, "template")) {  // models need it; without --template the usual locations are tried
         std::string err;
         if (!castlemist::tpl::load_from_file(utf8_arg("--template"), err)) fail("template: " + err);
@@ -5055,13 +6095,7 @@ void cmd_fx_sim(const Args& a) {
     load_cli_dat(dat, need(a, "dat"));
     const uint32_t fid = id_arg(a, "file-id");
     std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, fid, false);
-    if (!m) fail("model " + std::to_string(fid) + " did not load");
-    const float seconds = has(a, "seconds") ? std::stof(a.at("seconds")) : 4.0f;
-    const float dt = has(a, "dt") ? std::stof(a.at("dt")) : 1.0f / 60.0f;
-    const uint32_t seed = has(a, "seed") ? static_cast<uint32_t>(to_u64(a.at("seed"))) : 1u;
-    const size_t keep = has(a, "frames") ? to_u64(a.at("frames")) : 0;
-    if (!(dt > 0) || !(seconds >= 0) || !std::isfinite(dt) || !std::isfinite(seconds))
-        fail("--dt must be a finite number > 0 and --seconds a finite number >= 0");
+    if (!m) model_not_loaded(fid);
     // --rest-pose: emitters on bones the "zeropose" clip hides spawn nothing (what the app previews show)
     fs::SimInput in = fs::make_input(*m, has(a, "rest-pose") ? fs::Bones::AtRest : fs::Bones::AllVisible);
     fs::Sim sim(in, seed);
@@ -5165,7 +6199,8 @@ void cmd_npc_folder(const Args& a) {
         if (fs::exists(mesh)) continue;
         if (auto mm = load_model_by_fileid(dat, em.meshFileId)) {
             const std::u8string mp = mesh.u8string();
-            auto mr = castlemist::exportgltf::export_model_gltf(*mm, std::string(mp.begin(), mp.end()));
+            auto mr = castlemist::exportgltf::export_model_gltf(*mm, std::string(mp.begin(), mp.end()),
+                                                                {.rootRotation = castlemist::exportgltf::kHangingRoot});
             r.missingTextures.insert(r.missingTextures.end(), mr.missingTextures.begin(), mr.missingTextures.end());
             if (!mr.ok) {
                 ok = false;
@@ -5245,7 +6280,10 @@ void cmd_npc_list(const Args& a) {
     for (const auto& n : cat.npcs) {
         if (npcs.size() >= limit) break;
         if (by_model && n.model != model) continue;
-        if (has(a, "race") && n.race != race) continue;
+        // "charr" is both of them; the data says charrmale and charrfemale.
+        if (has(a, "race") && !same_word(n.race, race) && !same_word(n.race, race + "male") &&
+            !same_word(n.race, race + "female"))
+            continue;
         npcs.push_back(npc_json(n));
     }
     const castlemist::npc::Coverage c = cat.coverage();
@@ -5349,6 +6387,7 @@ void cmd_npc_model(const Args& a) {
         out["clips"] = m.model->animClips.size();
     }
     emit(out);
+    if (!m.model) std::exit(1);
 }
 
 // Research: one model's rig and animations, by --file-id (works for skeleton-only files too).
@@ -5359,7 +6398,7 @@ void cmd_clips(const Args& a) {
     load_cli_dat(dat, need(a, "dat"));
     const uint32_t fid = id_arg(a, "file-id");
     std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, fid);
-    if (!m) fail("model " + std::to_string(fid) + " did not load");
+    if (!m) model_not_loaded(fid);
     json names = json::array();
     for (const auto& c : m->animClips) {
         json e{{"name", c.name}, {"duration", c.duration}};
@@ -5459,7 +6498,30 @@ void cmd_npc_names(const Args& a) {
 
 // What uses a file: the content objects that list --file-id (or --base-id's
 // fileIds) as an asset, each with its chat link and the items that grant it.
-// --names adds display names from the public GW2 API (goes online, no key).
+// gameText is the name in the game's own text; professions and picture (a specialization's) as content_professions.h. --names adds display names from the public GW2 API (goes online, no key).
+// similar <base id>: the models like one model (extract/model_similar.h), from the index alone.
+void cmd_similar(const Args& a) {
+    namespace ex = castlemist::extract;
+    if (!has(a, "base-id")) fail("give the model's base id: gw2dat_cli similar 226317");
+    const uint32_t base = id_arg(a, "base-id");
+    const size_t max = has(a, "max") ? static_cast<size_t>(to_u64(a.at("max"))) : 50;
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index: pass --index, a complete one of this archive");
+    // Without --dat the index answers for the archive it was made from.
+    if (!has(a, "dat")) castlemist::db::bind_archive(castlemist::db::connection_state().revision);
+    const ex::SimilarAnswer r = ex::similar_models(base, max);
+    if (r.state != ex::SimilarAnswer::Ready) fail(r.why);
+    json models = json::array(), found = json::object();
+    for (int k = 0; k < ex::kSimilarKinds; ++k)
+        found[ex::similar_word(static_cast<ex::SimilarKind>(k))] = r.found[static_cast<size_t>(k)];
+    for (const ex::SimilarModel& m : r.models)
+        models.push_back({{"baseId", m.base_id}, {"fileId", m.file_id}, {"kind", ex::similar_word(m.kind)},
+                          {"text", ex::similar_text(m)}, {"older", m.older}, {"meshes", m.meshes},
+                          {"sharedMeshes", m.shared_meshes}, {"points", std::round(double(m.points) * 100) / 100},
+                          {"spread", std::round(double(m.spread) * 1000) / 1000}});
+    emit({{"ok", true}, {"baseId", base}, {"total", r.total}, {"found", found}, {"models", models}});
+}
+
 void cmd_users(const Args& a) {  // --sample-type T: the first few files of type T instead
     namespace cmap = castlemist::cmap;
     // Ids first (R8-6): a malformed one fails before the content map is read.
@@ -5511,9 +6573,19 @@ void cmd_users(const Args& a) {  // --sample-type T: the first few files of type
             names[type] = api.names(cmap::content_kind(type)->api, ids);
         }
     }
+    const auto texts = cmap::text_names();
+    const auto professions = cmap::professions();
     auto describe_ref = [&](const cmap::ContentRef& r) {
         const cmap::ContentKind* k = cmap::content_kind(r.type);
-        json j{{"type", r.type}, {"kind", k ? k->name : ""}, {"id", r.id}};
+        const char* kind = cmap::named_kind(r.type);
+        json j{{"type", r.type}, {"kind", kind ? kind : ""}, {"id", r.id}};
+        if (const std::string& text = texts->name(r.type, r.id); !text.empty()) j["gameText"] = text;
+        if (const uint16_t mask = professions->of(r.type, r.id)) {
+            json list = json::array();
+            for (size_t i = 0; i < cmap::kProfessions.size(); ++i)
+                if (mask >> i & 1) list.push_back(cmap::kProfessions[i]);
+            j["professions"] = std::move(list);
+        }
         if (k && k->chat_header) j["chatLink"] = castlemist::chat::encode_id(k->chat_header, r.id);
         auto t = names.find(r.type);
         if (t != names.end() && t->second.count(r.id)) j["name"] = t->second[r.id];
@@ -5524,12 +6596,20 @@ void cmd_users(const Args& a) {  // --sample-type T: the first few files of type
         for (const cmap::ContentRef& r : cmap::users_of(f)) {
             json j = describe_ref(r);
             j["fileId"] = f;
+            if (const cmap::ImageRole role = professions->role(f); r.type == cmap::kSpecializationType && role != cmap::ImageRole::None)
+                j["picture"] = role == cmap::ImageRole::Icon ? "icon" : "background";
             json g = json::array();
             for (const cmap::ContentRef& x : cmap::granted_by(r.type, r.id)) g.push_back(describe_ref(x));
             if (!g.empty()) j["grantedBy"] = g;
             users.push_back(j);
         }
-    emit({{"ok", true}, {"fileIds", fids}, {"users", users}});
+    json names_by_file = json::array();   // gadgets, creatures, map markers...
+    for (uint32_t f : fids)
+        for (const auto& n : texts->of_file(f))
+            names_by_file.push_back({{"fileId", f}, {"kind", cmap::named_kind(n.type)}, {"name", texts->text(n)}, {"objects", n.objects}});
+    json out{{"ok", true}, {"fileIds", fids}, {"users", users}};
+    if (!names_by_file.empty()) out["fileNames"] = std::move(names_by_file);
+    emit(out);
 }
 
 // Colour palettes from the content map: all of them (id, base, size), or one
@@ -5954,6 +7034,7 @@ void cmd_effect_census(const Args& a) {
     };
     std::map<uint32_t, KindStats> kinds;
     const std::vector<uint32_t>& refs = set.shared_file_refs();
+    const castlemist::db::ContainerTable containers = castlemist::db::load_containers();
     for (size_t pi = 0; pi < set.packs.size(); ++pi) {
         const nd::Pack& p = set.packs[pi];
         for (const nd::Object& o : p.objects) {
@@ -5965,7 +7046,7 @@ void cmd_effect_census(const Args& a) {
             for (const auto& [field, idx] : o.files) {
                 const uint32_t fid = idx < refs.size() ? refs[idx] : 0;
                 const uint32_t b = fid ? get_by_base_id(dat, fid) : 0;
-                const std::string c = b ? castlemist::db::lookup(b).container : std::string();
+                const std::string c = b ? containers[b] : std::string();
                 ++k.files["+" + std::to_string(field) + " " + (c.empty() ? "?" : c)];
             }
             for (const nd::Ref& r : o.refs) {
@@ -6450,9 +7531,9 @@ void skillfx_prepare(const Args& a, SkillFxRun& run, bool for_export = false) {
         }
         load_cli_dat(run.dat, need(a, "dat"));
         run.packs = load_cntc_packs(run.dat);
-        run.container = [&dat = run.dat](uint32_t fid) {
+        run.container = [&dat = run.dat, containers = castlemist::db::load_containers()](uint32_t fid) {
             const uint32_t b = get_by_base_id(dat, fid);
-            return b ? castlemist::db::lookup(b).container : std::string();
+            return b ? containers[b] : std::string();
         };
     }
     uint32_t prof_code = 0;
@@ -6616,8 +7697,11 @@ void cmd_skillfx_export(const Args& a) {
     // emitters' meshes go beside it as <meshFileId>.glb.
     auto export_one = [&](uint32_t model, const fs::path& folder) -> std::string {
         if (run.offline) return "no dat (--packs-dir)";
-        std::shared_ptr<ModelPreview> m = load_model_by_fileid(run.dat, model);
+        ModelLoadOptions one;
+        one.clothMeshes = true;
+        std::shared_ptr<ModelPreview> m = load_model_by_fileid(run.dat, model, one);
         if (!m) return "model did not load";
+        castlemist::exportgltf::append_cloth_meshes(*m);   // the wave mask, as in a world
         castlemist::exportgltf::VrchatFolderOptions vo;
         vo.gltf.rootMatrix = castlemist::exportgltf::map_to_gltf_root(1.0);
         vo.gltf.uv1CopyToUv4 = true;
@@ -6635,7 +7719,7 @@ void cmd_skillfx_export(const Args& a) {
             if (!em.hasMesh || !em.meshFileId) continue;
             const fs::path mesh = folder / (std::to_string(em.meshFileId) + ".glb");
             if (fs::exists(mesh)) continue;
-            if (auto mm = load_model_by_fileid(run.dat, em.meshFileId)) castlemist::exportgltf::export_model_gltf(*mm, mesh.string());
+            if (auto mm = load_model_by_fileid(run.dat, em.meshFileId)) castlemist::exportgltf::export_model_gltf(*mm, mesh.string(), {.rootRotation = castlemist::exportgltf::kHangingRoot});
         }
         return {};
     };
@@ -6794,6 +7878,10 @@ void cmd_character(const Args& a, castlemist::character::KeyFlags flags, std::op
     if (has(a, "tab")) tab = static_cast<int>(to_u64(a.at("tab")));
     ch::CmapAssetLookup assets;
     ch::FetchResult r = ch::fetch_character(api, utf8_arg("--character"), tab, assets);
+    if (!r.infusions.empty()) {
+        const std::string why = has(a, "dat") ? castlemist::ripper::show_worn_infusion(r.manifest, r.infusions, utf8_arg("--dat")) : "no --dat";
+        if (!why.empty()) std::fprintf(stderr, "warning: the infusion the character wears was not read: %s\n", why.c_str());
+    }
     json manifest = ch::manifest_to_json(r.manifest);
 
     if (has(a, "out")) {
@@ -6841,8 +7929,57 @@ void add_missing_back_dyes(const Args& a, castlemist::character::CharacterManife
         }
 }
 
+// --dress NAME [--dress-file F]: a look the Character Ripper's Dress up page saved for this character.
+void put_on_look(const Args& a, castlemist::character::CharacterManifest& m) {
+    namespace ch = castlemist::character;
+    if (!has(a, "dress")) {
+        if (has(a, "dress-file")) fail("--dress-file needs --dress");
+        return;
+    }
+    const std::string name = utf8_arg("--dress");
+    const std::filesystem::path file = has(a, "dress-file") ? std::filesystem::path(utf8_arg("--dress-file")) : ch::default_dress_file();
+    ch::DressStore store;
+    std::string error;
+    if (!store.load(file, &error)) fail(error);
+    const std::optional<ch::DressLook> look = store.get(m.name, name);
+    if (!look) fail("no look called \"" + name + "\" for this character in " + file.string());
+    ensure_cmap(a);
+    if (!castlemist::cmap::built()) fail("--dress needs the content map: pass --index or --cmap");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const auto comp = castlemist::ripper::load_composite(dat, &error);
+    if (!comp) fail(error);
+    const auto skins = castlemist::armor::read_skin_names(exe_dir() / "content_names.tsv");
+    castlemist::armor::Dressed worn = castlemist::armor::dress(
+        m, *look, castlemist::armor::dress_source(&*comp, [&skins](uint32_t type, uint32_t id) {
+            const auto it = type == castlemist::cmap::CONTENT_TYPE_SKIN ? skins.find(id) : skins.end();
+            return it == skins.end() ? std::string() : it->second;
+        }), name);
+    for (const std::string& note : worn.notes) std::cerr << "warning: " << note << "\n";
+    m = std::move(worn.manifest);
+}
+
+// --infusion ID, or the look's: its name for the report.
+void put_on_infusion(const Args& a, castlemist::character::CharacterManifest& m) {
+    if (has(a, "infusion")) {
+        m.infusion = id_arg(a, "infusion");
+        m.infusion_name.clear();
+    }
+    if (!m.infusion || !m.infusion_name.empty()) return;
+    ensure_cmap(a);
+    const auto names = castlemist::cmap::text_names();
+    if (!names) return;
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const auto table = castlemist::infusion::table_of(dat);
+    if (const castlemist::infusion::Infusion* i = table->find(m.infusion))
+        m.infusion_name = castlemist::infusion::shared_name(*i, [&](uint32_t id) { return names->name(castlemist::cmap::CONTENT_TYPE_ITEM, id); });
+}
+
 // --outfit ID [--no-outfit-helm]: over the armor, as the game wears one. The API does not say which is on.
 void put_on_outfit(const Args& a, castlemist::character::CharacterManifest& m) {
+    put_on_look(a, m);
+    put_on_infusion(a, m);
     if (!has(a, "outfit")) {
         if (has(a, "no-outfit-helm")) fail("--no-outfit-helm needs --outfit");
         return;
@@ -6917,11 +8054,11 @@ void cmd_character_assemble(const Args& a) {
     if (has(a, "hair-color2")) look.hair_color2 = id_arg(a, "hair-color2");
     if (has(a, "ears")) look.ears = static_cast<int>(to_u64(a.at("ears")));
     if (has(a, "eye-color")) look.eye_color = id_arg(a, "eye-color");
-    if (has(a, "pattern")) look.pattern = std::stoi(a.at("pattern"));
+    if (has(a, "pattern")) look.pattern = to_int(a.at("pattern"));
     if (has(a, "pattern-color")) look.pattern_color = id_arg(a, "pattern-color");
     if (has(a, "glow-color")) look.glow_color = id_arg(a, "glow-color");
-    if (has(a, "glow-intensity")) look.glow_intensity = std::stof(a.at("glow-intensity"));
-    if (has(a, "physique")) look.physique = std::stoi(a.at("physique"));
+    if (has(a, "glow-intensity")) look.glow_intensity = static_cast<float>(to_number(a.at("glow-intensity")));
+    if (has(a, "physique")) look.physique = to_int(a.at("physique"));
     if (has(a, "sliders")) {  // "Cheeks=1,Jaw Width=0.86,..."
         std::stringstream ss(a.at("sliders"));
         std::string item;
@@ -6930,7 +8067,7 @@ void cmd_character_assemble(const Args& a) {
             if (eq == std::string::npos) fail("--sliders wants Name=value,...: " + item);
             std::string name = item.substr(0, eq);
             while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-            look.sliders[name] = std::stof(item.substr(eq + 1));
+            look.sliders[name] = static_cast<float>(to_number(item.substr(eq + 1)));
         }
     }
     opt.metres = has(a, "metres");
@@ -7075,9 +8212,8 @@ void cmd_character_vrchat(const Args& a) {
     warn(out, r.assembly.warnings);
     if (!animator.is_null()) {
         const std::string path = r.glb.substr(0, r.glb.size() - std::string(".glb").size()) + ".animator.json";
-        std::ofstream f(std::filesystem::u8path(path), std::ios::binary);
-        if (!f) fail("cannot write " + path);
-        f << animator.dump(1);
+        const std::string text = animator.dump(1);
+        write_out(std::filesystem::u8path(path), text.data(), text.size(), path);
         out["animator"] = path;
         json per = json::array();
         for (const json& st : animator["stances"])
@@ -7261,7 +8397,7 @@ void cmd_armor_set_export(const Args& a) {
     req.gender = ar::gender_name(need(a, "gender"));
     if (req.race.empty()) fail("--race must be asura, charr, human, norn or sylvari");
     if (req.gender.empty()) fail("--gender must be male or female");
-    if (has(a, "physique")) req.physique = std::stoi(a.at("physique"));
+    if (has(a, "physique")) req.physique = to_int(a.at("physique"));
     req.aquatic = has(a, "aquatic");
     if (has(a, "dye")) {  // four dye colour ids; a missing or empty one is Dye Remover
         int material = ar::kDyeMaterialAuto;  // each piece's own material for the channel
@@ -7403,7 +8539,7 @@ void cmd_composite_types(const Args& a) {
     std::string error;
     auto comp = rp::load_composite(dat, &error);
     if (!comp) fail(error);
-    const auto* r = comp->race(need(a, "race") + need(a, "gender"));
+    const auto* r = comp->race(race_arg(a) + gender_arg(a));
     if (!r) fail("no such race");
     const int only = has(a, "type") ? static_cast<int>(to_u64(a.at("type"))) : -1;
     std::map<int, json> by_type;
@@ -7507,6 +8643,8 @@ void cmd_text_base(const Args& a) {
         for (uint32_t j = 0; j < nf; ++j)
             if (uint32_t f = r.fileref(fn + size_t(j) * r.pointer_size())) { of << f << "," << uint64_t(j) * per << "\n"; ++rows; }
     }
+    of.close();
+    if (!of) fail("cannot write output file: " + need(a, "out"));
     emit({{"ok", true}, {"stringsPerFile", per}, {"languages", names}, {"rows", rows}});
 }
 
@@ -7518,6 +8656,8 @@ void cmd_text_voices(const Args& a) {
     std::ofstream of(need(a, "out"));
     of << "textId,voiceId\n";
     for (const auto& r : v) of << r.text_id << "," << r.voice_id << "\n";
+    of.close();
+    if (!of) fail("cannot write output file: " + need(a, "out"));
     emit({{"ok", true}, {"rows", v.size()}});
 }
 
@@ -7628,9 +8768,7 @@ void cmd_voice_export(const Args& a) {
     // is its own diagnostic ("decode": "failed").
     const char* ext = au::fileExtension(e.codec);
     const std::string out = need(a, "out") + ext;
-    std::ofstream of(out, std::ios::binary);
-    if (!of) fail("cannot write output file: " + out);
-    of.write(reinterpret_cast<const char*>(v.bytes.data() + e.audioOff), static_cast<std::streamsize>(e.audioLen));
+    write_out(out, v.bytes.data() + e.audioOff, e.audioLen, out);
     const bool playable = au::playableCodec(e.codec);
     const char* decode = !playable ? "not tried"
                        : castlemist::snd::probe(v.bytes.data() + e.audioOff, e.audioLen).ok ? "ok" : "failed";
@@ -8042,7 +9180,7 @@ void cmd_composite_colors(const Args& a) {
     std::string error;
     auto comp = rp::load_composite(dat, &error);
     if (!comp) fail(error);
-    const auto* r = comp->race(need(a, "race") + need(a, "gender"));
+    const auto* r = comp->race(race_arg(a) + gender_arg(a));
     if (!r) fail("no such race");
     auto col = [](const castlemist::composite::VariantColor& c) {
         return json::array({c.brightness, c.contrast, c.hue, c.saturation, c.lightness});
@@ -8064,11 +9202,45 @@ void cmd_composite_colors(const Args& a) {
     emit({{"ok", true}, {"race", r->name}, {"variants", variants}});
 }
 
+// The infusions that show, and what each does on this race and sex.
+json infusions_json(Gw2Dat& dat, const std::string& race, const std::string& gender) {
+    namespace in = castlemist::infusion;
+    json out = json::array();
+    const auto table = in::table_of(dat);
+    const auto names = castlemist::cmap::text_names();
+    const int r = in::race_index(race);
+    const bool male = gender == "Male";
+    for (const in::Infusion& i : table->list) {
+        const in::Effects& e = i.effects(r, male);
+        json tints = json::array(), swaps = json::array(), models = json::array();
+        const auto roles = [](const in::Filter& f) {
+            json only = json::array(), skip = json::array();
+            for (uint64_t t : f.only) only.push_back(castlemist::model::labelName64(t));
+            for (uint64_t t : f.skip) skip.push_back(castlemist::model::labelName64(t));
+            return json{{"only", only}, {"not", skip}};
+        };
+        for (const in::Tint& t : e.tints) {
+            char hex[12];
+            std::snprintf(hex, sizeof hex, "%08X", t.argb);
+            tints.push_back({{"on", roles(t.on)}, {"op", static_cast<uint32_t>(t.op)}, {"argb", hex}, {"priority", t.priority}});
+        }
+        for (const in::Swap& s : e.swaps)
+            swaps.push_back({{"on", roles(s.on)}, {"amat", s.amat}, {"textures", s.textures.size()},
+                             {"constants", s.constants.size()}, {"priority", s.priority}});
+        for (const in::Attached& m : e.attached)
+            models.push_back({{"at", castlemist::model::labelName64(m.at)}, {"model", m.model}});
+        out.push_back({{"item", i.item}, {"items", i.items}, {"icon", i.icon},
+                       {"name", in::shared_name(i, [&](uint32_t id) { return names ? names->name(35, id) : std::string(); })},
+                       {"tints", tints}, {"swaps", swaps}, {"models", models}});
+    }
+    return out;
+}
+
 // What a race can look like: face / hair style counts and its skin and hair
 // palettes with swatch colours (needs the content map for the colours).
 void cmd_look_options(const Args& a) {
     namespace rp = castlemist::ripper;
-    const std::string race = need(a, "race"), gender = need(a, "gender");
+    const std::string race = race_arg(a), gender = gender_arg(a);
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
     open_index(a);
@@ -8078,6 +9250,8 @@ void cmd_look_options(const Args& a) {
         if (const auto* r = comp->race(race + gender)) {
             j["faces"] = r->faces.size();
             j["hair_styles"] = r->hair_styles.size();
+        } else {
+            fail("no such race");
         }
     const rp::RacePalettes pal = rp::race_palettes(race, gender);
     auto palette_json = [](uint32_t uid) {
@@ -8091,6 +9265,7 @@ void cmd_look_options(const Args& a) {
             }
         return json{{"palette", uid}, {"colors", colors}};
     };
+    j["infusions"] = infusions_json(dat, race, gender);
     j["skin"] = palette_json(pal.skin);
     j["hair_colors"] = palette_json(pal.hair);
     j["eye_colors"] = palette_json(pal.eye);
@@ -8108,7 +9283,7 @@ void cmd_look_thumbs(const Args& a) {
     namespace ch = castlemist::character;
     ch::CharacterManifest m = read_manifest(a);
     const std::string kind = need(a, "kind");
-    const int size = has(a, "size") ? std::stoi(a.at("size")) : 128;
+    const int size = has(a, "size") ? to_int(a.at("size")) : 128;
     open_index(a);
     ensure_cmap(a);
     ch::LookStore store;
@@ -8141,15 +9316,16 @@ void cmd_look_thumbs(const Args& a) {
     std::vector<uint8_t> sheet(static_cast<size_t>(cols * cw) * rows * chh * 4, 0);
     for (size_t i = 0; i < imgs.size(); ++i) {
         const auto& im = imgs[i];
-        stbi_write_png((dir / (kind + "_" + std::to_string(i + 1) + ".png")).string().c_str(), im.w, im.h, 4,
-                       im.px.data(), im.w * 4);
+        const std::string png = (dir / (kind + "_" + std::to_string(i + 1) + ".png")).string();
+        if (!stbi_write_png(png.c_str(), im.w, im.h, 4, im.px.data(), im.w * 4)) fail("cannot write " + png);
         const int ox = static_cast<int>(i % cols) * cw, oy = static_cast<int>(i / cols) * chh;
         for (int y = 0; y < im.h; ++y)
             std::copy_n(im.px.data() + static_cast<size_t>(y) * im.w * 4, im.w * 4,
                         sheet.data() + (static_cast<size_t>(oy + y) * cols * cw + ox) * 4);
     }
-    stbi_write_png((dir / (kind + "_sheet.png")).string().c_str(), cols * cw, rows * chh, 4, sheet.data(), cols * cw * 4);
-    emit({{"ok", true}, {"count", imgs.size()}, {"sheet", (dir / (kind + "_sheet.png")).string()}});
+    const std::string sheet_png = (dir / (kind + "_sheet.png")).string();
+    if (!stbi_write_png(sheet_png.c_str(), cols * cw, rows * chh, 4, sheet.data(), cols * cw * 4)) fail("cannot write " + sheet_png);
+    emit({{"ok", true}, {"count", imgs.size()}, {"sheet", sheet_png}});
 }
 
 // Saves a character's look: look-set --character NAME [--face N] [--hair N]
@@ -8174,11 +9350,11 @@ void cmd_look_set(const Args& a) {
         if (has(a, "hair-color2")) look.hair_color2 = id_arg(a, "hair-color2");
         if (has(a, "ears")) look.ears = static_cast<int>(to_u64(a.at("ears")));
         if (has(a, "eye-color")) look.eye_color = id_arg(a, "eye-color");
-        if (has(a, "pattern")) look.pattern = std::stoi(a.at("pattern"));
+        if (has(a, "pattern")) look.pattern = to_int(a.at("pattern"));
         if (has(a, "pattern-color")) look.pattern_color = id_arg(a, "pattern-color");
         if (has(a, "glow-color")) look.glow_color = id_arg(a, "glow-color");
-        if (has(a, "glow-intensity")) look.glow_intensity = std::stof(a.at("glow-intensity"));
-        if (has(a, "physique")) look.physique = std::stoi(a.at("physique"));
+        if (has(a, "glow-intensity")) look.glow_intensity = static_cast<float>(to_number(a.at("glow-intensity")));
+        if (has(a, "physique")) look.physique = to_int(a.at("physique"));
         if (has(a, "sliders")) {  // "Cheeks=1,Jaw Width=0.86,..."
             std::stringstream ss(a.at("sliders"));
             std::string item;
@@ -8187,7 +9363,7 @@ void cmd_look_set(const Args& a) {
                 if (eq == std::string::npos) fail("--sliders wants Name=value,...: " + item);
                 std::string name = item.substr(0, eq);
                 while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-                look.sliders[name] = std::stof(item.substr(eq + 1));
+                look.sliders[name] = static_cast<float>(to_number(item.substr(eq + 1)));
             }
         }
         store.set(name, look);
@@ -8223,6 +9399,7 @@ void cmd_character_export(const Args& a) {
     j["ok"] = true;
     j["exported"] = rep.exported();
     j["pieces"] = pieces;
+    if (!rep.note.empty()) warn(j, {rep.note});
     emit(j);
 }
 
@@ -8298,9 +9475,8 @@ void cmd_world(const Args& a) {
     }
     j["ok"] = true;
     if (has(a, "out")) {
-        std::ofstream of(a.at("out"), std::ios::binary);
-        if (!of) fail("cannot write --out: " + a.at("out"));
-        of << j.dump(2);
+        const std::string text = to_text(j, 2);
+        write_out(a.at("out"), text.data(), text.size(), a.at("out"));
     }
     emit(j);
 }
@@ -8519,13 +9695,41 @@ void cmd_map_sounds(const Args& a) {
     emit(j);
 }
 
+/// The --homestead layout, read and checked before anything else; nothing without the option.
+std::optional<castlemist::world::HomesteadPlan> cli_homestead_read(const Args& a) {
+    if (!has(a, "homestead")) {
+        if (has(a, "homestead-only")) fail("--homestead-only needs --homestead <layout.xml>");
+        if (has(a, "homestead-name")) fail("--homestead-name needs --homestead <layout.xml>");
+        return std::nullopt;
+    }
+    const std::string path = utf8_arg("--homestead");
+    std::optional<castlemist::world::HomesteadPlan> plan(std::in_place);
+    std::string why;
+    if (!castlemist::world::read_homestead_plan(std::filesystem::path(std::u8string(path.begin(), path.end())), *plan, why))
+        fail("--homestead: " + why);
+    return plan;
+}
+
+/// Finds the layout's models and places it in @p scene, alone with --homestead-only. Returns what was placed, in words.
+std::string cli_homestead_place(const Args& a, Gw2Dat& dat, uint32_t fileId, castlemist::world::HomesteadPlan& plan,
+                                castlemist::world::WorldScene& scene) {
+    ensure_cmap(a);
+    if (!castlemist::cmap::built()) fail("--homestead needs the content map: pass --index or --cmap");
+    if (has(a, "homestead-only")) castlemist::world::clear_for_layer(scene);
+    castlemist::world::resolve_homestead(dat, plan);
+    if (plan.mapFileId && get_by_base_id(dat, plan.mapFileId) != get_by_base_id(dat, fileId))
+        scene.warnings.push_back("homestead: the layout is for map file " + std::to_string(plan.mapFileId) + ", not " +
+                                 std::to_string(fileId) + "; it is placed as the file says");
+    return castlemist::world::homestead_summary(castlemist::world::place_homestead(plan, scene));
+}
+
 /// world-export --dat <dat> --file-id <map> --template <json> --out <file.glb>
 ///              [--no-terrain] [--no-props] [--collision] [--no-textures]
-///              [--animations] [--scale <s>] [--threads <n>]
+///              [--animations] [--scale <s>] [--threads <n>] [--homestead <layout.xml> [--homestead-only]]
 /// Task 10: --out-dir writes the whole export folder through export_world_folder.
 ///   --out-dir <dir> [--texels-per-chunk 64|128|256|512|1024] [--max-texture <n>]
 ///   [--region cx0,cy0,cx1,cy1] [--cell-max-chunks <n>] [--cell-max-tris <n>]
-///   [--cell-max-texture-mb <mb>] [--no-sky] [--sky-approx] [--no-collision] [--overwrite]
+///   [--cell-max-texture-mb <mb>] [--no-sky] [--sky-approx] [--stars-3d] [--no-collision] [--overwrite]
 ///   [--foliage off|colliders|all] [--no-unity-terrain] [--no-sounds] [--no-map-sounds] [--threads <n>] [--no-fbx] [--blender <exe>]
 ///   [--scatter-water-test] [--api-map-id <id>[,<id>...]] [--audio-settings <amsp>] [--no-map-def]
 /// WP13: --api-map-id adds GW2 API map ids to manifest map.apiMapIds (after the content objects' dataIds);
@@ -8549,7 +9753,7 @@ void cmd_map_sounds(const Args& a) {
 /// decoration id, name and payload text.
 /// export.log is written by this function AFTER export_world_folder returns, so
 /// manifest.json stays the last file the library writes (spec: Output folder).
-void cmd_world_export_folder(const Args& a) {
+void cmd_world_export_folder(const Args& a, std::optional<castlemist::world::HomesteadPlan> homestead) {
     namespace eg = castlemist::exportgltf;
     // Ids first (R8-6): the API map ids and the audio-settings file id, before anything is read or written.
     const std::vector<uint32_t> apiMapIds =
@@ -8590,10 +9794,11 @@ void cmd_world_export_folder(const Args& a) {
     }
     opts.budget.maxChunks = intFlag("cell-max-chunks", opts.budget.maxChunks);
     if (has(a, "cell-max-tris")) opts.budget.maxTriangles = to_u64(a.at("cell-max-tris"));
-    if (has(a, "cell-max-texture-mb")) opts.budget.maxTextureMB = std::stod(a.at("cell-max-texture-mb"));
+    if (has(a, "cell-max-texture-mb")) opts.budget.maxTextureMB = to_number(a.at("cell-max-texture-mb"));
     if (opts.budget.maxChunks < 1) fail("--cell-max-chunks must be at least 1");
     opts.sky = !has(a, "no-sky");
     opts.skyApproximate = has(a, "sky-approx");   // the approximate sky, off by default
+    opts.stars3d = has(a, "stars-3d");            // the stars live instead of baked, off by default
     opts.collision = !has(a, "no-collision");
     opts.overwrite = has(a, "overwrite");
     opts.unityTerrain = !has(a, "no-unity-terrain");
@@ -8655,25 +9860,12 @@ void cmd_world_export_folder(const Args& a) {
         scene.mapDef.warnings.push_back("mapdef: map.apiMapIds from --api-map-id only");
     for (const std::string& w : scene.mapDef.warnings) scene.warnings.push_back(w);
     scene.audioSettingsScript = audioSettings;
-    // --homestead <layout.xml>: a homestead decoration layout (the game's Decorations export XML)
-    // placed as props, group "homestead". --homestead-only drops the map's own terrain / props /
+    // --homestead: the layout's decorations as props, group "homestead". --homestead-only drops the map's own terrain / props /
     // collision / water / lights / sky so the folder is a layer for an existing map export.
     json homesteadJson;
-    if (has(a, "homestead")) {
-        namespace cw = castlemist::world;
-        const std::string xmlPath = utf8_arg("--homestead");
-        std::ifstream xf(std::filesystem::path(std::u8string(xmlPath.begin(), xmlPath.end())), std::ios::binary);
-        if (!xf) fail("cannot read --homestead " + xmlPath);
-        const std::string xml((std::istreambuf_iterator<char>(xf)), std::istreambuf_iterator<char>());
-        cw::HomesteadLayout layout;
-        std::string herr;
-        std::vector<std::string> hwarn;
-        if (!cw::parse_homestead_xml(xml, layout, herr, &hwarn)) fail("--homestead: " + herr);
-        ensure_cmap(a);
-        if (!castlemist::cmap::built()) fail("--homestead needs the content map: pass --cmap <content_map.bin>");
+    if (homestead) {
         const bool only = has(a, "homestead-only");
         if (only) {
-            cw::clear_for_layer(scene);
             scene.environment.cubemaps = {};   // WP07: a layer writes no cube files / cubemaps block
             scene.extras = {};                 // WP13: nor decals, interest points, areas, audio or spawns
             scene.mapDef = {};
@@ -8683,37 +9875,10 @@ void cmd_world_export_folder(const Args& a) {
             opts.unityTerrain = false;
             opts.foliage = eg::FoliageExport::Off;
         }
-        std::map<uint32_t, uint32_t> decoModel;   // decoration -> model fileId (0 = none)
-        auto modelOf = [&](uint32_t deco) -> uint32_t {   // contentType 30: [model, icon]; the MODL one
-            auto it = decoModel.find(deco);
-            if (it != decoModel.end()) return it->second;
-            uint32_t m = 0;
-            for (uint32_t f : castlemist::cmap::resolve_all(30, deco)) {
-                auto bytes = cw::read_file_bytes(dat, f);
-                if (bytes && bytes->size() >= 12 && (*bytes)[0] == 'P' && (*bytes)[1] == 'F' &&
-                    std::memcmp(bytes->data() + 8, "MODL", 4) == 0) { m = f; break; }
-            }
-            return decoModel[deco] = m;
-        };
-        const size_t first = scene.props.size();
-        const size_t added = cw::append_homestead(layout, modelOf, scene, "homestead", &hwarn);
-        for (const auto& w : hwarn) scene.warnings.push_back(w);
-        json props = json::array();
-        size_t k = first;
-        for (const auto& h : layout.props) {   // append_homestead keeps input order, skipping model-less ones
-            if (modelOf(h.decoration) == 0) continue;
-            json p{{"prop", k++}, {"decoration", h.decoration}, {"model", modelOf(h.decoration)}, {"name", h.name}};
-            if (!h.payload.empty()) p["payload"] = h.payload;
-            props.push_back(std::move(p));
-        }
-        auto u8 = [](const std::filesystem::path& p) { auto s = p.u8string(); return std::string(s.begin(), s.end()); };
-        const std::filesystem::path xp(std::u8string(xmlPath.begin(), xmlPath.end()));
-        homesteadJson = {{"format", "castlemist-homestead"}, {"version", 1}, {"source", u8(xp.filename())},
-                         {"name", has(a, "homestead-name") ? utf8_arg("--homestead-name") : u8(xp.stem())},
-                         {"mapFileId", fileId}, {"apiMapId", layout.mapId}, {"mapName", layout.mapName},
-                         {"layerOnly", only}, {"props", props}, {"warnings", hwarn}};
-        progress("homestead: " + std::to_string(added) + " of " + std::to_string(layout.props.size()) +
-                 " decorations placed (" + std::to_string(scene.models.size()) + " models)");
+        const size_t first = only ? 0 : scene.props.size();
+        progress("homestead: " + cli_homestead_place(a, dat, fileId, *homestead, scene));
+        homesteadJson = castlemist::world::homestead_json(*homestead, fileId, first, only,
+                                                          has(a, "homestead-name") ? utf8_arg("--homestead-name") : std::string());
     }
     std::optional<castlemist::exportgltf::sky::SkyInputs> skyIn;
     if (opts.sky) {
@@ -8767,11 +9932,8 @@ void cmd_world_export_folder(const Args& a) {
         j["fbx"] = {{"ok", false}, {"log", "skipped (--no-fbx)"}, {"fbxSet", 0},
                     {"note", castlemist::ripper::kWorldFbxAdvice}};
     }
-    if (rep.ok && !homesteadJson.is_null()) {
-        std::ofstream hf(std::filesystem::path(std::u8string(dir.begin(), dir.end())) / "homestead.json", std::ios::binary);
-        if (hf) hf << homesteadJson.dump(1) << "\n";
-        else fail("cannot write homestead.json");
-    }
+    if (rep.ok && !homesteadJson.is_null() && !castlemist::world::write_homestead_json(dir, homesteadJson))
+        fail("cannot write homestead.json");
     if (rep.ok) {
         // After the manifest on purpose: the manifest is the last file the export writes.
         std::ofstream lf(std::filesystem::path(std::u8string(dir.begin(), dir.end())) / "export.log", std::ios::binary);
@@ -8833,7 +9995,9 @@ void cmd_world_export(const Args& a) {
     const bool hasOut = has(a, "out") || !utf8_arg("--out").empty();
     const bool hasDir = has(a, "out-dir") || !utf8_arg("--out-dir").empty();
     if (hasOut == hasDir) fail("give exactly one of --out <file.glb> or --out-dir <dir>");
-    if (hasDir) return cmd_world_export_folder(a);
+    std::optional<castlemist::world::HomesteadPlan> homestead = cli_homestead_read(a);
+    if (hasDir) return cmd_world_export_folder(a, std::move(homestead));
+    if (homestead && has(a, "homestead-name")) fail("--homestead-name needs --out-dir (a single .glb holds no homestead.json)");
     const std::string tpl_path = need(a, "template");
     std::string tplErr;
     // The prop models are built against the active template (tpl::get_or_auto_load).
@@ -8848,7 +10012,7 @@ void cmd_world_export(const Args& a) {
     opt.collision = has(a, "collision");
     opt.textures = !has(a, "no-textures");
     opt.animations = has(a, "animations");
-    if (has(a, "scale")) opt.rootScale = std::stod(a.at("scale"));
+    if (has(a, "scale")) opt.rootScale = to_number(a.at("scale"));
     if (!(opt.rootScale > 0)) fail("--scale must be positive");
 
     auto t0 = std::chrono::steady_clock::now();
@@ -8868,6 +10032,7 @@ void cmd_world_export(const Args& a) {
     load_cli_dat(dat, need(a, "dat"));
     log("[world] loading map %u", fileId);
     castlemist::world::WorldScene scene = castlemist::world::load_world(dat, fileId, tpl);
+    if (homestead) log("[homestead] %s", cli_homestead_place(a, dat, fileId, *homestead, scene).c_str());
     const double tWorld = secs();
     log("[world] map %u loaded: %zu terrain chunks, %zu props, %zu distinct models, %zu collision instances, %zu warnings",
         fileId, scene.terrain.chunks.size(), scene.props.size(), scene.models.size(),
@@ -8889,7 +10054,10 @@ void cmd_world_export(const Args& a) {
             pool.emplace_back([&] {
                 for (size_t i; (i = next.fetch_add(1)) < models.size();) {
                     try {
-                        models[i] = load_model_by_fileid(dat, scene.models[i].fileId, /*want_game=*/false);
+                        ModelLoadOptions mo{};
+                        mo.wantGame = false;
+                        mo.permutation = scene.models[i].permutation;
+                        models[i] = load_model_by_fileid(dat, scene.models[i].fileId, mo);
                     } catch (const std::exception&) {
                         models[i] = nullptr;  // counted as not loaded below
                     }
@@ -9272,9 +10440,11 @@ void cmd_profile_audit(const Args& a) {
           {"cinematic-tracks", "gw2dat_cli cinematic-tracks --dat <Gw2.dat> "
                                "(--file-id N | --base-id N | --index N) [--details]"},
           {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
-          {"star-field", "gw2dat_cli star-field --dat <Gw2.dat> (--file-id N | --base-id N | --index N)"},
+          {"star-field", "gw2dat_cli star-field --dat <Gw2.dat> (--file-id N | --base-id N | --index N) [--out <stars.glb>]"},
           {"history", "gw2dat_cli history <record|list|events|backfill> [--history DB] [--index DB] "
-                      "[--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
+                      "[--cmap BIN] [--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
+          {"whats-new", "gw2dat_cli whats-new [--index DB | --history DB] [--update N] [--change new|changed|gone] "
+                        "[--category NAME] [--cmap BIN] [--out JSON]"},
           {"ids", "fileId, baseId and --index arguments are decimal digits only, at most 4294967295; "
                   "anything else is an error (no wrap-around). baseId is 1-based (0 is never valid) and "
                   "its entry is MFT row baseId - 1; --index is that 0-based row; a fileId maps to a baseId "
@@ -9570,6 +10740,7 @@ int main(int argc, char** argv) {
         fail(bad);
     }
     Args a = parse_args(rest);
+    if (cmd == "similar" && !rest.empty() && std::strncmp(rest[0], "--", 2) != 0) a["base-id"] = rest[0];   // its one bare word
     if (cmd != "character" && (key_flags.key || key_flags.key_stdin || key_flags.key_name)) {
         if (env_key) castlemist::character::secure_wipe(*env_key);
         key_flags.clear();
@@ -9579,8 +10750,11 @@ int main(int argc, char** argv) {
         if (cmd == "info") cmd_info(a);
         else if (cmd == "list") cmd_list(a);
         else if (cmd == "history") cmd_history(rest, a);
+        else if (cmd == "whats-new") cmd_whats_new(a);
         else if (cmd == "lookup") cmd_lookup(a);
+        else if (cmd == "manifests") cmd_manifests(a);
         else if (cmd == "extract") cmd_extract(a);
+        else if (cmd == "check-decoders") cmd_check_decoders(a);
         else if (cmd == "cinematic-tracks") cmd_cinematic_tracks(a);
         else if (cmd == "texture") cmd_texture(a);
         else if (cmd == "texbatch") cmd_texbatch(a);
@@ -9626,6 +10800,8 @@ int main(int argc, char** argv) {
         else if (cmd == "humanoid-census") cmd_humanoid_census(a);
         else if (cmd == "clip-census") cmd_clip_census(a);
         else if (cmd == "terrain-census") cmd_terrain_census(a);
+        else if (cmd == "map-overrides") cmd_map_overrides(a);
+        else if (cmd == "map-layers") cmd_map_layers(a);
         else if (cmd == "animmach") cmd_animmach(a);
         else if (cmd == "animevents") cmd_animevents(a);
         else if (cmd == "matcensus") cmd_matcensus(a);
@@ -9638,6 +10814,7 @@ int main(int argc, char** argv) {
         else if (cmd == "evtc-pairs") cmd_evtc_pairs(a);
         else if (cmd == "skillfx-export") cmd_skillfx_export(a);
         else if (cmd == "palette") cmd_palette(a);
+        else if (cmd == "similar") cmd_similar(a);
         else if (cmd == "users") cmd_users(a);
         else if (cmd == "npc-list") cmd_npc_list(a);
         else if (cmd == "npc-show") cmd_npc_show(a);

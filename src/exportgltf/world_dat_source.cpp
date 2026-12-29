@@ -24,9 +24,14 @@ class DatModelSource final : public ModelSource {
 public:
     DatModelSource(Gw2Dat& dat, bool wantGame) : dat_(dat), wantGame_(wantGame) {}
 
-    std::shared_ptr<ModelPreview> load(uint32_t /*index*/, uint32_t fileId) override {
+    std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) override { return load_permutation(index, fileId, 0); }
+
+    std::shared_ptr<ModelPreview> load_permutation(uint32_t /*index*/, uint32_t fileId, uint64_t permutation) override {
         try {
-            return load_model_by_fileid(dat_, fileId, ModelLoadOptions{wantGame_, /*decodeTextures=*/false});
+            ModelLoadOptions opts{wantGame_, /*decodeTextures=*/false};
+            opts.permutation = permutation;
+            opts.blendWords = &words_;   // each material's colour layers
+            return load_model_by_fileid(dat_, fileId, opts);
         } catch (const castlemist::world::DatIoError&) {
             throw;
         } catch (...) {
@@ -99,6 +104,7 @@ private:
     struct Slot { bool ready = false; std::shared_ptr<const CappedTexture> tex; };
     Gw2Dat& dat_;
     const bool wantGame_;
+    MaterialBlendWords words_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::map<std::pair<uint32_t, int>, std::shared_ptr<Slot>> cache_;

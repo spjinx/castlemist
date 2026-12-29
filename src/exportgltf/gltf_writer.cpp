@@ -51,8 +51,6 @@ GltfWriter::GltfWriter() {
     doc_["scenes"] = json::array({json{{"nodes", json::array()}}});
     doc_["nodes"] = json::array();
     doc_["meshes"] = json::array();
-    doc_["accessors"] = json::array();
-    doc_["bufferViews"] = json::array();
 }
 
 int GltfWriter::add_buffer_view(const void* data, size_t byteLength, int target) {
@@ -61,20 +59,23 @@ int GltfWriter::add_buffer_view(const void* data, size_t byteLength, int target)
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
     bin_.insert(bin_.end(), bytes, bytes + byteLength);
 
-    json bv{{"buffer", 0}, {"byteOffset", offset}, {"byteLength", byteLength}};
-    if (target != 0) bv["target"] = target;
-    doc_["bufferViews"].push_back(std::move(bv));
-    return static_cast<int>(doc_["bufferViews"].size()) - 1;
+    if (!bufferViews_.empty()) bufferViews_ += ',';
+    bufferViews_ += R"({"buffer":0,"byteLength":)" + std::to_string(byteLength) + R"(,"byteOffset":)" + std::to_string(offset);
+    if (target != 0) bufferViews_ += R"(,"target":)" + std::to_string(target);
+    bufferViews_ += '}';
+    return bufferViewCount_++;
 }
 
 int GltfWriter::add_accessor(const void* data, size_t byteLength, int componentType, const std::string& type,
                              size_t count, int target, const json* minVal, const json* maxVal) {
     int bvIndex = add_buffer_view(data, byteLength, target);
-    json acc{{"bufferView", bvIndex}, {"componentType", componentType}, {"count", count}, {"type", type}};
-    if (minVal) acc["min"] = *minVal;
-    if (maxVal) acc["max"] = *maxVal;
-    doc_["accessors"].push_back(std::move(acc));
-    return static_cast<int>(doc_["accessors"].size()) - 1;
+    if (!accessors_.empty()) accessors_ += ',';
+    accessors_ += R"({"bufferView":)" + std::to_string(bvIndex) + R"(,"componentType":)" + std::to_string(componentType) +
+                  R"(,"count":)" + std::to_string(count);
+    if (maxVal) accessors_ += R"(,"max":)" + maxVal->dump();
+    if (minVal) accessors_ += R"(,"min":)" + minVal->dump();
+    accessors_ += R"(,"type":")" + type + "\"}";
+    return accessorCount_++;
 }
 
 int GltfWriter::add_or_reuse_texture(uint32_t fileId, const std::vector<uint8_t>& pngBytes,
@@ -229,7 +230,10 @@ int GltfWriter::add_skin(json skin) {
     return static_cast<int>(doc_["skins"].size()) - 1;
 }
 
-void GltfWriter::add_animation(json animation) { doc_["animations"].push_back(std::move(animation)); }
+void GltfWriter::add_animation(const std::string& name, const std::string& channels, const std::string& samplers) {
+    if (!animations_.empty()) animations_ += ',';
+    animations_ += R"({"channels":[)" + channels + R"(],"name":)" + json(name).dump() + R"(,"samplers":[)" + samplers + "]}";
+}
 
 void GltfWriter::add_scene_root(int nodeIndex) { doc_["scenes"][0]["nodes"].push_back(nodeIndex); }
 
@@ -240,17 +244,41 @@ void GltfWriter::use_extension(const std::string& name) {
     used.push_back(name);
 }
 
+uint64_t& glb_max_bytes() {
+    static uint64_t most = UINT32_MAX;
+    return most;
+}
+
+std::string glb_size_error(uint64_t jsonBytes, uint64_t binBytes) {
+    const uint64_t total = 12 + 8 + jsonBytes + (binBytes > 0 ? 8 + binBytes : 0);
+    if (total <= glb_max_bytes()) return {};
+    return "The model is too big for one .glb file: " + std::to_string(total >> 20) +
+           " MB, and the format stops at 4096 MB. Export it with fewer animations, or with its images in separate files.";
+}
+
 std::vector<uint8_t> GltfWriter::finish() {
     doc_["buffers"] = json::array({json{{"byteLength", bin_.size()}}});
 
-    std::string jsonText = doc_.dump();
+    // The lists kept as text go in at their place in the order of the keys.
+    std::map<std::string, const std::string*> lists{{"accessors", &accessors_}, {"bufferViews", &bufferViews_}};
+    if (!animations_.empty()) lists["animations"] = &animations_;
+    for (const auto& [key, text] : lists) doc_[key] = nullptr;
+    std::string jsonText;
+    for (const auto& [key, value] : doc_.items()) {
+        jsonText += jsonText.empty() ? "{\"" : ",\"";
+        jsonText += key + "\":";
+        const auto list = lists.find(key);
+        if (list == lists.end()) jsonText += value.dump();
+        else jsonText.append("[").append(*list->second).append("]");
+    }
+    jsonText += '}';
     while (jsonText.size() % 4 != 0) jsonText.push_back(' ');
 
-    std::vector<uint8_t> bin = bin_;
-    while (bin.size() % 4 != 0) bin.push_back(0);
+    while (bin_.size() % 4 != 0) bin_.push_back(0);   // the buffer's byteLength above stays without it
 
+    if (const std::string e = glb_size_error(jsonText.size(), bin_.size()); !e.empty()) throw std::length_error(e);
     uint32_t jsonChunkLen = static_cast<uint32_t>(jsonText.size());
-    uint32_t binChunkLen = static_cast<uint32_t>(bin.size());
+    uint32_t binChunkLen = static_cast<uint32_t>(bin_.size());
     uint32_t totalLen = 12 + 8 + jsonChunkLen + (binChunkLen > 0 ? 8 + binChunkLen : 0);
 
     std::vector<uint8_t> out;
@@ -266,7 +294,7 @@ std::vector<uint8_t> GltfWriter::finish() {
     if (binChunkLen > 0) {
         put_u32(out, binChunkLen);
         put_u32(out, 0x004E4942); // "BIN\0"
-        out.insert(out.end(), bin.begin(), bin.end());
+        out.insert(out.end(), bin_.begin(), bin_.end());
     }
 
     return out;

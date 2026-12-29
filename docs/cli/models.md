@@ -59,7 +59,9 @@ textures, skeleton. `blendShapes` under each mesh lists its
 .\gw2dat_cli.exe model-export --dat $dat --file-id 1766522 --unity-project "D:\MyUnityProject"
 ```
 
-`model-export` writes a world-style model folder. `--unity-project` writes it
+`model-export` writes a world-style model folder. Its `.glb` is upside down and mirrored in Blender: the
+map tools for Unity count on that. Use `model --glb` for a model that looks right.
+`--unity-project` writes it
 into the project's `Assets/Castlemist_Exports`, like
 [Export to Unity Project](../using/exports.md#export-to-unity-project).
 

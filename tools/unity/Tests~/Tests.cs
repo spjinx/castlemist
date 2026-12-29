@@ -318,6 +318,54 @@ namespace Castlemist.Tests
                 finally { Directory.Delete(dir, true); }
             });
             // R13-4: Refresh Open World Scene In Place against a repartitioned export.
+            Run("manifest.looks", () =>
+            {
+                WorldManifest m = WorldManifest.Parse(Minimal.Replace(@"""models"":[],""cells"":[]", @"""propLooks"":{""looks"":1,""instances"":1},
+ ""models"":[{""index"":0,""fileId"":5,""status"":""ok"",""looks"":[{""materials"":[[0,2],[1,3]],""meshes"":[{""node"":""a:b_LOD1"",""material"":4}]}]}],
+ ""cells"":[{""id"":""c"",""origin"":[0,0,0],""instances"":[
+  {""prop"":1,""model"":0,""look"":0,""unity"":{""t"":[0,0,0],""r"":[0,0,0,1],""s"":1}},
+  {""prop"":2,""model"":0,""blit"":[7],""unity"":{""t"":[0,0,0],""r"":[0,0,0,1],""s"":1}}]}]"));
+                Check(m.HasPropLooks, "propLooks read");
+                WorldManifest.Look look = m.Models[0].Looks.Single();
+                Check(look.Materials[0] == 2 && look.Materials[1] == 3, "material pairs");
+                Check(look.Meshes["a_b"] == 4, "a mesh by its object name");
+                Check(m.Cells[0].Instances[0].Look == 0 && m.Cells[0].Instances[1].Look == -1, "instances");
+                Check(m.Models[0].AssetId == "5", "a model's first set of materials: named after the fileId");
+                Check(new WorldManifest.ModelEntry { FileId = 5, Permutation = "Snow Day" }.AssetId == "5_Snow-Day", "another set has its own files");
+                Check(m.HasColorMaterials && m.Models[0].ColorMaterials.Count == 0 && m.Models[0].HiddenParts.Count == 0, "an export with looks says which materials take a colour: none here");
+                WorldManifest c = WorldManifest.Parse(Minimal.Replace(@"""models"":[]", @"""models"":[{""index"":0,""fileId"":5,""status"":""ok"",
+ ""colorMaterials"":[""Leaf""],""hiddenParts"":{"""":[""a:b""],""Idle"":[""x_1"",""y_2""]}}]"));
+                Check(c.HasColorMaterials && c.Models[0].ColorMaterials.Single() == "Leaf", "colorMaterials");
+                Check(c.Models[0].HiddenParts[""].Contains("a_b") && c.Models[0].HiddenParts["Idle"].Count == 2, "hiddenParts by clip, as object names");
+                // an export from before: no looks, nothing refused
+                WorldManifest old = WorldManifest.Parse(Minimal);
+                Check(!old.HasPropLooks && !old.HasColorMaterials, "an old export has none");
+                string text = @"{""poiyomi"":""10"",""materials"":[{""name"":""M"",""mode"":0},{""name"":""M_look1"",""mode"":0,""look"":{""of"":0}}]}";
+                MaterialsFile f = MaterialsFile.Parse(text, "t");
+                Check(f.Materials[0].LookOf == -1 && f.Materials[1].LookOf == 0, "materials.json look.of");
+            });
+            Run("manifest.color_layers", () =>
+            {
+                string one(string layers) => Minimal.Replace(@"""models"":[]", @"""models"":[{""index"":0,""fileId"":5,""status"":""ok"",""colorLayers"":[{""material"":""M"",""key"":""k1"",""layers"":" + layers + "}]}]");
+                WorldManifest m = WorldManifest.Parse(one(@"[{""texture"":7,""uv"":0,""weight"":[],""multiply"":[{""texture"":9,""uv"":2,""fade"":0.5}],""color"":[0.5,1,2],""placementColor"":true},
+ {""texture"":8,""uv"":1,""uvScale"":2.5,""strength"":0.75,""upFall"":[0.45,0.55],""weight"":[{""texture"":8,""uv"":1,""channel"":""a"",""curve"":""2x""},{""texture"":9,""uv"":3,""channel"":""g"",""curve"":""2-2x""}],""multiply"":[],""placementColor"":false}]"));
+                List<WorldManifest.ColorLayer> l = m.Models[0].ColorLayers["k1"];
+                Check(l.Count == 2 && l[0].Texture == 7 && l[0].PlacementColor && l[0].Color[2] == 2 && l[0].Strength == 1 && l[0].Scale == 1 && l[0].UpFall == null, "the bottom layer");
+                Check(l[0].Mods.Count == 1 && l[0].Mods[0].Texture == 9 && l[0].Mods[0].Uv == 2 && l[0].Mods[0].Fade == 0.5, "its mod");
+                Check(l[1].Uv == 1 && l[1].Scale == 2.5 && l[1].Strength == 0.75 && l[1].UpFall[1] == 0.55 && l[1].Color == null && !l[1].PlacementColor, "the second");
+                Check(l[1].Weights.Count == 2 && l[1].Weights[0].Channel == 3 && l[1].Weights[0].Curve == 0 && l[1].Weights[1].Channel == 1 && l[1].Weights[1].Curve == 4 && l[1].Weights[1].Uv == 3, "its weights");
+                MaterialsFile f = MaterialsFile.Parse(@"{""poiyomi"":""10"",""materials"":[{""name"":""M"",""mode"":0,""key"":""k1""},{""name"":""N"",""mode"":0,""key"":""k2""},{""name"":""O"",""mode"":0}]}", "t").TakeLayers(m.Models[0]);
+                Check(f.Materials[0].ColorLayers == l && f.Materials[1].ColorLayers == null && f.Materials[2].ColorLayers == null, "a material takes its own, by its key");
+                Check(WorldManifest.Parse(one(@"[{""texture"":7,""uv"":0,""weight"":[{""texture"":7,""uv"":0,""channel"":""a"",""curve"":""new""}],""multiply"":[]}]")).Models[0].ColorLayers.Count == 0, "a curve this version does not know: no layers, nothing refused");
+                Check(WorldManifest.Parse(Minimal.Replace(@"""models"":[]", @"""models"":[{""index"":0,""fileId"":5,""status"":""ok""}]")).Models[0].ColorLayers.Count == 0, "an export from before");
+            });
+            Run("manifest.object_name", () =>
+            {
+                string n60 = new string('x', 60);
+                Check(WorldManifest.ObjectName("101_mesh0_LOD2") == "101_mesh0", "a LOD level");
+                Check(WorldManifest.ObjectName("a_LOD") == "a_LOD" && WorldManifest.ObjectName("a_LODx") == "a_LODx", "not a LOD level");
+                Check(WorldManifest.ObjectName(n60 + "yyyyy") == WorldManifest.ObjectName(n60.Substring(0, 58) + "_LOD1"), "Blender's cut, with the suffix or without");
+            });
             Run("cells.topology", () =>
             {
                 Func<string, double, KeyValuePair<string, double[]>> at = (id, x) => new KeyValuePair<string, double[]>(id, new[] { x, 0.0, 0.0 });
@@ -779,6 +827,45 @@ namespace Castlemist.Tests
                 double[] u = m.MapToUnity(new double[] { 1, 2, 3 });
                 Check(u[0] == 1 && u[1] == -3 && u[2] == 2, "toUnity default");
             });
+            Run("manifest.map_lights", () =>
+            {
+                string L(int state, string strength, string more) => "{\"unity\":[1,2,3],\"color\":[1,1,1],\"intensity\":-0.5,\"near\":0,\"far\":10,\"flags\":0,\"spot\":true" +
+                    (strength != null ? ",\"state\":" + state + ",\"strength\":" + strength : "") + more + "}";
+                WorldManifest With(params string[] l) => WorldManifest.Parse(Minimal.Replace("\"warnings\":[]",
+                    "\"mapLights\":{\"present\":true,\"lights\":[" + string.Join(",", l) + "]},\"warnings\":[]"));
+                // two pairs: dim by day and bright by night; off by day. Then one record without its other half.
+                WorldManifest m = With(L(0, "0.5", ",\"unityDirection\":[9,9,9],\"mapDirection\":[1,2,3]"), L(1, "2", ""), L(0, "0", ""), L(1, "1", ""), L(0, "3", ""));
+                Check(m.HasLightStrength && m.MapLights[1].Strength == 2 && m.MapLights[1].State == 1, "strength and state");
+                Check(string.Join(",", m.ShiningLights(false)) == "0,4", "by day " + string.Join(",", m.ShiningLights(false)));
+                Check(string.Join(",", m.ShiningLights(true)) == "1,3,4", "by night " + string.Join(",", m.ShiningLights(true)));
+                double[] d = m.MapLights[0].UnityDirection;
+                Check(d[0] == 1 && d[1] == -3 && d[2] == 2, "mapDirection through the frame");
+                Check(!With(L(0, "1", ""), L(0, null, "")).HasLightStrength, "one without: an older reading");
+                m = With(L(0, null, ",\"unityDirection\":[0,-1,0],\"curve\":{\"type\":1,\"noise\":0,\"gust\":0.5}"));
+                Check(!m.HasLightStrength && m.MapLights[0].Strength == null && m.MapLights[0].UnityDirection[1] == -1, "an older export");
+                Check(!m.MapLights[0].Flickers, "an older export: gusts alone did not count");
+                bool Flickers(int flags, string curve) => With(L(0, "1", ",\"curve\":" + curve).Replace("\"flags\":0", "\"flags\":" + flags)).MapLights[0].Flickers;
+                Check(!Flickers(0, "{\"type\":1}") && Flickers(0, "{\"type\":1,\"gust\":0.5}") && Flickers(0, "{\"type\":262145}") && Flickers(0, "{\"type\":32}"), "what flickers");
+                Check(!Flickers(2, "{\"type\":32}"), "file flag 2: steady");
+            });
+            Run("lights.curves", () =>
+            {
+                // the numbers of tests/test_render_world_lights.cpp
+                Check(GW2LightMath.CurveIndex(0) == 0 && GW2LightMath.CurveIndex(1) == 0 && GW2LightMath.CurveIndex(0x40001) == 0 &&
+                      GW2LightMath.CurveIndex(32) == 5 && GW2LightMath.CurveIndex(0x20000) == 17, "the index is a bit");
+                foreach (int i in new[] { 1, 9, 10, 11 }) Check(Math.Abs(GW2LightMath.Curve(i, 0)) < 1e-3 && Math.Abs(GW2LightMath.Curve(i, 1) - 1) < 1e-2, "up " + i);
+                foreach (int i in new[] { 15, 16, 17 }) Check(Math.Abs(GW2LightMath.Curve(i, 0.5) - 1) < 1e-3 && Math.Abs(GW2LightMath.Curve(i, 1)) < 1e-3, "up and down " + i);
+                Check(GW2LightMath.Curve(0, 0.3) == 1 && GW2LightMath.Curve(99, 0.3) == 1, "steady");
+                float[] t = GW2LightMath.Table();
+                for (int c = 0; c < GW2LightMath.Curves; ++c)
+                    for (int k = 0; k < 100; ++k)
+                    {
+                        double x = k / 100.0 * GW2LightMath.Steps;
+                        int at = c * (GW2LightMath.Steps + 1) + (int)x;
+                        double v = t[at] + (t[at + 1] - t[at]) * (x - (int)x);
+                        Check(Math.Abs(v - GW2LightMath.Curve(c, k / 100.0)) < 0.02, "table " + c + " at " + k);
+                    }
+            });
             Run("manifest.version_refused", () =>
             {
                 Throws<ManifestException>(() => WorldManifest.Parse(Minimal.Replace("\"version\":1", "\"version\":2")), "major version 2");
@@ -1003,6 +1090,10 @@ namespace Castlemist.Tests
                 Check(r[1].T[0] == -2212f && r[1].R[3] == 0.9486833f && r[1].S == 1.2f && r[1].TiltDeg == 10f, "unity");
                 Check(FoliageRecords.IsTree(r[1], null) && !FoliageRecords.IsTree(r[0], null), "tree rule");
                 Throws<ManifestException>(() => FoliageRecords.Parse(new byte[99], "y.bin"), "y.bin: foliage size 99");
+                Check(r[0].TintOn == FoliageRecord.TintNone, "an export without plant colours");
+                FoliageRecords.SetColors(r, new byte[] { 1, 2, 3, 1, 9, 8, 7, 3 }, "z.bin");
+                Check(r[0].TintR == 1 && r[0].TintB == 3 && r[0].TintOn == FoliageRecord.TintSome && r[1].TintG == 8 && r[1].TintOn == FoliageRecord.TintAll, "plant colours");
+                Throws<ManifestException>(() => FoliageRecords.SetColors(r, new byte[7], "z.bin"), "z.bin: 7 bytes, 2 plants need 8");
                 Throws<ManifestException>(() => FoliageRecords.Read("no/such/foliage.bin"), "missing file no/such/foliage.bin");
             });
             Run("foliage.cull_height", () =>

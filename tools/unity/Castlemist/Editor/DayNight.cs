@@ -10,6 +10,7 @@
 //   clouds     _Attr from attributes[1] (lightIntensity x skyLightIntensity[1]), _SunColor /
 //              _Ambient, _FogFar from the night haze
 //   cards      _Card, _Attr, _Haze from the night set (skyHaze [1]); _NightTex = the night texture
+//   particles  the fields that show only by day or only by night (ParticleFields)
 //   haze       the GW2 Haze volume's _HazeNear / _HazeFar / _HazeHeight from the night haze
 // Colours go in as linear vectors (what Material.SetColor stores in a linear project). Without
 // environment.night (an older export) nothing is made (one warning). Rerunning replaces it.
@@ -413,6 +414,11 @@ namespace Castlemist
                 EditorUtility.SetDirty(mat);
                 weightMats.Add(mat);
             }
+
+            // The live star dome holds its day and night values itself (GW2Stars).
+            Material stars = GW2Stars.MaterialOf(mapRoot);
+            if (stars != null) weightMats.Add(stars);
+            weightMats.AddRange(ParticleFields.DayNightMaterials(mapRoot));   // fireflies by night, pollen by day
 
             // Haze volume.
             var haze = AssetDatabase.LoadAssetAtPath<Material>(root + "/GW2_" + mapFileId + "_Haze.mat");

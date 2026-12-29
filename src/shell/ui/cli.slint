@@ -222,7 +222,7 @@ component LineEdit inherits Rectangle {
     border-radius: 4px;
     background: input.has-focus ? Theme.bg : Theme.panel;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.edge(25%) : Theme.hairline;
     animate border-color { duration: Theme.fade; }
 
     hover := TouchArea {
@@ -817,7 +817,7 @@ component SwitchBox inherits Rectangle {
                 height: 16px;
                 border-radius: 3px;
                 border-width: 1px;
-                border-color: keys.has-focus ? Theme.accent : root.on ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(40%);
+                border-color: keys.has-focus ? Theme.accent : root.on ? Theme.accent : touch.has-hover ? Theme.muted : Theme.edge(40%);
                 background: root.on ? Theme.accent.with-alpha(0.3) : Theme.panel;
                 animate background, border-color { duration: Theme.fade; }
                 Text {

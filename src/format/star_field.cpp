@@ -85,6 +85,26 @@ StarFieldRange star_field_range(const StarField& field) {
     return r;
 }
 
+StarQuad star_quad(const Star& s, float scale, float radius) {
+    StarQuad q;
+    if (!std::isfinite(s.e0) || !std::isfinite(s.e1) || !(radius > 0)) return q;
+    const float c0 = std::cos(s.e0), s0 = std::sin(s.e0), c1 = std::cos(s.e1), s1 = std::sin(s.e1);
+    q.c[0] = c1 * c0;
+    q.c[1] = -c1 * s0;
+    q.c[2] = -s1;
+    q.eL[0] = s0;
+    q.eL[1] = c0;
+    q.eD[0] = s1 * c0;
+    q.eD[1] = -s1 * s0;
+    q.eD[2] = c1;
+    const float au = 2500 * scale * (s.u1 - s.u0) / radius, av = 2500 * scale * (s.v1 - s.v0) / radius;
+    if (std::isfinite(au) && std::isfinite(av) && au > 0 && av > 0) {
+        q.au = au;
+        q.av = av;
+    }
+    return q;
+}
+
 std::string star_field_csv(const StarField& field) {
     std::string out = "index,azimuth,elevation,u0,u1,v0,v1\n";
     out.reserve(out.size() + field.stars.size() * 72);

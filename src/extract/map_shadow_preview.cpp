@@ -88,9 +88,10 @@ void build_map_shadow_preview(ExtractedEntry& result, const std::string& dat_pat
     result.preview_pixels = std::move(rgba);
 
     // The label is what the viewer's corner and the header show beside the size.
-    std::string label = "Map shadow (dark = near the sun), 16-bit depth";
+    // Short, so a narrow window has room for it: the note below says the rest.
+    std::string label = "Map shadow";
     if (map) label += ", map file " + std::to_string(map);
-    if (step > 1) label += ", 1/" + std::to_string(step) + " of " + size_text;
+    if (step > 1) label += ", 1/" + std::to_string(step) + " size";
     result.preview_format_label = std::move(label);
 
     const size_t total = static_cast<size_t>(image.width) * image.height;

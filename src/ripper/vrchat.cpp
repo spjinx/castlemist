@@ -17,16 +17,12 @@
 
 #include "castlemist/character/key_store.h"
 #include "castlemist/exportgltf/humanoid_map.h"
+#include "castlemist/exportgltf/png_cache.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/ripper/avatar_manifest.h"
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/skeleton_merge.h"
-
-// A private copy (see gw2dat_cli's note: several layers carry stb).
-#define STB_IMAGE_WRITE_STATIC
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -132,11 +128,14 @@ int joint_index(const ModelPreview& m, const std::string& name) {
 
 // Re-derives a joint's bind local transform after its parent changed.
 void relocal(ModelPreview& m, size_t ji) {
-    const std::array<float, 7> l = local_from_bind(m, ji);
+    float scale[3];
+    const std::array<float, 7> l = local_from_bind(m, ji, scale);
     ModelJoint& j = m.joints[ji];
     for (int k = 0; k < 3; ++k) j.localPos[k] = l[static_cast<size_t>(k)];
     for (int k = 0; k < 4; ++k) j.localQuat[k] = l[static_cast<size_t>(3 + k)];
-    for (int k = 0; k < 9; ++k) j.localScale[k] = (k % 4 == 0) ? 1.0f : 0.0f;
+    for (int k = 0; k < 9; ++k) j.localScale[k] = 0.0f;
+    // One but for a joint with a size of its own (a back item's bones).
+    for (int k = 0; k < 3; ++k) j.localScale[k * 4] = std::fabs(scale[k] - 1.0f) < 1e-3f ? 1.0f : scale[k];
 }
 
 // Removes joint `name`: its skin weight goes to its parent, its children hang
@@ -721,7 +720,8 @@ bool read_blender_line(const std::string& raw, core::JobProgress& p) {
 }
 
 std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path,
-                              std::vector<std::pair<std::string, std::string>>* written, std::string* error) {
+                              std::vector<std::pair<std::string, std::string>>* written, std::string* error,
+                              exportgltf::ExportPngs* shared) {
     const fs::path glb = from_utf8(glb_path);
     const fs::path dir = glb.parent_path() / (glb.stem().wstring() + L" Textures");
     std::error_code ec;
@@ -729,29 +729,34 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
     auto failed = [&](const std::string& why) {
         if (error && error->empty()) *error = why;
     };
-    auto save = [&](const std::string& file, int w, int h, const std::vector<uint8_t>& rgba) {
-        if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * h * 4) return;
+    // The maps in the order they are written; their PNGs come from the .glb's own where they are the
+    // same picture, else they are made on all cores.
+    struct Map { std::string file; int w, h, tex; std::vector<uint8_t> rgba; exportgltf::PngBytes png; };
+    std::vector<Map> maps;
+    auto save = [&](const std::string& file, int w, int h, int i, std::vector<uint8_t> rgba = {}) {
+        const std::vector<uint8_t>& px = rgba.empty() ? model.textures[static_cast<size_t>(i)].rgba : rgba;
+        if (w <= 0 || h <= 0 || px.size() < static_cast<size_t>(w) * h * 4) return;
+        maps.push_back({file, w, h, i, std::move(rgba), nullptr});
+    };
+    auto write = [&](const Map& m) {
         fs::create_directories(dir, ec);
-        const fs::path path = dir / from_utf8(file + ".png");
-        int len = 0;
-        unsigned char* png = stbi_write_png_to_mem(rgba.data(), w * 4, w, h, 4, &len);
-        if (!png) return failed("cannot encode " + to_utf8(path));
+        const fs::path path = dir / from_utf8(m.file + ".png");
+        if (m.png->empty()) return failed("cannot encode " + to_utf8(path));
         bool ok = false;
         {
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             if (out) {
-                out.write(reinterpret_cast<const char*>(png), len);
+                out.write(reinterpret_cast<const char*>(m.png->data()), static_cast<std::streamsize>(m.png->size()));
                 out.close();
                 ok = !out.fail();
             }
         }
-        STBIW_FREE(png);
         if (!ok) {  // listed only when written; a partial file is not left behind
             if (fs::is_regular_file(path, ec)) fs::remove(path, ec);
             return failed("cannot write " + to_utf8(path));
         }
         any = true;
-        if (written) written->emplace_back(file.substr(0, file.find(" - ")), file + ".png");
+        if (written) written->emplace_back(m.file.substr(0, m.file.find(" - ")), m.file + ".png");
     };
     auto tex = [&](int i) -> const ModelTextureCPU* {
         return i >= 0 && static_cast<size_t>(i) < model.textures.size() ? &model.textures[static_cast<size_t>(i)] : nullptr;
@@ -761,9 +766,9 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
         // a glow material shares its page's maps.
         const std::string n = mat.materialName;
         if (n != "BodyAtlas" && (n.rfind("CharacterAtlas", 0) != 0 || n.rfind("CharacterAtlasGlow", 0) == 0)) continue;
-        if (const ModelTextureCPU* t = tex(mat.diffuseTex)) save(n + " - BaseColor", t->width, t->height, t->rgba);
-        if (const ModelTextureCPU* t = tex(mat.normalTex)) save(n + " - Normal", t->width, t->height, t->rgba);
-        if (const ModelTextureCPU* t = tex(mat.emissiveTex)) save(n + " - Emission", t->width, t->height, t->rgba);
+        if (const ModelTextureCPU* t = tex(mat.diffuseTex)) save(n + " - BaseColor", t->width, t->height, mat.diffuseTex);
+        if (const ModelTextureCPU* t = tex(mat.normalTex)) save(n + " - Normal", t->width, t->height, mat.normalTex);
+        if (const ModelTextureCPU* t = tex(mat.emissiveTex)) save(n + " - Emission", t->width, t->height, mat.emissiveTex);
         if (const ModelTextureCPU* t = tex(mat.metalRoughTex)) {
             // glTF (G = roughness, B = metal) -> Unity (R = metal, A = smoothness).
             std::vector<uint8_t> ms(t->rgba.size());
@@ -771,12 +776,22 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
                 ms[i] = ms[i + 1] = ms[i + 2] = t->rgba[i + 2];
                 ms[i + 3] = static_cast<uint8_t>(255 - t->rgba[i + 1]);
             }
-            save(n + " - MetallicSmoothness", t->width, t->height, ms);
+            save(n + " - MetallicSmoothness", t->width, t->height, mat.metalRoughTex, std::move(ms));
         }
         for (const auto& ex : mat.extraTextures)
             if (ex.role == "decal")
-                if (const ModelTextureCPU* t = tex(ex.texIndex)) save(n + " - Detail", t->width, t->height, t->rgba);
+                if (const ModelTextureCPU* t = tex(ex.texIndex)) save(n + " - Detail", t->width, t->height, ex.texIndex);
     }
+    exportgltf::ExportPngs own;
+    exportgltf::ExportPngs& pngs = shared ? *shared : own;
+    exportgltf::parallel_for(maps.size(), [&](size_t k) {
+        Map& m = maps[k];
+        const size_t i = static_cast<size_t>(m.tex);
+        if (!m.rgba.empty()) m.png = pngs.cache.get(m.w, m.h, m.rgba);
+        else if (i < pngs.textures.size() && pngs.textures[i]) m.png = pngs.textures[i];
+        else m.png = pngs.cache.get(m.w, m.h, model.textures[i].rgba);
+    });
+    for (const Map& m : maps) write(m);
     return any ? to_utf8(dir) : std::string();
 }
 
@@ -813,7 +828,10 @@ VrchatModelReport export_vrchat_model(const ModelPreview& full, const std::strin
     }
     const std::string safe = exportgltf::safe_file_name(name);
     const fs::path dir = from_utf8(parentDirUtf8) / from_utf8(safe);
-    const exportgltf::VrchatFolderResult f = exportgltf::write_vrchat_folder(model, to_utf8(dir), safe, modelFileId);
+    exportgltf::VrchatFolderOptions folder;
+    folder.gltf.unmirror = true;
+    folder.gltf.cancel = vrc.cancel;
+    const exportgltf::VrchatFolderResult f = exportgltf::write_vrchat_folder(model, to_utf8(dir), safe, modelFileId, folder);
     r.folder = f.folder.empty() ? to_utf8(dir) : f.folder;
     r.glb = f.glb;
     r.materials = f.materials;
@@ -1066,8 +1084,10 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
       << "     the armor uses CharacterAtlas"
       << (extra_pages ? " (CharacterAtlas2, ... for pieces on another atlas layout)" : "") << ".\n"
       << "  6. Face details: the Body mesh carries <slider>+ / <slider>- blend shapes (Cheeks+, Jaw Width-, ...)\n"
-      << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n"
-      << "\nBones and blend shapes are generated from the game's own rig; visemes and blink are\n"
+      << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n";
+    if (!r.assembly.infusion_notes.empty()) n << "\nInfusion\n";
+    for (const std::string& note : r.assembly.infusion_notes) n << "  " << note << "\n";
+    n << "\nBones and blend shapes are generated from the game's own rig; visemes and blink are\n"
       << "approximations (GW2 has none) -- tweak in Blender if a mouth shape looks off.\n";
     n.close();
     if (n.fail()) {

@@ -19,6 +19,7 @@
 #include "detail/app_state.h"
 #include "detail/popup_host.h"
 #include "detail/texture_gallery.h"
+#include "detail/wheel_steps.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <algorithm>
@@ -196,6 +197,7 @@ struct Gallery {
     int box = 96;
     int line_h = 16;                     ///< label line height, from the grid font
     int top_row = 0;
+    int wheel = 0;                       ///< wheel travel not yet turned into a step
     std::filesystem::path header_file;
     std::string fingerprint;
     size_t known_saved = 0;              ///< headers on disk
@@ -504,7 +506,7 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_MOUSEWHEEL:
-        scroll_to(g_tg->top_row - GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA * 2);
+        scroll_to(g_tg->top_row - take_wheel_steps(g_tg->wheel, wparam) * 2);
         return 0;
     case WM_LBUTTONDOWN:
         SetFocus(hwnd);

@@ -59,6 +59,18 @@ inline float effect_alpha_mode(const ModelMaterialCPU& m) {
     return 1.0f;
 }
 
+/// @p m has a baked see-through surface (extract/see_through.h): colour, with its opacity as alpha.
+inline bool has_surface(const ModelMaterialCPU& m, const std::vector<ModelTextureCPU>& textures) {
+    return m.surfaceTex >= 0 && size_t(m.surfaceTex) < textures.size() && !textures[size_t(m.surfaceTex)].rgba.empty();
+}
+
+/// The pixel shader's rule for that surface: 7 lit and nothing else, 4 as it is (a shader with no
+/// light in it); 8 and 5 the same times the alpha, where the blend's source factor is One.
+inline float surface_mode(const ModelMaterialCPU& m) {
+    const bool lit = m.recipe && m.recipe->lighting.lit;
+    return (lit ? 7.0f : 4.0f) + (blend_source(m) == 2 ? 1.0f : 0.0f);
+}
+
 /// AMAT 45571's pixel shader (ShaderRecipe::psNormHash): the energy planes of the haunted door
 /// 499261. rgb = d.r x sat(collow x sat(1 - d) + colhi x d), d = texmult x ramp - diffuse.
 inline constexpr uint64_t kGateShader = 0x0a9bc7b2399c8c61ull;

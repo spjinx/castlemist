@@ -30,7 +30,7 @@ SPECIAL_TABLE = "0123456strnum()[]<>%#/:-'\" ,.!\n"  # symbol 1..31 -> table[sym
 def _decode_packed(payload: bytes, base_char: int, range_bits: int) -> str:
     """Structural (framing-correct, NOT byte-exact) bit-unpack -- see module
     docstring: missing the RC4 keystream XOR real game data requires."""
-    if range_bits <= 0:
+    if not 0 < range_bits <= 32:  # past 32 bits: not a real record
         return ""
     n_symbols = (8 * len(payload)) // range_bits + 1
     bitbuf = 0

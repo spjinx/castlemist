@@ -297,7 +297,7 @@ void BonePlayer::push_row(size_t row) {
 }
 
 void BonePlayer::push_values() {
-    static const char* const kNames[9] = {"Turn X", "Turn Y", "Turn Z", "Size X", "Size Y", "Size Z", "Move X", "Move Y", "Move Z"};
+    static const char* const kNames[9] = {"Turn X", "Turn Y", "Turn Z", "Size X", "Size Y", "Size Z", "Place X", "Place Y", "Place Z"};
     const auto& v = app_.ui->global<AnimDocsView>();
     if (selected_ < 0 || static_cast<size_t>(selected_) >= edit_.bones().size()) {
         value_model_->set_vector({});

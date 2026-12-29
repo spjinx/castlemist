@@ -2,11 +2,27 @@
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <algorithm>
-#include <unordered_map>
+#include <string_view>
 
 namespace {
 
+constexpr uint64_t kMftHeaderBytes = 24, kMftRowBytes = 24;   // as stored in the file
+
+// Bytes from `offset` to the end of the file; 0 when `offset` is past it.
+uint64_t bytes_after(const Gw2Dat& d, uint64_t offset) {
+    return offset < d.file_info.file_size ? d.file_info.file_size - offset : 0;
+}
+
+[[noreturn]] void not_a_dat(const Gw2Dat& d) {
+    throw std::runtime_error("This is not a Guild Wars 2 data file (Gw2.dat): " + d.file_info.file_path);
+}
+
+[[noreturn]] void damaged_dat(const Gw2Dat& d, const char* what) {
+    throw std::runtime_error(std::string("The data file is damaged or cut short (") + what + "): " + d.file_info.file_path);
+}
+
 void parse_dat_header(Gw2Dat& data_gw2) {
+    if (data_gw2.file_info.file_size < sizeof(DatHeader)) not_a_dat(data_gw2);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.version);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.identifier);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.header_size);
@@ -17,6 +33,11 @@ void parse_dat_header(Gw2Dat& data_gw2) {
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.mft_offset);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.mft_size);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.flag);
+
+    // "AN": the same check as db::read_dat_fingerprint.
+    if (data_gw2.dat_header.identifier[0] != 'A' || data_gw2.dat_header.identifier[1] != 'N') not_a_dat(data_gw2);
+    if (bytes_after(data_gw2, data_gw2.dat_header.mft_offset) < kMftHeaderBytes)
+        damaged_dat(data_gw2, "its file table is missing");
 
     if (!data_gw2.dat_file.seekg(static_cast<std::streamoff>(data_gw2.dat_header.mft_offset), std::ios::beg)) {
         throw std::runtime_error("Failed to seek into MFT offset.");
@@ -29,6 +50,33 @@ void parse_mft_header(Gw2Dat& data_gw2) {
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.mft_entry_size);
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.unknown_field_2);
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.unknown_field_3);
+    if (std::string_view(data_gw2.mft_header.identifier, 3) != "Mft") damaged_dat(data_gw2, "its file table is missing");
+}
+
+[[noreturn]] void throw_cut_off(const MftData& entry) {
+    throw std::runtime_error("the game archive ends inside this file (" + std::to_string(entry.size) +
+                             " bytes at offset " + std::to_string(entry.offset) + "): it is cut short");
+}
+
+/// One row of the MFT as the file stores it.
+#pragma pack(push, 1)
+struct MftRow {
+    uint64_t offset;
+    uint32_t size;
+    uint16_t compression_flag;
+    uint16_t entry_flag;
+    uint32_t counter;
+    uint32_t crc;
+};
+#pragma pack(pop)
+static_assert(sizeof(MftRow) == 24);
+
+constexpr size_t kReadBlock = 32768;   // rows read at a time
+
+template <typename T>
+void read_block(std::ifstream& file, T* out, size_t count) {
+    if (!file.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(count * sizeof(T))))
+        throw std::runtime_error("Failed to read binary data from file.");
 }
 
 void parse_mft_data(Gw2Dat& data_gw2) {
@@ -37,17 +85,33 @@ void parse_mft_data(Gw2Dat& data_gw2) {
     }
 
     const uint64_t entry_count = data_gw2.mft_header.mft_entry_size - 1;
+    // Checked before the list is made: a wrong count would ask for up to 170 GB.
+    if (entry_count > (bytes_after(data_gw2, data_gw2.dat_header.mft_offset) - kMftHeaderBytes) / kMftRowBytes)
+        damaged_dat(data_gw2, "its file table does not fit in the file");
     data_gw2.mft_data_list.resize(entry_count);
 
-    for (uint64_t i = 0; i < entry_count; i++) {
-        MftData& entry = data_gw2.mft_data_list[i];
-        entry.original_index = i;
-        read_from_file(data_gw2.dat_file, entry.offset);
-        read_from_file(data_gw2.dat_file, entry.size);
-        read_from_file(data_gw2.dat_file, entry.compression_flag);
-        read_from_file(data_gw2.dat_file, entry.entry_flag);
-        read_from_file(data_gw2.dat_file, entry.counter);
-        read_from_file(data_gw2.dat_file, entry.crc);
+    // Every viewer that opens a file parses this table (800,000 rows): read in blocks, not
+    // field by field.
+    std::vector<MftRow> block(kReadBlock);
+    for (uint64_t i = 0; i < entry_count;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(block.size(), entry_count - i));
+        read_block(data_gw2.dat_file, block.data(), n);
+        for (size_t k = 0; k < n; ++k, ++i) {
+            const MftRow& row = block[k];
+            MftData& entry = data_gw2.mft_data_list[i];
+            entry.original_index = i;
+            entry.offset = row.offset;
+            entry.size = row.size;
+            entry.compression_flag = row.compression_flag;
+            entry.entry_flag = row.entry_flag;
+            entry.counter = row.counter;
+            entry.crc = row.crc;
+        }
+    }
+
+    for (size_t row = 0; row < data_gw2.mft_data_list.size(); ++row) {
+        MftData& entry = data_gw2.mft_data_list[row];
+        entry.framed = row != 0 && row != MFT_ENTRY_INDEX_NUM && entry.offset != data_gw2.dat_header.mft_offset;
     }
 
     // For entries stored uncompressed (flag == 0), the CRC-stripped size *is*
@@ -68,16 +132,16 @@ void parse_mft_file_id_data(Gw2Dat& data_gw2) {
 
     const MftData& index_entry = data_gw2.mft_data_list[MFT_ENTRY_INDEX_NUM];
     const size_t num_entries = index_entry.size / sizeof(MftFileIdData);
+    if (index_entry.size > bytes_after(data_gw2, index_entry.offset))
+        damaged_dat(data_gw2, "its file id table does not fit in the file");
     data_gw2.mft_file_id_data_list.resize(num_entries);
 
     if (!data_gw2.dat_file.seekg(static_cast<std::streamoff>(index_entry.offset), std::ios::beg)) {
         throw std::runtime_error("Failed to seek to MFT file ID data offset.");
     }
 
-    for (size_t i = 0; i < num_entries; i++) {
-        read_from_file(data_gw2.dat_file, data_gw2.mft_file_id_data_list[i].file_id);
-        read_from_file(data_gw2.dat_file, data_gw2.mft_file_id_data_list[i].base_id);
-    }
+    static_assert(sizeof(MftFileIdData) == 8, "the file's own pair");
+    if (num_entries != 0) read_block(data_gw2.dat_file, data_gw2.mft_file_id_data_list.data(), num_entries);
 
     // The canonical mapping (N10, review R20 #7): one rule shared by every lookup here,
     // by the index builder's file_ids table and by the archive revision hash.
@@ -107,19 +171,82 @@ void parse_mft_file_id_data(Gw2Dat& data_gw2) {
     }
     list.resize(keep);
 
-    std::unordered_map<uint32_t, std::vector<uint32_t>> base_to_files;
-    for (const auto& entry : data_gw2.mft_file_id_data_list) {
-        base_to_files[entry.base_id].push_back(entry.file_id);
+    // The same pairs by baseId, each baseId's fileIds in ascending order (as the list has
+    // them): counted into place for the baseIds with a row, sorted for the few past the last.
+    std::vector<uint32_t> start(rows + 2, 0);
+    std::vector<MftFileIdData> beyond;
+    for (const MftFileIdData& p : list) {
+        if (p.base_id <= rows) ++start[p.base_id + 1];
+        else beyond.push_back(p);
     }
-
-    data_gw2.mft_base_id_data_list.reserve(base_to_files.size());
-    for (auto& [base_id, file_ids] : base_to_files) {
-        data_gw2.mft_base_id_data_list.push_back(MftBaseIdData{std::move(file_ids), base_id});
+    size_t bases = 0;
+    for (size_t b = 1; b < start.size(); ++b) {
+        bases += start[b] != 0;
+        start[b] += start[b - 1];
     }
+    std::vector<uint32_t> files(start.back());
+    std::vector<uint32_t> next(start.begin(), start.end() - 1);
+    for (const MftFileIdData& p : list)
+        if (p.base_id <= rows) files[next[p.base_id]++] = p.file_id;
 
-    std::sort(data_gw2.mft_base_id_data_list.begin(), data_gw2.mft_base_id_data_list.end(),
-              [](const MftBaseIdData& a, const MftBaseIdData& b) { return a.base_id < b.base_id; });
+    auto& by_base = data_gw2.mft_base_id_data_list;
+    by_base.reserve(bases + beyond.size());
+    for (uint64_t b = 1; b <= rows; ++b)
+        if (start[b] != start[b + 1])
+            by_base.push_back(MftBaseIdData{{files.begin() + start[b], files.begin() + start[b + 1]},
+                                            static_cast<uint32_t>(b)});
+    std::stable_sort(beyond.begin(), beyond.end(),
+                     [](const MftFileIdData& a, const MftFileIdData& b) { return a.base_id < b.base_id; });
+    for (const MftFileIdData& p : beyond) {
+        if (by_base.empty() || by_base.back().base_id != p.base_id) by_base.push_back(MftBaseIdData{{}, p.base_id});
+        by_base.back().file_id.push_back(p.file_id);
+    }
 }
+
+/// The stored blocks of one entry, read from the disk as they are asked for.
+class DiskBlocks {
+public:
+    DiskBlocks(const std::string& path, const MftData& entry)
+        : entry_(entry), left_(entry.size), blocks_((size_t(entry.size) + CHUNK_SIZE - 1) / CHUNK_SIZE) {
+        // The reads are block-sized or larger: no second buffer in the stream.
+        file_.rdbuf()->pubsetbuf(nullptr, 0);
+        file_.open(path, std::ios::binary);
+        if (!file_.is_open()) throw std::runtime_error("Failed to open file: " + path);
+        file_.seekg(static_cast<std::streamoff>(entry.offset));
+    }
+
+    std::span<const uint8_t> next() {
+        if (pos_ == have_) fill();
+        const size_t n = std::min(CHUNK_SIZE, have_ - pos_);
+        const std::span<const uint8_t> block(buffer_.data() + pos_, n);
+        if (n == 0) return block;
+        if (entry_.framed && !castlemist::cmp::block_crc_ok(block.data(), n))
+            throw castlemist::cmp::entry_damaged(block_, blocks_);
+        pos_ += n;
+        ++block_;
+        return block;
+    }
+
+private:
+    void fill() {
+        // One block first, for a caller that only wants the head; then larger reads.
+        have_ = std::min(left_, block_ == 0 ? CHUNK_SIZE : kPiece);
+        pos_ = 0;
+        if (have_ == 0) return;
+        if (buffer_.size() < have_) buffer_.resize(have_);
+        if (!file_.read(reinterpret_cast<char*>(buffer_.data()), static_cast<std::streamsize>(have_)))
+            throw_cut_off(entry_);
+        left_ -= have_;
+    }
+
+    static constexpr size_t kPiece = 16 * CHUNK_SIZE;
+    std::ifstream file_;
+    const MftData& entry_;
+    size_t left_;
+    size_t blocks_, block_ = 0;
+    std::vector<uint8_t> buffer_;
+    size_t pos_ = 0, have_ = 0;
+};
 
 } // namespace
 
@@ -160,10 +287,48 @@ std::vector<uint8_t> read_entry_bytes(const std::string& file_path, const MftDat
     file.read(reinterpret_cast<char*>(raw_data.data()), entry.size);
 
     if (file.gcount() != static_cast<std::streamsize>(entry.size)) {
-        throw std::runtime_error("Failed to read full entry at offset: " + std::to_string(entry.offset));
+        throw_cut_off(entry);
     }
 
     return raw_data;
+}
+
+std::vector<uint8_t> read_entry(const std::string& file_path, const MftData& entry, size_t max_output) {
+    namespace cmp = castlemist::cmp;
+    if (entry.size == 0 || max_output == 0) return {};
+    if (entry.compression_flag != 0) {
+        DiskBlocks blocks(file_path, entry);
+        std::vector<uint8_t> out = cmp::decompress_blocks(blocks, max_output);
+        if (max_output == SIZE_MAX)
+            while (!blocks.next().empty()) {}   // what the stream did not need is checked too
+        return out;
+    }
+    const size_t size = std::min(cmp::unframed_size(entry.size), max_output);
+    if (size > cmp::max_entry_output) throw cmp::entry_too_large();
+    if (max_output == SIZE_MAX) {   // one read, one buffer
+        std::vector<uint8_t> raw = read_entry_bytes(file_path, entry);
+        if (const size_t bad = entry.framed ? cmp::first_bad_block(raw) : cmp::no_bad_block; bad != cmp::no_bad_block)
+            throw cmp::entry_damaged(bad, (raw.size() + CHUNK_SIZE - 1) / CHUNK_SIZE);
+        return cmp::strip_in_place(std::move(raw));
+    }
+    std::vector<uint8_t> out;
+    out.reserve(size);
+    DiskBlocks blocks(file_path, entry);
+    while (out.size() < size) {
+        const std::span<const uint8_t> block = blocks.next();
+        if (block.size() <= 4) break;
+        const size_t n = std::min(block.size() - 4, size - out.size());
+        out.insert(out.end(), block.begin(), block.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    return out;
+}
+
+void read_stored_entry(const std::string& file_path, const MftData& entry,
+                       const std::function<void(std::span<const uint8_t>)>& piece) {
+    if (entry.size == 0) return;
+    DiskBlocks blocks(file_path, entry);
+    for (std::span<const uint8_t> block = blocks.next(); !block.empty(); block = blocks.next())
+        if (block.size() > 4) piece(block.first(block.size() - 4));
 }
 
 std::vector<uint8_t> extract_compressed_data(Gw2Dat& data_gw2, uint32_t mft_index) {
@@ -176,7 +341,7 @@ std::vector<uint8_t> extract_compressed_data(Gw2Dat& data_gw2, uint32_t mft_inde
 std::vector<uint32_t> search_by_base_id(Gw2Dat& data_gw2, uint32_t base_id) {
     std::vector<uint32_t> results;
 
-    uint32_t divisor = 1;
+    uint64_t divisor = 1;   // 64-bit: 10^10 for a ten-digit id
     for (uint32_t temp = base_id; temp > 0; temp /= 10) {
         divisor *= 10;
     }
@@ -226,7 +391,7 @@ std::vector<uint32_t> get_by_file_id(Gw2Dat& data_gw2, uint32_t base_id) {
 std::vector<uint32_t> search_by_file_id(Gw2Dat& data_gw2, uint32_t file_id) {
     std::vector<uint32_t> results;
 
-    uint32_t divisor = 1;
+    uint64_t divisor = 1;   // 64-bit: 10^10 for a ten-digit id
     for (uint32_t temp = file_id; temp > 0; temp /= 10) {
         divisor *= 10;
     }

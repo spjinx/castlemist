@@ -13,6 +13,7 @@
 #include "castlemist/exportgltf/world_unity_terrain.h"
 #include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/frame.h"
+#include "castlemist/world/map_light.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_bake.h"
@@ -148,6 +149,11 @@ json model_json(const ManifestModel& m, std::vector<std::string>& warnings) {
               {"status", m.ok ? "ok" : (m.empty ? "empty" : "failed")}};
     if (m.lods.is_object()) j["lods"] = m.lods;
     if (!m.materialKeys.empty()) j["materialKeys"] = m.materialKeys;   // Task 15d
+    if (!m.looks.empty()) j["looks"] = m.looks;
+    if (!m.permutation.empty()) j["permutation"] = m.permutation;
+    if (!m.colorMaterials.empty()) j["colorMaterials"] = m.colorMaterials;
+    if (m.colorLayers.is_array() && !m.colorLayers.empty()) j["colorLayers"] = m.colorLayers;
+    if (m.hiddenParts.is_object()) j["hiddenParts"] = m.hiddenParts;
     if (!m.ok || !m.error.empty()) j["error"] = m.error;
     return j;
 }
@@ -233,7 +239,7 @@ json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, float fallback
 }
 
 /// The `lght` chunk's point and spot lights (2026-10-25). Colour: through lightColorFromStored,
-/// the env lights' byte order (likely for `lght`, not proven; "colorBytes" keeps the file order). Positions and
+/// the env lights' byte order ("colorBytes" keeps the file order). Positions and
 /// directions through map_to_unity; distances in map units; the group's first flicker curve.
 json map_lights_json(const castlemist::model::Extractor::MapLights& L, const castlemist::model::Extractor::MapLayers& layers) {
     std::unordered_map<uint64_t, const std::vector<uint32_t>*> groupLayers;
@@ -249,10 +255,15 @@ json map_lights_json(const castlemist::model::Extractor::MapLights& L, const cas
                   {"color", {rgb[0], rgb[1], rgb[2]}},
                   {"colorBytes", {l.color[0], l.color[1], l.color[2]}},
                   {"intensity", l.intensity}, {"near", l.nearDistance}, {"far", l.farDistance},
-                  {"flags", l.flags}, {"spot", l.spot}};
+                  {"flags", l.flags}, {"spot", l.spot}, {"map", vec(l.position, 3)}};
+        // A group's two records are one light: its day state, then its night state.
+        j["state"] = &l != L.lights.data() && l.groupIndex >= 0 && (&l)[-1].groupIndex == l.groupIndex ? 1 : 0;
+        j["strength"] = cw::light_mean_strength(l.intensity, (l.flags & 2) != 0,
+                                                l.curve >= 0 && size_t(l.curve) < L.curves.size() ? &L.curves[size_t(l.curve)] : nullptr);
         if (l.spot) {
             cw::map_to_unity(l.direction, du);
             j["unityDirection"] = vec(du, 3);
+            j["mapDirection"] = vec(l.direction, 3);
             j["innerAngle"] = l.innerAngle;
             j["outerAngle"] = l.outerAngle;
         }
@@ -670,7 +681,7 @@ std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, 
          "only for a chunk that stores no repeat; every other chunk uses its stored number, terrain.groundRepeats "
          "(docs/research/gw2-world-materials.md \xc2\xa7" "1.6)"},
         {"srgbColourTextures", o.srgbColour, kC, "the map window's srgbColourTextures (sub-project 3)"},
-        {"pickerSolidByteOrder", "as stored", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "4.2"},
+        {"pickerSolidByteOrder", "B, G, R, A in the file, read as R, G, B, A", kM, "docs/research/gw2-world-frame.md \xc2\xa7" "4.2"},
         {"waterPresetPairing", "preset k with lighting preset k", kU,
          "docs/research/gw2-world-materials.md \xc2\xa7" "6"},
         {"waterArea", "whole cell, depth-tested", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "6.2"},
@@ -785,7 +796,9 @@ std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, 
         };
     const std::vector<ManifestSetting> foliageTail = {
         {"zoneProbability", "applied offline (not re-applied)", kU, F + "D5"},
-        {"zoneTint", "hslRanges / hslOffset not applied", kC, F + "D11"},
+        {"zoneTint", "one colour per plant from its layer's hslRanges (cells[].foliage.colors), x 2, on foliage.models[].tintMaterials", kC,
+         "docs/research/gw2-zone-tint.md: the ranges, flags and conversion are the game's; which colour of the range a plant "
+         "gets is ours. hslOffset and the layer's own material are not applied"},
         {"zoneFade", "fadeRange = camera distance, map units", kU, F + "D6"},
         {"zoneFadeQualityScale", cw::zone_fade_quality_scale(cw::zone_scatter_rule_in_force().graphicsQuality), kU,
          R + "the client's fadeRange x {0.85, 1, 1.5, 2}[quality] at the quality of zoneGraphicsQuality (2); the Map "
@@ -1227,6 +1240,7 @@ json world_manifest_json(const WorldManifestInput& in) {
         if (g && !ids.empty()) propLayers[g] = &ids;
     const bool foliageOn = in.foliage.is_object();
     uint64_t foliageRecords = 0, foliageColliderTrees = 0;
+    size_t looked = 0;   // instances with a look
     std::vector<char> propModel(in.models.size(), 0);   // models[] positions a written cell's prop uses
     for (const ManifestCell& mc : in.cells) {
         if (!mc.cell) continue;
@@ -1296,6 +1310,16 @@ json world_manifest_json(const WorldManifestInput& in) {
             // files are in textures/<fileId>.png (world_folder.cpp), the model's materials.json "blit" names them.
             if (std::any_of(std::begin(p.blit), std::end(p.blit), [](uint32_t f) { return f != 0; }))
                 instances.back()["blit"] = std::vector<uint32_t>(p.blit, p.blit + std::max<uint32_t>(p.blitCount, 1));
+            if (const int look = in.lookOf ? in.lookOf(pi) : -1; look >= 0) {
+                instances.back()["look"] = look;
+                ++looked;
+            }
+            // The placement's own shader values (prp2 constants), by mesh of the model's file.
+            if (!p.constants.empty()) {
+                json& own = instances.back()["constants"] = json::array();
+                for (const cw::PropConstant& k : p.constants)
+                    own.push_back({{"name", k.name}, {"value", {k.value[0], k.value[1], k.value[2], k.value[3]}}, {"mesh", k.mesh}});
+            }
             // 2026-10-25: the laye chunk's layers of this prop (festivals, story states), as stored.
             if (const auto pl = propLayers.find(p.guid); p.guid && pl != propLayers.end()) instances.back()["layers"] = *pl->second;
             // WP07: the prp2 placement's flags (MapPropFlags, when non-zero) and guid (a decimal string; the key laye
@@ -1308,6 +1332,7 @@ json world_manifest_json(const WorldManifestInput& in) {
         if (foliageOn && !mc.foliageFile.empty()) {
             foliage = {{"file", mc.foliageFile}, {"records", mc.foliageRecords}, {"colliderTrees", mc.colliderTrees},
                        {"triangles", mc.foliageTriangles}};
+            if (!mc.foliageColors.empty()) foliage["colors"] = mc.foliageColors;
             foliageRecords += mc.foliageRecords;
             foliageColliderTrees += mc.colliderTrees;
         }
@@ -1367,6 +1392,11 @@ json world_manifest_json(const WorldManifestInput& in) {
         else
             notes.push_back("manifest: textures lacks a string dir / count; textures left out");
     }
+    if (in.lookOf) {
+        size_t looks = 0;
+        for (const ManifestModel& m : in.models) looks += m.looks.size();
+        man["propLooks"] = {{"looks", looks}, {"instances", looked}};
+    }
     // sharedMaterials (optional, Task 15d): as the writer built it.
     if (in.sharedMaterials.is_object()) man["sharedMaterials"] = in.sharedMaterials;
     man["light"] = finite_or_null(in.light.is_object() ? in.light : world_light_json(s.environment.light), "light", notes);
@@ -1375,6 +1405,10 @@ json world_manifest_json(const WorldManifestInput& in) {
         world_environment_json(s.environment.sky, s.environment.light.presetIndex, in.environmentClut,
                                in.particleFieldTextures, in.cloudTextures, in.cardTextures), "environment",
         notes);
+    if (in.liveStars.is_object()) {
+        if (man["environment"].is_object()) man["environment"]["stars"] = in.liveStars;
+        else notes.push_back("manifest: no environment block, so the 3D stars are left out; the baked sky has none either");
+    }
 
     // spawn: only map (three finite numbers) and unity = map_to_unity(map), always recomputed.
     json spawn = nullptr;

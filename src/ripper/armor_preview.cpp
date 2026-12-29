@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/see_through.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/dye.h"
@@ -354,6 +355,7 @@ std::optional<ArmorPreviewTextures> build_preview(Gw2Dat& dat, uint32_t mft_inde
     // On a character the skin around underwear is the body's own (assemble.cpp).
     for (const composite::BlitRect& r : any_part && underwear ? split_skin(region.rects, *set).first : region.rects)
         out.rects.push_back({r.x0, r.y0, r.x1, r.y1});
+    out.by_slots = by_slots;
     if (!by_slots)
         detail::place_texture(region, baked->painted, baked->scale,
                               detail::uv_coverage(model, kAtlas, kAtlas, false));
@@ -401,7 +403,7 @@ std::optional<ArmorPreviewTextures> build_part_preview(Gw2Dat& dat, uint32_t mft
     return build_preview(dat, mft_index, model, dyes, true, skin, body, of);
 }
 
-void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex) {
+void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex, std::vector<uint32_t>* later) {
     for (const ModelTextureCPU& t : model.textures)
         if (t.fileId == tex.diffuse.fileId && t.fmt == tex.diffuse.fmt) return;  // already applied
     const int diffuse = static_cast<int>(model.textures.size());
@@ -446,6 +448,8 @@ void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex) {
             s.gameTex = t;
             s.global = 0;
         }
+    if (later) *later = castlemist::extract::surfaces_to_bake(model);
+    else castlemist::extract::bake_surfaces(model, &tex.diffuse, tex.normal ? &*tex.normal : nullptr);
 }
 
 } // namespace castlemist::ripper

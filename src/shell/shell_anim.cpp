@@ -437,7 +437,7 @@ void AnimViewer::rebuild_clip_rows(bool speeds_only) {
     const cm::AnimState& s = *state();
     const cm::AnimBlend* speeds = s.kind == 1 ? s.blend.get() : nullptr;
     speeds_seen_ = speeds;
-    clip_rows_ = s.file ? cm::anim_clip_rows(*s.file, clip_filter_, speeds) : std::vector<cm::AnimClipRow>();
+    clip_rows_ = s.file ? cm::anim_clip_rows(*s.file, clip_filter_, speeds, s.kind == 3) : std::vector<cm::AnimClipRow>();
     sync_summary();
     std::vector<AnimClipItem> items;
     items.reserve(clip_rows_.size());

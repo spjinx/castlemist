@@ -19,6 +19,9 @@ inline void orbit_by_drag(POINT last, POINT now) {
 }
 
 /// @p notches of the wheel zoom the view: up brings the model closer.
-inline void zoom_by_wheel(int notches) { castlemist::render::zoom(std::pow(0.9f, static_cast<float>(notches))); }
+inline void zoom_by_wheel(float notches) { castlemist::render::zoom(std::pow(0.9f, notches)); }
+
+/// WM_MOUSEWHEEL's turn in notches: a touchpad or a fine wheel sends parts of one.
+inline float wheel_notches(WPARAM wparam) { return static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA; }
 
 } // namespace castlemist::ui

@@ -36,7 +36,8 @@ std::shared_ptr<const TextDocument> text_document_from_bytes(const std::vector<u
     // only the characters shown are ever held, however long the file.
     constexpr size_t kPiece = size_t{1} << 20;
     size_t pos = 0;
-    const bool utf8_acp = GetACP() == CP_UTF8;
+    const UINT page = castlemist::core::text_code_page();
+    const bool utf8_acp = page == CP_UTF8;
     return TextDocument::build_pieces(
         [&](std::wstring& out) {
             if (pos >= v.size()) return false;
@@ -49,13 +50,13 @@ std::shared_ptr<const TextDocument> text_document_from_bytes(const std::vector<u
                 } else {
                     // Never split a double-byte character between two pieces.
                     size_t k = 0;
-                    while (k < n) k += IsDBCSLeadByte(static_cast<BYTE>(v[pos + k])) ? 2 : 1;
+                    while (k < n) k += IsDBCSLeadByteEx(page, static_cast<BYTE>(v[pos + k])) ? 2 : 1;
                     if (k > n) --n;
                 }
             }
-            const int need = MultiByteToWideChar(CP_ACP, 0, v.data() + pos, static_cast<int>(n), nullptr, 0);
+            const int need = MultiByteToWideChar(page, 0, v.data() + pos, static_cast<int>(n), nullptr, 0);
             out.assign(static_cast<size_t>(need > 0 ? need : 0), L'\0');
-            if (need > 0) MultiByteToWideChar(CP_ACP, 0, v.data() + pos, static_cast<int>(n), out.data(), need);
+            if (need > 0) MultiByteToWideChar(page, 0, v.data() + pos, static_cast<int>(n), out.data(), need);
             pos += n;
             return true;
         },

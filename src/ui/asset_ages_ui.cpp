@@ -22,6 +22,7 @@
 #include "detail/posted_result.h"
 
 #include "castlemist/db/asset_age.h"
+#include "castlemist/ui/shell_tools.h"
 
 #include <atomic>
 #include <chrono>
@@ -253,6 +254,11 @@ void request_job(const std::wstring& index_path, const std::string& expected_rev
     launch(index_path, expected_revision);
 }
 
+// What's new reads the history the job writes, and like the ages it goes with the index.
+void tell_whats_new() {
+    if (const auto& again = shell::tool_openers().whats_new_again) again();
+}
+
 // The worker has ended (joined) and handed over @p result.
 void handle_result(std::unique_ptr<AssetAgesResult> result) {
     if (!g_app || g_stopped) return;
@@ -266,6 +272,7 @@ void handle_result(std::unique_ptr<AssetAgesResult> result) {
     // this covers anything that swapped the file without telling us).
     if (!g_app->index_loaded || castlemist::db::path() != result->index_path) return;
 
+    tell_whats_new();
     const std::wstring status = age::job_status_text(*result);
     if (!result->ages) {
         set_failed(status);
@@ -313,6 +320,7 @@ void start_asset_ages(const std::wstring& index_path) {
     // The revision the UI matched to the open archive: the job records and builds only a
     // file that still is that revision (asset_age.h, expected_revision).
     request_job(index_path, castlemist::db::status().revision);
+    tell_whats_new();
 }
 
 void reset_asset_ages(const wchar_t* why_unavailable, bool refilter_now) {
@@ -329,6 +337,7 @@ void reset_asset_ages(const wchar_t* why_unavailable, bool refilter_now) {
     }
     update_controls();
     if (refilter_now) refilter_if_dropped();
+    tell_whats_new();
 }
 
 void on_asset_ages_done(WPARAM serial, LPARAM lparam) {

@@ -76,7 +76,7 @@ UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, 
             const std::string meshUtf8 = utf8(mesh);
             if (std::find(glbs.begin(), glbs.end(), meshUtf8) != glbs.end()) continue;   // two emitters, one mesh
             if (auto mm = load_model_by_fileid(dat, em.meshFileId)) {
-                const eg::GltfExportResult er = eg::export_model_gltf(*mm, meshUtf8);
+                const eg::GltfExportResult er = eg::export_model_gltf(*mm, meshUtf8, {.rootRotation = eg::kHangingRoot});
                 r.missingTextures.insert(r.missingTextures.end(), er.missingTextures.begin(), er.missingTextures.end());
                 if (er.ok) glbs.push_back(meshUtf8);
             }

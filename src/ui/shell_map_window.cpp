@@ -5,6 +5,7 @@
 #include "castlemist/ui/shell_map_window.h"
 
 #include "detail/app_state.h"
+#include "detail/homestead_open.h"
 #include "detail/map_window.h"
 
 #include <algorithm>
@@ -25,6 +26,8 @@ const std::vector<ClassicMapControl> kClassic = {
     {static_cast<unsigned>(ID_MW_FOLIAGE), "Foliage: Off / Colliders / All (split button)", C::Foliage, nullptr},
     {static_cast<unsigned>(ID_MW_FOLIAGE_COLLIDERS), "Foliage menu: Colliders", C::FoliageColliders, nullptr},
     {static_cast<unsigned>(ID_MW_FOLIAGE_ALL), "Foliage menu: All", C::FoliageAll, nullptr},
+    {static_cast<unsigned>(ID_MW_EFFECTS), "Effects", C::Effects, nullptr},
+    {static_cast<unsigned>(ID_MW_SOUNDS), "Sounds", C::Sounds, nullptr},
     {static_cast<unsigned>(ID_MW_MATERIALS), "Materials", C::ShadeMaterials, nullptr},
     {static_cast<unsigned>(ID_MW_SHADER), "Shader", C::ShadeShader, nullptr},
     {static_cast<unsigned>(ID_MW_INGAME), "In-game", C::ShadeInGame, nullptr},
@@ -36,6 +39,11 @@ const std::vector<ClassicMapControl> kClassic = {
     {static_cast<unsigned>(ID_MW_WARNINGS), "Warnings", C::Warnings, nullptr},
     {static_cast<unsigned>(ID_MW_WARN_EDIT), "warnings pane", C::WarningsText, nullptr},
     {static_cast<unsigned>(ID_MW_STATUS), "status line", C::Status, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD), "Homestead", C::Homestead, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD_OPEN), "Open layout...", C::HomesteadOpen, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD_FRAME), "Frame layout", C::HomesteadFrame, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD_OFF), "Take layout away", C::HomesteadOff, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD_TEXT), "what a layout came to (part of the status line)", C::HomesteadText, nullptr},
     {0u, "keys line (WASD move, Q/E down/up, ...)", C::Help, nullptr},
     {static_cast<unsigned>(ID_MW_SURFACE), "world view", C::None,
      "the Direct3D 11 view itself: it stays a native child, placed over the shell's viewport"},
@@ -60,8 +68,12 @@ const Meta kMeta[kMapControlCount] = {
     {"Props", MapControlKind::Toggle},       {"Collision", MapControlKind::Toggle},
     {"Water", MapControlKind::Toggle},       {"Foliage", MapControlKind::Toggle},
     {"Colliders", MapControlKind::Toggle},   {"All", MapControlKind::Toggle},
+    {"Effects", MapControlKind::Toggle},     {"Sounds", MapControlKind::Toggle},
     {"Warnings", MapControlKind::Toggle},    {"Warnings", MapControlKind::Label},
     {"Status", MapControlKind::Label},       {"Keys", MapControlKind::Label},
+    {"Homestead", MapControlKind::Toggle},   {"Open layout\u2026", MapControlKind::Button},
+    {"Frame layout", MapControlKind::Button}, {"Take layout away", MapControlKind::Button},
+    {"Homestead layout", MapControlKind::Label},
 };
 
 MapHost g_host;
@@ -94,10 +106,17 @@ HWND window_of(const MapWinParts& p, MapControl c) {
     case C::Collision: return p.collision;
     case C::Water: return p.water;
     case C::Foliage: return p.foliage;
+    case C::Effects: return p.effects;
+    case C::Sounds: return p.sounds;
     case C::Warnings: return p.warnings;
     case C::WarningsText: return p.warnEdit;
     case C::Status: return p.status;
     case C::Help: return p.help;
+    case C::Homestead: return p.homestead;
+    case C::HomesteadOpen: return p.homesteadOpen;
+    case C::HomesteadFrame: return p.homesteadFrame;
+    case C::HomesteadOff: return p.homesteadOff;
+    case C::HomesteadText: return p.homesteadText;
     default: return nullptr;
     }
 }
@@ -178,6 +197,10 @@ void map_hide() {
     MapWinParts p;
     if (mapwin_parts(p) && p.bare && IsWindowVisible(p.wnd)) ShowWindow(p.wnd, SW_HIDE);
 }
+
+void map_open_layout(const std::wstring& path) { open_homestead_layout(path); }
+
+void map_accept_drops(HWND host) { accept_file_drops(host, open_dropped_layout); }
 
 bool map_frame_props() { return mapwin_frame_props(); }
 
@@ -283,6 +306,8 @@ MapControlState map_control_state(MapControl c) {
     const HWND h = window_of(p, c);
     if (!h) return s;
     s.enabled = IsWindowEnabled(h) != FALSE;
+    if (c == C::Effects) s.tip = p.effectsTip;
+    if (c == C::Sounds) s.tip = p.soundsTip;
     if (map_control_kind(c) == MapControlKind::Toggle) s.checked = checked(h);
     else s.text = text_of(h);
     return s;
@@ -309,6 +334,7 @@ void map_control_click(MapControl c) {
     case C::WarningsText:
     case C::Status:
     case C::Help:
+    case C::HomesteadText:
         return;
     default:
         click(p, window_of(p, c));

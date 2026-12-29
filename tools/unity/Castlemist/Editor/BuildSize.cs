@@ -121,7 +121,7 @@ namespace Castlemist
                         if (sh.GetPropertyType(i) != UnityEngine.Rendering.ShaderPropertyType.Texture) continue;
                         string n = sh.GetPropertyName(i);
                         Texture t = m.GetTexture(n);
-                        Want(t, System.Array.IndexOf(TilingProps, n) >= 0 ? Mathf.Min(bySize, 512) : bySize);
+                        Want(t, (CastlemistMaterials.IsLayerMod(m, n) ?? System.Array.IndexOf(TilingProps, n) >= 0) ? Mathf.Min(bySize, 512) : bySize);
                     }
                 }
             }

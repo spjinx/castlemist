@@ -127,7 +127,8 @@ calls them offline.
 - **Frame of a model file.** A model `.glb` written for the world uses
   `map_to_gltf_root(1)` as its root, the reflection the single-file world
   export already uses (`world_export.h`). It does not use the model export's
-  default −90° about X, which `gltf_export.h` documents as a Z-up → Y-up turn.
+  default −90° about X, which `gltf_export.h` documents as a Z-up → Y-up turn
+  (since 0.6.3 the default is `kUprightRoot`, which stands a model up).
   Frame §1.1 shows that map up is −Z, so the default would leave props upside
   down relative to their placements. Model-local data is then in map space, and
   an instance's transform is the map-space `PropInstance::world` converted by

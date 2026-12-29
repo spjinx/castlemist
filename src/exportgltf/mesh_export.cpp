@@ -68,6 +68,7 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
                     extraChannels.push_back(c);
             };
             addChannel(mat.diffuseUv);
+            if (mat.surfaceTex >= 0) addChannel(mat.surfaceUv);
             addChannel(mat.normalUv);
             for (const auto& ex : mat.extraTextures) addChannel(ex.uvIndex);
         }

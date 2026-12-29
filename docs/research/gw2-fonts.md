@@ -12,6 +12,7 @@ provenance:
 implementation:
   - src/format/font_files.cpp
   - src/ui/shell_font.cpp
+  - src/ui/shell_font_text.cpp
   - tests/test_format_font_files.cpp
 samples:
   - baseId:646360
@@ -174,6 +175,43 @@ Two files are a whole range of empty glyphs, nothing but zero bytes: base 18321
   magic, "the whole file reads and the count fits a range" is the only way to tell a
   glyph file from other data. `read_glyph_file` itself says where the file ended.
 
+## Typed text with a bitmap font
+
+`bitmap_text_draw` (`src/ui/shell_font_text.cpp`) draws the user's text. What the files
+give, and what they do not:
+
+* **Line height and place in the line** are in the files: the table's cell height, and
+  each glyph's `top`, but only **within one file** (see below). In all 156 fonts `n`, `H`, `x` and `E` end on the same row,
+  or one pixel apart.
+* **No kerning, no advance and no space glyph** in the table or the glyph files.
+* **The room beside a glyph** is there for some glyphs only. All 8,112 Latin
+  letters of the 156 fonts (A-Z, a-z) are cut to their ink, while digits and punctuation keep clear
+  columns in their box (font 35: `0` is 24 wide with 1 + 1 clear, `.` 9 with 2 + 3).
+
+**`top` counts from the file's own highest glyph.** It is not shared between the files of
+a font: in font 91 `É`, `Ñ` and `é` end 6 rows lower than `E`, `N` and `e`; in font 52 the
+Greek letters end 15 rows higher than their Latin twins. No field that holds the
+difference was found. The viewer works it out: letters with a twin in Basic Latin (`É`/`E`,
+`А`/`A`, `Ａ`/`A`; `…`/`.` for the symbols) are put on the same row, by the median of the
+pairs, and the East Asian ranges are centred on the capitals. The second is a choice, not
+something the files say.
+
+So the space between letters is an **estimate**: the mean clear room of the digits (the
+`1` left out) is taken as the font's letter gap. A glyph cut to its ink on both sides
+brings half of it on each side; a glyph with room of its own brings nothing more. The
+space is a quarter of the line height. It reads evenly by eye in fonts 1, 18, 28, 35, 52,
+91, 117 and 130; it was not compared with the game's own text. How the client spaces the
+letters is not known.
+
+A character is missing when no range holds it, the font has no file for its range, the
+file does not read, or its glyph is empty. It is drawn as an outlined box and counted.
+A line longer than 4,096 pixels goes on in the next one.
+
+The idea of this preview, the box and the estimated space come from Ridwan
+Hidayatullah's upstream Castlemist (MIT, commit 0387a03). No code was taken over. The
+layout above was worked out here before that commit and from the bytes alone. The commit
+does not say where its own reader's layout came from, so nothing of it was used.
+
 ### Speed
 
 Base 720324 in a debug build: told apart and read in 85 ms, the first page of 768
@@ -205,6 +243,6 @@ collections (only the first font of one would be shown), and EOT with the XOR fl
 
 * `tests/test_format_font_files.cpp` — the readers on built fixtures: good, cut at
   every length, wrong version, bad offsets, every glyph mode.
-* `tests/test_ui_shell_font.cpp` — paging, ranges, labels, the grid layout.
+* `tests/test_ui_shell_font.cpp` — paging, ranges, labels, the grid layout, typed text.
 * `tests/test_ui_shell_font_dat.cpp` — every font and every glyph file of a real
   archive (needs `GW2_TEST_DAT` and `GW2_TEST_INDEX_DB`).

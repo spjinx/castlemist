@@ -153,6 +153,7 @@ Read read_export(const ModelPreview& model) {
     std::vector<uint8_t> glb;
     castlemist::exportgltf::GltfExportOptions options;
     options.glbBytes = &glb;
+    options.unmirror = true;   // as the app writes it
     if (!castlemist::exportgltf::export_model_gltf(model, "atlas_normal.glb", options).ok)
         throw std::runtime_error("export failed");
     Read r = read_glb(glb);
@@ -421,7 +422,7 @@ CM_TEST(render, atlas_normal_map_rebuilds_the_plain_normal_with_exported_and_reg
             const ModelPreview plain = plain_quad(mirroredSource, reversedWinding);
             const Read p = read_export(plain);
             // The plain export's handedness follows the GW2 frame.
-            CHECK_EQ(p.tangent[3], mirroredSource ? -1.0f : 1.0f);
+            CHECK_EQ(p.tangent[3], mirroredSource ? 1.0f : -1.0f);  // turned round by the export (unmirror)
             for (const Layout layout : kLayouts) {
                 const ModelPreview atlas = atlas_quad(plain, layout);
                 const Read a = read_export(atlas);

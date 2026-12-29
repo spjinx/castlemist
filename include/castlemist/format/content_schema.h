@@ -172,9 +172,14 @@ std::vector<ContentObject> get_objects_of_type(const ContentPack& pack, uint32_t
 /// index is out of range or the slot decoded to 0 (unset).
 std::optional<uint32_t> resolve_asset_ref(const ContentPack& pack, const ContentObject& object, size_t field_offset);
 
+/// A skin's extra models: 32-byte entries, as many as the number at the first offset, each with a
+/// file at the second (skin +56 points to the first entry, +216).
+inline constexpr uint32_t kSkinVariantCountOffset = 64, kSkinVariantFileOffset = 224;
+
 /// Human label for a discovered asset-reference offset within a content
-/// object of the given type (from spjinx/t3d's per-type assetReference()
-/// tables) -- "file ref" if nothing more specific is known.
+/// object of the given type: "model" (the main one), "icon", ... (from spjinx/t3d's
+/// per-type assetReference() tables, and Ridwan Hidayatullah's, upstream 072e3ef:
+/// docs/research/asset-names.md) -- "file ref" if nothing more specific is known.
 const char* asset_ref_label(uint32_t content_type, uint32_t offset);
 
 // ---------------------------------------------------------------- Items --

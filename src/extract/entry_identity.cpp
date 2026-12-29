@@ -42,7 +42,7 @@ EntryIdentity identify_payload(const std::vector<uint8_t>& bytes, const nlohmann
         }
         if (clues.status == db::ClueRead::Ok) {
             id.facts_read = true;
-            e.fact = clues.kind;
+            e.fact = clues.kind.substr(0, clues.kind.find(' '));  // without a model's words
             e.width = clues.width;
             e.height = clues.height;
             for (const db::ClueLink& l : clues.links)

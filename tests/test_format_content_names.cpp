@@ -129,7 +129,7 @@ CM_TEST(content_name_table, the_shipped_table_is_well_formed) {
     const auto names = parse_namespace_table(known_namespace_table());
     CHECK(names.has_value());
     if (!names) return;
-    CHECK(names->size() >= 4500);
+    CHECK(names->size() >= 7000);
     CHECK(std::is_sorted(names->begin(), names->end()));
     CHECK(std::adjacent_find(names->begin(), names->end()) == names->end());
     const std::set<std::u16string> all(names->begin(), names->end());

@@ -10,7 +10,7 @@ Every armor set in the game, on a body you pick.
 | **All, Light, Medium, Heavy** | shows one armor weight |
 | **Full sets only** | hides sets with missing pieces |
 | **Race, Male, Female, Body type** | picks who wears the set |
-| **Pieces** | turns pieces on and off |
+| **Pieces** | shows the game's icon of each piece, and turns pieces on and off |
 | **Dyes for the whole set** | colors all pieces at once |
 
 1. Click a set in the list.
@@ -28,7 +28,7 @@ Every armor set in the game, on a body you pick.
 - An aquatic helm is only saved by **Export pieces...**.
 - The body under the armor is always in the file. If skin shows through, hide
   the body parts the message names.
-- **Get names** shows up when there are no game names yet. It downloads them.
+- **Get names** shows up only when no set has a name. It downloads them.
 - The first time, the list needs a few minutes to get ready.
 
 **See also:** [Exporting](../exports.md),

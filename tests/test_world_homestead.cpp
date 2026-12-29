@@ -3,10 +3,14 @@
 
 #include "test_framework.h"
 
-#include "castlemist/world/homestead.h"
+#include "castlemist/world/homestead_lookup.h"
 #include "castlemist/world/props.h"
 
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <string>
 
 using namespace castlemist::world;
@@ -105,4 +109,185 @@ CM_TEST(homestead, clear_for_layer_keeps_identity) {
     CHECK(!s.terrain.present);
     CHECK(s.models.empty());
     CHECK(s.props.empty());
+}
+
+// ------------------------------------------------------ files that are not right --
+
+CM_TEST(homestead, refuses_damaged_foreign_and_huge_text) {
+    const std::string whole = kXml;
+    HomesteadLayout l;
+    std::string err;
+    const auto refused = [&](const std::string& text) {
+        err.clear();
+        const bool no = !parse_homestead_xml(text, l, err);
+        return no && !err.empty() && l.props.empty() && l.mapId == 0;
+    };
+    CHECK(refused(""));
+    CHECK(refused("hello"));
+    CHECK(refused(std::string(100, '\0')));
+    CHECK(refused("<html><body><Decorations/></body></html>"));
+    CHECK(refused("<!DOCTYPE x [<!ENTITY a \"aaaa\">]><Decorations/>"));
+    CHECK(refused("<Decorations mapId=\"1558\"><prop id=\"1\" pos=\"0 0 0\"/></Other>"));
+    CHECK(refused("<Decorations mapId=\"1558\" type=\"1\"></Decorations>"));   // another kind of layout
+    CHECK(err.find("type 1") != std::string::npos);
+    // Cut off anywhere: refused or, after the last tag, whole; never a crash, never half a layout.
+    const size_t last = whole.rfind('>');
+    for (size_t n = 0; n < whole.size(); ++n) {
+        const bool ok = parse_homestead_xml(whole.substr(0, n), l, err);
+        CHECK_EQ(ok, n > last);
+    }
+    std::string many = "<Decorations mapId=\"1558\">";
+    for (size_t i = 0; i <= kHomesteadMaxProps; ++i) many += "<prop id=\"1\" pos=\"0 0 0\"/>";
+    CHECK(refused(many + "</Decorations>"));
+    CHECK(refused(std::string(kHomesteadMaxBytes + 1, ' ')));
+    std::string deep = "<Decorations>";
+    for (int i = 0; i < 100; ++i) deep += "<a>";
+    CHECK(refused(deep));
+    CHECK(parse_homestead_xml("<Decorations mapId=\"1558\"/>", l, err));   // an empty homestead is a layout
+    CHECK(l.props.empty());
+}
+
+CM_TEST(homestead, counts_entries_without_usable_numbers) {
+    HomesteadLayout l;
+    std::string err;
+    std::vector<std::string> warn;
+    CHECK(parse_homestead_xml(R"(<Decorations mapId="1558">
+        <prop id="1" pos="1 2 3"/>
+        <prop id="0" pos="1 2 3"/>
+        <prop id="-4" pos="1 2 3"/>
+        <prop id="2" pos="1 2"/>
+        <prop id="3" pos="1 2 3 4"/>
+        <prop id="4" pos="nan 2 3"/>
+        <prop id="5" pos="1e30 2 3"/>
+        <prop id="6" pos="1 2 3" rot="x"/>
+        <prop id="7" pos="1 2 3" scl="0"/>
+        <prop id="8" pos="1 2 3" scl="1e9"/>
+        <prop id="9" pos="1,5 2 3"/>
+        <prop id="10" pos=" 1.5  -2e1
+ +3 " rot="0 0 1" scl="2"/>
+    </Decorations>)", l, err, &warn));
+    CHECK_EQ(l.props.size(), size_t(2));
+    CHECK_EQ(l.broken, size_t(10));
+    CHECK_EQ(warn.size(), size_t(10));
+    if (l.props.size() == 2) {
+        CHECK_EQ(l.props[0].scale, 1.0f);   // no scl
+        CHECK_EQ(l.props[0].rot[2], 0.0f);  // no rot
+        CHECK_EQ(l.props[1].pos[1], -20.0f);
+        CHECK_EQ(l.props[1].pos[2], 3.0f);
+    }
+}
+
+CM_TEST(homestead, reads_a_file_and_says_when_it_cannot) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "cm_homestead_test";
+    fs::create_directories(dir);
+    const fs::path file = dir / u8"Mein H\u00e4uschen.v2.xml";
+    std::ofstream(file, std::ios::binary) << kXml;
+    HomesteadPlan plan;
+    std::string err;
+    CHECK(read_homestead_plan(file, plan, err));
+    CHECK_EQ(plan.layout.props.size(), size_t(3));
+    CHECK(plan.name == "Mein H\xC3\xA4uschen.v2");
+    CHECK(plan.source == "Mein H\xC3\xA4uschen.v2.xml");
+    CHECK(!read_homestead_plan(dir / "missing.xml", plan, err));
+    CHECK(!err.empty());
+    CHECK(!read_homestead_plan(dir, plan, err));   // a folder
+    {   // too large: known by its size, not by reading it
+        std::ofstream big(dir / "big.xml", std::ios::binary);
+        big.seekp(static_cast<std::streamoff>(kHomesteadMaxBytes) + 10);
+        big << 'x';
+    }
+    CHECK(!read_homestead_plan(dir / "big.xml", plan, err));
+    CHECK(err.find("too large") != std::string::npos);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------- the lookup --
+
+namespace {
+
+/// A pack file of @p type with chunks of the given names, 4 bytes each.
+std::vector<uint8_t> pack(const char* type, std::initializer_list<const char*> chunks) {
+    std::vector<uint8_t> b = {'P', 'F', 1, 0, 0, 0, 12, 0};
+    b.insert(b.end(), type, type + 4);
+    for (const char* c : chunks) {
+        b.insert(b.end(), c, c + 4);
+        for (uint8_t x : {4, 0, 0, 0, 9, 9, 9, 9}) b.push_back(x);
+    }
+    return b;
+}
+
+} // namespace
+
+CM_TEST(homestead, tells_models_maps_and_icons_apart) {
+    CHECK(homestead_file_kind(pack("mapc", {"parm"})) == HomesteadFile::Map);
+    CHECK(homestead_file_kind(pack("MODL", {"SKEL", "GEOM"})) == HomesteadFile::Model);
+    CHECK(homestead_file_kind(pack("MODL", {"SKEL", "ROOT"})) == HomesteadFile::BareModel);
+    CHECK(homestead_file_kind(pack("AMAT", {"GRMT"})) == HomesteadFile::Other);
+    CHECK(homestead_file_kind({'A', 'T', 'E', 'X'}) == HomesteadFile::Other);
+    CHECK(homestead_file_kind({}) == HomesteadFile::Other);
+    std::vector<uint8_t> wild = pack("MODL", {"SKEL"});
+    std::memset(wild.data() + 16, 0xFF, 4);   // a chunk size past the end
+    CHECK(homestead_file_kind(wild) == HomesteadFile::BareModel);
+}
+
+CM_TEST(homestead, a_model_with_a_body_goes_first) {
+    const std::map<uint32_t, HomesteadFile> kinds = {
+        {1, HomesteadFile::Other}, {2, HomesteadFile::BareModel}, {3, HomesteadFile::Model}, {4, HomesteadFile::Model}};
+    const auto kind_of = [&](uint32_t f) { return kinds.at(f); };
+    CHECK_EQ(pick_homestead_model({1, 2, 3, 4}, kind_of), 3u);
+    CHECK_EQ(pick_homestead_model({2, 1}, kind_of), 2u);
+    CHECK_EQ(pick_homestead_model({1}, kind_of), 0u);
+    CHECK_EQ(pick_homestead_model({}, kind_of), 0u);
+}
+
+CM_TEST(homestead, says_what_was_placed_and_what_not) {
+    HomesteadPlan plan;
+    std::string err;
+    CHECK(parse_homestead_xml(kXml, plan.layout, err, &plan.warnings));
+    plan.name = "Church";
+    plan.models = {{450, 1769459}, {455, 2000}};   // 673 has none
+    WorldScene s;
+    s.props.push_back(PropInstance{});
+    const HomesteadReport r = place_homestead(plan, s);
+    CHECK_EQ(r.total, size_t(4));
+    CHECK_EQ(r.placed, size_t(2));
+    CHECK_EQ(r.broken, size_t(1));
+    CHECK_EQ(homestead_summary(r), std::string("2 of 4 decorations are placed. There is no model to show for: "
+                                               "Potted Djinn's Tongue (1). 1 entry in the file is damaged."));
+    CHECK_EQ(s.props.size(), size_t(3));
+    // homestead.json names each placed decoration by its place in the scene.
+    const nlohmann::json j = homestead_json(plan, 3399578, 1, false);
+    CHECK_EQ(j["props"].size(), size_t(2));
+    CHECK_EQ(j["props"][0]["prop"].get<int>(), 1);
+    CHECK_EQ(j["props"][1]["prop"].get<int>(), 2);
+    CHECK_EQ(j["props"][1]["payload"].get<std::string>(), std::string("Grave & stone"));
+    CHECK_EQ(j["name"].get<std::string>(), std::string("Church"));
+    CHECK_EQ(j["layerOnly"].get<bool>(), false);
+
+    HomesteadReport all;
+    all.total = all.placed = 1997;
+    CHECK_EQ(homestead_summary(all), std::string("All 1,997 decorations are placed."));
+    CHECK(homestead_summary({}).find("empty") != std::string::npos);
+}
+
+CM_TEST(homestead, frame_leaves_a_far_lamp_out) {
+    WorldScene s;
+    float c[3], r = 0;
+    CHECK(!homestead_sphere(s, c, r));
+    const auto add = [&](float x, const char* group) {
+        PropInstance p;
+        p.world[12] = x;
+        p.world[13] = 50;
+        p.group = group;
+        s.props.push_back(p);
+    };
+    for (int i = 0; i <= 100; ++i) add(1000.0f + static_cast<float>(i) * 10, kHomesteadGroup);
+    add(500000, kHomesteadGroup);
+    add(-900000, "prop");   // the map's own do not count
+    CHECK(homestead_sphere(s, c, r));
+    CHECK(c[0] > 1400 && c[0] < 1600);
+    CHECK_EQ(c[1], 50.0f);
+    CHECK(r > 300 && r < 700);
 }

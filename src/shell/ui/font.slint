@@ -7,8 +7,9 @@
 // (castlemist/ui/shell_font.h): the pictures are white with the ink as alpha, tinted
 // here with the theme's colours. No font of the PC stands in for a missing character.
 //
-// The font table: its fonts in a list, and the character ranges of the font picked,
-// each with its glyph file to open.
+// The font table: its fonts in a list, the user's own text drawn with the font picked
+// (or the letters of one of its ranges), and its character ranges, each with its glyph
+// file to open.
 //
 // A glyph file: its range, the fonts that use it, and its glyphs a page at a time in
 // the shell's image viewer (a slot of App's ImageHub).
@@ -72,8 +73,13 @@ export global FontView {
     in property <string> font-facts;    // "Group 0, size 1 · cell 40 × 37 pixels"
     in property <string> font-key;      // "7 ranges · style A80492DC 0101 0000 0000 0000"
     in property <[FontSlotItem]> slots;
+    in-out property <string> text;      // drawn with the font picked; more than one line
+    in property <string> text-note;     // "3 letters are not in this font. ...", "Page 1 of 28 · ..."
+    in property <bool> letters;         // the picture shows a range's letters, not the text
+    in property <int> current-slot: -1; // that range
+    in property <bool> has-picture;
 
-    // ---- a glyph file ----
+    // ---- a glyph file (the image, pages and save state also serve the font table) ----
     in property <int> image-slot;
     in property <string> used-by;       // "Used by fonts 7, 8, 21.", or why that is not known
     in property <string> page-label;    // "Page 2 of 28 · U+5100-U+53FF"
@@ -88,6 +94,10 @@ export global FontView {
     callback grid-step(int);            // -1 the page before, 1 the next
     callback font-clicked(int);
     callback slot-open(int);
+    callback text-edited(string);
+    callback show-text();
+    callback show-letters(int);         // a range; -1 the last one shown, or the first
+    callback save-picture();
     callback page-step(int);            // -1, 1; -2 the first, 2 the last
     callback save-page();
     callback save-all();
@@ -407,63 +417,187 @@ component FontList inherits Rectangle {
     }
 }
 
-// The ranges of the font picked: two lines each, so the name keeps its room in a
-// narrow pane, and Open stays at the right edge. Placed by hand: nothing here sizes
-// the card.
-component SlotPane inherits Rectangle {
+// The text drawn with the bitmap font picked: a few lines, Enter starts a new one.
+component BitmapTextBox inherits Rectangle {
+    border-radius: Theme.radius;
+    background: input.has-focus ? Theme.bg : Theme.raised;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    clip: true;
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    flick := Flickable {
+        x: 10px;
+        y: 6px;
+        width: parent.width - 20px;
+        height: parent.height - 12px;
+        interactive: false;     // a drag selects text
+        content-width: self.width;
+        content-height: max(self.height, input.preferred-height);
+        input := TextInput {
+            x: 0;
+            y: 0;
+            width: flick.width;
+            height: flick.content-height;
+            text <=> FontView.text;
+            single-line: false;
+            wrap: word-wrap;
+            color: Theme.text;
+            font-size: Theme.body;
+            selection-background-color: Theme.accent.with-alpha(0.35);
+            selection-foreground-color: Theme.text;
+            accessible-role: text-input;
+            accessible-label: "Text to show in this font";
+            edited => { FontView.text-edited(self.text); }
+            cursor-position-changed(at) => {
+                if at.y < -flick.content-y {
+                    flick.content-y = -at.y;
+                } else if at.y + 20px > -flick.content-y + flick.height {
+                    flick.content-y = min(0px, flick.height - at.y - 20px);
+                }
+            }
+        }
+    }
+}
+
+// The font picked: the user's text or a range's letters drawn with it, and its ranges
+// under the picture. Placed by hand: nothing here sizes the card.
+component FontPane inherits Rectangle {
     property <length> row-h: 42px;
+    property <length> pic-y: 150px;
+    // The ranges keep three rows; the picture takes the larger part of the rest.
+    property <length> pic-h: max(120px, min((root.height - root.pic-y) * 0.62, root.height - root.pic-y - 26px - 3 * root.row-h));
+    property <length> list-y: root.pic-y + root.pic-h;
     clip: true;
     if FontView.current-font < 0 : Notice {
-        text: "Pick a font to see its character ranges.";
+        text: "Pick a font to see your text in it.";
     }
     if FontView.current-font >= 0 : Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
         height: parent.height;
-        flick := Flickable {
-            property <length> head-h: 86px;
+        name := Text {
+            x: 14px;
+            y: 8px;
+            height: 20px;
+            text: FontView.font-title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            x: name.x + name.width + 10px;
+            y: 8px;
+            height: 20px;
+            width: max(0px, root.width - self.x - 14px);
+            text: FontView.font-facts;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        BitmapTextBox {
+            x: 14px;
+            y: 34px;
+            width: root.width - 28px;
+            height: 62px;
+        }
+        HorizontalLayout {
+            x: 10px;
+            y: 100px;
+            width: root.width - 20px;
+            height: 28px;
+            spacing: 2px;
+            TextButton {
+                text: "Text";
+                tip: "Show your text in this font";
+                active: !FontView.letters;
+                clicked => { FontView.show-text(); }
+            }
+            TextButton {
+                text: "Letters";
+                tip: "Show the letters of a range. Pick the range in the list below.";
+                active: FontView.letters;
+                clicked => { FontView.show-letters(-1); }
+            }
+            TextButton {
+                text: FontView.saving ? "Saving" : "Save PNG";
+                tip: "Save this picture as a PNG";
+                enabled: !FontView.saving && FontView.has-picture;
+                clicked => { FontView.save-picture(); }
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            if FontView.letters && FontView.pages > 1 : IconButton {
+                glyph: "\u{E76B}";
+                tip: "Previous page";
+                enabled: FontView.page > 0;
+                clicked => { FontView.page-step(-1); }
+            }
+            if FontView.letters && FontView.pages > 1 : IconButton {
+                glyph: "\u{E76C}";
+                tip: "Next page";
+                enabled: FontView.page + 1 < FontView.pages;
+                clicked => { FontView.page-step(1); }
+            }
+        }
+        Text {
+            x: 14px;
+            y: 130px;
+            width: root.width - 28px;
+            text: FontView.save-note != "" ? FontView.save-note : FontView.text-note;
+            color: FontView.save-note == "" && !FontView.letters ? Theme.warning : Theme.muted;
+            font-size: Theme.small;
+            overflow: elide;
+        }
+        ImageViewer {
             x: 0;
-            y: 0;
+            y: root.pic-y;
+            width: root.width;
+            height: root.pic-h;
+            slot: FontView.image-slot;
+            compact: true;
+            tiny: root.width < 330px;
+            channels: false;
+            light-ink: true;
+        }
+        Rectangle { x: 0; y: root.list-y; width: root.width; height: 1px; background: Theme.hairline; }
+        Caption {
+            x: 14px;
+            y: root.list-y + 1px;
+            width: root.width - 28px;
+            height: 25px;
+            text: FontView.font-key;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        flick := Flickable {
+            x: 0;
+            y: root.list-y + 26px;
             width: parent.width;
-            height: parent.height;
+            height: max(0px, parent.height - self.y);
             content-width: self.width;
-            content-height: self.head-h + FontView.slots.length * root.row-h + 8px;
-            Text {
-                x: 14px;
-                y: 12px;
-                height: 22px;
-                width: root.width - 28px;
-                text: FontView.font-title;
-                color: Theme.text;
-                font-size: Theme.title;
-                font-weight: 600;
-                overflow: elide;
-            }
-            Text {
-                x: 14px;
-                y: 38px;
-                width: root.width - 28px;
-                text: FontView.font-facts;
-                color: Theme.muted;
-                font-size: Theme.small;
-                overflow: elide;
-            }
-            Text {
-                x: 14px;
-                y: 56px;
-                width: root.width - 28px;
-                text: FontView.font-key;
-                color: Theme.muted;
-                font-size: 11px;
-                overflow: elide;
-            }
+            content-height: FontView.slots.length * root.row-h + 8px;
             for s[i] in FontView.slots : Rectangle {
                 x: 0;
-                y: flick.head-h + i * root.row-h;
+                y: i * root.row-h;
                 width: root.width;
                 height: root.row-h;
+                background: i == FontView.current-slot ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: s.range + ", " + s.codes + ", " + s.count + " glyphs" + (s.has-file ? "" : ", " + s.file);
+                accessible-item-selected: i == FontView.current-slot;
+                accessible-item-index: i;
+                accessible-action-default => { if s.has-file { FontView.show-letters(i); } }
+                touch := TouchArea {
+                    enabled: s.has-file;
+                    clicked => { FontView.show-letters(i); }
+                }
                 Rectangle { x: 14px; y: 0; width: parent.width - 28px; height: 1px; background: Theme.hairline; }
+                Rectangle { x: 0; width: 2px; background: i == FontView.current-slot ? Theme.accent : transparent; }
                 Text {
                     x: 14px;
                     y: 5px;
@@ -486,15 +620,15 @@ component SlotPane inherits Rectangle {
                     x: parent.width - 72px;
                     y: 7px;
                     text: "Open";
-                    tip: "Open the glyphs of " + s.range + " (" + s.file + ")";
+                    tip: "Open the glyph file of " + s.range + " (" + s.file + ")";
                     clicked => { FontView.slot-open(i); }
                 }
             }
         }
         ScrollThumb {
             x: parent.width - self.width - 2px;
-            y: 2px;
-            height: parent.height - 4px;
+            y: flick.y + 2px;
+            height: max(0px, flick.height - 4px);
             content-y <=> flick.content-y;
             content-height: flick.content-height;
             visible-height: flick.height;
@@ -522,7 +656,7 @@ component TableDoc inherits Rectangle {
                 height: body.height;
             }
             Rectangle { x: root.list-w; y: 0; width: 1px; height: body.height; background: Theme.hairline; }
-            SlotPane {
+            FontPane {
                 x: root.list-w + 1px;
                 y: 0;
                 width: root.width - root.list-w - 1px;

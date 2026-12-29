@@ -90,10 +90,10 @@ std::vector<ViewerSpec> build() {
         // The classic specs below stay for the rest (BC6H, 16-bit layouts).
         {"image.atlas.view", "World map atlas", 83,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.pimg_atlas && f.image_cpu; },
-         ViewerHost::SlintCard, kRaw},
+         ViewerHost::SlintCard, with_raw({"export.png"})},
         {"image.view", "Image", 82,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.image_cpu; },
-         ViewerHost::SlintCard, kRaw},
+         ViewerHost::SlintCard, with_raw({"export.png"})},
         {"image.atlas", "World map atlas", 81,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.pimg_atlas; },
          ViewerHost::LegacyPane, kRaw},

@@ -36,6 +36,7 @@
 #include "castlemist/armor/sets.h"
 #include "castlemist/format/composite.h"
 #include "castlemist/ripper/assemble.h"
+#include "castlemist/ui/char_wardrobe.h"
 #include "castlemist/ui/list_anchor.h"
 
 namespace castlemist::ui {
@@ -47,12 +48,13 @@ namespace castlemist::ui::shell {
 class ArmorTool {
 public:
     /// What an on_change tells the window to read again.
-    enum Change : unsigned { Sets = 1, Page = 2, Dyes = 4, Status = 8, Preview = 16, Palette = 32 };
+    enum Change : unsigned { Sets = 1, Page = 2, Dyes = 4, Status = 8, Preview = 16, Palette = 32, Icons = 64 };
     enum class Export {
         Character,   ///< body and armor in one .glb
         Pieces,      ///< a folder: body.glb and one .glb per piece
         VRChat,      ///< a folder: .glb, and .fbx with Blender
     };
+    using Icon = char_editor::WardrobeIcon;
     /// The content map, as the tool needs it.
     enum class Map { Ready, Building, NeedDat, NeedIndex, InUse };
 
@@ -86,6 +88,8 @@ public:
         std::function<Written(const Work&, Export, const std::string& target)> write;  ///< runs on a worker
         std::function<void()> get_names;             ///< starts the download of the game's names
         std::function<bool()> getting_names;
+        std::function<std::vector<uint32_t>(uint32_t skin)> icon_files;   ///< asked while map_ready() only
+        std::function<Icon(Gw2Dat* dat, const std::vector<uint32_t>& files)> read_icon;   ///< runs on a worker
         bool needs_view = true;                      ///< no preview without a 3D view
     };
     static Host app_host();
@@ -100,6 +104,7 @@ public:
         std::string note;         ///< why it is not on or not seen, or ""
         bool in_set = false, fits = false, on = false;
         int options = 0;          ///< how many pieces fit this slot
+        uint32_t skin = 0;        ///< the skin named; 0: none
     };
     struct DyeRow {
         std::string name;
@@ -154,6 +159,8 @@ public:
     const armor::ArmorSet* current() const;
     std::string title() const;   ///< "Draconic (Heavy)", "" with none
     const std::vector<PieceRow>& pieces() const { return pieces_; }
+    /// The game's icon of the piece; null while it is being read, without pixels when it has none.
+    const Icon* piece_icon(int row) const;
     void set_piece_on(int row, bool on);
     std::vector<std::string> piece_options(int row) const;
     int piece_option(int row) const;
@@ -218,6 +225,7 @@ private:
     void load();
     void refill();
     void fill_page();
+    void ask_icons();
     void fill_dyes();
     void filter_dyes();
     void changed_look();

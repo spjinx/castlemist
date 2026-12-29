@@ -31,6 +31,7 @@
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/skeleton_nodes.h"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/render/photo.h"
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
 
@@ -103,12 +104,13 @@ struct MaterialGPU {
     GlassGPU glass;
     ComPtr<ID3D11ShaderResourceView> srv;              // diffuse (full res)
     ComPtr<ID3D11ShaderResourceView> srvNormal;        // normal map (full res)
-    ComPtr<ID3D11ShaderResourceView> srvReduced;       // diffuse, half res ("reduced sibling")
+    ComPtr<ID3D11ShaderResourceView> srvReduced;       // diffuse, half res ("reduced sibling"); made when first shown
     ComPtr<ID3D11ShaderResourceView> srvNormalReduced; // normal map, half res
     float tint[4] = {1, 1, 1, 1};
     bool isEffect = false;
     ModelMaterialCPU::Flat flat{};   // the CPU material's; set: never an effect, glass or hidden
     float effectMode = 1;   // the effect pass's alpha rule (detail/effect_alpha.h)
+    int uvSet = 0;          // the UV set srv is on: other than 0 only for a baked see-through surface
     // Full does not draw it now: it draws nothing in the game (material_draws_nothing), or
     // its colours are black at the playhead (effect_look; update_clip_materials). Glass is
     // still drawn unless `gateBlack`.
@@ -148,6 +150,8 @@ struct SubMesh {
     bool discarded = false;      // ModelMeshCPU::uvDiscarded: never visible, whatever the level
     // Shown by the clip and the user's picks (part_view.cpp).
     bool partShown = true;
+    // The moving cloth lies on this very mesh (set_cloth_enabled): not drawn beside it.
+    bool underCloth = false;
     bool drawn() const { return visible && partShown; }
     // What the LOD view knows of it: its index-set count and ModelMeshDataV66.flags.
     castlemist::extract::LodViewMesh view;
@@ -158,6 +162,7 @@ struct SubMesh {
     std::string label;           // "mesh k (matN, T tris)" for the UI submesh list
     std::vector<int> lodVerts;   // vertices each lodRanges set draws (a set may leave some out)
     int uvSets = 0;              // UV sets the file stores for this mesh
+    uint32_t firstVertex = 0;    // where its vertices start in the shared buffer
     int ordinal = 0;             // k in the label: the file's mesh number (empty meshes count, so
                                  // it can run ahead of the index in g_subs); every mode of the
                                  // colour-by legend names a mesh by it
@@ -392,6 +397,8 @@ inline bool g_lightprepass_on = true;
 inline ComPtr<ID3D11VertexShader> g_vs;
 inline ComPtr<ID3D11PixelShader> g_ps;
 inline ComPtr<ID3D11InputLayout> g_il;
+struct UvLayouts { ComPtr<ID3D11InputLayout> set[7]; };
+inline UvLayouts g_ilUv;   // g_il with UV set 1 to 7 as the UV (MaterialGPU::uvSet)
 // Glass in the Full view (glass_material.cpp, shaders::kGlass): its shaders, a dual-source blend,
 // a blend that writes no colour (the depth laid first) and a depth test that passes on equal.
 inline ComPtr<ID3D11VertexShader> g_glassVs;
@@ -484,15 +491,11 @@ inline std::vector<uint32_t> g_cloth_lod0;      // LOD0-only global index buffer
 inline std::vector<GVertex>  g_cloth_work;      // per-frame deformed verts
 inline ComPtr<ID3D11Buffer>  g_vb_cloth;        // DYNAMIC vb the sim writes into
 inline float                 g_cloth_wind[3] = {0, 0, 0};
-// File-driven cloth (authored ModelClothData pieces): the sim runs on each
-// piece's own low-res proxy mesh; the proxy is drawn textured (per material)
-// and the matching static render submeshes are hidden so we see the sim cape.
+// File-driven cloth (authored ModelClothData pieces): each piece is a submesh of
+// the model already, at rest (extract/cloth_mesh.h). The sim moves those submeshes'
+// own vertices in g_vb_cloth, so all else about them (material, part, clip) stays.
 inline std::vector<ClothPieceCPU> g_cloth_pieces;
 inline bool                  g_cloth_file_active = false;
-inline ComPtr<ID3D11Buffer>  g_vb_clothproxy;   // DYNAMIC proxy vertex buffer
-inline ComPtr<ID3D11Buffer>  g_ib_clothproxy;   // static proxy index buffer
-inline std::vector<char>     g_cloth_hide_mat;  // materialIndex -> hide the static submesh
-inline std::vector<uint32_t> g_render_verts_per_mat; // materialIndex -> total render-mesh verts
 inline std::vector<MaterialGPU> g_mats;
 inline std::vector<SubMesh> g_subs;
 inline bool g_has_model = false;
@@ -669,6 +672,8 @@ inline Mat4 g_rot = identity(); // accumulated free-trackball model rotation
 inline constexpr float kDefaultViewDist = 1.7f;   // g_dist after reset_view
 inline float g_dist = kDefaultViewDist;   // camera distance in bounding-radius units (zoom)
 inline float g_home_dist = kDefaultViewDist;   // g_dist where the view starts: a zoom of 1 for the LOD row
+inline Mat4 g_home_rot = identity();   // g_rot as home_view() left it
+inline bool g_home_fitted = false;     // home_view() stood the model up; reset_view() alone did not
 inline RenderMode g_mode = RenderMode::Full;
 
 // THE single-model camera. Every pass that shares the depth buffer must project
@@ -694,6 +699,14 @@ inline RenderMode g_mode = RenderMode::Full;
 // single view, with the near and far planes around the row.
 bool lod_row_camera(float aspect, float halfFovY, float& camDist, float& zn, float& zf);
 
+// Photo mode (castlemist/render/photo.h, photo.cpp); at their defaults everywhere else.
+inline Backdrop g_backdrop{};                  // behind the model
+inline ComPtr<ID3D11PixelShader> g_backPS;     // its gradient and checkerboard, made when first asked for
+inline ComPtr<ID3D11Buffer> g_backCB;
+inline float g_focus[3] = {0, 0, 0};           // where the camera looks, off g_center: screen axes, in radii
+inline float g_jitter[2] = {0, 0};             // the frame shifted by a part of a pixel, in clip space
+void clear_to_backdrop(ID3D11RenderTargetView* target);   // leaves target bound, without depth
+
 inline constexpr float kMainFovY = 0.9f;   // vertical field of view of main_camera, radians
 
 inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj) {
@@ -702,9 +715,15 @@ inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj) {
     float zn = std::max(camDist - g_radius * 1.5f, g_radius * 0.05f);
     float zf = camDist + g_radius * 6.0f;
     lod_row_camera(aspect, 0.5f * kMainFovY, camDist, zn, zf);   // side by side: the row's
-    eye = Vec3{g_center.x, g_center.y, g_center.z - camDist};
-    view = lookAt(eye, g_center, {0, 1, 0});
+    const float ahead = g_focus[2] * g_radius;   // the camera follows the point it looks at
+    zn = std::max(zn - ahead, g_radius * 0.05f);
+    zf -= ahead;
+    const Vec3 at{g_center.x + g_focus[0] * g_radius, g_center.y + g_focus[1] * g_radius, g_center.z + ahead};
+    eye = Vec3{at.x, at.y, at.z - camDist};
+    view = lookAt(eye, at, {0, 1, 0});
     proj = perspective(kMainFovY, aspect, zn, zf);
+    proj.m[8] += g_jitter[0];
+    proj.m[9] += g_jitter[1];
 }
 
 // Baked effects: the model's clouds/emitters/lights, and the reference sim that runs them
@@ -747,9 +766,10 @@ ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w,
 // device.cpp
 bool create_device(HWND hwnd);
 void create_targets();
+void create_frame_targets();   // every target of g_w x g_h but the window's own (photo.cpp makes a second set)
 bool init_pipeline();
 ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w, int h);
-ComPtr<ID3D11ShaderResourceView> make_srv_half(const std::vector<uint8_t>& px, int w, int h);
+ComPtr<ID3D11ShaderResourceView> make_srv_half(ID3D11ShaderResourceView* full);
 ComPtr<ID3D11ShaderResourceView> make_solid(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 ComPtr<ID3D11ShaderResourceView> make_solid_cube(uint8_t level);
 ComPtr<ID3D11ShaderResourceView> make_solid_float(float v);
@@ -799,7 +819,8 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 /// `uploaded` (may be null; one entry per model texture) keeps each texture's upload for the next material.
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g, double* albLumSum,
                         double* albWSum, std::vector<ComPtr<ID3D11ShaderResourceView>>* uploaded = nullptr);
-void build_game_materials(const ModelPreview& model);
+/// @p uploaded: the model's textures already on the GPU, by position (empty where not).
+void build_game_materials(const ModelPreview& model, std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded);
 void setup_game_uniforms();
 void apply_env_uniforms();
 
@@ -807,8 +828,6 @@ void apply_env_uniforms();
 void init_parts(const ModelPreview& model);   ///< one part per g_subs entry; needs their `ordinal`
 void set_part_clips(const ModelPreview& model);
 void update_parts();                          ///< SubMesh::partShown for the selected clip and playhead
-/// Whether anything of material @p material is shown: its cloth is drawn only then.
-bool material_parts_shown(uint32_t material);
 
 // material_preview.cpp
 /// Frees the thumbnail targets and sphere when they were made on the current view's device.
@@ -939,7 +958,6 @@ void for_each_lod_copy(F&& fn) {
 
 // cloth_bridge.cpp
 ID3D11Buffer* cloth_step_and_upload();
-void render_cloth_proxy(const Mat4& model, const Mat4& mvp, const Vec3& L);
 
 // gizmo.cpp
 Mat4 object_matrix();

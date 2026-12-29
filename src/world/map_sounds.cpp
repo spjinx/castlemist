@@ -25,7 +25,9 @@ const MapSoundUse* MapAmbience::find(MapSoundKind kind) const {
     return nullptr;
 }
 
-MapAmbience map_ambience(const WorldScene& scene) {
+MapAmbience map_ambience(const WorldScene& scene) { return map_ambience(scene, scene.mapDef); }
+
+MapAmbience map_ambience(const WorldScene& scene, const MapDef& def) {
     static constexpr MapSoundKind kKinds[4] = {MapSoundKind::AmbientDaySurface, MapSoundKind::AmbientDayUnderwater,
                                                MapSoundKind::AmbientNightSurface, MapSoundKind::AmbientNightUnderwater};
     MapAmbience out;
@@ -37,7 +39,7 @@ MapAmbience map_ambience(const WorldScene& scene) {
     // (kPlaceholderAmbience: its only sound is `stopall`) is no bed. The other objects only say when they differ.
     uint32_t surface = 0, underwater = 0, surfaceObject = 0, underwaterObject = 0;
     std::set<uint32_t> surfaces, underwaters;
-    for (const MapDefObject& o : scene.mapDef.objects) {
+    for (const MapDefObject& o : def.objects) {
         const uint32_t s = o.ambientSurface == kPlaceholderAmbience ? 0 : o.ambientSurface;
         const uint32_t u = o.ambientUnderwater == kPlaceholderAmbience ? 0 : o.ambientUnderwater;
         if (s) surfaces.insert(s);
@@ -118,11 +120,13 @@ void read_map_content(const castlemist::cntc::PackSet& set, const WorldScene& sc
     out.soundsRead = true;
 }
 
-std::vector<PropSoundEmitter> prop_sound_emitters(const WorldScene& scene) {
+std::vector<PropSoundEmitter> prop_sound_emitters(const WorldScene& scene) { return prop_sound_emitters(scene, scene.mapDef); }
+
+std::vector<PropSoundEmitter> prop_sound_emitters(const WorldScene& scene, const MapDef& def) {
     std::vector<PropSoundEmitter> out;
-    if (scene.mapDef.propSounds.empty()) return out;
+    if (def.propSounds.empty()) return out;
     std::multimap<uint64_t, uint32_t> byGuid;
-    for (const MapPropSound& b : scene.mapDef.propSounds) byGuid.emplace(b.guid, b.script);
+    for (const MapPropSound& b : def.propSounds) byGuid.emplace(b.guid, b.script);
     for (size_t i = 0; i < scene.props.size(); ++i) {
         const uint64_t g = scene.props[i].guid;
         if (!g) continue;

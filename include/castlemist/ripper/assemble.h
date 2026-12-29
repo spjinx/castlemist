@@ -8,8 +8,10 @@
 // docs/superpowers/specs/2026-10-04-character-assembly-design.md
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,6 +27,8 @@
 
 namespace castlemist::ripper {
 
+struct FaceRig;   // ripper/face_morphs.h
+
 enum class WeaponPlacement { Stowed, Hands, None };
 
 /// The skin pattern's colour when the look leaves it at "default" (no swatch, or no
@@ -32,6 +36,9 @@ enum class WeaponPlacement { Stowed, Hands, None };
 inline constexpr character::DyeShift kDefaultPatternShift{-35.0f, 1.0f, 0.0f, 0.6f, 0.65f};
 
 struct AssemblyOptions {
+    /// Set: when it becomes true the assembly stops between two parts or files, and says
+    /// "export cancelled". The files written before that stay.
+    const std::atomic<bool>* cancel = nullptr;
     WeaponPlacement weapons = WeaponPlacement::Stowed;
     int face = 0;        // index into the race's faces
     int hair = 0;        // index into the race's hair styles
@@ -72,10 +79,13 @@ struct AssemblyOptions {
     /// Glow (sylvari): the pattern lit in this colour, as an emissive texture.
     std::optional<std::array<uint8_t, 3>> glow_rgb;
     float glow_intensity = 1;
-    /// Face-detail blend shapes (ripper/face_morphs.h) on every mesh the face
-    /// rig moves; `face_sliders` (name -> 0..1) sets their default weights.
+    /// The game's face sliders as shape keys (ripper/face_morphs.h) on every mesh they move;
+    /// `face_sliders` (name -> 0..1, missing = the middle; older names are matched) sets their
+    /// default weights.
     bool face_morphs = true;
     std::map<std::string, float> face_sliders;
+    /// The keys' default weights stay 0: the face as its model is. NPCs turn it on.
+    bool face_as_made = false;
     /// VRChat preparation (ripper/vrchat.h make_vrchat_ready) before writing
     /// the combined file: face keys, meshes merged, humanoid bone names.
     bool vrchat = false;
@@ -162,6 +172,11 @@ struct AssemblyReport {
     /// Things the export did on a best-effort basis (it still succeeded): at most one entry per
     /// cause, each a whole sentence for the user (Q35: warn, never refuse).
     std::vector<std::string> warnings;
+    /// The ones of these about CharacterManifest::infusion: what of it is not in the file.
+    std::vector<std::string> infusion_notes;
+    /// options.face_morphs: the race's sliders with the chosen face's bone regions; null when the
+    /// game's data has none.
+    std::shared_ptr<const FaceRig> face_rig;
 };
 
 /// The one warning for clips that could not be rebased, within the contract's tolerance
@@ -189,6 +204,23 @@ AssemblyReport assemble_character(const character::CharacterManifest& manifest, 
 /// `out` is set when the report is ok. Opens its own handle on the dat.
 AssemblyReport assemble_character_model(const character::CharacterManifest& manifest, const std::string& dat_path,
                                         ModelPreview& out, const AssemblyOptions& options = {});
+
+/// assemble_character_model() for one character again and again, as the "Dress up" page does: the
+/// same model, but the archive's handle, the rig, and every model and texture the last builds used stay in
+/// memory, so changing one piece reads that piece only. One thread at a time.
+class CharacterComposer {
+public:
+    CharacterComposer();
+    ~CharacterComposer();
+    AssemblyReport compose(const character::CharacterManifest& manifest, const std::string& dat_path, ModelPreview& out,
+                           const AssemblyOptions& options = {});
+    /// Lets go of all it keeps.
+    void clear();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 /// Separate: a folder holding `body.glb` (the full bare body + head, nothing
 /// hidden) and one .glb per armor piece, back item and weapon, every file on

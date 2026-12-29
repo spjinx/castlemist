@@ -255,7 +255,7 @@ namespace Castlemist.Tests
             Assert.That(WorldImporter.LastRefreshSteps, Is.SupersetOf(new[]
             {
                 "cells=kept", "instances=kept", "foliage=kept", "cellColliders=kept", "terrainHoles=kept", "cellRecord=kept",
-                "demolish=kept", "doors=kept", "propColliders=kept", "sounds=kept", "lights=kept", "propColours=kept", "occlusion=kept",
+                "demolish=kept", "doors=kept", "propColliders=kept", "sounds=kept", "lights=kept", "propLooks=kept", "propColours=kept", "occlusion=kept",
                 "holes=ran", "materials=excluded", "prefabs=excluded", "controllers=excluded",
             }));
             // Every step, not only the ones this fixture lets run: each one whose scope Keep leaves out was kept.

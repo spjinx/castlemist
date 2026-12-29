@@ -2,12 +2,14 @@
 //
 //   map lights     manifest mapLights (the lght chunk's point and spot lights) under the map root's
 //                  "GW2 Map Lights": position map units (the root scales them), range = far x
-//                  unityScale, intensity as stored, colour as the export reads it (B, G, R like the
-//                  env lights; UNPROVEN for lght). Spot: forward = unityDirection, spotAngle = 2 x
-//                  outerAngle (radians, read as the half angle; UNPROVEN), innerSpotAngle likewise.
-//                  A light with intensity <= 0 is skipped: GW2's subtractive lights have no Unity
-//                  counterpart. Each lght group stores two lights at one position; both are kept
-//                  (what the second is for is not traced).
+//                  unityScale, colour as the export reads it. Spot: forward = where it shines, spotAngle =
+//                  2 x outerAngle (the half angle, radians), innerSpotAngle likewise.
+//                  2026-12-29 (docs/research/gw2-map-lighting.md, "The light maths"): intensity = the export's
+//                  strength, and one light per pair of records, in its day state (night on the maps that
+//                  start at night: DayNight.NightByDefault). The stored intensity is one below the strength,
+//                  so the lights once skipped as "subtractive" are just dim.
+//                  An export without strength imports as before: the stored intensity, <= 0 skipped, both
+//                  records of a pair kept unless they are the same.
 //   model lights   each placed prop's sidecar effectLights (ModelLightData) as a point light at its
 //                  bone (else the prop's origin), "GW2 Light <k>" (colour as the sidecar reads it, range
 //                  far model units x the prop's scale).
@@ -44,6 +46,7 @@ namespace Castlemist
                 WorldManifest.MapLight l = m.MapLights[idx];
                 if (!names.TryGetValue(idx, out string name))
                 {
+                    if (m.HasLightStrength) continue;
                     if (l.Intensity < 0) ++subtractive;
                     else if (!(l.Intensity > 0) || l.Far <= 0) ++zero;
                     else ++twins;
@@ -62,7 +65,7 @@ namespace Castlemist
                     light.spotAngle = Mathf.Clamp((float)l.OuterAngle * 2f * Mathf.Rad2Deg, 1f, 179f);
                     light.innerSpotAngle = Mathf.Clamp((float)l.InnerAngle * 2f * Mathf.Rad2Deg, 0f, light.spotAngle);
                 }
-                Setup(light, new Color((float)l.Color[0], (float)l.Color[1], (float)l.Color[2]), (float)l.Intensity, (float)l.Far * unityScale);
+                Setup(light, new Color((float)l.Color[0], (float)l.Color[1], (float)l.Color[2]), (float)(l.Strength ?? l.Intensity), (float)l.Far * unityScale);
                 ++made;
             }
             if (subtractive > 0)
@@ -99,13 +102,19 @@ namespace Castlemist
         }
 
         /// The name MapLights gives each manifest light it places, by its index in m.MapLights: "Point <k>" / "Spot <k>", k
-        /// counting the lights placed. Skipped: subtractive / zero lights, and twins (2026-10-27: Mad King's Labyrinth's lght
+        /// counting the lights placed. An export with strengths: the lights that shine (WorldManifest.ShiningLights). Before that
+        /// one, skipped: subtractive / zero lights, and twins (2026-10-27: Mad King's Labyrinth's lght
         /// stores every light twice; each of its 108 groups is two lights identical in every field). WP10 (2026-11-20): the
         /// one numbering; MapLayers replayed it without the twin skip, so on a map with twins every layered light after the
         /// first twin was looked up under the wrong name (Lowland Shore: 8 layer lights in the wrong group).
         public static Dictionary<int, string> Names(WorldManifest m)
         {
             var names = new Dictionary<int, string>();
+            if (m.HasLightStrength)
+            {
+                foreach (int i in m.ShiningLights(DayNight.NightByDefault.Contains(m.MapFileId))) names[i] = LightName(m.MapLights[i], names.Count);
+                return names;
+            }
             var seen = new HashSet<string>();
             int made = 0;
             for (int idx = 0; idx < m.MapLights.Count; ++idx)
@@ -162,7 +171,7 @@ namespace Castlemist
                         Transform inst = props.Find(e.FileId + "_" + i.Prop);
                         if (inst == null) continue;
                         string dir = Path.GetDirectoryName(root + "/" + e.Materials).Replace(Path.DirectorySeparatorChar, (char)47);
-                        made += ModelLights(inst.gameObject, ParticleEffects.SidecarFor(dir, e.FileId));
+                        made += ModelLights(inst.gameObject, ParticleEffects.SidecarFor(dir, e.AssetId));
                     }
                 }
                 parts.Add(layer.name.Substring(HomesteadLayers.Prefix.Length) + " " + made);

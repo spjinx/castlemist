@@ -63,10 +63,12 @@ struct CinematicChannel {
 CinematicChannel cinematic_channel(int version, uint8_t group, uint8_t track,
                                    bool synchronized_light = false);
 
-/// Plot diagnostics only. Keys must be stably sorted by time. Hold endpoints,
-/// take the last key at a tie and return zero for an empty track.
-enum class CinematicTangents { Normalized, PerSecond };
-double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time, CinematicTangents units);
+/// A track's value at @p time, as the client works it out. Keys must be in time order.
+/// Both tangents of a key shape the stretch that STARTS there: `outTangent` is the slope
+/// leaving the key, `inTangent` the slope arriving at the next one, both as the change over
+/// the whole stretch. Before the first key and after the last their values hold; the last
+/// of keys at one time counts; no keys give 0 (cinematic_track_default() has the client's).
+double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time);
 float cinematic_flag_at(std::span<const CinematicFlagKey> keys, double time);
 
 } // namespace castlemist::extract

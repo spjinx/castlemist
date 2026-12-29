@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -21,7 +22,6 @@
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/strs_keys.h"
-#include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/ui/shell_portal.h"   // portal_dat_source: the content packs, in order
 
 namespace castlemist::ui {
@@ -61,11 +61,6 @@ void set_names(std::shared_ptr<const fmt::MapNames> names) {
         if (n.file_name(f).empty() && !n.file_codename(f).empty())
             if (const uint32_t base = get_by_base_id(g_app->data_gw2, f)) g_codename_rows[base] = utf8_to_wide(n.file_codename(f));
     adopt_map_names(n);
-}
-
-/// One archive entry, copied for the worker.
-std::vector<uint8_t> read_entry(const std::string& dat, const MftData& e) {
-    return castlemist::cmp::decode_entry(read_entry_bytes(dat, e), e.compression_flag != 0);
 }
 
 } // namespace
@@ -167,12 +162,13 @@ void on_map_names_done() {
 
 bool map_names_reading() { return g_job != nullptr; }
 
-std::function<std::shared_ptr<const fmt::MapNames>()> map_names_waiter() {
+std::function<std::shared_ptr<const fmt::MapNames>()> map_names_waiter(std::function<bool()> quit) {
     read_map_names();
     if (!g_job) return [names = g_map_names] { return names; };
-    return [job = g_job, have = g_map_names] {
+    return [job = g_job, have = g_map_names, quit = std::move(quit)] {
         std::unique_lock<std::mutex> lock(job->mutex);
-        job->ended.wait(lock, [&] { return job->done; });
+        while (!job->ended.wait_for(lock, std::chrono::milliseconds(50), [&] { return job->done; }))
+            if (quit && quit()) return have;
         return job->names ? job->names : have;
     };
 }

@@ -642,7 +642,7 @@ std::string bank_presence_note(const AudioState& s) {
 }
 
 std::string bank_presence_legend(const AudioState& s) {
-    if (s.presence) return "\xE2\x97\x8F in this archive   \xE2\x97\x8B named, not in it";
+    if (s.presence) return "\xE2\x97\x8F in this archive   \xE2\x97\x8B\xC2\xA0named, not in it";
     if (!s.presence_error.empty()) return "\xE2\x80\xA2 named; the archive lookup failed, so not known whether it is here";
     return "\xE2\x80\xA2 named; not yet checked against the archive";
 }

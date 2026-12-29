@@ -17,11 +17,11 @@ Save keys in the [Character Ripper](../using/tools/api-keys.md) first. Then:
 
 ```powershell
 .\gw2dat_cli.exe character --key-name main                                   # list characters
-.\gw2dat_cli.exe character --key-name main --character "Your Name" --out me.json
+.\gw2dat_cli.exe character --key-name main --character "Your Name" --dat $dat --out me.json
 ```
 
 `me.json` is a **manifest**: what the character wears. The other commands
-read it.
+read it. Without `--dat` it has no infusion.
 
 Other ways to give a key: `--key-stdin` (first line of input), or the
 `GW2_API_KEY` environment variable.
@@ -42,7 +42,9 @@ Useful options:
 | `--unity-project <project>` | `character-vrchat` | writes into your Unity project |
 | `--weapons stowed`, `hands` or `none` | `character-assemble` | where the weapons go |
 | `--hide-under-armor` | `character-assemble --combined`, `npc-export`, `npc-folder` | leaves out the [body under the armor](../using/tools/character-ripper.md#the-body-under-the-armor) |
+| `--dress "My look"` | `character-assemble`, `character-export`, `character-vrchat` | puts on a look you saved for this character on the [Dress up](../using/tools/character-ripper.md#dress-up) page. Add `--dress-file <file>` to read it from another file. |
 | `--outfit 17` | `character-assemble`, `character-export`, `character-vrchat` | puts an outfit on over the armor. Add `--no-outfit-helm` to leave its headgear off. |
+| `--infusion 79639` | `character-assemble`, `character-vrchat` | puts an infusion on, by its item id. `look-options` lists them. `0` takes off the one your character wears. The warnings say what of it is not in the file. |
 | `--metres` | `character-assemble` | metres instead of game units |
 | `--research` | `character-assemble` | a [research file](../blender/research.md) |
 
@@ -50,7 +52,7 @@ Useful options:
 
 | Command | Does |
 | --- | --- |
-| `look-options --race human --gender female --dat $dat` | what a race can look like |
+| `look-options --race human --gender female --dat $dat` | what a race can look like, with the infusions and what each does |
 | `look-set --character "Your Name" --face 3 --hair 12` | saves a look |
 | `look-thumbs` | picture thumbnails of a look part |
 | `composite-types`, `composite-find` | the game's body and armor parts |
@@ -94,8 +96,8 @@ its race.
 
 Outfit pieces are not armor, so they are left out.
 
-Names come from **Download all game names** in the app. Without them, sets
-show their hidden code.
+Names come from the game file. **Download all game names** in the app adds more.
+A set without a name shows its hidden code.
 
 ### Export a set
 

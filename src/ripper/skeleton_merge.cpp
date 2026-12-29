@@ -1,9 +1,12 @@
 #include "castlemist/ripper/skeleton_merge.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
+
+#include "castlemist/native/granny_pose.hpp"
 
 namespace castlemist::ripper {
 namespace {
@@ -72,6 +75,7 @@ uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
         // glowed with one of the body's textures.
         if (m.emissiveTex >= 0) m.emissiveTex += tex_off;
         if (m.metalRoughTex >= 0) m.metalRoughTex += tex_off;
+        if (m.surfaceTex >= 0) m.surfaceTex += tex_off;
         for (auto& ex : m.extraTextures)
             if (ex.texIndex >= 0) ex.texIndex += tex_off;
         m.index += mat_off;
@@ -120,12 +124,23 @@ void transform_vertex(const Mat& t, GVertex& v) {
 
 // Sets a joint's bind local TRS from a row-vector local matrix (p_parent = p_bone * L).
 // That is glTF's column-vector T*R*S transposed: row i of L's 3x3 is R's column i times s_i.
-void set_local(ModelJoint& j, const Mat& l) {
+// A mirrored matrix gets a negative scale, on the axes where `mirror` has one if that fits.
+void set_local(ModelJoint& j, const Mat& l, const float* mirror = nullptr) {
     double r[3][3], s[3];  // r[row][col], column-vector form
     for (int i = 0; i < 3; ++i) {
         s[i] = std::sqrt(l[i * 4] * l[i * 4] + l[i * 4 + 1] * l[i * 4 + 1] + l[i * 4 + 2] * l[i * 4 + 2]);
         for (int k = 0; k < 3; ++k) r[k][i] = s[i] > 1e-12 ? l[i * 4 + k] / s[i] : (k == i ? 1.0 : 0.0);
     }
+    const double det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+                       r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    bool flip[3] = {det < 0, false, false};
+    if (mirror && (mirror[0] * mirror[4] * mirror[8] < 0) == (det < 0))
+        for (int i = 0; i < 3; ++i) flip[i] = mirror[i * 4] < 0;
+    for (int i = 0; i < 3; ++i)
+        if (flip[i]) {
+            s[i] = -s[i];
+            for (int k = 0; k < 3; ++k) r[k][i] = -r[k][i];
+        }
     double q[4];  // x y z w
     const double tr = r[0][0] + r[1][1] + r[2][2];
     if (tr > 0) {
@@ -147,25 +162,89 @@ void set_local(ModelJoint& j, const Mat& l) {
     for (int i = 0; i < 3; ++i) j.localScale[i * 4] = static_cast<float>(s[i]);
 }
 
+// The matrix of a joint's bind local TRS, the way set_local() splits one.
+Mat local_matrix(const ModelJoint& j) {
+    const double x = j.localQuat[0], y = j.localQuat[1], z = j.localQuat[2], w = j.localQuat[3];
+    const double r[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)},
+                            {2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)},
+                            {2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)}};
+    Mat l{};
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) l[row * 4 + col] = r[row][col] * j.localScale[row * 4];
+    for (int k = 0; k < 3; ++k) l[12 + k] = j.localPos[k];
+    l[15] = 1;
+    return l;
+}
+
+// Whether two local binds are the same place, turn and size, but for the file's rounding.
+bool same_local(const Mat& a, const Mat& b) {
+    for (int i = 0; i < 15; ++i)
+        if (std::fabs(a[i] - b[i]) > (i < 12 ? 1e-3 : 1e-2)) return false;
+    return true;
+}
+
+// Takes the size out of the bind of `m`'s skinned joints from `first` on that hang, however deep, from
+// one in `resized`, and of the joints between; the place, turn and geometry stay. A vertex shared by a
+// body bone and a bone of another size is right by the glTF rules, but Blender (which also writes the
+// .fbx) gives its rest bones no size and blends the two wrongly: the Springer Kit came out three times
+// too wide there. A joint nothing is skinned to keeps its size, for the effects on it.
+void take_out_size(ModelPreview& m, size_t first, const std::vector<bool>& resized, const std::vector<bool>& skinned) {
+    const size_t n = m.joints.size();
+    std::vector<bool> under = resized, unit = skinned;
+    for (size_t i = first; i < n; ++i)
+        if (const int p = m.joints[i].parent; p >= 0 && under[static_cast<size_t>(p)]) under[i] = true;
+    for (size_t i = n; i-- > first;) {
+        unit[i] = unit[i] && under[i];
+        if (const int p = m.joints[i].parent; unit[i] && p >= 0) unit[static_cast<size_t>(p)] = true;
+    }
+    for (size_t i = first; i < n; ++i) {
+        if (!unit[i]) continue;
+        Mat w = inverse(load(m.joints[i].invWorld));
+        for (int row = 0; row < 3; ++row) {
+            double* a = &w[static_cast<size_t>(row) * 4];
+            const double len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+            if (len > 1e-12)
+                for (int k = 0; k < 3; ++k) a[k] /= len;
+        }
+        const Mat inv = inverse(w);
+        for (int k = 0; k < 16; ++k) m.joints[i].invWorld[k] = static_cast<float>(inv[static_cast<size_t>(k)]);
+    }
+    for (size_t i = first; i < n; ++i) {
+        ModelJoint& j = m.joints[i];
+        if (!under[i] || j.parent < 0) continue;
+        const float mirror[9] = {j.localScale[0], 0, 0, 0, j.localScale[4], 0, 0, 0, j.localScale[8]};
+        set_local(j, mul(inverse(load(j.invWorld)), load(m.joints[static_cast<size_t>(j.parent)].invWorld)), mirror);
+    }
+}
+
 } // namespace
 
-std::array<float, 7> local_from_bind(const ModelPreview& m, size_t joint) {
+std::array<float, 7> local_from_bind(const ModelPreview& m, size_t joint, float* scale) {
     const ModelJoint& j = m.joints[joint];
     Mat l = inverse(load(j.invWorld));
     if (j.parent >= 0) l = mul(l, load(m.joints[static_cast<size_t>(j.parent)].invWorld));
     ModelJoint tmp;
-    set_local(tmp, l);
+    set_local(tmp, l, j.localScale);  // the callers keep the joint's scale, with its mirror
+    if (scale)
+        for (int i = 0; i < 3; ++i) scale[i] = tmp.localScale[i * 4];
     return {tmp.localPos[0], tmp.localPos[1], tmp.localPos[2],
             tmp.localQuat[0], tmp.localQuat[1], tmp.localQuat[2], tmp.localQuat[3]};
 }
 
 bool attach_skinned(ModelPreview& dst, const ModelPreview& src, const std::string& src_joint,
-                    const std::string& body_joint) {
+                    const std::string& body_joint, bool even_bones) {
     const int sj = find_joint(src, src_joint);
     const int bj = find_joint(dst, body_joint);
-    if (sj < 0 || bj < 0) return false;
-    const Mat t = attach_transform(src, sj, dst, bj);
+    if ((sj < 0 && !src_joint.empty()) || bj < 0) return false;
+    const Mat t = sj >= 0 ? attach_transform(src, sj, dst, bj) : inverse(load(dst.joints[static_cast<size_t>(bj)].invWorld));
     const Mat t_inv = inverse(t);
+    std::vector<bool> weighted(src.joints.size(), false);
+    for (const ModelMeshCPU& mesh : src.meshes)
+        for (const GVertex& v : mesh.vertices)
+            for (int k = 0; k < 4; ++k)
+                if (v.bwt[k] > 0 && v.bidx[k] < weighted.size()) weighted[v.bidx[k]] = true;
+    const size_t first_joint = dst.joints.size();
+    bool named_like_the_body = false;
 
     // src joints dst already has (the shared root) collapse onto the body joint;
     // the rest are appended with their bind moved by t, roots re-parented to it.
@@ -174,8 +253,12 @@ bool attach_skinned(ModelPreview& dst, const ModelPreview& src, const std::strin
     std::vector<int> remap(src.joints.size(), bj);
     std::vector<bool> appended(src.joints.size(), false);
     for (size_t i = 0; i < src.joints.size(); ++i) {
-        if (in_dst.count(src.joints[i].name)) continue;
         ModelJoint j = src.joints[i];
+        if (in_dst.count(j.name)) {
+            if (j.parent < 0 || !weighted[i]) continue;
+            j.name = "back:" + j.name;
+            named_like_the_body = true;
+        }
         const int sp = j.parent;
         const bool parent_appended = sp >= 0 && static_cast<size_t>(sp) < i && appended[static_cast<size_t>(sp)];
         const Mat inv_world = mul(t_inv, load(j.invWorld));  // new model -> old model -> bone
@@ -213,6 +296,144 @@ bool attach_skinned(ModelPreview& dst, const ModelPreview& src, const std::strin
         add_totals(dst, mesh);
         dst.meshes.push_back(std::move(mesh));
     }
+    // Its bones can have another size than the holster (the Griffon Hatchling's 0.18): see take_out_size().
+    if (named_like_the_body || even_bones) {
+        std::vector<bool> resized(dst.joints.size(), false), skinned(dst.joints.size(), false);
+        for (size_t i = 0; i < src.joints.size(); ++i)
+            if (appended[i]) {
+                resized[static_cast<size_t>(remap[i])] = true;
+                skinned[static_cast<size_t>(remap[i])] = weighted[i];
+            }
+        take_out_size(dst, first_joint, resized, skinned);
+    }
+    return true;
+}
+
+bool pose_at_rest(ModelPreview& m, const granny::Anim& clip, float t) {
+    const size_t n = m.joints.size();
+    std::vector<granny::PoseBone> bones;
+    for (const ModelJoint& j : m.joints)
+        bones.push_back({j.name.c_str(), j.parent, j.localPos, j.localQuat, j.localScale, j.invWorld});
+    std::vector<granny::PoseXform> pose;
+    granny::composePose(bones, &clip, t, pose);
+
+    std::vector<Mat> posed(n), skin(n), turn(n);  // turn: skin for normals, its cofactors (a size of 0 has no inverse)
+    std::vector<bool> moved(n, false);
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        const granny::PoseXform& p = pose[i];
+        Mat w{};
+        for (size_t r = 0; r < 3; ++r)
+            for (size_t c = 0; c < 3; ++c) w[r * 4 + c] = p.lin[c * 3 + r];
+        for (size_t c = 0; c < 3; ++c) w[12 + c] = p.pos[c];
+        w[15] = 1;
+        posed[i] = w;
+        const Mat s = skin[i] = mul(load(m.joints[i].invWorld), w);
+        for (size_t k = 0; k < 15; ++k)
+            if (std::fabs(s[k] - (k % 5 == 0 ? 1.0 : 0.0)) > (k < 12 ? 1e-3 : 1e-2)) moved[i] = true;
+        any = any || moved[i];
+        for (size_t r = 0; r < 3; ++r)
+            for (size_t c = 0; c < 3; ++c) {
+                const size_t r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+                turn[i][r * 4 + c] = s[r1 * 4 + c1] * s[r2 * 4 + c2] - s[r1 * 4 + c2] * s[r2 * 4 + c1];
+            }
+        const double det = s[0] * turn[i][0] + s[1] * turn[i][1] + s[2] * turn[i][2];
+        const double by = std::fabs(det) > 1e-9 ? std::copysign(std::pow(std::fabs(det), -2.0 / 3), det) : 1.0;
+        for (double& v : turn[i]) v *= by;
+    }
+    if (!any) return false;
+
+    for (ModelMeshCPU& mesh : m.meshes) {
+        if (!mesh.hasSkin) continue;
+        for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+            GVertex& v = mesh.vertices[vi];
+            Mat by{}, by_n{};
+            double total = 0;
+            bool still = true;
+            for (int k = 0; k < 4; ++k) {
+                if (v.bwt[k] <= 0 || v.bidx[k] >= n) continue;
+                total += v.bwt[k];
+                still = still && !moved[v.bidx[k]];
+                for (size_t c = 0; c < 16; ++c) {
+                    by[c] += v.bwt[k] * skin[v.bidx[k]][c];
+                    by_n[c] += v.bwt[k] * turn[v.bidx[k]][c];
+                }
+            }
+            if (total <= 0 || still) continue;
+            for (double& c : by) c /= total;
+            const auto through = [](const Mat& a, float& x, float& y, float& z, bool point) {
+                double o[3], len = 0;
+                for (size_t c = 0; c < 3; ++c) {
+                    o[c] = x * a[c] + y * a[4 + c] + z * a[8 + c] + (point ? a[12 + c] : 0.0);
+                    len += o[c] * o[c];
+                }
+                len = point ? 1.0 : std::sqrt(len);
+                if (len < 1e-12) return;  // flattened to a point: the direction it had
+                x = static_cast<float>(o[0] / len); y = static_cast<float>(o[1] / len); z = static_cast<float>(o[2] / len);
+            };
+            through(by, v.px, v.py, v.pz, true);
+            through(by_n, v.nx, v.ny, v.nz, false);
+            through(by, v.tx, v.ty, v.tz, false);
+            through(by, v.bx, v.by, v.bz, false);
+            for (MorphTargetCPU& shape : mesh.morphs) {
+                if (shape.delta.size() != mesh.vertices.size() * 3) continue;
+                float* d = &shape.delta[vi * 3];
+                double o[3];
+                for (size_t c = 0; c < 3; ++c) o[c] = d[0] * by[c] + d[1] * by[4 + c] + d[2] * by[8 + c];
+                for (size_t c = 0; c < 3; ++c) d[c] = static_cast<float>(o[c]);
+            }
+        }
+    }
+
+    // The joints: the pose's place and turn, at the size each had, so a hidden part (size 0) keeps a usable bone.
+    std::vector<Mat> was(n), rest(n);
+    for (size_t i = 0; i < n; ++i) {
+        ModelJoint& j = m.joints[i];
+        const int p = j.parent >= 0 && static_cast<size_t>(j.parent) < i ? j.parent : -1;
+        was[i] = rest[i] = inverse(load(j.invWorld));
+        if (moved[i]) {
+            const Mat along = p >= 0 ? mul(mul(was[i], load(m.joints[static_cast<size_t>(p)].invWorld)), rest[static_cast<size_t>(p)])
+                                     : was[i];
+            for (size_t r = 0; r < 3; ++r) {
+                double* a = &rest[i][r * 4];
+                double had = 0, len = 0;
+                for (size_t c = 0; c < 3; ++c) had += a[c] * a[c];
+                const auto square = [&](const Mat& from) {  // row r, at right angles to the rows before it
+                    for (size_t c = 0; c < 3; ++c) a[c] = from[r * 4 + c];
+                    double full = 0;
+                    for (size_t c = 0; c < 3; ++c) full += a[c] * a[c];
+                    for (size_t q = 0; q < r; ++q) {
+                        const double* b = &rest[i][q * 4];
+                        double dot = 0, bb = 0;
+                        for (size_t c = 0; c < 3; ++c) dot += a[c] * b[c], bb += b[c] * b[c];
+                        if (bb > 0)
+                            for (size_t c = 0; c < 3; ++c) a[c] -= b[c] * dot / bb;
+                    }
+                    len = 0;
+                    for (size_t c = 0; c < 3; ++c) len += a[c] * a[c];
+                    return len > 1e-8 * had && len > 1e-6 * full;
+                };
+                if (!square(posed[i]) && !square(along)) square(was[i]);
+                if (len > 0)
+                    for (size_t c = 0; c < 3; ++c) a[c] *= std::sqrt(had / len);
+            }
+            for (size_t c = 0; c < 3; ++c) {
+                rest[i][12 + c] = posed[i][12 + c];
+                j.pos[c] = static_cast<float>(rest[i][12 + c]);
+            }
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        ModelJoint& j = m.joints[i];
+        const int p = j.parent >= 0 && static_cast<size_t>(j.parent) < n && j.parent != static_cast<int>(i) ? j.parent : -1;
+        if (moved[i]) {
+            const Mat inv = inverse(rest[i]);
+            for (size_t k = 0; k < 16; ++k) j.invWorld[k] = static_cast<float>(inv[k]);
+        }
+        if (!moved[i] && (p < 0 || !moved[static_cast<size_t>(p)])) continue;
+        const float mirror[9] = {j.localScale[0], 0, 0, 0, j.localScale[4], 0, 0, 0, j.localScale[8]};
+        set_local(j, p >= 0 ? mul(rest[i], inverse(rest[static_cast<size_t>(p)])) : rest[i], mirror);
+    }
     return true;
 }
 
@@ -229,7 +450,9 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
     // order (so a parent is always mapped before its children).
     std::unordered_map<std::string, int> by_name;
     for (size_t i = 0; i < dst.joints.size(); ++i) by_name.emplace(dst.joints[i].name, static_cast<int>(i));
+    const int own = static_cast<int>(dst.joints.size());
     std::vector<int> remap(src.joints.size(), 0);
+    std::vector<bool> resized(dst.joints.size(), false);
     for (size_t i = 0; i < src.joints.size(); ++i) {
         auto it = by_name.find(src.joints[i].name);
         if (it != by_name.end()) {
@@ -238,6 +461,19 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
         }
         ModelJoint j = src.joints[i];
         j.parent = (j.parent >= 0 && static_cast<size_t>(j.parent) < i) ? remap[static_cast<size_t>(j.parent)] : -1;
+        // Hung from a joint dst has: its local bind is measured from dst's copy. src's own can have another
+        // size (the Holographic Dragon Wings' spine is 0.36 of the body's), and then the bones stood
+        // 2.78 times too far out while the geometry was right.
+        bool other_size = false;
+        if (j.parent >= 0 && j.parent < own) {
+            const Mat l = mul(inverse(load(j.invWorld)), load(dst.joints[static_cast<size_t>(j.parent)].invWorld));
+            if (!same_local(l, local_matrix(j))) {
+                const float was[9] = {j.localScale[0], 0, 0, 0, j.localScale[4], 0, 0, 0, j.localScale[8]};
+                set_local(j, l, was);
+                for (int k = 0; k < 3; ++k) other_size |= std::fabs(j.localScale[k * 4] - was[k * 4]) > 1e-3f;
+            }
+        }
+        resized.push_back(other_size);
         remap[i] = static_cast<int>(dst.joints.size());
         by_name.emplace(j.name, remap[i]);
         dst.joints.push_back(std::move(j));
@@ -252,6 +488,14 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
                     if (b < remap.size()) b = static_cast<uint32_t>(remap[b]);
         add_totals(dst, mesh);
         dst.meshes.push_back(std::move(mesh));
+    }
+    if (std::find(resized.begin(), resized.end(), true) != resized.end()) {
+        std::vector<bool> skinned(dst.joints.size(), false);
+        for (size_t i = first; i < dst.meshes.size(); ++i)
+            for (const GVertex& v : dst.meshes[i].vertices)
+                for (int k = 0; k < 4; ++k)
+                    if (v.bwt[k] > 0 && v.bidx[k] < skinned.size()) skinned[v.bidx[k]] = true;
+        take_out_size(dst, static_cast<size_t>(own), resized, skinned);
     }
     return first;
 }

@@ -330,7 +330,7 @@ MapPropPictures::MapPropPictures(Make make) : s_(std::make_shared<State>()) {
             if (s->stop) return;
             const MapPropWant w = std::move(s->todo.front());
             s->todo.erase(s->todo.begin());
-            s->in_hand = w.file_id;
+            s->in_hand = w.model;
             lock.unlock();
             MapPropPicture p;
             try {
@@ -338,7 +338,7 @@ MapPropPictures::MapPropPictures(Make make) : s_(std::make_shared<State>()) {
             } catch (...) {
                 p = {};   // nothing to show for it
             }
-            p.file_id = w.file_id;
+            p.model = w.model;
             lock.lock();
             s->in_hand.reset();
             if (s->stop) return;
@@ -363,9 +363,9 @@ void MapPropPictures::want(const std::vector<MapPropWant>& list) {
         s_->todo.clear();
         std::unordered_set<uint32_t> seen;
         if (s_->in_hand) seen.insert(*s_->in_hand);
-        for (const MapPropPicture& p : s_->done) seen.insert(p.file_id);
+        for (const MapPropPicture& p : s_->done) seen.insert(p.model);
         for (const MapPropWant& w : list)
-            if (seen.insert(w.file_id).second) s_->todo.push_back(w);
+            if (seen.insert(w.model).second) s_->todo.push_back(w);
     }
     s_->cv.notify_all();
 }
@@ -380,13 +380,36 @@ size_t MapPropPictures::waiting() const {
     return s_->todo.size() + (s_->in_hand ? 1 : 0);
 }
 
+castlemist::world::PropSwap map_prop_look(const castlemist::world::WorldScene& scene, const std::vector<uint32_t>& props) {
+    std::map<castlemist::world::PropSwap, size_t> seen;
+    castlemist::world::PropSwap best;
+    size_t most = 0;
+    for (uint32_t i : props) {
+        if (i >= scene.props.size()) continue;
+        const castlemist::world::PropInstance& p = scene.props[i];
+        castlemist::world::PropSwap b;
+        std::copy(std::begin(p.blit), std::end(p.blit), b.blit.begin());
+        b.color = castlemist::world::placed_color(p.color);
+        const size_t n = ++seen[b];
+        if (n > most) { most = n; best = b; }
+    }
+    return best;
+}
+
 MapPropPicture make_map_prop_picture(Gw2Dat& dat, const MapPropWant& want, int size) {
     MapPropPicture out;
-    out.file_id = want.file_id;
+    out.model = want.model;
     try {
         std::shared_ptr<const ModelPreview> src = want.preview;
         if (!src)
-            src = load_model_by_fileid(dat, want.file_id, ModelLoadOptions{/*wantGame=*/false, /*decodeTextures=*/false});
+        {
+            MaterialBlendWords words;   // which materials take the colour
+            ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+            opts.permutation = want.permutation;
+            opts.blendWords = &words;
+            opts.clothMeshes = true;
+            src = load_model_by_fileid(dat, want.file_id, opts);
+        }
         if (!src || size <= 0) return out;
         // Only the meshes the model view shows first (no far stand-ins over them), and
         // only the textures those use.
@@ -410,7 +433,11 @@ MapPropPicture make_map_prop_picture(Gw2Dat& dat, const MapPropWant& want, int s
             const int t = m.materialIndex < p.materials.size() ? p.materials[m.materialIndex].diffuseTex : -1;
             if (t >= 0 && static_cast<size_t>(t) < p.textures.size() && p.textures[static_cast<size_t>(t)].width == 0) {
                 CappedTexture c;
-                decode_texture_capped(dat, src->textures[static_cast<size_t>(t)].fileId, 128, c);
+                const ModelMaterialCPU& mat = p.materials[m.materialIndex];
+                const uint32_t own = src->textures[static_cast<size_t>(t)].fileId;
+                const uint32_t file = castlemist::world::swapped_texture(mat.blitSlots, own, want.look.blit);
+                decode_texture_capped(dat, file, 128, c);
+                if (c.mips.empty() && file != own) decode_texture_capped(dat, own, 128, c);
                 if (!c.mips.empty() && c.width > 0 && c.height > 0 &&
                     c.mips[0].size() >= static_cast<size_t>(c.width) * static_cast<size_t>(c.height) * 4) {
                     ModelTextureCPU& d = p.textures[static_cast<size_t>(t)];
@@ -420,6 +447,11 @@ MapPropPicture make_map_prop_picture(Gw2Dat& dat, const MapPropWant& want, int s
                     // Alpha that is not a cut-out mask (gloss, mostly) must not punch holes.
                     if (!c.hasCutout)
                         for (size_t k = 3; k < d.rgba.size(); k += 4) d.rgba[k] = 255;
+                    if (mat.placement_tints() && want.look.color != std::array<uint8_t, 4>{}) {
+                        const std::array<float, 4> tint = castlemist::world::model_color(want.look.color);
+                        for (size_t k = 0; k < d.rgba.size(); ++k)
+                            if (k % 4 != 3) d.rgba[k] = static_cast<uint8_t>(std::min(255.0f, static_cast<float>(d.rgba[k]) * 2.0f * tint[k % 4]));
+                    }
                 }
             }
             p.meshes.push_back(std::move(m));
@@ -497,7 +529,20 @@ bool map_prop_effect_only(uint32_t model) {
     });
 }
 
-MapPropWant map_prop_want(const MapPropModel& m) { return {m.file_id, mapwin_model_preview(m.model)}; }
+bool map_prop_hidden(uint32_t model) {
+    const std::shared_ptr<const ModelPreview> p = mapwin_model_preview(model);
+    return p && p->placedHidden;
+}
+
+MapPropWant map_prop_want(const MapPropModel& m) {
+    MapPropWant w{m.model, m.file_id, mapwin_model_preview(m.model), 0, {}};
+    MapWinPropSource s;
+    if (mapwin_prop_source(s)) {
+        if (m.model < s.scene->models.size()) w.permutation = s.scene->models[m.model].permutation;
+        w.look = map_prop_look(*s.scene, m.props);
+    }
+    return w;
+}
 
 std::vector<uint32_t> map_prop_placements(const MapPropModel& m, std::optional<uint32_t> from) {
     MapWinPropSource s;

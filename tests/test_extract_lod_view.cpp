@@ -5,6 +5,7 @@
 #include "test_framework.h"
 
 #include "castlemist/extract/model_lod_view.h"
+#include "../tools/sweep/lod_copies.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,24 @@ ModelMeshCPU mesh(int tris, std::vector<int> lodTris = {}, uint32_t flags = 0) {
     m.indices.assign(size_t(tris) * 3, 0);
     for (int t : lodTris) m.lodIndices.emplace_back(size_t(t) * 3, 0);
     m.meshFlags = flags;
+    return m;
+}
+
+/// A ball of radius 1 around (@p x, 0, 0), @p n steps from pole to pole.
+ModelMeshCPU ball(int n, float x = 0, uint32_t flags = 0) {
+    ModelMeshCPU m;
+    m.meshFlags = flags;
+    for (int i = 0; i <= n; ++i)
+        for (int k = 0; k <= 2 * n; ++k) {
+            const float a = 3.14159265f * float(i) / float(n), b = 3.14159265f * float(k) / float(n);
+            GVertex v{};
+            v.px = x + std::sin(a) * std::cos(b), v.py = std::sin(a) * std::sin(b), v.pz = std::cos(a);
+            m.vertices.push_back(v);
+        }
+    const auto w = uint32_t(2 * n + 1);
+    for (uint32_t i = 0; i < uint32_t(n); ++i)
+        for (uint32_t k = 0; k + 1 < w; ++k)
+            for (uint32_t at : {i * w + k, i * w + k + 1, i * w + k + w, i * w + k + 1, i * w + k + w + 1, i * w + k + w}) m.indices.push_back(at);
     return m;
 }
 
@@ -487,4 +506,45 @@ CM_TEST(lod_view, overlays_go_on_the_middle_copy) {
     CHECK_EQ(castlemist::extract::lod_view_primary_copy(4), 1);
     CHECK_EQ(castlemist::extract::lod_view_primary_copy(5), 2);
     CHECK_NEAR(lod_view_offset(castlemist::extract::lod_view_primary_copy(3), 3, 2.0f), 0.0f, 1e-6f);
+}
+
+// The sweep's measurement of unmarked low-detail copies (tools/sweep/lod_copies.h).
+CM_TEST(lod_view, sweep_finds_low_copies) {
+    using castlemist::sweep::find_lod_copies;
+    ModelPreview m;
+    m.meshes = {ball(24), ball(8)};
+    auto c = find_lod_copies(m);
+    CHECK_EQ(c.size(), size_t(1));
+    CHECK(!c.empty() && c[0].low == 1 && c[0].of == 0 && c[0].lowPlaces * 4 < c[0].fullPlaces);
+    ModelMeshCPU sides = ball(12);               // a two-sided layer over a one-sided one: twice the vertices, the same places
+    sides.vertices.insert(sides.vertices.end(), sides.vertices.begin(), sides.vertices.end());
+    const std::vector<uint32_t> front = sides.indices;
+    for (size_t i = 0; i < front.size(); i += 3)
+        for (uint32_t at : {front[i], front[i + 2], front[i + 1]}) sides.indices.push_back(at + uint32_t(sides.vertices.size() / 2));
+    m.meshes = {sides, ball(12)};
+    c = find_lod_copies(m);
+    CHECK(c.size() == 1 && c[0].lowPlaces == c[0].fullPlaces);
+    m.meshes = {ball(24), ball(20)};             // nearly as many vertices: two layers, not a copy
+    CHECK(find_lod_copies(m).empty());
+    m.meshes = {ball(24), ball(8, 0.5f)};        // somewhere else
+    CHECK(find_lod_copies(m).empty());
+    ModelMeshCPU hoop = ball(8);                 // the same box, but only a part of the surface
+    hoop.indices.erase(hoop.indices.begin() + 16 * 6, hoop.indices.end() - 16 * 6);
+    m.meshes = {ball(24), hoop};
+    CHECK(find_lod_copies(m).empty());
+    // One mesh for two balls: a copy of both together. A marked one is found the same way,
+    // and is never the full mesh another one copies.
+    ModelMeshCPU both = ball(8, -2);
+    const ModelMeshCPU second = ball(8, 2);
+    for (uint32_t k : second.indices) both.indices.push_back(k + uint32_t(both.vertices.size()));
+    both.vertices.insert(both.vertices.end(), second.vertices.begin(), second.vertices.end());
+    both.meshFlags = kMeshFlagLodProxy;
+    m.meshes = {ball(24, -2), ball(24, 2), both};
+    c = find_lod_copies(m);
+    CHECK(c.size() == 1 && c[0].low == 2 && c[0].of == -1 && !c[0].anyState);
+    m.meshes[0].visBone = 5;                     // one ball only in a state of its own
+    c = find_lod_copies(m);
+    CHECK(c.size() == 1 && c[0].anyState);
+    m.meshes = {ball(24, 0, kMeshFlagLodProxy), ball(8)};
+    CHECK(find_lod_copies(m).empty());
 }

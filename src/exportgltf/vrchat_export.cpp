@@ -229,14 +229,30 @@ json cloth_json(const ModelPreview& model, size_t i) {
                 {"drag", best->drag}, {"rigidness", best->rigidness}};
 }
 
+/// One material's maps with their PNGs made; the pictures themselves are gone.
+struct PreparedMaps {
+    MaterialShading shading;
+    MaterialMaps maps;
+    std::map<const MapSlot*, PngBytes> pngs;   ///< by the slot in `maps`
+};
+
+/// Every map MapWriter::write may be asked for.
+std::vector<MapSlot*> map_slots(MaterialMaps& m) {
+    std::vector<MapSlot*> s{&m.baseColor, &m.normal, &m.packed, &m.emissionMap, &m.emissionMask, &m.emissionBaked,
+                            &m.distortion, &m.decal, &m.decalMask, &m.alphaMask, &m.rim.mask, &m.projector};
+    for (MaterialMaps::Extra& x : m.extras) s.push_back(&x.slot);
+    return s;
+}
+
 /// Writes one material's maps under `Textures/` and builds their JSON.
 class MapWriter {
 public:
     MapWriter(const fs::path& folder, std::string matFile, std::vector<std::string>& warnings,
               std::vector<TextureIssue>& issues, uint32_t modelFileId, const ModelMaterialCPU& material,
-              SharedImagePool* pool, std::string poolPrefix)
+              SharedImagePool* pool, std::string poolPrefix, const std::map<const MapSlot*, PngBytes>& pngs)
         : folder_(folder), matFile_(std::move(matFile)), warnings_(warnings), issues_(issues),
-          modelFileId_(modelFileId), material_(material), pool_(pool), poolPrefix_(std::move(poolPrefix)) {}
+          modelFileId_(modelFileId), material_(material), pool_(pool), poolPrefix_(std::move(poolPrefix)),
+          pngs_(pngs) {}
 
     /// The map's JSON ({file, uv, fileId, source}), or null when it is not
     /// present or its PNG could not be written (with a warning). With a pool
@@ -246,7 +262,7 @@ public:
     /// Poiyomi role's name ("projector" and "Projector" are one file on Windows).
     json write(const MapSlot& slot, const std::string& suffix, bool extra = false) {
         if (!slot.present) return json();
-        const std::vector<uint8_t> png = encode_png(slot.tex);
+        const std::vector<uint8_t>& png = *pngs_.at(&slot);
         std::string rel;
         if (pool_) {
             std::string err;
@@ -317,15 +333,16 @@ private:
     std::set<std::string> suffixes_;
     SharedImagePool* pool_;
     std::string poolPrefix_;
+    const std::map<const MapSlot*, PngBytes>& pngs_;
 };
 
 /// Task 15d: the Poiyomi side of a material's key -- its materials.json entry
 /// without the display fields (name, fileName), the per-model ones
-/// (usedByMeshes, warnings) and, from the world export, `world` (dark decal,
+/// (usedByMeshes, warnings, look) and, from the world export, `world` (dark decal,
 /// uvScroll). Re-parsed as nlohmann::json, so the keys are sorted.
 std::string key_input(const json& entry, const nlohmann::json& world) {
     nlohmann::json j = nlohmann::json::parse(entry.dump(-1, ' ', false, json::error_handler_t::replace));
-    for (const char* k : {"name", "fileName", "usedByMeshes", "warnings"}) j.erase(k);
+    for (const char* k : {"name", "fileName", "usedByMeshes", "warnings", "look"}) j.erase(k);
     // WP04 (docs/research/gw2-shader-facts.md "Reserved, and key_input"): the shader facts and the Unity
     // routing record never enter the key, so adding them does not churn the Unity material cache.
     // WP07: nor the shaderFacts reference that replaced the inline object.
@@ -465,6 +482,56 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
     std::vector<size_t> triangles(model.materials.size(), 0);
     for (const ModelMeshCPU& m : model.meshes)
         if (m.materialIndex < triangles.size()) triangles[m.materialIndex] += m.indices.size() / 3;
+    // A look (world_looks.h) is drawn by the meshes of the material it changes.
+    const auto drawn_as = [&](size_t i) {
+        return i < opts.lookOf.size() && opts.lookOf[i] >= 0 ? static_cast<size_t>(opts.lookOf[i]) : i;
+    };
+
+    // The maps and their PNGs: all materials now, on all cores, each picture once; or, in the
+    // world export (which writes many models at once), each material at its turn below.
+    const bool parallel = !opts.generatedMaps && !opts.gltf.sharedImages && !opts.gltf.generatedImages;
+    const auto pngs = std::make_shared<ExportPngs>();
+    const auto cancelled = [&] {
+        if (!opts.gltf.cancel || !opts.gltf.cancel->load()) return false;
+        r.error = "export cancelled";
+        return true;
+    };
+    if (parallel) pngs->encode_textures(model.textures, opts.gltf.cancel);
+    if (cancelled()) return r;
+    pngs->metalRough.resize(model.materials.size());
+    std::vector<PreparedMaps> prepared(model.materials.size());
+    auto prepare = [&](size_t first, size_t last) {
+        encode_built_images(
+            parallel ? &pngs->cache : nullptr, first, last,
+            [&](size_t i) { return maps_bytes(model, model.materials[i]); },
+            [&](size_t i, std::vector<ImageJob>& jobs) {
+                const ModelMaterialCPU& mat = model.materials[i];
+                PreparedMaps& p = prepared[i];
+                p.shading = material_shading(mat);
+                // 2026-11-02: with no game shader the glTF clips a diffuse whose alpha cuts (material_export.cpp:
+                // MASK); the preset follows it. A character atlas (the Mad Prince's hair strands, cut-out armour) was
+                // Opaque here, so Unity drew the strands as solid cards.
+                BlendInfo& blend = p.shading.blend;
+                if (!mat.hasRenderState && blend.preset == BlendPreset::Opaque && mat.diffuseTex >= 0 &&
+                    mat.diffuseTex < static_cast<int>(model.textures.size()) &&
+                    model.textures[static_cast<size_t>(mat.diffuseTex)].hasCutout)
+                    blend.preset = blend.nearest = BlendPreset::Cutout;
+                p.maps = build_material_maps(model, mat, blend, *p.shading.profile);
+                ExportPngs::MetalRough& mr = pngs->metalRough[i];   // the .glb's, from the same packed map
+                if (mat.hasRenderState && mat.metalRoughTex < 0) {
+                    mr.ready = true;
+                    mr.uv = p.maps.packed.uv;
+                    const ModelTextureCPU& packed = p.maps.packed.tex;
+                    if (p.maps.packed.present)
+                        jobs.push_back({packed.width, packed.height, metal_rough_pixels(packed), &mr.png});
+                }
+                for (MapSlot* s : map_slots(p.maps))
+                    if (s->present) jobs.push_back({s->tex.width, s->tex.height, std::move(s->tex.rgba), &p.pngs[s]});
+            },
+            opts.gltf.cancel);
+    };
+    if (parallel) prepare(0, prepared.size());
+    if (cancelled()) return r;
 
     std::set<std::string> takenNames;
     json materials = json::array();
@@ -472,17 +539,11 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
         const ModelMaterialCPU& mat = model.materials[i];
         const std::string matName = material_name(mat);
         const std::string matFile = unique_name(safe_file_name(matName), takenNames);
-        MaterialShading shading = material_shading(mat);
-        // 2026-11-02: with no game shader the glTF clips a diffuse whose alpha cuts (material_export.cpp:
-        // MASK); the preset follows it. A character atlas (the Mad Prince's hair strands, cut-out armour) was
-        // Opaque here, so Unity drew the strands as solid cards.
-        if (!mat.hasRenderState && shading.blend.preset == BlendPreset::Opaque && mat.diffuseTex >= 0 &&
-            mat.diffuseTex < static_cast<int>(model.textures.size()) &&
-            model.textures[static_cast<size_t>(mat.diffuseTex)].hasCutout)
-            shading.blend.preset = shading.blend.nearest = BlendPreset::Cutout;
-        const ShaderProfile& profile = *shading.profile;
-        const BlendInfo& blend = shading.blend;
-        MaterialMaps maps = build_material_maps(model, mat, blend, profile);
+        if (!parallel) prepare(i, i + 1);
+        PreparedMaps& ready = prepared[i];
+        const ShaderProfile& profile = *ready.shading.profile;
+        const BlendInfo& blend = ready.shading.blend;
+        MaterialMaps& maps = ready.maps;
 
         std::vector<std::string> warnings = std::move(maps.warnings);
         if (!mat.hasRenderState)
@@ -495,7 +556,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
                                "', use the raw factors in \"blend\" (Advanced Blending)");
 
         MapWriter mw(folder, matFile, warnings, r.missingTextures, modelFileId, mat,
-                     opts.generatedMaps.get(), opts.generatedMapsPrefix);
+                     opts.generatedMaps.get(), opts.generatedMapsPrefix, ready.pngs);
         json jm{{"baseColor", mw.write(maps.baseColor, "BaseColor")},
                 {"normal", mw.write(maps.normal, "Normal")}};
         json packed = mw.write(maps.packed, "Packed");
@@ -610,7 +671,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             {"fileName", matFile},
             {"amat", mat.materialFile ? json(mat.materialFile) : json()},
             {"profile", profile.name},
-            {"usedByMeshes", triangles[i] > 0},
+            {"usedByMeshes", triangles[drawn_as(i)] > 0},
             {"renderPreset", poiyomi_preset_name(blend.preset)},
             {"preset", poiyomi_preset_name(blend.nearest)},
             {"mode", poiyomi_mode_value(blend)},
@@ -620,6 +681,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             // Only shaders clipping on the diffuse alpha were disassembled to this
             // threshold; a cutout layer's 0.5 lives in maps.alphaMask.cutoff.
             {"alphaCutoffIsDefault", !profile.clips},
+            {"thinPaint", diffuse_alpha_blends(model, mat, blend, profile)},  // baseColor alpha is a thickness, no depth
             {"renderQueueOffset", mat.sortLayer},  // draw order from the material's sort layer
             {"sortOrder", mat.sortOrder},           // raw
             {"cull", mat.isEffect ? "Off" : "Back"},
@@ -640,7 +702,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             {"constAnims", const_anims_json(model, mat)},
             // ... and some texture UVs (ModelAnimationData.uvAnimData): 499261's vines grow in.
             {"uvAnims", uv_anims_json(model, mat)},
-            {"cloth", cloth_json(model, i)},
+            {"cloth", cloth_json(model, drawn_as(i))},
             // 2026-11-10: the textures a map placement may swap (blit name -> the fileId it replaces; the
             // manifest's instances[].blit gives the swaps)
             {"blit", [&] {
@@ -655,13 +717,16 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             const std::string facts = shader_facts_entry(mat, profile).dump(-1, ' ', false, json::error_handler_t::replace);
             m["shaderFactsRef"] = facts_table->add(facts);
         }
+        if (drawn_as(i) != i) m["look"] = {{"of", drawn_as(i)}};
         materials.push_back(std::move(m));
         for (const std::string& w : warnings) r.warnings.push_back(matName + ": " + w);
+        ready = PreparedMaps{};
     }
 
     const fs::path glb = folder / u8path(modelName + ".glb");
     GltfExportOptions gopts = opts.gltf;
     gopts.modelFileId = modelFileId;
+    gopts.pngs = pngs;
     if (opts.materialKeys) {
         gopts.materialKeyInputs.clear();
         for (size_t i = 0; i < materials.size(); ++i)

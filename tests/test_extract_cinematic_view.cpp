@@ -541,32 +541,31 @@ CM_TEST(cinematic_view, movie_bindings_survive_reuse_and_cues_are_not_load_times
 CM_TEST(cinematic_view, channels_depend_on_version_and_group) {
     CHECK_EQ(std::string(cinematic_channel(31, 12, 39).label), "load text");
     // v9 numbers types from 12 up one lower (base 346883); no v10 to v14 file is known.
-    CHECK_EQ(std::string(cinematic_channel(9, 9, 29).label), "scale");
-    CHECK_EQ(std::string(cinematic_channel(9, 9, 26).label), "angle");
-    CHECK_EQ(std::string(cinematic_channel(9, 9, 23).label), "position");
+    CHECK_EQ(std::string(cinematic_channel(9, 9, 29).label), "size");
+    CHECK_EQ(std::string(cinematic_channel(9, 9, 26).label), "pitch");
+    CHECK_EQ(std::string(cinematic_channel(9, 9, 23).label), "position x");
     CHECK_EQ(std::string(cinematic_channel(9, 8, 21).label), "opacity");
     CHECK_EQ(std::string(cinematic_channel(9, 9, 7).label), "tint");
-    CHECK_EQ(std::string(cinematic_channel(15, 9, 30).label), "scale");
+    CHECK_EQ(std::string(cinematic_channel(15, 9, 30).label), "size");
     CHECK_EQ(std::string(cinematic_channel(12, 9, 29).confidence), "unknown");
     CHECK_EQ(std::string(cinematic_channel(36, 12, 39).confidence), "unknown");
     CHECK_EQ(std::string(cinematic_channel(36, 12, 40).confidence), "strong");
     CHECK_EQ(std::string(cinematic_channel(36, 8, 40).confidence), "unknown");
-    CHECK_EQ(std::string(cinematic_channel(36, 2, 13).confidence), "tentative");
+    CHECK_EQ(std::string(cinematic_channel(36, 2, 13).confidence), "strong");
     CHECK_EQ(std::string(cinematic_channel(35, 14, 50).label), "gain");
     CHECK_EQ(std::string(cinematic_channel(36, 14, 50).label), "unknown");
     CHECK_EQ(std::string(cinematic_channel(37, 6, 7).label), "unknown");
 }
 
 CM_TEST(cinematic_view, seeks_hold_endpoints_and_resolve_ties_in_source_order) {
-    const std::vector<CinematicCurveKey> curve{{-2, 0, 0, 8}, {0, 0, -8, 0},
+    // Both slopes of a stretch are on the key it starts at: 8 out, -8 in.
+    const std::vector<CinematicCurveKey> curve{{-2, 0, -8, 8}, {0, 0, 99, 99},
                                                 {0, 3, 0, 0}, {1, 5, 0, 0}};
-    using enum CinematicTangents;
-    CHECK_EQ(cinematic_curve_at(curve, 5, PerSecond), 5.0);
-    CHECK_EQ(cinematic_curve_at(curve, -1, Normalized), 2.0); // unclamped overshoot
-    CHECK_EQ(cinematic_curve_at(curve, -1, PerSecond), 4.0);
-    CHECK_EQ(cinematic_curve_at(curve, 0.5, PerSecond), 4.0);
-    CHECK_EQ(cinematic_curve_at(curve, 0, PerSecond), 3.0);
-    CHECK_EQ(cinematic_curve_at(curve, -3, Normalized), 0.0);
+    CHECK_EQ(cinematic_curve_at(curve, 5), 5.0);
+    CHECK_EQ(cinematic_curve_at(curve, -1), 2.0); // unclamped overshoot
+    CHECK_EQ(cinematic_curve_at(curve, 0.5), 4.0);
+    CHECK_EQ(cinematic_curve_at(curve, 0), 3.0);
+    CHECK_EQ(cinematic_curve_at(curve, -3), 0.0);
     const std::vector<CinematicFlagKey> flags{{-2, 0}, {-1, 1}, {0, 1}, {0, 0}};
     CHECK_EQ(cinematic_flag_at(flags, 2), 0.f);
     CHECK_EQ(cinematic_flag_at(flags, -1), 1.f);

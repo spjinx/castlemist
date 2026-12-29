@@ -132,7 +132,7 @@ std::vector<uint32_t> parse_amsp_sound_ids(const std::vector<uint8_t>& d, const 
 }
 
 // Load the AMSP's referenced ASND sounds into result.audio_clips. Returns true if any
-// playable sound was found. Builds a fileId->baseId map once (O(1) lookups).
+// playable sound was found.
 bool build_amsp_audio(const std::vector<uint8_t>& amsp, const std::string& dat_path, ExtractedEntry& result,
                       std::string* why) {
     const auto tpl = castlemist::tpl::get_or_auto_load();
@@ -141,8 +141,9 @@ bool build_amsp_audio(const std::vector<uint8_t>& amsp, const std::string& dat_p
     Gw2Dat dat;
     try { load_dat_file(dat, dat_path); } catch (const std::exception&) { return false; }
     std::unordered_map<uint32_t, uint32_t> fid2base;
-    fid2base.reserve(dat.mft_file_id_data_list.size() * 2);
-    for (const auto& e : dat.mft_file_id_data_list) fid2base[e.file_id] = e.base_id;
+    for (uint32_t fid : ids) fid2base.emplace(fid, 0);   // 0: not in the archive
+    for (const auto& e : dat.mft_file_id_data_list)
+        if (const auto it = fid2base.find(e.file_id); it != fid2base.end()) it->second = e.base_id;
 
     for (uint32_t fid : ids) {
         auto it = fid2base.find(fid);

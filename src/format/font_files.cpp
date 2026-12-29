@@ -125,6 +125,12 @@ size_t afnt_range_size(int slot) {
     return kRanges[slot].last - kRanges[slot].first + 1;
 }
 
+int afnt_slot_of_char(uint32_t c) {
+    for (int s = 0; s < kAfntSlots; ++s)
+        if (c >= kRanges[s].first && c <= kRanges[s].last) return s;
+    return -1;
+}
+
 std::vector<int> afnt_slots_of_count(size_t glyphs) {
     std::vector<int> out;
     for (int s = 0; s < kAfntSlots; ++s)

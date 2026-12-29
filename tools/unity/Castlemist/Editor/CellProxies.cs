@@ -753,7 +753,7 @@ namespace Castlemist
             tex.Apply();
             RenderTexture.active = prev;
             RenderTexture.ReleaseTemporary(rt);
-            Color tint = m.HasProperty("_Color") ? m.GetColor("_Color").linear : Color.white;
+            Color tint = (m.HasProperty("_Color") ? m.GetColor("_Color").linear : Color.white) * CastlemistMaterials.LayerBaseTint(m).linear;
             t = new Tex { Px = tex.GetPixels(), St = m.GetTextureScale("_MainTex") is Vector2 sc && m.GetTextureOffset("_MainTex") is Vector2 of ? new Vector4(sc.x, sc.y, of.x, of.y) : new Vector4(1, 1, 0, 0) };
             for (int i = 0; i < t.Px.Length; ++i) { Color p = t.Px[i] * tint; p.a = 1f; t.Px[i] = p; }
             Object.DestroyImmediate(tex);
@@ -788,6 +788,7 @@ namespace Castlemist
                 c = w > 1e-4f ? sum / w : Color.grey;
             }
             if (m.HasProperty("_Color")) c *= m.GetColor("_Color").linear;
+            c *= CastlemistMaterials.LayerBaseTint(m).linear;
             c.a = 1f;
             cache[m] = c;
             return c;

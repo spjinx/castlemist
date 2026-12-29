@@ -2,7 +2,9 @@
 /// @brief File commands: open, export, load template/keys, search and filters.
 
 #include "detail/app_state.h"
+#include "detail/atlas_export.h"
 #include "detail/content_links.h"
+#include "detail/homestead_open.h"
 #include "detail/index_build.h"
 #include "detail/popup_host.h"
 #include "detail/setup_locations.h"
@@ -10,6 +12,7 @@
 #include "castlemist/ui/export_jobs.h"
 #include "castlemist/core/packfile.h"
 #include "castlemist/core/text.h"
+#include "castlemist/core/write_atomic.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,7 +23,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <optional>
+#include <system_error>
 #include <thread>
 
 #include "castlemist/db/archive_identity.h"
@@ -44,6 +49,7 @@
 #include "castlemist/world/dat_read.h"
 #include "castlemist/world/load_world.h"
 #include "castlemist/world/map_sounds.h"
+#include "detail/background_open.h"
 #include "detail/particle_browser.h"
 
 namespace castlemist::ui {
@@ -54,12 +60,13 @@ uint64_t g_archive_generation = 0;  // archive_generation(); UI thread only
 
 uint64_t archive_generation() { return g_archive_generation; }
 
-void on_archive_installed() {
+void on_archive_installed(std::string revision) {
     ++g_archive_generation;
     // Every index lookup from now on must come from a complete index of exactly this
     // revision (N10): bind it, so an index of another archive or an unverified one
     // stops answering instead of routing lookups to the wrong entries.
-    castlemist::db::bind_archive(castlemist::db::archive_identity_of(g_app->data_gw2).to_string());
+    if (revision.empty()) revision = castlemist::db::archive_identity_of(g_app->data_gw2).to_string();
+    castlemist::db::bind_archive(revision);
     // The content map is keyed the same way: one built from another archive stops
     // answering (now, or on its next use once the fetch still reading it ends).
     retire_stale_content_map();
@@ -80,6 +87,7 @@ void on_archive_installed() {
         // revision reopened): date it for this archive.
         start_asset_ages(castlemist::db::path());
     }
+    if (const auto& again = shell::tool_openers().whats_new_again) again();
     request_data_status_refresh();
 }
 
@@ -98,7 +106,7 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
     return ok;
 }
 
-void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
+void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path, std::string revision) {
     // Invalidate any extraction still in flight from the previous archive.
     g_app->preview_request.invalidate();
     cancel_preview_extract();
@@ -112,12 +120,13 @@ void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
     // From here the old archive's base ids name nothing: the shell compares this
     // generation before it opens an id picked from rows it has not yet replaced.
     shell::next_archive_generation();
+    next_names_epoch();
     g_app->data_gw2 = std::move(fresh);
     // A loose file shown before goes too: its path would otherwise bring its details
     // back at the next names refresh.
     g_app->drop_entry();
     g_app->dat_loaded = true;
-    on_archive_installed();
+    on_archive_installed(std::move(revision));
     if (const auto& editor = shell::tool_openers().char_editor_archive; editor && editor())
         ensure_content_map(g_app->hwnd_main);   // as opening it does
 
@@ -149,7 +158,8 @@ void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
         shell::notify(installed);
     }
     // on_archive_installed() may have put "Index not used: ..." in the status label;
-    // nothing below overwrites it.
+    // nothing below overwrites it (a map is built again only with an index in use).
+    renew_content_map(hwnd);
 }
 
 void do_open_file(HWND hwnd) {
@@ -331,6 +341,7 @@ void start_index_publish(HWND hwnd, IndexJob& job, bool recovery_only) {
     // connections, and the new file cannot be moved over it while it does: cancel it and
     // keep jobs off the index until the publish is over (asset_ages_ui.cpp).
     hold_asset_ages_for_publish();
+    settle_background_reads();   // one may still read the index that is about to be replaced
     if (archive_generation() == job.archive_gen && castlemist::db::is_open_file(job.out)) {
         job.reopen_path = castlemist::db::path();
         reject_open_index();
@@ -492,6 +503,7 @@ void do_build_index(HWND hwnd) {
 bool start_index_build(HWND hwnd, const std::wstring& dat_w, const std::wstring& out, bool open_when_done,
                        std::optional<std::string> expected_destination) {
     if (g_index_job) return false;
+    settle_background_reads();
     castlemist::db::BuildOptions opt;
     // The native .dat reader accepts the Windows narrow path used to open the archive.
     opt.dat_path = castlemist::core::to_ansi(dat_w);
@@ -565,10 +577,14 @@ void on_index_build_done(HWND hwnd, WPARAM job_id) {
             start_index_publish(hwnd, job, true);
             return;
         }
-        if (!castlemist::db::is_open() && job.archive_gen == archive_generation()) try_autoload_index(hwnd);
+        const bool autoload = !castlemist::db::is_open() && job.archive_gen == archive_generation();
         g_index_job.reset();
-        maybe_offer_setup_at_startup(hwnd);
-        request_data_status_refresh();
+        const auto then = [hwnd] {
+            maybe_offer_setup_at_startup(hwnd);
+            request_data_status_refresh();
+        };
+        if (autoload) try_autoload_index(hwnd, then);
+        else then();
         return;
     }
 
@@ -590,7 +606,10 @@ void on_index_build_done(HWND hwnd, WPARAM job_id) {
                 MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES) {
                 if (job.archive_gen == archive_generation()) load_index_path(hwnd, job.out.c_str());
             }
-            if (!job.open_when_done) download_all_names(hwnd, true);
+            // The names in the game's own files come with the content map. The names from the
+            // GW2 API are fetched only when asked for (Tools > Download all game names).
+            if (!job.open_when_done && ensure_content_map(hwnd) == CmapEnsure::Ready)
+                PostMessageW(hwnd, WM_APP_CONTENT_NAMES_DONE, 0, 0);
         }
         break;
     case BuildOutcome::Cancelled:
@@ -615,8 +634,15 @@ void on_index_build_done(HWND hwnd, WPARAM job_id) {
         g_index_failure = message;
     if (outcome != BuildOutcome::Completed && outcome != BuildOutcome::ReplacedUnverified &&
         job.archive_gen == archive_generation() && !castlemist::db::is_open()) {
-        if (job.recovering_startup) try_autoload_index(hwnd);
-        else if (!job.reopen_path.empty()) load_index_path(hwnd, job.reopen_path.c_str());
+        if (job.recovering_startup) {
+            g_index_job.reset();
+            try_autoload_index(hwnd, [hwnd] {
+                maybe_offer_setup_at_startup(hwnd);
+                request_data_status_refresh();
+            });
+            return;
+        }
+        if (!job.reopen_path.empty()) load_index_path(hwnd, job.reopen_path.c_str());
     }
     const bool show_setup = job.recovering_startup;
     g_index_job.reset();
@@ -745,8 +771,25 @@ void try_autoload_keys() {
     }
 }
 
+namespace {
+
+SavePicker g_save_picker;
+
+} // namespace
+
+bool ask_save_path(OPENFILENAMEW& ofn) {
+    if (!g_save_picker) return GetSaveFileNameW(&ofn) != FALSE;
+    const std::optional<std::wstring> path = g_save_picker();
+    if (!path || path->size() >= ofn.nMaxFile) return false;
+    wcscpy_s(ofn.lpstrFile, ofn.nMaxFile, path->c_str());
+    return true;
+}
+
+void set_save_picker(SavePicker picker) { g_save_picker = std::move(picker); }
+
 void do_export(HWND hwnd, bool export_compressed) {
-    const std::vector<uint8_t>& data =
+    // A copy: an entry still loading can take this one's place while the dialog is open.
+    const std::vector<uint8_t> data =
         export_compressed ? g_app->current_entry().compressed : g_app->current_entry().decompressed;
 
     if (!g_app->has_loaded_entry || data.empty()) {
@@ -754,34 +797,32 @@ void do_export(HWND hwnd, bool export_compressed) {
         return;
     }
 
+    // The stored bytes can still be saved, to look into it: they are what the archive holds.
+    if (const std::string& damage = g_app->current_entry().damage; !damage.empty() && !export_compressed) {
+        popup_notice(hwnd, (L"The file was not saved: " + utf8_to_wide(damage)).c_str(), L"castlemist", MB_ICONERROR);
+        return;
+    }
+
     wchar_t path[MAX_PATH] = L"";
+    const std::wstring ext = export_compressed ? L".bin" : decompressed_extension(data);
+    wcscpy_s(path, suggested_save_name(ext).c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Binary file\0*.bin\0All Files\0*.*\0";
+    ofn.lpstrFilter = ext == L".bin" ? L"Binary file\0*.bin\0All Files\0*.*\0" : L"All Files\0*.*\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"bin";
+    ofn.lpstrDefExt = ext.c_str() + 1;
     ofn.Flags = OFN_OVERWRITEPROMPT;
 
-    if (!GetSaveFileNameW(&ofn)) {
-        return;
-    }
+    if (!ask_save_path(ofn)) return;
 
-    std::ofstream out(castlemist::core::to_ansi(path), std::ios::binary);
-    if (!out) {
-        popup_notice(hwnd, L"Failed to open the file for writing.", L"castlemist", MB_ICONERROR);
-        return;
-    }
-    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    std::string why;
+    if (!castlemist::core::write_atomic(std::filesystem::path(path), data.data(), data.size(), why))
+        popup_notice(hwnd, (L"The file was not saved: " + utf8_to_wide(why)).c_str(), L"castlemist", MB_ICONERROR);
+    else
+        set_saved_status(path);
 }
-
-// Set by the background export thread just before it posts WM_APP_GLTF_EXPORT_DONE;
-// read back on the UI thread by on_gltf_export_done(). Never touched concurrently.
-castlemist::exportgltf::GltfExportResult g_gltf_export_result;
-/// The model glTF export's humanoid line, set with g_gltf_export_result.
-std::string g_gltf_export_humanoid_note;
-std::string g_gltf_export_note;  // for the same message: what the bake could not do, or empty
 
 namespace {
 
@@ -806,8 +847,35 @@ std::string texture_export_notice(const std::vector<castlemist::exportgltf::Text
 
 }  // namespace
 
+void start_gltf_export(HWND hwnd, std::shared_ptr<const ModelPreview> model, const std::string& glbPath, uint32_t fileId,
+                       const std::string& note, const ExportJob& job) {
+    std::thread([hwnd, model = std::move(model), glbPath, fileId, note, job]() {
+        auto msg = std::make_unique<GltfExportMsg>();
+        msg->note = note;
+        // Nothing may reach std::terminate from a detached worker.
+        try {
+            castlemist::exportgltf::GltfExportOptions opts;
+            opts.cancel = job->cancel_flag();
+            opts.modelFileId = fileId;
+            opts.writeTextureLog = true;
+            opts.unmirror = true;
+            msg->result = castlemist::exportgltf::export_model_gltf(*model, glbPath, opts);
+            if (msg->result.ok) msg->humanoid_note = castlemist::ripper::write_model_humanoid_manifest(*model, glbPath).note;
+        } catch (const std::bad_alloc&) {
+            msg->result.ok = false;
+            msg->result.error = "Not enough memory to write this model.";
+        } catch (const std::exception& e) {
+            msg->result.ok = false;
+            msg->result.error = e.what();
+        }
+        job->finish();
+        if (PostMessageW(hwnd, WM_APP_GLTF_EXPORT_DONE, 1, reinterpret_cast<LPARAM>(msg.get()))) msg.release();
+    }).detach();
+}
+
 bool prompt_gltf_save_path(HWND hwnd, std::wstring& outPath) {
     wchar_t path[MAX_PATH] = L"";
+    wcscpy_s(path, suggested_save_name(L".glb").c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -816,7 +884,7 @@ bool prompt_gltf_save_path(HWND hwnd, std::wstring& outPath) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"glb";
     ofn.Flags = OFN_OVERWRITEPROMPT;
-    if (!GetSaveFileNameW(&ofn)) return false;
+    if (!ask_save_path(ofn)) return false;
     outPath = path;
     return true;
 }
@@ -827,9 +895,6 @@ void do_export_gltf_model(HWND hwnd) {
         popup_notice(hwnd, L"Select a model entry first.", L"castlemist", MB_ICONINFORMATION);
         return;
     }
-    std::wstring path;
-    if (!prompt_gltf_save_path(hwnd, path)) return;
-
     // Export the model's textures exactly as decoded (diffuse/normal, with
     // their own real UVs and materials), with no real-shader bake pass over
     // them. bake_model_textures() (gw2bgfx_view.cpp) rasterizes each
@@ -840,142 +905,65 @@ void do_export_gltf_model(HWND hwnd) {
     // the plain, unbaked texture -- sampled with the mesh's real UVs, same as
     // castlemist's own preview -- has in full. Kept as a *copy* of the model
     // regardless, so the live preview's own data is never touched by the
-    // background writer thread below.
-    auto model = std::make_shared<ModelPreview>(*g_app->current_entry().model);
-
-    std::string glbPath = wide_to_utf8(path);
-    SetWindowTextW(g_app->hwnd_status_label, L"Exporting glTF...");
-    const ExportJob job = begin_export_job(ExportOwner::Main, "glTF export: " + export_file_title(path), false);
-    job->next("Saving the model and its textures");
-
-    std::thread([hwnd, model, glbPath, job, fileId = current_model_file_id()]() {
-        castlemist::exportgltf::GltfExportOptions opts;
-        opts.modelFileId = fileId;
-        opts.writeTextureLog = true;
-        g_gltf_export_result = castlemist::exportgltf::export_model_gltf(*model, glbPath, opts);
-        g_gltf_export_humanoid_note = g_gltf_export_result.ok
-            ? castlemist::ripper::write_model_humanoid_manifest(*model, glbPath).note : std::string();
-        g_gltf_export_note.clear();
-        job->finish();
-        PostMessageW(hwnd, WM_APP_GLTF_EXPORT_DONE, 0, 0);
-    }).detach();
-}
-
-// For materials whose own UVs are a trim sheet (tiled far outside [0,1],
-// reused across many unrelated parts of the mesh): do_export_gltf_model()'s
-// plain textures are correct in castlemist's own preview (which samples them
-// with the mesh's real, tiling UVs) but don't hand a downstream tool expecting
-// one self-contained, non-tiling texture per material (Blender's principled
-// shader, then a Unity/VRChat material like Poiyomi or a Filamented setup)
-// anything it can use directly. This generates a brand-new, non-overlapping UV
-// layout per material with xatlas and bakes the real GW2-shaded appearance
-// into it instead -- see bake_model_atlas()'s own doc comment for exactly how.
-namespace {
-
-void bake_and_export_atlas(HWND hwnd, const BakeSelectResult& sel, const std::wstring& path, const ExportJob& job);
-
-std::function<void()> g_atlas_bake;   // waits for the window to show its bar; UI thread only
-
-// The atlas export once the materials to bake are chosen (do_export_gltf_model_atlas).
-void export_gltf_model_atlas_selected(HWND hwnd, const BakeSelectResult& sel) {
-    if (!sel.proceed) return; // cancelled -- abort the export entirely
-
+    // background writer thread below. Taken before the dialog: while it is open an
+    // entry still loading can take this one's place, and an animation file's clips
+    // change in place (anim_set_clips).
+    const auto model = copy_shown_model();
+    const uint32_t fileId = current_model_file_id();
     std::wstring path;
     if (!prompt_gltf_save_path(hwnd, path)) return;
 
-    // The bake draws on this thread, so the window stands still while it runs: the line that
-    // says so is shown first, then the bake starts.
-    const ExportJob job = begin_export_job(ExportOwner::Main, "Atlas export: " + export_file_title(path), false);
-    job->plan(2);
-    job->next("Baking the textures. The window stands still for this step");
-    SetWindowTextW(g_app->hwnd_status_label, L"Generating UV atlas and baking materials...");
-    g_atlas_bake = [hwnd, sel, path, job, model = g_app->current_entry().model] {
-        if (!g_app || !g_app->has_loaded_entry || !model || g_app->current_entry().model != model) {
-            if (g_app) SetWindowTextW(g_app->hwnd_status_label, L"Atlas export stopped: another file was opened.");
-            return;
-        }
-        bake_and_export_atlas(hwnd, sel, path, job);
-    };
-    SetTimer(nullptr, 0, 450, [](HWND, UINT, UINT_PTR id, DWORD) {
-        KillTimer(nullptr, id);
-        if (const std::function<void()> bake = std::exchange(g_atlas_bake, nullptr)) bake();
-    });
-}
-
-void bake_and_export_atlas(HWND hwnd, const BakeSelectResult& sel, const std::wstring& path, const ExportJob& job) {
-    // Issues bgfx calls, so it must happen here on the UI thread, and it
-    // targets a *copy* of the model so the live preview's own data (and its
-    // original UVs, still needed for castlemist's own display) are never
-    // touched.
-    auto model = std::make_shared<ModelPreview>(*g_app->current_entry().model);
-    bool baked = false;
-    if (castlemist::gw2bgfxview::available() && g_app->hwnd_model_bgfx) {
-        HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-        std::string bakeError;
-        // The bake reloads the entry under the Game 1:1 view, which clears its clip:
-        // put its clip, playhead and playing state back afterwards (R36).
-        const int bakeClip = castlemist::gw2bgfxview::current_animation();
-        const float bakeTime = castlemist::gw2bgfxview::anim_time();
-        const bool bakePlaying = castlemist::gw2bgfxview::is_playing();
-        // An animation file or graph shows a model of its own: that one's row, with these clips.
-        const uint32_t bakeRow = g_app->anim_host_base ? g_app->anim_host_base - 1 : g_app->current_mft_index;
-        // So too how the user turned and zoomed it, which the light follows: only when the view
-        // holds this model (not the character editor's), else it opens as it always does.
-        std::optional<castlemist::gw2bgfxview::ViewTurn> bakeTurn;
-        if (g_app->bgfx_model_loaded && castlemist::gw2bgfxview::has_model() && !castlemist::gw2bgfxview::character_mode())
-            bakeTurn = castlemist::gw2bgfxview::view_turn();
-        if (castlemist::gw2bgfxview::initialize(g_app->hwnd_model_bgfx) &&
-            castlemist::gw2bgfxview::set_model(g_app->data_gw2, bakeRow, bakeError)) {
-            if (bakeTurn) castlemist::gw2bgfxview::set_view_turn(*bakeTurn);
-            baked = castlemist::gw2bgfxview::bake_model_atlas(
-                *model, 2048, &sel.selected,
-                sel.gameLight ? castlemist::gw2bgfxview::BakeLight::Game : castlemist::gw2bgfxview::BakeLight::None);
-            if (g_app->anim_host_base) castlemist::gw2bgfxview::set_model_clips(*model);
-            castlemist::gw2bgfxview::set_animation(bakeClip);
-            if (bakeClip >= 0 && castlemist::gw2bgfxview::current_animation() == bakeClip)
-                castlemist::gw2bgfxview::set_anim_time(bakeTime);
-            castlemist::gw2bgfxview::set_playing(bakePlaying);
-            castlemist::gw2bgfxview::set_effects(*model);   // the reload dropped them too
-            shell::carry_parts_to_game_view();                // and the parts the user hid
-        }
-        SetCursor(old_cursor);
-    }
-
-    // Which of the chosen materials kept their own textures (a bake names its texture so).
-    size_t chosen = 0, missed = 0;
-    std::set<uint32_t> drawn;
-    for (const ModelMeshCPU& mesh : model->meshes)
-        if (!mesh.indices.empty()) drawn.insert(mesh.materialIndex);
-    for (size_t i = 0; i < model->materials.size(); ++i) {
-        const ModelMaterialCPU& mat = model->materials[i];
-        if (!sel.selected.count(mat.index) || !drawn.count(static_cast<uint32_t>(i))) continue;
-        ++chosen;
-        missed += mat.diffuseTex < 0 || mat.diffuseTex >= static_cast<int>(model->textures.size()) ||
-                  model->textures[static_cast<size_t>(mat.diffuseTex)].fileId != (0x80000000u | mat.index);
-    }
-    std::string note;
-    if (chosen > 0 && !baked)
-        note = "The textures could not be baked. The file was saved without baked textures: "
-               "it has the model's own textures instead.";
-    else if (missed > 0)
-        note = std::to_string(missed) + " of " + std::to_string(chosen) +
-               " chosen materials could not be baked. They keep their own textures.";
-
     std::string glbPath = wide_to_utf8(path);
     SetWindowTextW(g_app->hwnd_status_label, L"Exporting glTF...");
+    const ExportJob job = begin_export_job(ExportOwner::Main, "glTF export: " + export_file_title(path), true);
     job->next("Saving the model and its textures");
 
-    std::thread([hwnd, model, glbPath, note, job, fileId = current_model_file_id()]() {
-        castlemist::exportgltf::GltfExportOptions opts;
-        opts.modelFileId = fileId;
-        opts.writeTextureLog = true;
-        g_gltf_export_result = castlemist::exportgltf::export_model_gltf(*model, glbPath, opts);
-        g_gltf_export_humanoid_note = g_gltf_export_result.ok
-            ? castlemist::ripper::write_model_humanoid_manifest(*model, glbPath).note : std::string();
-        g_gltf_export_note = note;
-        job->finish();
-        PostMessageW(hwnd, WM_APP_GLTF_EXPORT_DONE, 0, 0);
-    }).detach();
+    start_gltf_export(hwnd, model, glbPath, fileId, {}, job);
+}
+
+namespace {
+
+// The materials were chosen for @p model: another one shown meanwhile (also under the same
+// entry, anim_show_host) stops the atlas export.
+bool atlas_model_on_show(const std::shared_ptr<ModelPreview>& model) {
+    if (g_app && g_app->has_loaded_entry && model && g_app->current_entry().model == model) return true;
+    if (g_app) SetWindowTextW(g_app->hwnd_status_label, L"Atlas export stopped: another file was opened.");
+    return false;
+}
+
+// The atlas export once the materials of @p model to bake are chosen (do_export_gltf_model_atlas).
+void export_gltf_model_atlas_selected(HWND hwnd, const BakeSelectResult& sel, const std::shared_ptr<ModelPreview>& model) {
+    if (!sel.proceed) return; // cancelled -- abort the export entirely
+    if (!atlas_model_on_show(model)) return;
+    AtlasExportIn in;
+    if (!prompt_gltf_save_path(hwnd, in.path) || !atlas_model_on_show(model)) return;
+
+    // A copy, so the live preview's own data (and its original UVs) are never touched.
+    in.model = copy_shown_model();   // it is on show: checked above
+    in.dat_path = g_app->data_gw2.file_info.file_path;
+    // An animation file or graph shows a model of its own: that one's row.
+    in.row = g_app->anim_host_base ? g_app->anim_host_base - 1 : g_app->current_mft_index;
+    in.file_id = current_model_file_id();
+    in.materials = sel.selected;
+    in.game_light = sel.gameLight;
+    in.main_view = g_app->hwnd_model_bgfx;
+    // How the user turned and zoomed it, which the light follows: only when the Game 1:1 view
+    // holds this model (not the character editor's), else it opens as it always does.
+    namespace bv = castlemist::gw2bgfxview;
+    if (g_app->bgfx_model_loaded && bv::has_model() && !bv::character_mode()) in.turn = bv::view_turn();
+    in.job = begin_export_job(ExportOwner::Main, "Atlas export: " + export_file_title(in.path), true);
+
+    SetWindowTextW(g_app->hwnd_status_label, L"Generating UV atlas and baking materials...");
+    begin_atlas_export(std::move(in), [hwnd](const AtlasExportResult& r) {
+        if (!g_app) return;
+        if (r.cancelled) {
+            SetWindowTextW(g_app->hwnd_status_label, L"Atlas export cancelled.");
+            return;
+        }
+        // Its own message, as a plain export's: the two can run at once.
+        auto msg = std::make_unique<GltfExportMsg>(GltfExportMsg{r.gltf, r.humanoid_note, r.note});
+        on_gltf_export_done(hwnd, reinterpret_cast<LPARAM>(msg.release()));
+    });
 }
 
 } // namespace
@@ -991,25 +979,22 @@ void do_export_gltf_model_atlas(HWND hwnd) {
     // so ask which materials should get it before doing anything else. A
     // material the user leaves unchecked exports exactly like "Export glTF
     // (Model)" (plain, original textures/UVs, still editable).
+    const std::shared_ptr<ModelPreview> model = g_app->current_entry().model;
     if (shell::popup_hosted()) {
         // The browser shell asks in a window of its own, with no modal loop: the
         // export goes on when it is answered, if that model is still the one on show.
-        const uint32_t entry = g_app->current_mft_index;
-        begin_bake_select(hwnd, *g_app->current_entry().model, [hwnd, entry](BakeSelectResult sel) {
-            if (!g_app || !g_app->has_loaded_entry || g_app->current_mft_index != entry ||
-                g_app->current_entry().kind != PreviewKind::Model || !g_app->current_entry().model)
-                return;
-            export_gltf_model_atlas_selected(hwnd, sel);
+        begin_bake_select(hwnd, *model, [hwnd, model](BakeSelectResult sel) {
+            export_gltf_model_atlas_selected(hwnd, sel, model);
         });
         return;
     }
-    export_gltf_model_atlas_selected(hwnd, show_bake_select_dialog(hwnd, *g_app->current_entry().model));
+    export_gltf_model_atlas_selected(hwnd, show_bake_select_dialog(hwnd, *model), model);
 }
 
 namespace {
 
 /// What the Export World (Map) thread hands back as WM_APP_GLTF_EXPORT_DONE's
-/// lparam (0 there is a model glTF export, see g_gltf_export_result). Owned by
+/// lparam (wparam 0; 1 is a model glTF export, see GltfExportMsg). Owned by
 /// the receiver; deleted by the thread when the post fails.
 struct WorldExportMsg {
     castlemist::exportgltf::WorldFolderReport rep;  ///< export_world_folder's report
@@ -1058,6 +1043,8 @@ struct WorldInputs {
     uint32_t fileId = 0;
     /// The maps' names, for the manifest: called on the export's thread, it waits for them.
     std::function<std::shared_ptr<const castlemist::format::MapNames>()> mapNames;
+    /// The homestead layout the Map Window shows on this map, or null: it goes along.
+    std::shared_ptr<const castlemist::world::HomesteadPlan> homestead;
 };
 
 /// The selected map's world export inputs, or false after saying why.
@@ -1083,6 +1070,7 @@ bool world_export_inputs(HWND hwnd, WorldInputs& in) {
         if (!fids.empty()) in.fileId = fids.front();
     }
     in.mapNames = map_names_waiter();
+    in.homestead = homestead_on_map(in.fileId);
     in.datPath = g_app->data_gw2.file_info.file_path;
     if (in.fileId == 0 || in.datPath.empty()) {
         popup_notice(hwnd, L"This map entry has no file id in an open .dat, so it cannot be exported.",
@@ -1101,6 +1089,9 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
 // The File menu's checked item "Prop and Weather Sounds in Map Exports". On unless turned off.
 bool map_export_sounds() { return read_ui_pref_dword(L"MapExportSounds").value_or(1) != 0; }
 void set_map_export_sounds(bool on) { write_ui_pref_dword(L"MapExportSounds", on ? 1 : 0); }
+// The File menu's checked item "3D Stars in Map Exports (Unity)". Off unless turned on.
+bool map_export_stars_3d() { return read_ui_pref_dword(L"MapExportStars3D").value_or(0) != 0; }
+void set_map_export_stars_3d(bool on) { write_ui_pref_dword(L"MapExportStars3D", on ? 1 : 0); }
 
 // "Export World (Map)...": the cell folder, manifest.json and per-cell glTF of
 // the selected map (exportgltf::export_world_folder), then every .glb to .fbx in
@@ -1123,7 +1114,7 @@ void do_export_world_map(HWND hwnd) {
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE;
-    if (!GetSaveFileNameW(&ofn)) return;
+    if (!ask_save_path(ofn)) return;
 
     std::wstring full = path;
     const size_t slash = full.find_last_of(L"\\/");
@@ -1189,8 +1180,8 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
     const uint32_t fileId = in.fileId;
     wchar_t st[200];
     swprintf(st, 200,
-             L"Exporting world (map %u): cells, models, terrain, sky, then FBX in Blender... a large map takes minutes.",
-             fileId);
+             L"Exporting world (map %u%ls): cells, models, terrain, sky, then FBX in Blender... a large map takes minutes.",
+             fileId, in.homestead ? L", with its homestead layout" : L"");
     SetWindowTextW(g_app->hwnd_status_label, st);
 
     g_world_export_cancel = false;
@@ -1204,15 +1195,20 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
     // The map's content objects (ambience, prop sounds, weather sounds) need the content packs,
     // which need the index DB; the job is made here because the DB belongs to the UI thread.
     opts.mapSounds = map_export_sounds();
+    opts.stars3d = map_export_stars_3d();
     const std::function<std::shared_ptr<castlemist::cntc::PackSet>()> packsJob = particles::effect_packs_job();
     g_world_export_unity = unity.has_value();
     g_world_export_running = true;
     set_export_enabled(g_app->has_loaded_entry);   // greys the menu item while it runs
-    std::thread([hwnd, tpl, datPath, fileId, dirUtf8, opts, unity, packsJob, job, mapNames = in.mapNames]() {
+    try {   // to where the thread starts
+    auto work = [hwnd, tpl, datPath, fileId, dirUtf8, opts, unity, packsJob, job, mapNames = in.mapNames,
+                 homestead = in.homestead]() {
         // Nothing may reach std::terminate from a detached worker.
-        WorldExportMsg* result = nullptr;
+        std::unique_ptr<WorldExportMsg> r;
+        std::optional<eg::UnityClaim> claim;
+        bool committing = false, committed = false;
         try {
-            auto r = std::make_unique<WorldExportMsg>();
+            r = std::make_unique<WorldExportMsg>();
             r->fileId = fileId;
             r->dir = dirUtf8;
             r->unity = unity;
@@ -1225,7 +1221,6 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                 logText += buf + m + "\n";
             };
             // Export to Unity project: the world's folder, made new here (claim_unity_target).
-            std::optional<eg::UnityClaim> claim;
             if (unity) {
                 claim = eg::claim_unity_target(*unity);
                 if (!claim->ok) r->error = claim->why;
@@ -1255,6 +1250,11 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                 } else {
                     progress("no index DB: the map ambience, prop sounds and weather sounds are not exported");
                 }
+                nlohmann::json homesteadJson;
+                if (homestead) {
+                    homesteadJson = castlemist::world::homestead_json(*homestead, fileId, scene.props.size(), false);
+                    progress("homestead: " + castlemist::world::homestead_summary(castlemist::world::place_homestead(*homestead, scene)));
+                }
                 std::optional<eg::sky::SkyInputs> skyIn;
                 if (opts.sky) {
                     try {
@@ -1272,6 +1272,8 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                 progress(r->rep.ok ? "export finished: " + std::to_string(r->rep.cells) + " cells, " +
                                          std::to_string(r->rep.modelsWritten) + " models"
                                    : "export FAILED: " + r->rep.error);
+                if (r->rep.ok && homestead && !castlemist::world::write_homestead_json(dirUtf8, homesteadJson))
+                    progress("homestead.json could not be written");
                 if (r->rep.ok) {
                     nlohmann::json j = eg::report_json(r->rep);
                     // Blender missing or failing leaves the folder valid, as in the CLI.
@@ -1291,10 +1293,12 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                                      std::ios::binary);
                     if (lf) lf << logText << j.dump(2) << "\n";
                 }
+            } catch (const std::bad_alloc&) {
+                r->error = "Not enough memory to export this map.";
             } catch (const std::exception& e) {
                 r->error = e.what();
             } catch (...) {
-                r->error = "unknown error";
+                r->error = "Something went wrong that the app did not expect.";
             }
             r->seconds = secs();
             r->cancelled = job->cancelled();
@@ -1309,7 +1313,10 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                 if (!us.fbx) us.fbxWhy = castlemist::ripper::unity_blender_why(r->fbxLog);
                 eg::unity_add_texture_issues(us, r->rep.missingTextures);
                 if (us.ok) {
-                    eg::unity_apply_commit(us, eg::commit_unity_export(*unity, *claim));
+                    committing = true;
+                    const eg::UnityCommit c = eg::commit_unity_export(*unity, *claim);
+                    committed = c.ok;
+                    eg::unity_apply_commit(us, c);
                     size_t longest = 0;
                     for (const std::string& f : us.written)
                         longest = std::max(longest, (unity->folder / std::filesystem::path(std::u8string(f.begin(), f.end())))
@@ -1321,15 +1328,27 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
                     eg::abandon_unity_export(*unity, *claim);   // only the folder this export made
                 }
             }
-            result = r.release();
         } catch (...) {
-            result = nullptr;
+            if (committing) {   // the map's files are in the project: the message says that, or that it did not finish
+                if (!committed) r->unitySummary.ok = false;
+            } else {
+                r.reset();   // half made: the window is told without it
+                try {
+                    if (unity && claim && claim->ok) eg::abandon_unity_export(*unity, *claim);
+                } catch (...) {
+                }
+            }
         }
         job->finish();
         g_world_export_running = false;
-        if (result && !PostMessageW(hwnd, WM_APP_GLTF_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(result)))
-            delete result;
-    }).detach();
+        if (PostMessageW(hwnd, WM_APP_GLTF_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+    };
+    std::thread(std::move(work)).detach();
+    } catch (...) {   // no memory, or Windows has no room for another thread
+        job->finish();
+        g_world_export_running = false;
+        on_world_export_done(hwnd, 0);
+    }
 }
 
 /// The message after a world export into a Unity project (its summary was built on the worker).
@@ -1339,8 +1358,15 @@ void on_unity_world_done(HWND hwnd, const WorldExportMsg& r) { finish_unity_expo
 
 void on_world_export_done(HWND hwnd, LPARAM lparam) {
     std::unique_ptr<WorldExportMsg> owned(reinterpret_cast<WorldExportMsg*>(lparam));
-    const WorldExportMsg& r = *owned;
     set_export_enabled(g_app->has_loaded_entry);   // the menu item is usable again
+    if (!owned) {   // it ended with no report
+        SetWindowTextW(g_app->hwnd_status_label, L"Map export failed.");
+        popup_notice(hwnd, L"The map was not exported. Something went wrong that the app did not expect.\n\n"
+                           L"Close other programs to free memory, then try again.",
+                     L"Map export failed", MB_ICONERROR);
+        return;
+    }
+    const WorldExportMsg& r = *owned;
     if (r.cancelled && !(r.unity ? r.unitySummary.ok && r.fbxOk : r.fbxOk)) {
         if (r.unity) return cancelled_unity_export();
         SetWindowTextW(g_app->hwnd_status_label, (L"Map export cancelled. The folder is not complete: " + utf8_to_wide(r.dir)).c_str());
@@ -1384,26 +1410,32 @@ void on_world_export_done(HWND hwnd, LPARAM lparam) {
     popup_notice(hwnd, utf8_to_wide(msg).c_str(), L"World export finished", clean ? MB_ICONINFORMATION : MB_ICONWARNING);
 }
 
-void on_gltf_export_done(HWND hwnd) {
-    if (!g_gltf_export_result.ok) {
+void on_gltf_export_done(HWND hwnd, LPARAM lparam) {
+    const std::unique_ptr<GltfExportMsg> owned(reinterpret_cast<GltfExportMsg*>(lparam));
+    const castlemist::exportgltf::GltfExportResult& r = owned->result;
+    if (!r.ok && r.error == "export cancelled") {
+        SetWindowTextW(g_app->hwnd_status_label, L"glTF export cancelled. No file was saved.");
+        return;
+    }
+    if (!r.ok) {
         SetWindowTextW(g_app->hwnd_status_label, L"glTF export failed.");
-        const std::string msg = g_gltf_export_result.error + texture_export_notice(g_gltf_export_result.missingTextures);
+        const std::string msg = r.error + texture_export_notice(r.missingTextures);
         popup_notice(hwnd, utf8_to_wide(msg).c_str(), L"glTF export failed", MB_ICONERROR);
         return;
     }
-    SetWindowTextW(g_app->hwnd_status_label, L"glTF export finished.");
-    std::string msg = "Wrote:\n" + g_gltf_export_result.glbPath +
+    set_saved_status(utf8_to_wide(r.glbPath));
+    std::string msg = "Wrote:\n" + r.glbPath +
                       "\n\nGeometry, materials, embedded textures, the skeleton/skin and animation are all in "
                       "this one file. Import it into Blender directly; for Unity/VRChat, use Blender's own "
                       "FBX exporter from there.";
-    if (!g_gltf_export_result.particlesJsonPath.empty()) {
+    if (!r.particlesJsonPath.empty()) {
         msg += "\n\nThis model also carries baked particle effects, described in:\n" +
-               g_gltf_export_result.particlesJsonPath;
+               r.particlesJsonPath;
     }
-    if (!g_gltf_export_humanoid_note.empty()) msg += "\n\n" + g_gltf_export_humanoid_note;
-    if (!g_gltf_export_note.empty()) msg += "\n\n" + g_gltf_export_note;
-    msg += texture_export_notice(g_gltf_export_result.missingTextures, g_gltf_export_result.textureLogPath);
-    const bool clean = g_gltf_export_result.missingTextures.empty() && g_gltf_export_note.empty();
+    if (!owned->humanoid_note.empty()) msg += "\n\n" + owned->humanoid_note;
+    if (!owned->note.empty()) msg += "\n\n" + owned->note;
+    msg += texture_export_notice(r.missingTextures, r.textureLogPath);
+    const bool clean = r.missingTextures.empty() && owned->note.empty();
     popup_notice(hwnd, utf8_to_wide(msg).c_str(), L"glTF export finished", clean ? MB_ICONINFORMATION : MB_ICONWARNING);
 }
 
@@ -1440,7 +1472,11 @@ void do_export_vrchat_model(HWND hwnd) {
         return;
     }
     if (g_vrchat_export_running.load()) return notice_vrchat_running(hwnd);
-    wchar_t path[MAX_PATH] = L"model";
+    // A copy of this model with its clips, taken before the dialog (do_export_gltf_model).
+    const auto model = copy_shown_model();
+    const uint32_t fileId = current_model_file_id();   // for the Blender step's naming and logs (0 when unknown)
+    wchar_t path[MAX_PATH] = L"";
+    wcscpy_s(path, suggested_save_name(L"").c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -1449,7 +1485,7 @@ void do_export_vrchat_model(HWND hwnd) {
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE;
-    if (!GetSaveFileNameW(&ofn)) return;
+    if (!ask_save_path(ofn)) return;
 
     std::wstring full = path;
     const size_t slash = full.find_last_of(L"\\/");
@@ -1459,11 +1495,6 @@ void do_export_vrchat_model(HWND hwnd) {
     if (dot != std::wstring::npos && dot > 0) stem.resize(dot);
     if (stem.empty()) stem = L"model";
 
-    // The model's file id, for the Blender step's naming and logs (0 when unknown).
-    const uint32_t fileId = current_model_file_id();
-
-    // A copy, so the live preview is never touched by the writer thread.
-    auto model = std::make_shared<ModelPreview>(*g_app->current_entry().model);
     const std::string parentUtf8 = wide_to_utf8(parent), nameUtf8 = wide_to_utf8(stem);
     // A model with many clips: all of them, or only the basic ones? Few: all, no question.
     ask_model_clips(hwnd, *model, [hwnd, model, parentUtf8, nameUtf8, fileId](castlemist::ripper::ClipPick clips) {
@@ -1505,7 +1536,7 @@ void on_vrchat_model_done(HWND hwnd, bool cancelled, LPARAM lparam) {
         popup_notice(hwnd, utf8_to_wide(msg).c_str(), L"VRChat export failed", MB_ICONERROR);
         return;
     }
-    SetWindowTextW(g_app->hwnd_status_label, L"VRChat export finished.");
+    set_saved_status(utf8_to_wide(r.folder));
     std::string msg = "Wrote the folder:\n" + r.folder + "\n\n";
     if (!r.fbx.empty()) {
         msg += "FBX: " + r.fbx + "\n";
@@ -1584,6 +1615,7 @@ void do_export_skybox_map(HWND hwnd) {
         if (!fids.empty()) fileId = fids.front();
     }
 
+    const std::vector<uint8_t> map_bytes = g_app->current_entry().decompressed;   // this map's (do_export_gltf_model)
     wchar_t path[MAX_PATH] = L"";
     wcsncpy(path, utf8_to_wide(castlemist::format::map_folder_name(shell::map_names(), fileId)).c_str(), MAX_PATH - 1);
     OPENFILENAMEW ofn{};
@@ -1609,7 +1641,7 @@ void do_export_skybox_map(HWND hwnd) {
     SetWindowTextW(g_app->hwnd_status_label, L"Reading the map's sky textures...");
     HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     try {
-        *inputs = sky::load_sky_inputs(g_app->data_gw2, g_app->current_entry().decompressed, *tpl, fileId);
+        *inputs = sky::load_sky_inputs(g_app->data_gw2, map_bytes, *tpl, fileId);
     } catch (const std::exception& e) {
         SetCursor(old_cursor);
         SetWindowTextW(g_app->hwnd_status_label, L"Skybox export failed.");
@@ -1707,9 +1739,11 @@ void on_skybox_export_done(HWND hwnd, LPARAM lparam) {
 // against the currently loaded model's own decoded textures -- the same ones
 // the panel built its thumbnail from and a glTF export would embed.
 void do_save_model_texture(HWND hwnd, uint32_t fileId) {
-    if (!g_app->current_entry().model) return;
+    // Held while the dialog is open: an entry still loading can take the model's place.
+    const std::shared_ptr<const ModelPreview> model = g_app->current_entry().model;
+    if (!model) return;
     const ModelTextureCPU* tex = nullptr;
-    for (const ModelTextureCPU& t : g_app->current_entry().model->textures) {
+    for (const ModelTextureCPU& t : model->textures) {
         if (t.fileId == fileId) { tex = &t; break; }
     }
     if (!tex) {
@@ -1718,6 +1752,7 @@ void do_save_model_texture(HWND hwnd, uint32_t fileId) {
     }
 
     wchar_t path[MAX_PATH] = L"";
+    wcscpy_s(path, (std::to_wstring(fileId) + L".png").c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -1726,7 +1761,7 @@ void do_save_model_texture(HWND hwnd, uint32_t fileId) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"png";
     ofn.Flags = OFN_OVERWRITEPROMPT;
-    if (!GetSaveFileNameW(&ofn)) return;
+    if (!ask_save_path(ofn)) return;
 
     castlemist::exportgltf::TextureSaveResult result =
         castlemist::exportgltf::save_texture_png(*tex, castlemist::core::to_ansi(path));
@@ -1734,7 +1769,7 @@ void do_save_model_texture(HWND hwnd, uint32_t fileId) {
         MessageBoxA(hwnd, result.error.c_str(), "Save texture failed", MB_ICONERROR);
         return;
     }
-    SetWindowTextW(g_app->hwnd_status_label, L"Texture saved.");
+    set_saved_status(path);
 }
 
 // The selected combo item's text ("" for item 0 = "(all)"). index_ui.cpp's fill()
@@ -1768,11 +1803,15 @@ void apply_filters() {
     const bool by_name = is_name_query(buf);
     std::vector<uint32_t> name_ids;
     size_t names_cached = 0;
-    if (by_name) name_ids = base_ids_matching_name(name_query_key(buf), &names_cached);
+    if (by_name) {
+        name_ids = base_ids_matching_name(name_query_key(buf), &names_cached);
+        const std::vector<uint32_t> guesses = base_ids_matching_guess(name_query_key(buf));
+        name_ids.insert(name_ids.end(), guesses.begin(), guesses.end());
+    }
     auto show_name_results = [&](std::vector<uint32_t> ids) {
         wchar_t st[256];
         swprintf(st, 256, L"Name search -> %zu entries%ls", ids.size(),
-                 names_cached == 0 ? L"  (no names yet: Tools > Download all game names)" : L"");
+                 names_cached == 0 ? L"  (no names yet: the content map is not built)" : L"");
         if (ids.empty()) ids.push_back(UINT32_MAX);  // no such base id: an empty list, not "show all"
         castlemist::mft::set_filter(g_app->hwnd_list, std::move(ids));
         SetWindowTextW(g_app->hwnd_status_label, st);

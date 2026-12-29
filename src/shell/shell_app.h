@@ -15,6 +15,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -32,11 +33,13 @@
 #include "export_strip.h"
 #include "shell_tree.h"
 
+#include "castlemist/ui/entry_history.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
 #include "castlemist/ui/shell_commands.h"
 #include "castlemist/ui/shell_controls.h"
 #include "castlemist/ui/shell_viewers.h"
+#include "castlemist/ui/quiet_wait.h"
 
 namespace castlemist::shell {
 
@@ -57,7 +60,7 @@ public:
     std::shared_ptr<const std::vector<uint32_t>> view = std::make_shared<std::vector<uint32_t>>();
     /// Names the rows shown so far were given (row -> name): the search reads them.
     mutable NameMap known;
-    mutable bool known_changed = false;
+    mutable std::vector<uint32_t> known_changed;  ///< rows whose name App::names does not have yet
 
     size_t row_count() const override { return view->size(); }
     std::optional<FileRow> row_data(size_t i) const override;
@@ -80,6 +83,7 @@ struct ListJob {
     uint64_t sort_version = 0;  ///< changes when a Name sort must be redone
     std::shared_ptr<const std::vector<uint32_t>> allowed;    ///< the classic filters' result
     std::shared_ptr<const std::vector<uint32_t>> name_hits;  ///< the classic name search's result
+    std::shared_ptr<const std::vector<uint32_t>> guess_hits; ///< the rows it finds by a guess
 };
 
 struct ListResult {
@@ -146,13 +150,14 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::optional<CatalogJob> pending_;
-    bool quit_ = false;
+    std::atomic<bool> quit_{false};
 };
 
 class Tour;
 class Dialogs;
 class AnimViewer;
 class ModelFactsPanel;
+class SimilarPanel;
 class ModelPartsPanel;
 class ModelShapesPanel;
 class ModelPlayPanel;
@@ -196,6 +201,7 @@ public:
 
     HINSTANCE instance = nullptr;
     HWND top = nullptr;       ///< the Slint window
+    bool core_started = false; ///< the classic window exists; its views may still be missing
     bool core_ready = false;  ///< the classic window is embedded
     bool quitting = false;
 
@@ -216,6 +222,7 @@ public:
     // Catalogue and list
     std::shared_ptr<const cm::Catalog> cat;
     uint64_t catalog_gen = 0;
+    uint64_t catalog_index = 0;   // the index (cm::readable_index) the last catalogue job reads, 0: none
     bool catalog_loading = false;
     std::vector<bool> expanded;
     ExportStripFeed<ExportJobRow> exports;   ///< the line of every running export
@@ -232,7 +239,24 @@ public:
     uint64_t list_gen = 0;
     bool list_busy = false;
     uint64_t sort_version = 0;
-    std::shared_ptr<const NameMap> names;         ///< what the worker searches (and sorts by Name)
+    /// What the worker searches (and sorts by Name). Written only while no job holds it.
+    std::shared_ptr<NameMap> names;
+    /// What a new list still waits for: a search by name, or every name for a Name sort. It reads
+    /// what only this thread may, so it is done here, a slice per tick of work_timer. The list
+    /// on show stays meanwhile, and list_busy is set.
+    struct NameWork {
+        bool sort = false;
+        std::string text;                       ///< the search
+        std::vector<uint32_t> bases, guesses;   ///< what it found; sort: the entries that may have a name
+        uint64_t epoch = 0;                     ///< cm::names_epoch() at its start
+        castlemist::ui::Sliced work;            ///< writes into the above
+    };
+    std::unique_ptr<NameWork> name_work;
+    slint::Timer work_timer;
+    /// Names came that the list on show was made without: it is made again after a rest.
+    castlemist::ui::QuietWait names_wait;
+    slint::Timer names_wait_timer;
+    uint64_t name_arrivals = 0;
     std::shared_ptr<const std::vector<uint32_t>> allowed = std::make_shared<std::vector<uint32_t>>();
     slint::Timer rest_timer, search_timer, names_timer, pulse_timer, start_timer, host_timer;
     uint32_t pending_base = 0;   ///< the entry a key press selected, opened once the keys rest
@@ -251,9 +275,7 @@ public:
     uint32_t selected_base = 0;  ///< the entry the preview shows (or is loading)
     uint32_t applied_base = 0;   ///< the entry whose preview finished last
     uint32_t applied_serial = 0; ///< counts applies (a loose file's base is 0 every time)
-    std::vector<uint32_t> history;
-    size_t history_at = 0;
-    uint64_t history_gen = 0;  ///< the archive generation the history's base ids belong to
+    cm::EntryHistory history;
     bool from_history = false;
     std::string viewer_id;
     std::string kind_note;  ///< cm::kind_note() of the entry in the header, said in the summary
@@ -282,6 +304,8 @@ public:
     std::shared_ptr<void> anim_tour;
     /// The Inspect panel's counts, skeleton and shared-skeleton list (shell_model_facts.h).
     std::shared_ptr<ModelFactsPanel> model_facts;
+    /// The Inspect panel's similar models (shell_similar.h).
+    std::shared_ptr<SimilarPanel> similar;
     /// The Inspect panel's Parts list (shell_model_parts.h).
     std::shared_ptr<ModelPartsPanel> model_parts;
     /// The Inspect panel's Blend shapes list (shell_model_shapes.h).
@@ -331,7 +355,9 @@ public:
     std::shared_ptr<CliTour> cli_tour;
 
     void wire();
+    void create_core();
     void try_start_core(int show_command);
+    void start_tours();   // the CASTLEMIST_SHELL_TOUR* hooks
     bool relaunch_on_software();
     void on_event(const cm::Event& e);
     void drain_events();
@@ -345,6 +371,12 @@ public:
     void refresh_tree_row(int id);
     void select_node(int id);
     void request_list();
+    void post_list(const std::string& text, std::vector<uint32_t> hits, std::vector<uint32_t> guesses);
+    void start_name_work(bool sort);
+    void step_name_work();
+    castlemist::ui::Sliced collect_known_names(std::vector<uint32_t>& bases);
+    void list_again_for_names();
+    castlemist::ui::Sliced merge_known_names();
     void apply_list(ListResult r);
     void set_list_scroll(float scroll, size_t old_rows);
     void refresh_visible_names();
@@ -362,7 +394,8 @@ public:
                            const std::string& error, bool interim);
     void on_entry_applied(uint32_t base);
     void refresh_header(uint32_t base);
-    void refresh_header_loose();
+    /// The header of a preview that is no archive entry (a loose file, an NPC's body). False when it is one.
+    bool refresh_header_loose();
     void refresh_viewer();
     void refresh_controls();
     void refresh_color_legend();
@@ -375,6 +408,8 @@ public:
     void refresh_chips();
     void show_menu(int which, float x, float y);
     void show_filter_menu(int which, float x, float y);
+    /// A right click on row @p pos of the file list.
+    void show_row_menu(int pos, float x, float y);
     void show_export_menu(float x, float y);
     POINT to_screen(float x, float y) const;
     bool run_command(std::string_view id);

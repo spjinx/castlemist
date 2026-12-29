@@ -7,6 +7,9 @@
 
 #include <cstring>
 #include <string>
+#include <string_view>
+
+#include "world_lights_hlsl.h"
 
 namespace castlemist::render::world_shaders {
 
@@ -67,7 +70,7 @@ float4 PSMain(VSOut i) : SV_Target {
 /// t from the north). Slots: t0-t3 color, colorb, colorc, colord (sRGB view
 /// when srgbColourTextures); t4 blend page, t5 modx page; t6-t9 the normal
 /// maps (a missing one is bound flat). s0 wraps (ground), s1 clamps (pages).
-inline constexpr const char* kTerrainMat = R"(
+inline constexpr const char* kTerrainMat = CM_WORLD_LIGHTS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -185,7 +188,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float ao = lerp(1.0, i.ao, uAoStrength);
     // L.rgb: the calibrated hemisphere + sun (up is -Z; ruling P6); L.a: the sun specular.
     float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));
-    float3 Lrgb = (hemi + uMatSunCol * saturate(dot(N, uSunDir))) * ao * uExposure;
+    float3 Lrgb = ((hemi + uMatSunCol * saturate(dot(N, uSunDir))) * ao + worldLights(i.pos, N)) * uExposure;
     float  La   = pow(saturate(dot(N, H)), uSpecPower);
     float  fres = pow(1.0 - saturate(dot(N, V)), 8.0);
     // shSunColor.w taken as 1 (UNPROVEN).
@@ -270,7 +273,7 @@ float4 PSMain(VSOut i) : SV_Target {
 ///  layer's own colour, unlit, gamma-encoded like the target, fogged toward the
 ///  neutral 1 or 0.5). uTextured is always 1: untextured sub-ranges draw with
 ///  kInstanced, so the AO look stays byte-identical to Geometry.
-inline constexpr const char* kPropMat = R"(
+inline constexpr const char* kPropMat = CM_WORLD_LIGHTS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -285,7 +288,7 @@ cbuffer WorldCB : register(b0) {
 };
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
-    float uTextured;  float3 _mpad;   // uTextured: always 1, see above
+    float uTextured;  float3 uTint;   // uTextured: always 1, see above (2 on a plant that takes its colour); uTint: the placement's colour, linear
 };
 
 Texture2D tDiffuse : register(t0);
@@ -307,6 +310,7 @@ struct VSOut {
     float2 aod : TEXCOORD0;  // x = AO, y = distance to camera
     float4 tint: TEXCOORD1;
     float2 uv  : TEXCOORD2;
+    float3 wp  : WORLDPOS;
 };
 
 VSOut VSMain(VSIn i) {
@@ -318,6 +322,7 @@ VSOut VSMain(VSIn i) {
     o.pos  = mul(float4(wp, 1.0), uViewProj);
     o.nrm  = wn;
     o.aod  = float2(i.nao.w, distance(wp, uCamPos));
+    o.wp   = wp;
     o.tint = i.tint;
     o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
     return o;
@@ -327,6 +332,20 @@ float4 PSMain(VSOut i) : SV_Target {
     float4 d = tDiffuse.Sample(sWrap, i.uv);
     if (uAlphaMode == 1 && d.a < 0.25) discard;
     float f = saturate((i.aod.y - uFogStart) / max(1.0, uFogEnd - uFogStart));
+    if (uAlphaMode == 9) {
+        // A normal map as light and shade: the light along its bumps less the light on the flat, half =
+        // no change (AMAT 157432's pixel shader). u and v run along the surface as the texture does.
+        float2 xy = d.rg * 2.0 - 1.0, ux = ddx(i.uv), uy = ddy(i.uv);
+        float3 px = ddx(i.wp), py = ddy(i.wp), n = normalize(i.nrm);
+        float turn = ux.x * uy.y - ux.y * uy.x < 0 ? -1.0 : 1.0;
+        float3 T = (px * uy.y - py * ux.y) * turn, B = (py * ux.x - px * uy.x) * turn;
+        T -= n * dot(n, T);
+        B -= n * dot(n, B);
+        float3 sun = float3(dot(T, uSunDir) * rsqrt(max(dot(T, T), 1e-20)), dot(B, uSunDir) * rsqrt(max(dot(B, B), 1e-20)), dot(n, uSunDir));
+        float lit = dot(float3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))), sun) - sun.z + 0.5;
+        return float4(lerp(saturate(lit), 0.5, f).xxx, 1.0);
+    }
+    d.rgb *= uTint;
     if (uAlphaMode >= 6) {   // multiply (DstColor / Zero) or 2x (DstColor / SrcColor)
         float n = (uAlphaMode == 7) ? 0.5 : 1.0;
         return float4(lerp(pow(saturate(d.rgb), 1.0 / 2.2), n.xxx, f), 1.0);
@@ -335,7 +354,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float ao = lerp(1.0, i.aod.x, uAoStrength);
     float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));   // up is -Z
     float  ndl  = saturate(dot(N, uSunDir));
-    float3 col  = d.rgb * (hemi + uMatSunCol * ndl) * ao * uExposure;
+    float3 col  = d.rgb * ((hemi + uMatSunCol * ndl) * ao + worldLights(i.pos, N)) * uExposure;
     if (uAlphaMode == 3 || uAlphaMode == 4) col *= 1.0 - f;
     else if (uAlphaMode == 5) col = lerp(col, uFogCol * d.a, f);
     else col = lerp(col, uFogCol, f);
@@ -360,7 +379,7 @@ float4 PSMain(VSOut i) : SV_Target {
 /// index >= the bone count drops its weight; a sum below 1e-3 is identity
 /// (an unskinned mesh); otherwise they are renormalised (Task 7 rounds each
 /// one to 1/255, so they sum to 254..256/255).
-inline constexpr const char* kPropSkinned = R"(
+inline constexpr const char* kPropSkinned = CM_WORLD_LIGHTS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -375,7 +394,7 @@ cbuffer WorldCB : register(b0) {
 };
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
-    float uTextured;  float3 _mpad;
+    float uTextured;  float3 uTint;
 };
 cbuffer SkinCB : register(b2) {
     uint uPaletteBase; uint uBoneCount; uint2 _spad;
@@ -403,6 +422,7 @@ struct VSOut {
     float2 aod : TEXCOORD0;  // x = AO, y = distance to camera
     float4 tint: TEXCOORD1;
     float2 uv  : TEXCOORD2;
+    float3 wp  : WORLDPOS;
 };
 
 VSOut VSMain(VSIn i) {
@@ -431,6 +451,7 @@ VSOut VSMain(VSIn i) {
     o.pos  = mul(float4(wp, 1.0), uViewProj);
     o.nrm  = wn;
     o.aod  = float2(i.nao.w, distance(wp, uCamPos));
+    o.wp   = wp;
     o.tint = i.tint;
     o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
     return o;
@@ -620,7 +641,7 @@ float4 PSMain(VSOut i) : SV_Target {
 ///        from kInstanced (AO look) or kPropMat (textured) with the discard
 ///        as its first line. The AO look's albedo is the props' (kFoliageTint
 ///        = world_view.cpp's kPropTint). Depth writes stay on; no sorting.
-inline constexpr const char* kFoliageHead = R"(
+inline constexpr const char* kFoliageHead = CM_WORLD_LIGHTS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -635,7 +656,7 @@ cbuffer WorldCB : register(b0) {
 };
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
-    float uTextured;  float3 _mpad;
+    float uTextured;  float3 uTint;
 };
 
 Texture2D tDiffuse : register(t0);
@@ -660,7 +681,7 @@ struct VSIn {
     float4 r0  : TEXCOORD0;  // world columns
     float4 r1  : TEXCOORD1;
     float4 r2  : TEXCOORD2;
-    float4 inst: TEXCOORD3;  // x = fade
+    float4 inst: TEXCOORD3;  // x = fade (+ 2: yzw is for every material), yzw = the plant's colour, linear
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -668,6 +689,7 @@ struct VSOut {
     float2 aod : TEXCOORD0;  // x = AO, y = distance to camera
     float4 tint: TEXCOORD1;
     float2 uv  : TEXCOORD2;
+    float3 wp  : WORLDPOS;
     float  fade: TEXCOORD3;
 };
 
@@ -680,13 +702,16 @@ VSOut VSMain(VSIn i) {
     o.pos  = mul(float4(wp, 1.0), uViewProj);
     o.nrm  = wn;
     o.aod  = float2(i.nao.w, distance(wp, uCamPos));
-    o.tint = float4(kFoliageTint, 1.0);
+    o.wp   = wp;
+    bool all = i.inst.x > 1.5;
 #ifdef FOLIAGE_TEXTURED
+    o.tint = float4(all || uTextured > 1.5 ? i.inst.yzw : float3(1, 1, 1), 1.0);
     o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
 #else
+    o.tint = float4(kFoliageTint, 1.0);
     o.uv   = float2(0, 0);
 #endif
-    o.fade = i.inst.x;
+    o.fade = i.inst.x - (all ? 2.0 : 0.0);
     return o;
 }
 )";
@@ -703,6 +728,12 @@ inline std::string foliage_source(bool textured) {
     const size_t brace = body.find('{');
     if (brace == std::string::npos) return {};
     body.insert(brace + 1, "\n    if (i.fade < bayer4x4(i.pos.xy)) discard;");
+    if (textured) {   // the plant's colour (world/zone_tint.h) multiplies the texture, as the game's shaders do
+        constexpr std::string_view sample = "tDiffuse.Sample(sWrap, i.uv);";
+        const size_t s = body.find(sample);
+        if (s == std::string::npos) return {};
+        body.insert(s + sample.size(), "\n    d.rgb *= i.tint.rgb;");
+    }
     return std::string(textured ? "#define FOLIAGE_TEXTURED 1\n" : "") + kFoliageHead + body;
 }
 

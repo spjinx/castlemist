@@ -6,9 +6,36 @@ Every creature and NPC in the game's data.
 
 | Part | Shows |
 | --- | --- |
-| **Creatures** | each body type, and how many NPCs use it |
-| **NPCs** | the NPCs with that body, and their weapons |
+| **Creatures** | each body type, and how many NPCs use it. **All bodies** has everyone |
+| **NPCs** | the NPCs with that body |
 | **Clips** | the body's animation clips |
+| **What it uses** | its model, textures, scenes and texts |
+| **Voice lines** | what it says |
+
+## Find an NPC
+
+Type in the search box:
+
+- a name, or part of one
+- a number: the NPC's id, or the id of a file or text it uses
+- words the NPC says
+
+Tick **Named only** to hide NPCs without a name. Pick a language to see the
+names and lines in it.
+
+## See and hear it
+
+Pick an NPC, then a tab under the list.
+
+- **What it uses:** click a row to open the file in the main window.
+- **Voice lines:** click a line to play it. Click again to stop.
+
+The game locks many names and lines. Those say **Locked** and show their number.
+Some locked lines still play.
+
+The first time, reading the names and lines takes a few seconds.
+
+## Open and save it
 
 - **Fetch names (GW2 API)** names the minipets.
 - **Open model** shows the NPC in the main window.

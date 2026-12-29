@@ -28,8 +28,11 @@
 
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_armor.h"
+#include "castlemist/character/dress_store.h"
+#include "castlemist/character/manifest_json.h"
 #include "castlemist/ui/shell_character.h"
 #include "castlemist/ui/shell_npc.h"
+#include "castlemist/ui/theme.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -133,7 +136,7 @@ private:
         for (size_t i = 0; i < t->groups().size(); ++i) {
             const std::string& l = t->groups()[i].label;
             const bool is_model = l.rfind("model ", 0) == 0;
-            if (l == "(no body)") continue;
+            if (l == "(no body)" || t->groups()[i].key == cm::NpcTool::kAllKey) continue;
             if (is_model == model && skip-- == 0) return static_cast<int>(i);
         }
         return -1;
@@ -162,9 +165,9 @@ private:
                     << (t->surface() ? t->surface()->stats().triangles : 0) << " triangles, trying the next body model\n";
                 return npc_stop(model, file, then, skip + 1);
             }
-            const cm::NpcTool::NpcRow* row = t->npc() >= 0 ? &t->npcs()[static_cast<size_t>(t->npc())] : nullptr;
+            const cm::NpcTool::NpcRow row = t->npc_row(t->npc());
             log << file << ": creature \"" << t->groups()[static_cast<size_t>(t->group())].label << "\", NPC "
-                << (row ? std::to_string(row->id) + " " + row->codename : std::string("none")) << ", preview after "
+                << row.id << " " << row.name << ", preview after "
                 << std::chrono::duration_cast<milliseconds>(Clock::now() - started).count() << " ms: " << t->preview_note()
                 << " | clips " << t->clips().size() << ", model on show " << (t->surface() && t->surface()->has_model() ? "yes" : "NO")
                 << "\n";
@@ -322,26 +325,89 @@ private:
         // ---- the NPC catalogue
         steps.push_back([this](std::function<void()> then) {
             log << "NPC catalogue\n";
+            const auto started = Clock::now();
             open_npc_window(app.top);
-            wait_until([] { return npc_tool() != nullptr; }, [this, then] {
+            wait_until([] { return npc_tool() != nullptr; }, [this, then, started] {
                 fit(npc_top(), 1400, 860);
                 // The first time: the content map and the catalogue are built from the archive.
                 wait_until([] {
                     const cm::NpcTool* t = npc_tool();
                     return !t || (!t->busy() && !t->groups().empty());
-                }, [this, then] {
+                }, [this, then, started] {
                     const cm::NpcTool* t = npc_tool();
-                    log << "  catalogue: " << (t ? t->groups().size() : 0) << " creatures | " << (t ? t->status() : std::string()) << "\n";
-                    then();
+                    log << "  catalogue after " << ms_since(started) << " ms: " << (t ? t->groups().size() : 0) << " creatures | "
+                        << (t ? t->status() : std::string()) << "\n";
+                    wait_until([] {
+                        const cm::NpcTool* t = npc_tool();
+                        return !t || !t->reading();
+                    }, [this, then, started] {
+                        const cm::NpcTool* t = npc_tool();
+                        log << "  names and lines after " << ms_since(started) << " ms | " << (t ? t->status() : std::string()) << "\n";
+                        then();
+                    }, 600000);
                 }, 1500000);
             }, 20000);
         });
         steps.push_back([this](std::function<void()> then) {
             if (cm::NpcTool* t = npc_tool(); t && !npc_filter.empty()) {
+                const auto started = Clock::now();
                 t->set_filter(npc_filter);
-                log << "  filter \"" << npc_filter << "\": " << t->groups().size() << " creatures\n";
+                log << "  filter \"" << npc_filter << "\": " << t->groups().size() << " creatures in " << ms_since(started) << " ms\n";
             }
             npc_stop(true, "npc-model.png", then);
+        });
+        // What a search finds and what the NPC uses; then what the first named one that speaks says.
+        steps.push_back([this](std::function<void()> then) {
+            cm::NpcTool* t = npc_tool();
+            if (!t || !npc_filter.empty()) return then();
+            const std::string word = "queen";
+            const auto started = Clock::now();
+            t->set_filter(word);
+            log << "  search \"" << word << "\": " << t->npc_count() << " NPCs in " << ms_since(started) << " ms\n";
+            npc_search_box(word);
+            npc_tab(1);
+            t->select_npc(0, true);
+            wait_until([] {
+                const cm::NpcTool* t = npc_tool();
+                return !t || !t->preview_busy();
+            }, [this, then] {
+                cm::NpcTool* t = npc_tool();
+                if (!t) return then();
+                log << "  NPC " << t->preview_id() << ": " << t->uses().size() << " uses\n";
+                shot(npc_top(), t->surface(), "npc-uses.png", then);
+            }, 180000);
+        });
+        steps.push_back([this](std::function<void()> then) {
+            cm::NpcTool* t = npc_tool();
+            if (!t || !npc_filter.empty()) return then();
+            npc_search_box("");
+            t->set_filter("");
+            t->select_group(0);
+            int row = 0;
+            while (row + 1 < static_cast<int>(t->npc_count()) && !t->npc_row(row).lines) ++row;
+            const std::string id = std::to_string(t->npc_row(row).id);   // its number picks it
+            npc_search_box(id);
+            t->set_filter(id);
+            npc_tab(2);
+            t->select_npc(0, true);
+            const auto started = Clock::now();
+            wait_until([] {
+                const cm::NpcTool* t = npc_tool();
+                return !t || (!t->preview_busy() && std::all_of(t->lines().begin(), t->lines().end(), [](const auto& l) { return l.checked; }));
+            }, [this, then, started] {
+                cm::NpcTool* t = npc_tool();
+                if (!t) return then();
+                size_t open = 0, play = 0;
+                for (const cm::NpcTool::LineRow& l : t->lines()) open += l.open, play += l.state == cm::PackVoice::Play;
+                log << "  NPC " << t->preview_id() << ": " << t->lines().size() << " lines, " << open << " open, " << play
+                    << " with a sound that plays, after " << ms_since(started) << " ms\n";
+                shot(npc_top(), t->surface(), "npc-lines.png", [then] {
+                    npc_tab(0);
+                    npc_search_box("");
+                    if (cm::NpcTool* t = npc_tool()) t->set_filter("");
+                    then();
+                });
+            }, 180000);
         });
         steps.push_back([this](std::function<void()> then) { npc_stop(false, "npc-race-body.png", then); });
         steps.push_back([this](std::function<void()> then) {
@@ -426,6 +492,83 @@ private:
             if (!t || !t->has_character()) return then();
             ripper_show_page(1);
             shot(ripper_top(), t->surface(), "ripper-composition.png", then);
+        });
+        // Dress up: the lists, four looks from the scratch look file, then the light theme and a narrow window.
+        steps.push_back([this](std::function<void()> then) {
+            cm::RipperTool* t = ripper_tool();
+            if (!t || !t->has_character()) return then();
+            ripper_show_page(4);
+            t->dress().open();
+            wait_until([] { return !ripper_tool() || !ripper_tool()->dress().rows().empty(); }, [this, then] {
+                cm::RipperTool* t = ripper_tool();
+                if (!t) return then();
+                log << "  dress up: " << t->dress().rows().size() << " skins | " << t->dress().note() << "\n";
+                shot(ripper_top(), t->surface(), "ripper-dress.png", then);
+            }, 600000);
+        });
+        for (const int look : {1, 2, 3, 4})
+            steps.push_back([this, look](std::function<void()> then) {
+                namespace ch = castlemist::character;
+                cm::RipperTool* t = ripper_tool();
+                if (!t || !t->has_character() || t->characters().empty()) return then();
+                ch::DressLook l;
+                if (look == 1) {
+                    l.set("Coat", {1314u, {473, 1682, 473, 1682}});
+                    l.set("Leggings", {691u, {}});
+                    l.set("WeaponA1", {4679u, {}});
+                } else if (look == 2) {
+                    l.set("Coat", {694u, {1682, 1682, 1682, 1682}});
+                    l.set("Gloves", {1357u, {}});
+                    l.set("Backpack", {2351u, {}});
+                    l.set("Helm", {0u, {}});
+                } else if (look == 4) {
+                    l.set("Coat", {1314u, {}});
+                    l.infusion = 88522;   // Crystal Infusion
+                } else {
+                    l.set("Outfit", {17u, {473, 0, 0, 0}});
+                }
+                const std::string name = "Look " + std::to_string(look);
+                ch::DressStore store;
+                store.load(ch::default_dress_file(), nullptr);
+                store.set(t->dress().dressed().manifest.name, name, l);
+                store.save(ch::default_dress_file(), nullptr);
+                const unsigned before = t->previews_done();
+                const auto started = Clock::now();
+                t->dress().load_look(name);
+                wait_until([before] {
+                    const cm::RipperTool* t = ripper_tool();
+                    return !t || (!t->preview_busy() && t->previews_done() > before);
+                }, [this, then, look, started] {
+                    cm::RipperTool* t = ripper_tool();
+                    if (!t) return then();
+                    log << "  look " << look << " on show after "
+                        << std::chrono::duration_cast<milliseconds>(Clock::now() - started).count() << " ms | " << t->dress().note() << "\n";
+                    // For character-assemble. Not by save_manifest: its status line would be in the picture.
+                    std::ofstream(dir / ("look" + std::to_string(look) + ".json"), std::ios::binary)
+                        << castlemist::character::manifest_to_json(t->dress().dressed().manifest).dump(2) << '\n';
+                    t->dress().select_slot(look == 1 ? 2 : look == 2 ? 6 : look == 3 ? 13 : static_cast<int>(t->dress().slots().size()) - 1);
+                    if (look == 1 || look == 3) t->dress().open_channel(0);
+                    shot(ripper_top(), t->surface(), "ripper-dress-look" + std::to_string(look) + ".png", then);
+                }, 120000);
+            });
+        steps.push_back([this](std::function<void()> then) {
+            cm::RipperTool* t = ripper_tool();
+            if (!t || !t->has_character()) return then();
+            const auto mode = castlemist::ui::g_theme_mode;
+            castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // never saved
+            t->dress().load_look("Look 1");
+            t->dress().select_slot(2);
+            wait_ms(4000, [this, then, mode] {
+                shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light.png", [this, then, mode] {
+                    fit(ripper_top(), 1000, 760);
+                    shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light-narrow.png", [this, then, mode] {
+                        castlemist::ui::apply_theme(mode, castlemist::ui::g_theme_custom_accent);
+                        fit(ripper_top(), 1500, 900);
+                        if (cm::RipperTool* t = ripper_tool()) t->dress().reset_all();
+                        wait_until([] { return !ripper_tool() || !ripper_tool()->preview_busy(); }, then, 60000);
+                    });
+                });
+            });
         });
         steps.push_back([this](std::function<void()> then) {
             cm::RipperTool* t = ripper_tool();

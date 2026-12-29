@@ -180,11 +180,11 @@ private:
         const uint64_t gen = cm::archive_generation();
         uint32_t armed = 0;
         if (keys) {
-            if (app.history.size() < 2 || app.history_at == 0 || !app.history[app.history_at - 1])
+            if (!app.history.can_step(-1))
                 fail("Back has no entry to go to");
             else
-                log << "  Back would open " << app.history[app.history_at - 1] << " (history " << app.history.size()
-                    << " entries, at " << app.history_at << ")\n";
+                log << "  Back would open " << app.history.base(app.history.at() - 1) << " (history " << app.history.size()
+                    << " entries, at " << app.history.at() << ")\n";
             app.activate(3, false);  // a key press: opens after 70 ms of rest
             armed = app.pending_base;
             if (!armed || !app.rest_timer.running() || !app.debounce_open) fail("no open was armed by the key press");

@@ -52,6 +52,8 @@ namespace Castlemist
         public int colliderParts;
         /// Foliage tree instances placed (in the PLAN line).
         public int foliageTrees;
+        /// The map's decals (cells[].decals).
+        public int decals;
         /// Patches, Terrain tiles, detail layers and cells, Terrain trees (in the PLAN line).
         public int foliagePatches, terrains, detailPrototypes, detailCells, treeInstances;
         /// Task 15b (in the PLAN line).
@@ -69,6 +71,8 @@ namespace Castlemist
         public int clouds;
         /// Texture sky cards built (GW2SkyCards); not in the PLAN line.
         public int skyCards;
+        /// Stars on the live star dome (GW2Stars, the export's 3D stars option); not in the PLAN line.
+        public int stars;
         /// Props made demolishable (Demolishables); not in the PLAN line.
         public int demolishables;
         /// Placed props given their GW2 sounds (GW2Sounds); not in the PLAN line.

@@ -9,11 +9,11 @@
 // Huffman code assignment is unusual (codes assigned DESCENDING per length group
 // with an unsigned wrap-around counter). We do NOT reinvent it: we reuse the
 // decoder's *exact* assignment routine (see assign_codes below, a line-for-line
-// mirror of HuffTable::build) to map symbol -> (code,length). Because the encode
+// mirror of detail::FastTable::build) to map symbol -> (code,length). Because the encode
 // table and the decode table are built by the same algorithm from the same code
 // lengths, every code we emit round-trips by construction.
 //
-// The bit ordering is the mirror of castlemist::cmp::detail::BitReader: bits are packed
+// The bit ordering is the mirror of castlemist::cmp::detail::EntryBits: bits are packed
 // MSB-first into 32-bit little-endian words.
 //
 // Pipeline (plaintext -> Gw2.dat entry):
@@ -51,7 +51,7 @@ namespace castlemist::cmp {
 
 namespace detail {
 
-// ---- bit writer: exact inverse of BitReader (MSB-first, 32-bit LE words) -----
+// ---- bit writer: exact inverse of EntryBits (MSB-first, 32-bit LE words) -----
 class BitWriter {
 public:
     // Append the low `n` bits of `value`, most-significant bit first.
@@ -119,7 +119,7 @@ inline const std::array<MetaEnc, 256>& meta_encoder() {
     return tbl;
 }
 
-// ---- canonical Huffman code assignment: exact mirror of HuffTable::build -------
+// ---- canonical Huffman code assignment: exact mirror of detail::FastTable::build -------
 // Given per-symbol code lengths, returns per-symbol code values assigned by the
 // identical descending/wrap-around scheme the decoder reconstructs. Emitting
 // codes[s] as lengths[s] bits therefore decodes back to symbol s.
@@ -407,24 +407,6 @@ inline std::vector<uint8_t> compress_method0(std::span<const uint8_t> data) {
         }
     }
     return bw.finish();
-}
-
-// CRC-32C (Castagnoli, reflected poly 0x82F63B78, init/xorout 0xFFFFFFFF). This
-// is the exact checksum GW2 embeds in the .dat chunk framing -- verified against
-// live Gw2.dat entries: crc32c(content_chunk) reproduces every stored word.
-inline uint32_t crc32c(const uint8_t* data, size_t n) {
-    static const std::array<uint32_t, 256> TAB = [] {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? (c >> 1) ^ 0x82F63B78u : (c >> 1);
-            t[i] = c;
-        }
-        return t;
-    }();
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) crc = (crc >> 8) ^ TAB[(crc ^ data[i]) & 0xFF];
-    return crc ^ 0xFFFFFFFFu;
 }
 
 // Re-inserts the periodic CRC32C framing (exact inverse of strip_crc32): after

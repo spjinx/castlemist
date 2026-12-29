@@ -8,6 +8,7 @@
 #include "detail/tool_worker.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 
 #include "castlemist/extract/entry_extractor.h"
@@ -114,6 +115,19 @@ std::vector<WardrobeSkin> all_skins(Gw2Dat* dat, std::map<uint32_t, bool>& model
     return out;
 }
 
+} // namespace
+
+std::vector<uint32_t> icon_order(std::vector<uint32_t> files) {
+    if (files.size() > 1) std::swap(files[0], files[1]);
+    return files;
+}
+
+std::vector<uint32_t> skin_icon_files(uint32_t skin) {
+    std::vector<uint32_t> files = cmap::resolve_all(cmap::CONTENT_TYPE_SKIN, skin);
+    if (files.size() > 3) files.resize(3);   // race variants follow
+    return icon_order(std::move(files));
+}
+
 WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files) {
     WardrobeIcon icon;
     for (uint32_t f : files) {
@@ -126,8 +140,6 @@ WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files) {
     }
     return icon;
 }
-
-} // namespace
 
 bool is_bundle(const cmap::SkinFacts& f) { return f.type == cmap::SkinFacts::kWeapon && (f.part == 17 || f.part == 18); }
 
@@ -154,9 +166,8 @@ std::vector<WardrobeRow> match_wardrobe(const std::vector<WardrobeSkin>& skins, 
         r.key = lower(s.name);
         r.facts = s.facts;
         // The icon is the second file, the first of a skin whose record names no model.
-        r.icons = s.files;
+        r.icons = s.outfit ? s.files : icon_order(s.files);
         r.outfit = s.outfit;
-        if (!s.outfit && r.icons.size() > 1) std::swap(r.icons[0], r.icons[1]);
         if (s.outfit) {
             r.fits = s.token && race.pieces.count({s.token, static_cast<int>(Slot::Chest)});
             r.model = r.fits || (s.token && race.any_tokens.count(s.token));
@@ -178,14 +189,17 @@ std::vector<WardrobeRow> match_wardrobe(const std::vector<WardrobeSkin>& skins, 
 }
 
 std::vector<uint32_t> find_in_wardrobe(const std::vector<WardrobeRow>& rows, Slot slot, std::string_view query) {
+    return find_in_wardrobe(rows, slot < Slot::Count ? bit(slot) : 0u, query);
+}
+
+std::vector<uint32_t> find_in_wardrobe(const std::vector<WardrobeRow>& rows, uint32_t slots, std::string_view query) {
     std::vector<uint32_t> fit, unfit, bundles;
-    if (slot >= Slot::Count) return fit;
     const std::vector<std::string> want = words(lower(query));
     const bool named = std::any_of(rows.begin(), rows.end(),
-                                   [&](const WardrobeRow& r) { return (r.slots & bit(slot)) && !r.key.empty(); });
+                                   [&](const WardrobeRow& r) { return (r.slots & slots) && !r.key.empty(); });
     for (uint32_t i = 0; i < rows.size(); ++i) {
         const WardrobeRow& r = rows[i];
-        if (!(r.slots & bit(slot)) || (want.empty() && !r.fits)) continue;
+        if (!(r.slots & slots) || (want.empty() && !r.fits)) continue;
         const bool number = want.size() == 1 && want.front() == std::to_string(r.skin);
         const bool bundle = is_bundle(r.facts);
         if (!number && bundle) {   // few have a name: they are found by "bundle" too
@@ -205,7 +219,48 @@ std::vector<uint32_t> find_in_wardrobe(const std::vector<WardrobeRow>& rows, Slo
     return fit;
 }
 
+std::vector<WardrobeRow> infusion_rows(const infusion::Table& table, const std::string& race,
+                                       const std::function<std::string(uint32_t)>& name) {
+    static const uint64_t kEyes[] = {castlemist::model::tokenizeBoneName("eyel"), castlemist::model::tokenizeBoneName("eyer")};
+    std::vector<WardrobeRow> rows;
+    const size_t split = std::min(race.find_first_of("FM", 1), race.size());
+    const int who = infusion::race_index(race.substr(0, split));
+    for (const infusion::Infusion& i : table.list) {
+        const infusion::Effects& e = i.effects(who, race.substr(split) == "Male");
+        WardrobeRow r;
+        r.infusion = true;
+        r.slots = kInfusionBit;
+        r.skin = i.item;
+        r.name = infusion::shared_name(i, name);
+        if (r.name.empty()) r.name = "Infusion " + std::to_string(i.item);
+        r.key = lower(r.name);
+        if (i.icon) r.icons = {i.icon};
+        r.fits = !e.empty();
+        bool eyes = false, around = false;
+        for (const infusion::Attached& a : e.attached)
+            (std::find(std::begin(kEyes), std::end(kEyes), a.at) != std::end(kEyes) ? eyes : around) = true;
+        const char* what = around ? "The effect around the body" : "The glow of the eyes";
+        r.detail = e.on_surface() ? "Changes the body" : around ? "Effect around the body" : "Glowing eyes";
+        if (eyes || around)
+            r.hint = std::string(what) + (e.on_surface() ? " is not shown, and exports leave it out."
+                                                         : " is all it does. It is not shown, and exports leave it out.");
+        rows.push_back(std::move(r));
+    }
+    std::sort(rows.begin(), rows.end(), [](const WardrobeRow& a, const WardrobeRow& b) { return a.key != b.key ? a.key < b.key : a.skin < b.skin; });
+    for (size_t i = rows.size(); i-- > 1;)   // two looks can share a name
+        if (rows[i].key == rows[i - 1].key) rows[i].name += " (" + std::to_string(rows[i].skin) + ")";
+    WardrobeRow none;
+    none.infusion = true;
+    none.slots = kInfusionBit;
+    none.name = "None";
+    none.key = "none";
+    none.detail = "The character as it is";
+    rows.insert(rows.begin(), std::move(none));
+    return rows;
+}
+
 std::string wardrobe_detail(const WardrobeRow& r, const std::string& race) {
+    if (r.infusion) return r.fits ? r.detail : "Does nothing on " + race;
     if (!r.fits) return r.model ? "Not made for " + race : r.facts.type == cmap::SkinFacts::kArmor ? "No piece for any race" : "No model found";
     if (r.outfit) return "Outfit";
     if (r.facts.type == cmap::SkinFacts::kBack) return "Back item";
@@ -250,6 +305,12 @@ void CharWardrobe::load(const Editor& editor) {
     match();
 }
 
+void CharWardrobe::load(std::optional<WardrobePieces> race) {
+    have_race_ = race.has_value();
+    pieces_ = race ? std::move(*race) : WardrobePieces{};
+    match();
+}
+
 void CharWardrobe::match() {
     const auto say = [this](State s) {
         const bool changed = s != state_;
@@ -271,6 +332,11 @@ void CharWardrobe::match() {
     if (rows_.empty()) say(State::Loading);   // names that come in later change a list on show
     worker_->post(kMatchJob, dat_.file_info.file_path, [this, gen, pieces = pieces_, models = model_files_, map = std::make_shared<MapReader>()](Gw2Dat* dat) -> ToolWorker::Done {
         auto rows = std::make_shared<std::vector<WardrobeRow>>(match_wardrobe(all_skins(dat, *models), pieces));
+        if (const auto table = dat ? infusion::table_of(*dat) : nullptr) {
+            std::vector<WardrobeRow> more = infusion_rows(
+                *table, pieces.race, [](uint32_t id) { return content_name_copy(cmap::CONTENT_TYPE_ITEM, id).value_or(std::string()); });
+            rows->insert(rows->end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+        }
         return [this, gen, rows = std::move(rows)] {
             if (gen != generation_) return;
             // The items' names come in long after the skins': the same list is not put up again, scrolled to its top.

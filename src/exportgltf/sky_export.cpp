@@ -6,7 +6,6 @@
 
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/dds.h"
-#include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/exportgltf/vrchat_export.h"   // safe_file_name
 #include "castlemist/core/write_atomic.h"
 #include "internal.h"     // encode_png_pixels
@@ -120,8 +119,7 @@ std::vector<uint8_t> file_bytes(Gw2Dat& dat, uint32_t fileId) {
     const uint32_t base = get_by_base_id(dat, fileId);
     if (base == 0 || base > dat.mft_data_list.size()) return {};
     const MftData& e = dat.mft_data_list[base - 1];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    return e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
+    return read_entry(dat.file_info.file_path, e);
 }
 
 json sun_json(const Extractor::MapEnvLight& l) {

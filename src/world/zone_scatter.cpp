@@ -545,7 +545,8 @@ size_t scatter_instances(WorldScene& s, const ZoneScatterRule& r) {
     z.mode = r.mode;
     if (r.mode == ZoneScatterMode::Colliders || !z.present || !s.hasBounds) return 0;
     std::unordered_map<uint32_t, uint32_t> modelOf;
-    for (uint32_t m = 0; m < s.models.size(); ++m) modelOf.try_emplace(s.models[m].fileId, m);
+    for (uint32_t m = 0; m < s.models.size(); ++m)
+        if (!s.models[m].permutation) modelOf.try_emplace(s.models[m].fileId, m);
     const size_t before = z.instances.size();
     std::vector<std::string>& warn = s.warnings;
 

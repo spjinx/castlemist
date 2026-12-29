@@ -30,6 +30,11 @@ namespace Castlemist
         public float[] T;  // unity.t
         public float[] R;  // unity.r (x, y, z, w)
         public float S, UnityYaw, TiltDeg;
+        /// The plant's own colour (cells[].foliage.colors): r, g, b (128 changes nothing: the shader doubles it) and
+        /// TintOn; 0 on every plant of an export without them.
+        public byte TintR, TintG, TintB, TintOn;
+        /// TintOn: no colour, on the model's tintMaterials, on all of its materials.
+        public const byte TintNone = 0, TintSome = 1, TintAll = 3;
 
         public bool Collider { get { return (Flags & 1) != 0; } }
     }
@@ -74,6 +79,19 @@ namespace Castlemist
         {
             if (!File.Exists(path)) throw new ManifestException("foliage: missing file " + path);
             return Parse(File.ReadAllBytes(path), path);
+        }
+
+        /// Gives @p recs the colours of a colors.bin (4 bytes a record, in their order); a file of another size is a ManifestException.
+        public static void SetColors(List<FoliageRecord> recs, byte[] data, string what)
+        {
+            if (data.Length != recs.Count * 4)
+                throw new ManifestException(what + ": " + data.Length + " bytes, " + recs.Count + " plants need " + recs.Count * 4);
+            for (int i = 0; i < recs.Count; ++i)
+            {
+                FoliageRecord r = recs[i];
+                r.TintR = data[4 * i]; r.TintG = data[4 * i + 1]; r.TintB = data[4 * i + 2]; r.TintOn = data[4 * i + 3];
+                recs[i] = r;
+            }
         }
 
         static float[] Floats(byte[] d, int at, int n)

@@ -9,6 +9,7 @@
 #include "detail/state.h"
 
 #include "castlemist/extract/shader_recipe.h"
+#include "detail/shader_compile.h"
 #include "detail/shaders.h"
 
 #include <algorithm>
@@ -16,8 +17,6 @@
 #include <cstring>
 #include <iterator>
 #include <string>
-
-#include <d3dcompiler.h>
 
 namespace castlemist::render {
 
@@ -49,9 +48,8 @@ const float* pixel_const(const GameMaterial& m, const char* name) {
 
 void init_glass_pipeline() {
     const std::string src = std::string(shaders::kModel) + shaders::kGlass;
-    ComPtr<ID3DBlob> vsb, psb, err;
-    if (FAILED(D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "VSGlass", "vs_5_0", 0, 0, &vsb, &err)) ||
-        FAILED(D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "PSGlass", "ps_5_0", 0, 0, &psb, &err)))
+    ComPtr<ID3DBlob> vsb, psb;
+    if (FAILED(compile_shader(src, "VSGlass", "vs_5_0", &vsb)) || FAILED(compile_shader(src, "PSGlass", "ps_5_0", &psb)))
         return;
     const UINT uv = offsetof(GVertex, u), uv1 = offsetof(GVertex, uv1);
     D3D11_INPUT_ELEMENT_DESC il[12] = {

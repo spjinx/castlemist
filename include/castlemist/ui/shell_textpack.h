@@ -31,11 +31,15 @@
 #include <unordered_map>
 #include <vector>
 
+struct Gw2Dat;
+
 namespace castlemist::ui::shell {
 
 /// The files a text pack view reads beside the one on show (file ids).
 inline constexpr uint32_t kTextManifestFile = 110865;
 inline constexpr uint32_t kVoiceBankIndexFile = 184691;
+inline constexpr uint32_t kVoiceTableFile = 198300;     ///< txtv
+inline constexpr uint32_t kVoiceVariantsFile = 198298;  ///< txtV
 /// The most content packs walked for speakers, counted from the root pack.
 inline constexpr uint32_t kMaxSpeakerPacks = 256;
 
@@ -80,9 +84,20 @@ struct PackSpeaker {
 /// added in any order: a link across packs is followed when a line is looked up.
 class SpeakerIndex {
 public:
+    /// @p keep_creatures: creature_lines() is wanted too (it takes some memory).
+    explicit SpeakerIndex(bool keep_creatures = false) : keep_creatures_(keep_creatures) {}
     void add(uint32_t ordinal, const cntc::Pack& pack);
     PackSpeaker find(uint32_t text) const;
     size_t lines() const { return lines_.size(); }
+    /// One line of one creature (type 67, by its dataId): a line group the creature points at
+    /// holds it, or a scene's cast gives it to the creature. Several creatures can have one
+    /// line; find() names none of them then, this lists them all.
+    struct CreatureLine {
+        uint32_t creature = 0, text = 0;
+        auto operator<=>(const CreatureLine&) const = default;
+    };
+    /// Sorted, each pair once. Empty unless keep_creatures was asked for.
+    std::vector<CreatureLine> creature_lines() const;
 
 private:
     struct Link {
@@ -106,6 +121,8 @@ private:
     std::unordered_map<uint64_t, Slot> slots_;
     std::unordered_map<uint64_t, Role> roles_;
     std::unordered_multimap<uint64_t, uint64_t> said_;   ///< line record -> the slot a script gives it
+    bool keep_creatures_;
+    std::vector<std::pair<uint64_t, uint64_t>> creature_refs_;   ///< {what it points at, creature}
 };
 
 /// What a name's textId reads as, for pack_who().
@@ -239,6 +256,8 @@ public:
     /// archive at @p dat_path. Throws std::runtime_error with a plain reason.
     /// Speakers are not read here: until load_speakers() a page says "Loading..." for them.
     void open(const std::vector<uint8_t>& bytes, const std::string& dat_path, const PackCancel& cancel);
+    /// Opens the voice table (kVoiceTableFile) of the archive at @p dat_path.
+    void open_voice_table(const std::string& dat_path, const PackCancel& cancel);
     /// Walks the content packs for who says each line (slow: every pack is read).
     /// Nothing to do for a manifest. Cancelled, it stops between two packs and the
     /// next call goes on from there; until one finishes the speakers count as unread.
@@ -250,6 +269,19 @@ public:
     PackPage page(const PackRequest& request, const PackCancel& cancel);
     /// The speakers from packs the caller holds (tests): counts as read, from @p packs packs.
     void use_speakers(SpeakerIndex index, uint32_t packs = 1, uint32_t failed = 0);
+    /// The languages that have text files, by name; the ones set_language() picks from.
+    std::vector<std::wstring> languages() const;
+    /// What page() does for PackRequest::language. False when there is no such language.
+    bool set_language(int pick);
+    /// The game's own number for the language on show (0 English, 2 French, 3 German, 4 Spanish).
+    uint32_t language_number() const;
+    /// The texts of @p ids in the language on show, in the order asked for. Reads each text
+    /// file once. Cut short when cancelled.
+    std::vector<PackName> texts(const std::vector<uint32_t>& ids, const PackCancel& cancel);
+    /// The text file that holds @p id in the language on show (file id); 0 = none.
+    uint32_t text_file(uint32_t id) const;
+    /// A file of the archive, decompressed; empty when it is not there or does not read.
+    std::vector<uint8_t> read_file(uint32_t file_id);
     PackVoice voice_state(uint32_t voice);
     bool decode(uint32_t voice, snd::Pcm& pcm);
     /// Walks every line; reads the bank of every @p stride-th (0: none).
@@ -258,6 +290,8 @@ public:
 
 private:
     struct Data;
+    /// @p opened: the archive, already loaded (taken over); null: @p dat_path is loaded.
+    void open(const std::vector<uint8_t>& bytes, const std::string& dat_path, const PackCancel& cancel, Gw2Dat* opened);
     std::unique_ptr<Data> data_;
 };
 

@@ -2,7 +2,7 @@
 /// @brief The browser shell's font viewers, below the Slint surface: which entries
 ///        they take, an outline font (TrueType, OpenType, WOFF, EOT) opened from memory
 ///        and drawn as sample lines and a character grid, the bitmap font table's rows,
-///        and a glyph file drawn as pages.
+///        the user's own text drawn with a bitmap font, and a glyph file drawn as pages.
 /// @ingroup ui
 ///
 /// The readers are castlemist/format/font_files.h; the Slint half is
@@ -22,8 +22,10 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -50,7 +52,8 @@ std::string font_code_label(uint32_t c);
 /// @p c as UTF-8.
 std::string font_char_utf8(uint32_t c);
 /// UTF-8 to characters; a damaged byte becomes U+FFFD. At most @p max characters.
-std::u32string font_text_chars(const std::string& utf8, size_t max = 512);
+/// A line break becomes a space, or stays as '\n' with @p keep_lines.
+std::u32string font_text_chars(const std::string& utf8, size_t max = 512, bool keep_lines = false);
 /// "1,955".
 std::string font_count_label(uint64_t n);
 
@@ -128,6 +131,44 @@ struct FontSlotRow {
 };
 std::vector<FontSlotRow> font_slot_rows(const fontfmt::AfntFont& f);
 
+// ------------------------------------------------ text with a bitmap font --
+
+/// One character range of a bitmap font: its glyph file, read.
+struct BitmapRange {
+    std::vector<uint8_t> bytes;
+    fontfmt::GlyphFile glyphs;   ///< not ok: the file did not read (glyphs.error)
+};
+std::shared_ptr<const BitmapRange> bitmap_range(std::vector<uint8_t> bytes);
+
+/// A font of the table with the ranges at hand; a null range has no file.
+struct BitmapFont {
+    int height = 0;              ///< a line, in pixels (AfntFont::height)
+    std::array<std::shared_ptr<const BitmapRange>, fontfmt::kAfntSlots> ranges;
+};
+/// The most characters bitmap_text_draw() is given.
+constexpr size_t kBitmapTextMax = 2000;
+/// No side of its picture is longer: a longer line goes on in the next one.
+constexpr int kBitmapTextSide = 4096;
+/// The ranges @p text needs, each once, and always Basic Latin (it sets the spacing).
+std::vector<int> bitmap_text_slots(const std::u32string& text);
+/// The clear columns between two letters. No file stores a distance: letters are cut to
+/// their ink, but digits keep the room beside them, and theirs is taken as the font's.
+int bitmap_font_gap(const BitmapFont& font);
+/// The rows range @p slot is moved down (or up) to share Basic Latin's line: each file
+/// counts its rows from its own highest glyph. Letters with a twin in Basic Latin give
+/// it by their bottoms; East Asian ranges are centred on the capitals. 0: not known.
+int bitmap_range_shift(const BitmapFont& font, int slot);
+
+struct BitmapText {
+    ImagePixels image;           ///< white, the ink as alpha, clear around it
+    size_t missing = 0;          ///< characters without a glyph, drawn as an empty box
+    bool cut = false;            ///< the text was longer than the picture can be
+};
+/// Draws @p text, '\n' starting a new line. False when there is nothing to draw.
+bool bitmap_text_draw(const BitmapFont& font, const std::u32string& text, BitmapText& out);
+/// "3 letters are not in this font. They show as empty boxes."; "" for a whole text.
+std::string bitmap_text_note(const BitmapText& t);
+
 // ------------------------------------------------------------ glyph pages --
 
 /// How a glyph file is cut into pages.
@@ -138,7 +179,8 @@ struct GlyphPaging {
     size_t per_page = 0;
     size_t pages = 0;
 };
-GlyphPaging glyph_paging(const fontfmt::GlyphFile& f);
+/// @p max_cols and @p max_rows: fewer glyphs a page for a small view.
+GlyphPaging glyph_paging(const fontfmt::GlyphFile& f, int max_cols = 32, int max_rows = 24);
 /// The glyphs page @p page shows: [first, first + count).
 void glyph_page_span(const GlyphPaging& p, size_t glyphs, size_t page, size_t& first, size_t& count);
 /// Page @p page as an image: one cell a glyph, left to right, top to bottom.
@@ -180,6 +222,10 @@ FontDocEntry font_doc_entry();
 /// Entry @p base of the open archive, decompressed; empty when it does not read or is
 /// larger than @p max_size. UI thread; meant for the font table (a few kilobytes).
 std::vector<uint8_t> font_read_entry(uint32_t base, size_t max_size = size_t(4) << 20);
+
+/// Entry @p base as something any thread can read later: called, it gives what
+/// font_read_entry() gives. Empty when the archive has no such entry. UI thread.
+std::function<std::vector<uint8_t>()> font_entry_reader(uint32_t base, size_t max_size = size_t(64) << 20);
 
 /// Saves @p image as a PNG. False, with @p why, when it cannot be written.
 bool font_save_png(const ImagePixels& image, const std::wstring& path, std::string& why);

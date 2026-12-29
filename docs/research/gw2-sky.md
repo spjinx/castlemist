@@ -23,10 +23,10 @@ description: "How GW2 draws its sky: the EnvHemicubeSkybox mesh behind skyModeTe
 # GW2 sky: projection, layers and axes
 
 Research for Task 2 of `docs/superpowers/plans/2026-10-08-skybox-export.md`
-(spec `docs/superpowers/specs/2026-10-08-skybox-export-design.md`). Done
-2026-10-08. The sky baker (`sky_bake`, Task 4) implements only what this note
-proves; every layer marked **UNPROVEN** is left out of the bake and named in
-`sky.json` `warnings`.
+(spec `docs/superpowers/specs/2026-10-08-skybox-export-design.md`), 2026-10-08.
+The proven-only bake (`sky_bake`, Task 4) implements only what this note
+proves and names every **UNPROVEN** layer it leaves out in `sky.json`
+`warnings`; the approximate sky is A.8.
 
 ## Evidence base
 
@@ -128,10 +128,9 @@ Evidence:
 
 **Disagreement with the map glTF export:** `src/exportgltf/map_export.cpp:93`
 and `gltf_export.h:55` turn GW2 → glTF with a fixed −90° about X, which sends
-**+Z** to +Y (it assumes +Z up). The sky code above proves −Z up for the sky.
-For the skybox only the sky frame matters, so the skybox export must **not**
-reuse that root rotation. Whether the map glTF export is upside down is outside
-this note. Check it before relying on a shared convention.
+**+Z** to +Y (it assumes +Z up). The skybox export must **not** reuse that
+root rotation. [gw2-world-frame.md](gw2-world-frame.md) §1.1 proves −Z up for
+maps too, so that map export is upside down.
 
 **Formula** (Unity: left-handed, +Y up, +Z forward; GW2 north → Unity +Z):
 
@@ -140,19 +139,9 @@ gw2_to_unity(x, y, z) = ( x, -z, y )          // proper rotation, LH -> LH, det 
 unity_to_gw2(X, Y, Z) = ( X,  Z, -Y )
 ```
 
-| GW2 | meaning | Unity |
-|---|---|---|
-| +X | east | +X |
-| −X | west | −X |
-| +Y | north | +Z (forward) |
-| −Y | south | −Z |
-| −Z | up | +Y |
-| +Z | down | −Y |
-
-Evidence: `0x140c6c0f0` geometry, the `0x140c6e846` texture binding, the §2/§6
-seams, and `map_types.h:37`. Test: `gw2_to_unity(0,0,-1) == (0,1,0)`,
-`gw2_to_unity(0,1,0) == (0,0,1)` (north), `gw2_to_unity(1,0,0) == (1,0,0)`
-(east).
+(N = +Z, E = +X, S = −Z, W = −X, up = +Y in Unity.) Test:
+`gw2_to_unity(0,0,-1) == (0,1,0)`, `gw2_to_unity(0,1,0) == (0,0,1)` (north),
+`gw2_to_unity(1,0,0) == (1,0,0)` (east).
 
 ---
 
@@ -186,11 +175,10 @@ horizon row stretched down. The texture's lower half is not the lower part of
 the cube.
 
 **Inset `e`:** `e = 10 / R`, `R = this+0xd8 = 0.4 × (vtable slot 2 argument)`.
-Round 2 traced the size call: the EnvContext constructor `0x140c40d40` calls
-slot 2 with its own float argument `F0` (`0x140c413a9..0x140c413af`; `xmm6`
-holds `F0` from `0x140c40d6f` to the call), so `R = 0.4·F0` and
-`e = 25 / F0`. Round 3 derived `F0` from the map's terrain data (§7.1):
-`F0 = 3072 · max(3, round(swapDistance / 3072))`, which is 36864 for 187611,
+The EnvContext constructor `0x140c40d40` calls slot 2 with its own float
+argument `F0` (`0x140c413a9..0x140c413af`; `xmm6` holds `F0` from
+`0x140c40d6f` to the call), so `R = 0.4·F0` and `e = 25 / F0`. §7.1 derives
+`F0` from the map's terrain data; it is 36864 for 187611,
 so **`e = 25/36864 = 6.8e-4` = 0.35 texel of 512 (PROVEN from code + data)**.
 The seam measurement below prefers a larger inset. A finer re-run (scratch
 `inset.py`: edge strips read with D3D bilinear, pixel = uv·512 − 0.5, clamp)
@@ -205,8 +193,8 @@ seams that inset 0 shows. The table below is the round-1 measurement.
 |---|---|---|---|---|---|---|---|
 | mean seam diff, 6 seams | 3.97 | **2.07** | 2.82 | 3.58 | 5.04 | 8.26 | 13.57 |
 
-Round 1 recommended `e = 1 / W` (measured, not derived). To match the game, use
-the derived `e = 25 / F0` (§7.1). Use `1.4 / W` only to hide the authored seams
+To match the game, use the derived `e = 25 / F0` (round 1's measured
+recommendation was `e = 1 / W`). Use `1.4 / W` only to hide the authored seams
 on purpose, and say so in `warnings`.
 
 **Seam check** (187611 mode 0, inset 0; columns = seam, control):
@@ -223,9 +211,8 @@ on purpose, and say so in `warnings`.
 | top x=−R: T left col ↔ SW top row | 2.62 | 22.92 |
 
 All eight seams are continuous. NE rows 255 and 256 differ by 31.9, about as
-much as two random rows (34.6). The two halves of one texture are not
-continuous across the middle row; they only meet at the corner columns. This is
-expected: they are two different faces.
+much as two random rows (34.6): the two halves of one texture are different
+faces and only meet at the corner columns.
 
 **Formula** (inverse, as the sampler needs it). GW2 sky direction `d = (x, y, z)`
 (§1 frame), `up = −z`, texture `v = 0` is the top row (D3D; the decoded PNG row
@@ -265,20 +252,20 @@ and the seam table.
 
 The draw (`0x140c6de80`) receives two factors, both clamped to [0, 1]:
 
-- `t` (5th argument, `[rbp+0x60]`). It is the day/night lerp weight for every
-  sky parameter: `value = night + (day − night)·t` (§5). So **t = 1 is day,
-  t = 0 is night**. Round 2: the caller passes `EnvContext+0x1050`
+- `t` (5th argument, `[rbp+0x60]`): the day/night lerp weight for every
+  sky parameter, `value = night + (day − night)·t` (§5). So **t = 1 is day,
+  t = 0 is night**. The caller passes `EnvContext+0x1050`
   (`0x140c45424`, `0x140c45474`; it also passes the sun direction
   `[rbp+0x48]` in `r9` and a pointer to the sun colour `[rbp+0x58]` on the
-  stack, which the callee reads as `[rbp+0x50]`; §7), and that is the same
-  field the stars,
+  stack, which the callee reads as `[rbp+0x50]`; §7), the same field the stars,
   clouds and cards read through EnvContext vtable slot `0xc0`
   (`0x140c431f0: movss xmm0,[rcx+0x1050]`; vtable `0x141d5e590`). **One `t`
   drives every sky layer.**
-- `k` (6th argument, `[rbp+0x68]`). Round 2: the caller passes
+  drives every sky layer.**
+- `k` (6th argument, `[rbp+0x68]`): the caller passes
   `EnvContext+0x105c` (`0x140c4543c`, `0x140c45481`), which the frame function
   gets back as an out-parameter of `0x140c58540` (`0x140c44e55`). What it means
-  is still **UNPROVEN**.
+  is **UNPROVEN**.
 
 In steady state (no transition), `0x140c6e7a0` picks the mode
 (`0x140c6e9d9..0x140c6ea47`, calls into `0x140c6d4d0`):
@@ -323,12 +310,9 @@ the table. Neither says what `k` is.
   third time of day. These 3 sets are not the 3 lighting presets of
   `gw2-map-lighting.md`.
 
-**Table:** recommended output names: `mode0` → `day`, `mode1` → `night`;
-`mode2` and `mode3` keep their index names. Day (`t = 1`) takes every `day*` /
-`day.*` / `attributes[0]` value; night (`t = 0`) takes every `night*` /
-`night.*` / `attributes[1]` value, for the hemicube, stars, cards and clouds
-alike. Modes 2/3 differ from 0/1 only by `k`, which none of the round-2 layers
-read.
+**Output names:** `mode0` → `day`, `mode1` → `night`; `mode2` and `mode3` keep
+their index names. They differ from 0/1 only by `k`, which none of the other
+layers read.
 
 ---
 
@@ -336,13 +320,13 @@ read.
 
 The hemicube is one draw per face of program A (or C), so the "base" layer and
 its haze are a single pass. Stars, sky cards and cloud layers are separate
-systems, traced in round 2 (§7–§11).
+systems (§7–§11).
 
 | Layer | Status | What is known | What is missing |
 |---|---|---|---|
 | base hemicube (NE/SW/T) | **PROVEN** | §2 projection, §5 colour maths | — |
-| horizon haze | formula **PROVEN**, input `FogColorFar` **UNPROVEN** | §5 | `FogColorFar` is an engine global; none of the sky draws sets it (§11) |
-| sun glow inside the base pass | formula **PROVEN**, inputs **PARTIAL** | §5; round 2: sun direction = `EnvContext+0x4f0`, sun colour = `EnvContext+0x4e4`, copied once per frame and handed to every sky layer (§7) | who writes `EnvContext+0x4e4..0x4f8`; the SH globals `shRed/Green/Blue` |
+| horizon haze | formula **PROVEN**, input `FogColorFar` **derived** (A.2) | §5 | the copy into the uniform register (A.2) |
+| sun glow inside the base pass | formula **PROVEN**, inputs **PARTIAL** | §5; sun direction and colour from the EnvContext (§7) | who writes `EnvContext+0x4e4..0x4f8`; the SH globals `shRed/Green/Blue` |
 | stars (`starFile`, `*StarDensity`) | **PROVEN** except the twinkle phase (size from `F0`, §7.1) | §8 | the per-vertex RNG and the `Time` uniform for twinkle |
 | sky cards (texture cards) | **PARTIAL**: direction, UV, size (`F` = `F0` at load, §7.1), day/night, colour, blend **PROVEN**; haze/sun inputs as for the base | §9 | `FogColorFar`, SH, sun colour (§11) |
 | sky cards (material cards) | **UNPROVEN** for baking | §9.6: AMAT, constants and textures are all resolvable statically | evaluating that AMAT's pixel shader (needs `Time`, `TimeOfDay`) |
@@ -361,17 +345,16 @@ Data notes (187611 parsed with `gw2dat_cli parse`; 3264516 from round 1):
 - 187611 global card 0 (`dataGlobal->skyCards`, read by `parseMapSky`):
   day latitude 0.41, day scale 5.09, texture 186341, `flags = 0`. *Correction:*
   an earlier revision cited "flags = 2, scale 3.2" for this card; those values
-  belong to the sun card of `dataLocalArray[2].skyCards`, a zone sky. Zones
-  carry their own sky cards (`dataLocalArray[n].skyCards`); flag 2 there is
-  the flag that hides a card while program C (the scattering program with its
-  own sun disc) is active (§9.4), which fits a sun card. The skybox exporter
-  reads the global sky only (spec), so zone cards are not baked.
+  belong to the sun card of `dataLocalArray[2].skyCards`, a zone sky. Flag 2
+  there hides a card while program C (scattering, with its own sun disc) is
+  active (§9.4), which fits a sun card. The skybox exporter reads the global
+  sky only (spec), so zone cards are not baked.
 - 3264516 `sky.verticalOffset = −100000`. In the draw that becomes a world
   translation of `−verticalOffset` along z (§1 item 4). It moves the hemicube
   origin, which changes the view only through the VS horizon clamp. A sky at
   infinity is unaffected. **For a bake, ignore verticalOffset.**
 
-**Table:** what the baker may add now.
+**What the proven-only bake may add:**
 
 | Layer | Bake? | Condition |
 |---|---|---|
@@ -407,9 +390,8 @@ confirmed by its use as −z translation.
 Each value is `lerp(night, day, t)`. ¹ HazeFalloff uses weight `1 − sqrt(1 − t)`
 instead of t; at t ∈ {0, 1} that is the same endpoint. Which id is which
 name: the register `.w` uses match the shader (`skypara.w` is the cross-fade in
-PS 1619, `sunDir.w` scales the texture), and round 2 decoded the ids: they are
-base-23 Tokens, not hashes (`0x36262728` → `skypar[a]`, `0x3045e8da` →
-`sun[D]ir`, `0x304647e8` → `sun[C]lr`; Evidence base).
+PS 1619, `sunDir.w` scales the texture), and the ids decode as base-23 Tokens
+(Evidence base).
 
 **Formula** (PS 1617, line by line; `tex` = `t0` at the mesh uv):
 
@@ -446,16 +428,10 @@ exposure/tonemap (compute shaders `ExposureControl`, `HistParams`;
 `gw2-exe-shaders.md`) is **UNPROVEN** for the sky. The closest honest 8-bit
 mapping is the plan's `round(clamp(c, 0, 1) · 255)`.
 
-**Formula for the bake:**
-
-```
-radiance(dir) = clamp( L(dir).rgb * L(dir).a * Brightness , 0, 1 )
-Brightness    = dayBrightness   (modes 0, 2)
-              = nightBrightness (modes 1, 3)
-```
-
-Leave out sun glow (needs sun colour + SH) and haze (needs FogColorFar), and
-name both in `warnings`.
+**For the bake:** `radiance(dir) = clamp(L(dir).rgb · L(dir).a · Brightness, 0, 1)`
+with `dayBrightness` (modes 0, 2) or `nightBrightness` (modes 1, 3). Leave out
+sun glow (needs sun colour + SH) and haze (needs FogColorFar), and name both in
+`warnings`.
 
 Evidence: PS 1617/1611 and PS 1619 disassembly; the draw `0x140c6de80`
 (lerps at `0x140c6e05e..0x140c6e0f3`, uniform sets at
@@ -518,11 +494,9 @@ Unity `Skybox/6 Sided` face table (`sky_project.h`, Unity axes):
 | T | 5 | **PY** | none | PY up = −Z = south, so the image top edge meets S and the bottom edge meets N ✓; right = +X = east ✓ |
 
 All six faces go out unrotated and unflipped; only the file name changes
-(`E→px, W→nx, N→pz, S→nz, B→ny, T→py`).
-
-**Cross-check with §2:** the hemicube's east face (face 1, NE upper half) has
-image right = −Y = south. Under `gw2_to_unity` that is Unity −Z, the same as
-PX's right. The baked faces and the raw cube agree in yaw and handedness.
+(`E→px, W→nx, N→pz, S→nz, B→ny, T→py`). The hemicube's east face (§2 face 1,
+NE upper half) has image right = south too, so the baked faces and the raw
+cube agree in yaw and handedness.
 
 Evidence: decoded faces 3263205..3263215 (3264516) and 3265586..3265596
 (3134778, from `gw2dat_cli parse` of its env chunk), with the seam scores
@@ -550,8 +524,7 @@ every layer.
 | sky params | per-frame copy of `PackMapEnvDataSkyV76` at `[rbp+0x70]` (flags, day ×6, night ×6, verticalOffset) | hemicube, stars, cards, clouds | **PROVEN** layout (§5) |
 
 `F0` and `F` start equal. The card quad is built once at map load
-(`0x140ca7280`), so cards use `F` as it was then. Whether anything calls the
-setter later is §7.1.
+(`0x140ca7280`), so cards use `F` as it was then.
 
 ### 7.1 The sky distance `F0` (PROVEN)
 
@@ -756,6 +729,17 @@ radiance = base(d) + add          // base = §5 hemicube output, before the 8-bi
 `warnings`. `R = 0.5·F0` with `F0` from §7.1, so the star size is **PROVEN**
 too (187611: `R` = 18432, the largest star's half-size 41.5 → 0.13°).
 
+### 8.6 No depth, and the live dome
+
+A star has a direction and a size but **no distance**: §8.3 puts every star at
+the same `R`, and the STAR file has no field for one. The star field is a 3D
+dome, not a 3D cloud. `R` itself is the map's (`0.5·F0`), not the file's; the
+viewer and the `.glb` use 187611's 18432.
+
+`world-export --stars-3d` bakes the sky without stars and writes the list for
+`Castlemist/GW2 Stars`, which draws §8.4 live (haze, density, day/night
+weight). Its twinkle phase is made up, since the game's is UNPROVEN.
+
 ---
 
 ## 9. Sky cards
@@ -822,8 +806,7 @@ at least 1e-6), applied to local Y and Z (`0x140caa840..0x140caa86c`,
 distance to `location` and multiply by 25000 (`0x140caa7d5..0x140caa83c`).
 Angular half-size: `tan = 1000·s / F`, `F = F0` (§7.1). 187611 global card 0
 (day scale 5.09, `F0` = 36864): half-size `atan(0.138)` = 7.86°. (The scale
-3.22 / 5.0° an earlier revision gave here is the zone card of
-`dataLocalArray[2].skyCards`; see §4 data notes.)
+3.22 / 5.0° of an earlier revision is the zone card's, §4 data notes.)
 
 ### 9.4 Colour and blend (PROVEN; inputs as §11)
 
@@ -1033,10 +1016,10 @@ from code (`F` included, §7.1), but `cam.z`, `fog` (engine fog uniforms),
 
 ## 11. Haze and sun-glow inputs
 
-- `FogColorFar`: no sky draw sets it (hemicube §5; stars, cards and clouds set
-  only the uniforms listed in §8–§10), so it is an engine-global uniform set
-  by the fog/haze system. Its writer was not found. **UNPROVEN.** The clouds
-  also need `FogParam0` and the `.w` of `FogColorNearMinusFar`/`FogColorFar`.
+- `FogColorFar`: no sky draw sets it (each sets only the uniforms listed in
+  §5 and §8–§10); it is an engine global set by the fog system from the
+  blended env haze: **derived, not fully proven** (A.2). The clouds also need
+  `FogParam0` and the `.w` of `FogColorNearMinusFar`/`FogColorFar` (A.6).
 - `shRed/Green/Blue`: engine globals, not set by any sky draw. **UNPROVEN.**
 - Sun direction and colour: **PARTIAL.** Every sky layer gets them from
   `EnvContext+0x4f0..0x4f8` and `EnvContext+0x4e4..0x4ec` through the frame
@@ -1057,9 +1040,8 @@ Static work still possible:
    `0x140c60c00`, out-param `[rbp+0x38]`), then divides by the total weight.
    So `k` is a zone-blended per-environment scalar, but which env field `x`
    is was not traced. Next: the leaf case of `0x140c60c00`.
-2. `F`: done (§7.1). Still open: whether anything calls EnvContext slot
-   `0x110` (`0x140c43a10`). 10 float-passing `call [reg+0x110]` sites need
-   their receivers identified.
+2. `F`: whether anything calls EnvContext slot `0x110` (`0x140c43a10`). 10
+   float-passing `call [reg+0x110]` sites need their receivers identified (§7.1).
 3. Layer order: decode the 5th/6th arguments of `0x140aab1f0` (state word and
    the value asserted `< 0x10`) into the bgfx sort key (`0x140aaa2c0`,
    `0x140aa9fd0`).
@@ -1083,19 +1065,16 @@ Runtime captures that would settle the rest (one map, day and night):
    `Time`, `TimeOfDay` as they stand for the sky pass.
 10. `0x140d65440` return value (program C, which also hides flag-2 cards).
 11. GPU order of the hemicube, star, card and cloud draws (one frame capture).
-12. Render target format and the sky's path through exposure/tonemap
-    (unchanged from round 1).
+12. Render target format and the sky's path through exposure/tonemap.
 
 ---
 
 ## Amendment 2026-10-17: haze, the material card, the approximate sky
 
 Done for Mad King's Labyrinth (map 2499169), whose sky castlemist baked almost
-black. Same exe as the rest of this note: the research build
-(`Gw2-64-disable-aslr.exe`, md5 `6a2b0557…`, kept on disk as
-`Gw2-64-disable-aslr.exe.pre-2026-10-14`). Disassembled with `objdump`. Dat
-values read through `gw2dat_cli` (`parse`, `extract --decompress`, `amat`,
-`texture`).
+black. Same exe as the rest of this note, kept on disk as
+`Gw2-64-disable-aslr.exe.pre-2026-10-14`. Dat values read through `gw2dat_cli`
+(`parse`, `extract --decompress`, `amat`, `texture`).
 
 ### A.1 Why the Labyrinth is black (measured)
 
@@ -1164,9 +1143,8 @@ with the sign-extended pointers of A.4): farColor bytes `59 83 3B FF` →
 
 The lighting import (around `0x140c88dbe`) stores light colour bytes as
 `x = byte 2, y = byte 1, z = byte 0`, w = 1. castlemist's `parseMapEnv`
-reads them in stored order (R = byte 0), i.e. **red and blue swapped** with
-respect to the client. Its users were not changed here (outside this task);
-the approximate sky swaps them back for its sun colour. The light slots are
+read them in stored order (R = byte 0), i.e. **red and blue swapped**; fixed
+since (`lightColorFromStored`, `gw2model.hpp`). The light slots are
 picked like the haze ones (`0x140c60690`: slot 2 on the flag, 0 at t = 1,
 1 at t = 0, a blend in between). Who writes `EnvContext+0x4e4..0x4f8` (the
 sky's `sunClr` / `sunDir`) is still not traced.
@@ -1277,9 +1255,7 @@ Still left out: cards that aim at `location` (flag 8) or depend on `level`
 (flag 0x80), material cards on any other AMAT, the camera.z > level
 attribute sets, cloud scroll (0 = the load state); the layer order (cards,
 then clouds farthest first) stays UNPROVEN. The Map Window fogs distant
-ground with the approximate sky's FogColorFar. The proven-only bake is
-unchanged.
+ground with the approximate sky's FogColorFar.
 
-Open (static): the reader of `+0x14cfd0` into the FogColorFar register; the
-writer of `EnvContext+0x4e4..0x4f8`; the SH globals; `0x140ca7740` and
-`0x140aab550` for material cards.
+Open (static), besides the list above: the reader of `+0x14cfd0` into the
+FogColorFar register; the SH globals; `0x140ca7740` for material cards.

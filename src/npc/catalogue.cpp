@@ -1,5 +1,6 @@
 #include "castlemist/npc/catalogue.h"
 
+#include "castlemist/core/write_atomic.h"
 #include "character.h"
 
 #include <nlohmann/json.hpp>
@@ -9,6 +10,8 @@
 #include <map>
 #include <set>
 #include <span>
+#include <type_traits>
+#include <unordered_map>
 
 namespace castlemist::npc {
 
@@ -18,6 +21,9 @@ namespace cmap = castlemist::cmap;
 
 constexpr uint32_t kCharacterType = 67;
 constexpr uint32_t kMinipetType = 48;
+// 4: lists of version 3 can hold weapons without their model.
+constexpr int kVersion = 4;
+constexpr int kOldestWithNames = 3;
 
 uint32_t first_in_container(const std::vector<uint32_t>& ids, const ContainerOf& container_of, const char* want) {
     for (uint32_t fid : ids)
@@ -25,58 +31,41 @@ uint32_t first_in_container(const std::vector<uint32_t>& ids, const ContainerOf&
     return 0;
 }
 
-}  // namespace
-
-Coverage Catalogue::coverage() const {
-    Coverage c;
-    c.npcs = npcs.size();
-    for (const NpcRecord& n : npcs) {
-        if (n.model != 0) ++c.with_model;
-        if (!n.race.empty()) ++c.with_race;
-        if (!n.weapons.empty()) ++c.with_weapons;
-        if (!n.skills.empty()) ++c.with_skills;
-    }
-    return c;
+// The model of a weapon skin. 71 skins (3272, 3308...) have only an icon: a texture, not a model.
+// A file nobody could look up may be the model, so it counts.
+uint32_t weapon_model(const std::vector<uint32_t>& ids, const ContainerOf& container_of) {
+    if (const uint32_t known = first_in_container(ids, container_of, "MODL")) return known;
+    for (uint32_t fid : ids)
+        if (!container_of(fid)) return fid;
+    return 0;
 }
 
-const NpcRecord* Catalogue::find(uint32_t id) const {
-    auto it = std::lower_bound(npcs.begin(), npcs.end(), id,
-                               [](const NpcRecord& n, uint32_t v) { return n.id < v; });
-    return it != npcs.end() && it->id == id ? &*it : nullptr;
+// Reads one pack into the set and drops what the catalogue never asks of it: only characters and
+// minipets are followed, so no other object needs its refs, and none its files or strings. The
+// packs hold about a million objects; with everything kept they take a gigabyte.
+void add_pack(detail::PackSet& set, Catalogue& cat, const std::vector<uint8_t>& bytes, uint32_t base_id, uint32_t file_id) {
+    std::optional<detail::Pack> parsed;
+    if (!bytes.empty()) parsed = detail::parse_pack(bytes, base_id, file_id);
+    if (!parsed) {
+        cat.warnings.push_back("pack " + std::to_string(base_id) + ": unreadable");
+        // Keep the slot: cross-pack refs count packs in file_id order, so dropping one would
+        // shift every later target.
+        if (file_id == 0) return;
+        parsed.emplace();
+        parsed->base_id = base_id;
+        parsed->file_id = file_id;
+    }
+    const auto drop = [](auto& held) { std::decay_t<decltype(held)>().swap(held); };  // = {} keeps the memory
+    for (detail::Object& o : parsed->objects) {
+        drop(o.files);
+        drop(o.strings);
+        if (o.type != kCharacterType && o.type != kMinipetType) drop(o.refs);
+        if (o.type != kCharacterType) drop(o.code_name);
+    }
+    set.packs.push_back(std::move(*parsed));
 }
 
-std::vector<const NpcRecord*> Catalogue::by_model(uint32_t model) const {
-    std::vector<const NpcRecord*> out;
-    for (const NpcRecord& n : npcs)
-        if (n.model == model) out.push_back(&n);
-    return out;
-}
-
-Catalogue build_catalogue(const std::vector<cmap::PackBytes>& packs, const ContainerOf& container_of) {
-    Catalogue cat;
-    if (!cmap::built()) {
-        cat.warnings.push_back("content map not loaded");
-        return cat;
-    }
-
-    detail::PackSet set;
-    for (const cmap::PackBytes& p : packs) {
-        std::optional<detail::Pack> parsed;
-        if (!p.bytes.empty()) parsed = detail::parse_pack(p.bytes, p.base_id, p.file_id);
-        if (!parsed) {
-            cat.warnings.push_back("pack " + std::to_string(p.base_id) + ": unreadable");
-            // Keep the slot: cross-pack refs count packs in file_id order, so dropping one would
-            // shift every later target.
-            if (p.file_id != 0) {
-                detail::Pack placeholder;
-                placeholder.base_id = p.base_id;
-                placeholder.file_id = p.file_id;
-                set.packs.push_back(std::move(placeholder));
-            }
-            continue;
-        }
-        set.packs.push_back(std::move(*parsed));
-    }
+Catalogue finish_catalogue(detail::PackSet set, Catalogue cat, const ContainerOf& container_of) {
     set.finish();
 
     for (size_t pi = 0; pi < set.packs.size(); ++pi) {
@@ -100,7 +89,7 @@ Catalogue build_catalogue(const std::vector<cmap::PackBytes>& packs, const Conta
                 for (const cmap::ContentLink& l : cmap::item_links(item)) {
                     if (l.type != cmap::CONTENT_TYPE_SKIN) continue;
                     w.skin = l.id;
-                    w.model = cmap::resolve(cmap::CONTENT_TYPE_SKIN, l.id);
+                    w.model = weapon_model(cmap::resolve_all(cmap::CONTENT_TYPE_SKIN, l.id), container_of);
                     break;
                 }
                 r.weapons.push_back(w);
@@ -139,25 +128,82 @@ Catalogue build_catalogue(const std::vector<cmap::PackBytes>& packs, const Conta
         unique.push_back(std::move(n));
     }
     cat.npcs = std::move(unique);
+    cat.revision = cmap::revision();
     return cat;
+}
+}  // namespace
+
+Coverage Catalogue::coverage() const {
+    Coverage c;
+    c.npcs = npcs.size();
+    for (const NpcRecord& n : npcs) {
+        if (n.model != 0) ++c.with_model;
+        if (!n.race.empty()) ++c.with_race;
+        if (!n.weapons.empty()) ++c.with_weapons;
+        if (!n.skills.empty()) ++c.with_skills;
+    }
+    return c;
+}
+
+const NpcRecord* Catalogue::find(uint32_t id) const {
+    auto it = std::lower_bound(npcs.begin(), npcs.end(), id,
+                               [](const NpcRecord& n, uint32_t v) { return n.id < v; });
+    return it != npcs.end() && it->id == id ? &*it : nullptr;
+}
+
+std::vector<const NpcRecord*> Catalogue::by_model(uint32_t model) const {
+    std::vector<const NpcRecord*> out;
+    for (const NpcRecord& n : npcs)
+        if (n.model == model) out.push_back(&n);
+    return out;
+}
+
+ContainerOf catalogue_containers(const ContainerOf& container_of) {
+    std::unordered_map<uint32_t, std::optional<std::string>> held;
+    for (const cmap::ContentRef& ref : cmap::objects()) {
+        if (ref.type != kCharacterType && ref.type != cmap::CONTENT_TYPE_SKIN) continue;
+        for (uint32_t fid : cmap::resolve_all(ref.type, ref.id))
+            if (!held.contains(fid)) held.emplace(fid, container_of(fid));
+    }
+    return [held = std::move(held)](uint32_t fid) -> std::optional<std::string> {
+        const auto it = held.find(fid);
+        return it == held.end() ? std::nullopt : it->second;
+    };
+}
+
+Catalogue build_catalogue(const std::vector<cmap::PackBytes>& packs, const ContainerOf& container_of) {
+    Catalogue cat;
+    if (!cmap::built()) {
+        cat.warnings.push_back("content map not loaded");
+        return cat;
+    }
+    detail::PackSet set;
+    for (const cmap::PackBytes& p : packs) add_pack(set, cat, p.bytes, p.base_id, p.file_id);
+    return finish_catalogue(std::move(set), std::move(cat), container_of);
 }
 
 Catalogue build_catalogue(const std::string& dat_path, const std::vector<MftData>& entries,
                           const std::vector<uint32_t>& file_ids, const ContainerOf& container_of,
                           const std::function<void(size_t, size_t)>& progress) {
-    std::vector<cmap::PackBytes> packs;
-    packs.reserve(entries.size());
+    if (!cmap::built()) return build_catalogue({}, container_of);
+    Catalogue cat;
+    detail::PackSet set;
     const size_t total = entries.size();
     for (size_t i = 0; i < total; ++i) {
-        cmap::PackBytes p;
-        p.base_id = static_cast<uint32_t>(entries[i].original_index) + 1;
-        p.file_id = i < file_ids.size() ? file_ids[i] : 0;
-        std::vector<uint8_t> raw = read_entry_bytes(dat_path, entries[i]);  // open failures propagate
-        p.bytes = detail::decompress_cntc(raw, entries[i].compression_flag != 0);
-        packs.push_back(std::move(p));
+        const std::vector<uint8_t> raw = read_entry_bytes(dat_path, entries[i]);  // open failures propagate
+        add_pack(set, cat, detail::decompress_cntc(raw, entries[i].compression_flag != 0),
+                 static_cast<uint32_t>(entries[i].original_index) + 1, i < file_ids.size() ? file_ids[i] : 0);
         if (progress) progress(i + 1, total);
     }
-    return build_catalogue(packs, container_of);
+    return finish_catalogue(std::move(set), std::move(cat), container_of);
+}
+
+std::string title_of(const NpcRecord& n) {
+    return !n.name.empty() ? n.name : !n.codename.empty() ? n.codename : "NPC " + std::to_string(n.id);
+}
+
+std::string made_note(const NpcRecord& n) {
+    return "NPC " + std::to_string(n.id) + ", " + n.race + " body, look 1 of " + std::to_string(n.looks.size());
 }
 
 std::vector<uint32_t> minipet_ids(const Catalogue& c) {
@@ -176,6 +222,21 @@ size_t apply_names(Catalogue& c, const std::map<uint32_t, std::string>& minipet_
         ++set;
     }
     return set;
+}
+
+namespace {
+std::optional<Catalogue> load_from(const std::filesystem::path& path, const std::string& expected_revision, int oldest);
+}
+
+size_t keep_names(Catalogue& c, const std::filesystem::path& old_file) {
+    const std::optional<Catalogue> old = load_from(old_file, {}, kOldestWithNames);
+    if (!old) return 0;
+    std::map<uint32_t, std::string> names;
+    for (const NpcRecord& n : old->npcs)
+        if (n.minipet != 0 && !n.name.empty()) names[n.minipet] = n.name;
+    for (const NpcRecord& n : c.npcs)
+        if (!n.name.empty()) names.erase(n.minipet);
+    return apply_names(c, names);
 }
 
 bool save(const Catalogue& c, const std::filesystem::path& path) {
@@ -200,26 +261,32 @@ bool save(const Catalogue& c, const std::filesystem::path& path) {
                         {"minipet", n.minipet},
                         {"name", n.name}});
     }
-    json doc = {{"version", 3}, {"warnings", c.warnings}, {"npcs", npcs}};
+    json doc = {{"version", kVersion}, {"revision", c.revision}, {"warnings", c.warnings}, {"npcs", npcs}};
     try {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out << doc.dump();
-        return static_cast<bool>(out);
+        std::string error;
+        return core::write_atomic(path, doc.dump(), error);
     } catch (...) {
         return false;
     }
 }
 
-std::optional<Catalogue> load(const std::filesystem::path& path) {
+std::optional<Catalogue> load(const std::filesystem::path& path, const std::string& expected_revision) {
+    return load_from(path, expected_revision, kVersion);
+}
+
+namespace {
+std::optional<Catalogue> load_from(const std::filesystem::path& path, const std::string& expected_revision, int oldest) {
     using nlohmann::json;
     try {
         std::ifstream in(path, std::ios::binary);
         if (!in) return std::nullopt;
         json doc = json::parse(in, nullptr, false);
         if (doc.is_discarded() || !doc.is_object()) return std::nullopt;
-        if (!doc.contains("version") || doc["version"] != 3) return std::nullopt;
+        const int version = doc.contains("version") && doc["version"].is_number_integer() ? doc["version"].get<int>() : 0;
+        if (version < oldest || version > kVersion) return std::nullopt;
         Catalogue c;
+        if (doc.contains("revision")) c.revision = doc["revision"].get<std::string>();
+        if (!expected_revision.empty() && c.revision != expected_revision) return std::nullopt;
         if (doc.contains("warnings")) c.warnings = doc["warnings"].get<std::vector<std::string>>();
         if (!doc.contains("npcs") || !doc["npcs"].is_array()) return std::nullopt;
         {
@@ -247,5 +314,6 @@ std::optional<Catalogue> load(const std::filesystem::path& path) {
         return std::nullopt;
     }
 }
+}  // namespace
 
 }  // namespace castlemist::npc

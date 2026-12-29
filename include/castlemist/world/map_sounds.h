@@ -59,6 +59,8 @@ struct MapAmbience {
 ///        object has only an underwater script and a later one the surface bed. kPlaceholderAmbience is
 ///        no bed.
 MapAmbience map_ambience(const WorldScene&);
+/// The same with the map objects of @p def in place of the scene's own (a scene that is shared and not to be changed).
+MapAmbience map_ambience(const WorldScene&, const MapDef& def);
 
 /// The placeholder script 305 map objects put in every sound slot: its only sound is `stopall`.
 inline constexpr uint32_t kPlaceholderAmbience = 2585298;
@@ -83,6 +85,8 @@ struct PropSoundEmitter {
 ///        several placed props share (a propInstanceArray's transforms have their base record's id) gives
 ///        one emitter per placed prop.
 std::vector<PropSoundEmitter> prop_sound_emitters(const WorldScene& scene);
+/// The same with the prop sounds of @p def in place of the scene's own.
+std::vector<PropSoundEmitter> prop_sound_emitters(const WorldScene& scene, const MapDef& def);
 
 /// @brief Which sounds of a sound script play by themselves at a placed prop, and why the others do not.
 struct PropSoundPlan {

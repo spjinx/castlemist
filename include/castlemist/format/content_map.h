@@ -52,6 +52,8 @@ struct ContentKind {
 /// be an API id.
 const ContentKind* content_kind(uint32_t content_type);
 
+struct TextSource;
+
 bool built();
 size_t size();  // number of (type,id) entries currently held
 void clear();
@@ -61,10 +63,11 @@ void clear();
 /// entries live in. `file_ids[i]` is entry i's fileId (any of them; 0 = unknown) --
 /// cross-pack links address packs by fileId order, so item_links() needs these.
 /// `progress(done,total)` is called after each pack. Returns the number of
-/// (type,id) entries collected. Adds to whatever is already loaded.
+/// (type,id) entries collected. Adds to whatever is already loaded. With `texts`
+/// (content_text_names.h) it also reads the names in the game's own text.
 size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entries,
              const std::vector<uint32_t>& file_ids,
-             const std::function<void(size_t done, size_t total)>& progress);
+             const std::function<void(size_t done, size_t total)>& progress, const TextSource* texts = nullptr);
 
 /// One already-decompressed cntc pack, for build_from_packs().
 struct PackBytes {
@@ -299,7 +302,9 @@ const std::string& revision();
 void set_revision(const std::string& rev);
 
 /// Simple binary cache (magic + records + a checksum + a revision trailer). Lets the map
-/// survive across sessions. save() writes revision() as the trailer. load() takes a cache
+/// survive across sessions. save() writes revision() as the trailer; it writes nothing and
+/// returns false when the last build could not read the game's texts, so the next session
+/// tries again instead of keeping a map without names. load() takes a cache
 /// only when every record reads in full, the records end exactly where the checksum starts
 /// and the checksum (over the records and the revision) matches; a damaged cache returns false and leaves the map untouched, so
 /// the caller rebuilds it. load() with a non-empty
@@ -308,6 +313,10 @@ void set_revision(const std::string& rev);
 /// with an empty one it loads any cache and takes its revision (possibly empty).
 bool save(const std::wstring& path);
 bool load(const std::wstring& path, const std::string& expected_revision = {});
+/// The file at @p path was written by a version of castlemist with another layout, or is no
+/// content map: load() refuses it for every archive. False when there is no file. Quick: it
+/// reads the first bytes only.
+bool other_layout(const std::wstring& path);
 
 } // namespace castlemist::cmap
 

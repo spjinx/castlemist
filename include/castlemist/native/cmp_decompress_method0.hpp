@@ -44,11 +44,21 @@
 #include <string>
 #include <vector>
 
+#include "castlemist/native/cmp_crc32c.hpp"
+
 namespace castlemist::cmp {
 
 class decode_error : public std::runtime_error {
 public:
     explicit decode_error(const std::string &what) : std::runtime_error(what) {}
+};
+
+// The entry's stored bytes do not match their CRC-32C.
+class entry_damaged : public decode_error {
+public:
+    entry_damaged(size_t block, size_t blocks)
+        : decode_error("this file is damaged in the game archive: the checksum of part " + std::to_string(block + 1) +
+                       " of " + std::to_string(blocks) + " is wrong (the game's -repair option can fix the archive)") {}
 };
 
 class entry_too_large : public decode_error {
@@ -76,50 +86,6 @@ namespace detail {
 inline void check_output_size(size_t size) {
     if (size > max_entry_output) throw entry_too_large();
 }
-
-// ---- bit reader: sequential little-endian 32-bit words, MSB-first bits ----
-class BitReader {
-public:
-    explicit BitReader(std::span<const uint8_t> data)
-        : data_(data), end_byte_((data.size() / 4) * 4) {}
-
-    uint32_t read(int n) {
-        if (n == 0) return 0;
-        refill(n);
-        bits_ -= n;
-        uint32_t val = static_cast<uint32_t>((acc_ >> bits_) & mask(n));
-        acc_ &= mask(bits_);
-        return val;
-    }
-
-    uint32_t peek(int n) {
-        refill(n);
-        return static_cast<uint32_t>((acc_ >> (bits_ - n)) & mask(n));
-    }
-
-private:
-    static uint64_t mask(int n) { return (n >= 64) ? ~uint64_t{0} : ((uint64_t{1} << n) - 1); }
-
-    void refill(int n) {
-        while (bits_ < n) {
-            uint32_t word = 0;
-            if (pos_ + 4 <= end_byte_) {
-                const uint8_t *p = data_.data() + pos_;
-                word = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-                pos_ += 4;
-            }
-            acc_ = (acc_ << 32) | word;
-            bits_ += 32;
-        }
-    }
-
-    std::span<const uint8_t> data_;
-    size_t end_byte_;
-    size_t pos_ = 0;
-    uint64_t acc_ = 0;
-    int bits_ = 0;
-};
 
 // ---- static tables, extracted verbatim from the binary via IDA ----
 
@@ -209,146 +175,6 @@ inline constexpr uint8_t META_VALUES[256] = {
     0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
 };
 
-inline uint8_t decode_meta(BitReader &br) {
-    uint32_t v = br.peek(32);
-    for (const auto &row : META_TABLE) {
-        if (v >= row.mask) {
-            uint32_t rel = (v - row.mask) >> (32 - row.bitlen);
-            uint32_t idx = static_cast<uint32_t>(row.offset) - rel;
-            if (idx >= 256) throw decode_error("meta huffman decode failed (index out of range)");
-            br.read(row.bitlen);
-            return META_VALUES[idx];
-        }
-    }
-    throw decode_error("meta huffman decode failed (no matching mask)");
-}
-
-// ---- canonical Huffman decode table: sorted (length, code) -> symbol ----
-struct HuffEntry {
-    uint32_t code;
-    uint16_t symbol;
-    uint8_t length;
-
-    auto operator<=>(const HuffEntry &other) const {
-        if (auto c = length <=> other.length; c != 0) return c;
-        return code <=> other.code;
-    }
-};
-
-class HuffTable {
-public:
-    // Mirrors sub_140D9DF00: reads a 16-bit symbol count, then an RLE-encoded
-    // array of code lengths (via the fixed meta table), then builds a
-    // canonical Huffman decode table.
-    //
-    // ArenaNet assigns codes in DESCENDING order per length group (ascending
-    // symbol index -> descending code value), with the running code counter
-    // kept as an UNSIGNED 32-bit value that WRAPS AROUND once a length group
-    // fully consumes its available code space -- that wrapped value is
-    // exactly what feeds "2*v+1" for the next length. Using a
-    // non-wrapping counter here silently produces wrong codes for every
-    // length past the point where the first wrap happens.
-    //
-    // A table whose code lengths are ALL zero is legal and common: it means the
-    // alphabet has collapsed to its LAST symbol (totalSymbolCount - 1), coded
-    // in zero bits. See HuffTable::decode() -- not an error.
-    static HuffTable build(BitReader &br) {
-        uint32_t total_symbols = br.read(16);
-
-        std::vector<uint8_t> code_lengths(total_symbols, 0);
-        long idx = static_cast<long>(total_symbols) - 1;
-        while (idx >= 0) {
-            uint8_t rle = decode_meta(br);
-            uint32_t repeat = static_cast<uint32_t>(rle >> 5) + 1;
-            uint8_t length = rle & 0x1F;
-            if (length != 0 || total_symbols < 2) {
-                for (uint32_t k = 0; k < repeat; k++) {
-                    if (idx < 0) throw decode_error("code length RLE underflow");
-                    code_lengths[static_cast<size_t>(idx)] = length;
-                    idx--;
-                }
-            } else {
-                idx -= static_cast<long>(repeat);
-            }
-        }
-
-        uint8_t max_len = code_lengths.empty() ? 0 : *std::max_element(code_lengths.begin(), code_lengths.end());
-
-        // Per-length linked lists (head = v66[length], next = v63[symbol]),
-        // built by prepending while idx descends -- walking from the head
-        // therefore visits symbols in ascending index order, matching the
-        // original code exactly.
-        constexpr uint32_t NIL = 0xFFFFFFFFu;
-        std::vector<uint32_t> v66(static_cast<size_t>(max_len) + 1, NIL);
-        std::vector<uint32_t> v63(total_symbols, 0);
-        idx = static_cast<long>(total_symbols) - 1;
-        while (idx >= 0) {
-            uint8_t l = code_lengths[static_cast<size_t>(idx)];
-            if (l != 0) {
-                v63[static_cast<size_t>(idx)] = v66[l];
-                v66[l] = static_cast<uint32_t>(idx);
-            }
-            idx--;
-        }
-
-        HuffTable table;
-        table.total_symbols_ = total_symbols;
-        uint32_t v35 = 0;
-        for (uint32_t length = 0; length <= max_len; length++) {
-            uint32_t sym = v66[length];
-            while (sym != NIL && v35 < (uint32_t{1} << length) && sym < total_symbols) {
-                table.entries_.push_back({v35, static_cast<uint16_t>(sym), static_cast<uint8_t>(length)});
-                v35 = v35 - 1; // unsigned wraparound intended
-                sym = v63[sym];
-            }
-            v35 = 2u * v35 + 1u; // unsigned wraparound intended
-        }
-
-        std::sort(table.entries_.begin(), table.entries_.end());
-        return table;
-    }
-
-    uint16_t decode(BitReader &br) const {
-        // Degenerate table: every code length in the RLE block decoded to 0, so
-        // no symbol got a code and entries_ came out empty. CmpHuff.cpp patches
-        // that up explicitly (sub_140DA6800, the `if (totalSymbolCount &&
-        // !assigned)` tail): it seeds head[0] with symbol
-        // **totalSymbolCount - 1** and gives it code 0 at length 0 -- i.e. the
-        // alphabet collapses to its LAST symbol, carried in ZERO bits.
-        //
-        // Getting this wrong desynchronises the whole bitstream, because the
-        // symbol also selects how many EXTRA bits follow (DIST_EXTRA[sym]).
-        // Throwing here is what produced "huffman decode failed (no matching
-        // code)" on 462 entries of a retail Gw2.dat -- e.g. baseId 625979 /
-        // fileId 2351337, a 1024x1024 3DCX ATEX that died 181 bytes from the
-        // end. Substituting symbol 0 instead "works" on the entries whose
-        // degenerate table happens to be the distance table of a pure
-        // previous-byte run (DIST_EXTRA[0] == 0), but silently corrupts the
-        // rest and still desyncs wherever DIST_EXTRA[total-1] != 0.
-        if (entries_.empty()) {
-            if (total_symbols_ == 0) throw decode_error("huffman decode failed (empty alphabet)");
-            return static_cast<uint16_t>(total_symbols_ - 1);
-        }
-
-        uint32_t code = 0;
-        for (int length = 1; length <= 24; length++) {
-            code = (code << 1) | br.read(1);
-            HuffEntry key{code, 0, static_cast<uint8_t>(length)};
-            auto it = std::lower_bound(entries_.begin(), entries_.end(), key,
-                                        [](const HuffEntry &a, const HuffEntry &b) {
-                                            if (a.length != b.length) return a.length < b.length;
-                                            return a.code < b.code;
-                                        });
-            if (it != entries_.end() && it->length == length && it->code == code) return it->symbol;
-        }
-        throw decode_error("huffman decode failed (no matching code)");
-    }
-
-private:
-    std::vector<HuffEntry> entries_;
-    uint32_t total_symbols_ = 0;
-};
-
 } // namespace detail
 
 // ---- streaming decoder ------------------------------------------------------
@@ -372,6 +198,7 @@ public:
         skip(n);
         return v;
     }
+    bool past_end() const { return padding_ * 32 > bits_; }   // bits after the last word were used
 private:
     void fill() {                        // keeps >= 32 bits, left-aligned
         if (bits_ >= 32) return;
@@ -415,7 +242,22 @@ template <class Bits> uint8_t stream_meta(Bits &br) {
     throw decode_error("meta huffman decode failed");
 }
 
-// Same code assignment as HuffTable::build, decoded by table lookup.
+// Mirrors sub_140D9DF00: a 16-bit symbol count, then an RLE-encoded array of code
+// lengths (via the fixed meta table), then a canonical Huffman table, here decoded by
+// table lookup.
+//
+// ArenaNet assigns codes in DESCENDING order per length group (ascending symbol index ->
+// descending code value), with the running code counter kept as an UNSIGNED 32-bit value
+// that WRAPS AROUND once a length group fully consumes its available code space -- that
+// wrapped value is exactly what feeds "2*v+1" for the next length. A non-wrapping counter
+// silently produces wrong codes for every length past the first wrap.
+//
+// A table whose code lengths are ALL zero is legal and common: CmpHuff.cpp (sub_140DA6800)
+// collapses the alphabet to its LAST symbol, carried in ZERO bits. Throwing there broke 462
+// entries of a retail Gw2.dat, and symbol 0 instead corrupts others: the symbol also selects
+// how many EXTRA bits follow (docs/research/gw2-method0-degenerate-huff.md).
+//
+// cmp_reference_method0.hpp says the same bit by bit, to check this one against.
 struct FastTable {
     static constexpr int ROOT = 11, MAXLEN = 24;
     uint32_t fast[1 << ROOT];            // (symbol << 8) | length; 0 = longer code
@@ -521,6 +363,7 @@ void decompress_method0_stream(Source &&src, size_t output_size, Sink &&sink) {
             }
         }
     }
+    if (br.past_end()) throw decode_error("truncated input");
     if (pos > sent) sink(static_cast<const uint8_t *>(w + sent), pos - sent);
 }
 
@@ -594,22 +437,47 @@ inline std::vector<uint8_t> strip_crc32(std::span<const uint8_t> raw,
     return data;
 }
 
-// ---- fastest path: whole entry already in memory ----------------------------
+// strip_crc32() in the same buffer: a stored movie is 100 MB, so no second one is made.
+inline std::vector<uint8_t> strip_in_place(std::vector<uint8_t> &&raw) {
+    size_t out = 0;
+    for (size_t at = 0; at < raw.size(); at += detail::CHUNK) {
+        const size_t block = std::min(detail::CHUNK, raw.size() - at);
+        if (block <= 4) break;
+        std::memmove(raw.data() + out, raw.data() + at, block - 4);
+        out += block - 4;
+    }
+    raw.resize(out);
+    return std::move(raw);
+}
+
+// ---- fastest path: whole result in memory ------------------------------------
 // No cleanup pass and no intermediate copies: CRCs are stepped over while bits
-// are read, and output is written straight into the result.
+// are read, and output is written straight into the result. The input comes in
+// 64 KB blocks, from memory (decompress_entry) or from disk (read_entry, gw2dat.h).
 
 namespace detail {
 
-class EntryBits {                        // raw MFT entry bytes, CRCs included
+// Blocks: std::span<const uint8_t> next(), the next stored block with its CRC (0x10000
+// bytes, the last one shorter); empty at the end.
+struct MemoryBlocks {
+    std::span<const uint8_t> raw;
+    std::span<const uint8_t> next() {
+        const auto block = raw.first(std::min(CHUNK, raw.size()));
+        raw = raw.subspan(block.size());
+        return block;
+    }
+};
+
+template <class Blocks> class EntryBits {
 public:
-    EntryBits(std::span<const uint8_t> raw, size_t skip_bytes) : raw_(raw) {
-        next_block();
+    explicit EntryBits(Blocks &blocks, std::span<const uint8_t> first, size_t skip_bytes) : blocks_(&blocks) {
+        use(first);
         p_ += std::min(skip_bytes, size_t(end_ - p_));
     }
     uint32_t peek32() {                  // keeps >= 32 bits, left-aligned
         if (bits_ < 32) {
             uint32_t w = 0;
-            if (end_ - p_ >= 4 || next_block()) {
+            if (end_ - p_ >= 4 || use(blocks_->next())) {
                 w = uint32_t(p_[0]) | uint32_t(p_[1]) << 8 | uint32_t(p_[2]) << 16 | uint32_t(p_[3]) << 24;
                 p_ += 4;
             } else if (++padding_ > 4) {
@@ -627,17 +495,14 @@ public:
         skip(n);
         return v;
     }
+    bool past_end() const { return padding_ * 32 > bits_; }   // bits after the last word were used
 private:
-    bool next_block() {
-        if (at_ >= raw_.size()) return false;
-        size_t n = std::min<size_t>(CHUNK, raw_.size() - at_);
-        p_ = raw_.data() + at_;
-        end_ = p_ + (n > 4 ? (n - 4) & ~size_t{3} : 0);
-        at_ += n;
+    bool use(std::span<const uint8_t> block) {
+        p_ = block.data();
+        end_ = p_ + (block.size() > 4 ? (block.size() - 4) & ~size_t{3} : 0);
         return end_ - p_ >= 4;
     }
-    std::span<const uint8_t> raw_;
-    size_t at_ = 0;
+    Blocks *blocks_;
     const uint8_t *p_ = nullptr, *end_ = nullptr;
     uint64_t acc_ = 0;
     int bits_ = 0, padding_ = 0;
@@ -645,12 +510,14 @@ private:
 
 } // namespace detail
 
-// Raw MFT entry of a compressed file -> its first min(size, max_output) bytes.
-inline std::vector<uint8_t> decompress_entry(std::span<const uint8_t> raw, size_t max_output = SIZE_MAX) {
-    const size_t size = std::min(compressed_entry_size(raw), max_output);
+// The stored blocks of a compressed file -> its first min(size, max_output) bytes.
+template <class Blocks>
+std::vector<uint8_t> decompress_blocks(Blocks &blocks, size_t max_output = SIZE_MAX) {
+    const std::span<const uint8_t> first = blocks.next();
+    const size_t size = std::min(compressed_entry_size(first), max_output);
     detail::check_output_size(size);
 
-    detail::EntryBits br(raw, 8);
+    detail::EntryBits<Blocks> br(blocks, first, 8);
     if (br.read(4) != 0) throw decode_error("expected Method 0");
     const uint32_t min_match = br.read(4) + 1;
 
@@ -663,7 +530,7 @@ inline std::vector<uint8_t> decompress_entry(std::span<const uint8_t> raw, size_
         lit->build(br);
         dst->build(br);
         const uint32_t n = (br.read(4) + 1u) << 12;
-        detail::EntryBits b = br;        // local copy stays in registers
+        detail::EntryBits<Blocks> b = br;        // local copy stays in registers
         for (uint32_t i = 0; i < n && pos < size; ++i) {
             const uint32_t sym = lit->decode(b);
             if (sym < 0x100) { o[pos++] = uint8_t(sym); continue; }
@@ -685,8 +552,15 @@ inline std::vector<uint8_t> decompress_entry(std::span<const uint8_t> raw, size_
         }
         br = b;
     }
+    if (br.past_end()) throw decode_error("truncated input");
     out.resize(size);
     return out;
+}
+
+// Raw MFT entry of a compressed file -> its first min(size, max_output) bytes.
+inline std::vector<uint8_t> decompress_entry(std::span<const uint8_t> raw, size_t max_output = SIZE_MAX) {
+    detail::MemoryBlocks blocks{raw};
+    return decompress_blocks(blocks, max_output);
 }
 
 // Any MFT entry -> plaintext. A prefix request is limited before allocation,

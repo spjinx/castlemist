@@ -109,6 +109,73 @@ per sky mode (`day`, `night`, ...). `sky.json` says which picture goes where.
 If a mode can't be made, it is left out with a warning. A file that couldn't
 be written fails the export: export again.
 
+## Objects that look different per map
+
+A map can give an object other textures or shader settings than the object's
+own. The same rock has sand on top on one map and grass on another. The import
+does this for you. Objects with the same look share one material, so it adds no
+copies per object.
+
+- A material you put on an object by hand stays.
+- **Castlemist > Apply Prop Looks (GW2 texture swaps)** does the step again on
+  the open scene.
+- An export made with Castlemist 0.6.2 or older still imports, and gets the
+  textures but not the shader settings. Export the map again for both.
+
+## Paint on houses and rocks
+
+Houses, gifts and rocks show all their paint: trim, painted windows, ribbons,
+moss, and snow or sand on top. Snow and sand stay on top when you turn the
+object. Baked light uses these colours too.
+
+- This needs a map exported with Castlemist 0.6.3 or newer. Older exports still
+  import and look as before.
+- It works with Castlemist's own shader. With Poiyomi you see the first picture
+  only.
+- Some water, glass and glowing things keep their own look.
+
+## Ground pictures and plant colours
+
+- Pictures a map paints on its ground and walls (snow, dirt, paint) are under
+  each cell's **Decals** object. They have no collider.
+- Grass, bushes and trees have the colours the map gives them. On Unity
+  Terrain, trees and grass keep their plain colour.
+- Both need a map exported with Castlemist 0.6.3 or newer. Older exports still
+  import without them.
+
+## Lamps, torches and floating particles
+
+- Every lamp and torch of the map comes along as a light, as strong as in the
+  game. Many dim ones were missing before, and some counted twice.
+- You get the lights as they are by day. A lamp the game only lights at night
+  is left out.
+- Fires flicker only with
+  [VRC Light Volumes](../compatibility/light-volumes.md) in a VRChat world.
+  Baked lights can't flicker.
+- Snow, rain, fireflies, pollen and bubbles show now. Fireflies come out at
+  night, bubbles only under water.
+- Smoke and ash that darken the air are still left out.
+- The lights need a map exported with Castlemist 0.6.3 or newer. For the
+  particles an older export is fine, but import the map again.
+
+## 3D stars
+
+Normally the stars are painted into the sky picture. You can have them as real
+3D stars instead. They stay sharp, twinkle softly, and fade out by day.
+
+1. In Castlemist, tick **File > 3D Stars in Map Exports (Unity)**. It is off
+   by default.
+2. Export the map and import it as above.
+
+The map now has a `GW2 Stars` object, and the sky picture has no stars. The
+dome follows the camera, so you can't walk up to a star. All stars are equally
+far away, because the game's file has no distances.
+
+To change them, open the material on `GW2 Stars`: **Brightness**, **Twinkle**
+and **Smallest star, pixels**.
+
+If you use the export in Blender, leave this off: its sky would have no stars.
+
 ## Updating the map later
 
 Exported the map again? See [Refresh a world](refresh.md).

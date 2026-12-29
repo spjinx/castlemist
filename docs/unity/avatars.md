@@ -17,7 +17,7 @@ Step 3 and later need GW2's moves.
 folder:
 
 ```
-.\gw2dat_cli.exe character --key-name main --character "Your Name" --out me.json
+.\gw2dat_cli.exe character --key-name main --character "Your Name" --dat "C:\Games\Guild Wars 2\Gw2.dat" --out me.json
 .\gw2dat_cli.exe character-vrchat --manifest me.json --dat "C:\Games\Guild Wars 2\Gw2.dat" --out avatar --animator --stance u,w,g
 ```
 

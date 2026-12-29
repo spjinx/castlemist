@@ -21,6 +21,7 @@
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/content_text_names.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2dat.h"
 
@@ -226,7 +227,7 @@ uint32_t content_root_base() {
 }
 
 std::string content_object_game_name(uint32_t type, uint32_t data_id) {
-    if (!castlemist::cmap::content_kind(type)) return {};
+    if (!castlemist::cmap::named_kind(type)) return {};
     return content_name_copy(type, data_id).value_or(std::string());
 }
 

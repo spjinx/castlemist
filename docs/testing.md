@@ -377,6 +377,11 @@ python tools/world/validate_manifest.py <dir> --plan   # schema, files, and the 
   `tools/blender/castlemist_world.py` headless on the synthetic fixture that
   `cm_world_export_fixture` writes. They are skipped when CMake finds no Blender
   4.1 or newer (`$BLENDER`, PATH, then `C:/Program Files/Blender Foundation`).
+  `blender_world_import_load` checks that each file is loaded into a scene that
+  shows nothing yet; without that a big map takes longer with every model. For
+  other work on the importer's speed, `tests/blender/compare_world_import.py`
+  dumps everything two imports made and compares them (use the same `-t` for
+  both: Blender orders a mesh's edges by its thread count).
 - **Python ctests** (`world_manifest_validate`, `world_manifest_plan`,
   `world_manifest_selftest`, `world_manifest_unit`) need Python 3. The C++
   fixture test is `cm_test_exportgltf` (`world_*`).
@@ -441,9 +446,10 @@ dotnet run --project tools/unity/Tests~ -- <export dir>   # Unity-free planner a
   `-executeMethod Castlemist.BatchEntry.ImportWorld -castlemistWorld
   Assets/<export> [-castlemistTerrain mesh|terrain] [-castlemistFoliage ...]
   [-castlemistDensity d] [-castlemistDistance D] [-castlemistQuest]
-  [-castlemistExpectShader "<name>"] [-castlemistScreenshot <png>]`. The log
+  [-castlemistExpectShader "<name>"] [-castlemistStrict]
+  [-castlemistScreenshot <png>]`. The log
   carries `PLAN`, `FOLIAGE_TREES`, `FOLIAGE_PATCHES`, `TERRAIN_CHECK`,
-  `TERRAIN_FILES`, `TERRAIN_TREES`, `LODS`, `MATERIALS`, `SHADER` and
+  `TERRAIN_FILES`, `TERRAIN_TREES`, `LODS`, `MATERIALS`, `LOOKS`, `SHADER` and
   `POIYOMI_MATERIALS` lines; `BatchEntry.LockProbe` locks and unlocks a few
   materials with ThryEditor. Items 14 to 18 and the VRChat upload need the
   editor and have not been run.
@@ -502,6 +508,26 @@ dotnet run --project tools/unity/Tests~ -- <export dir>   # Unity-free planner a
 - **Scratch paths and disk.** A Spirit Vale export is about 1.7 GB and a full
   Queensdale one more; a Unity project with Poiyomi is 3 to 4 GB. Keep exports
   under a short path and delete them after.
+
+## The whole game file
+
+`tools/sweep` runs every kind of entry of a real `Gw2.dat` through its reader, and models, NPCs and armor sets
+through the `.glb` export. It writes one line per entry: what is wrong, the time, the memory. A crash or a hang
+costs one entry. Run it before a release (configure with `-DCASTLEMIST_SWEEP=ON`, build `gw2sweep`):
+
+```
+python tools/sweep/sweep.py --exe build/debug/bin/gw2sweep.exe --dat Gw2.dat --index gw2_index.db ^
+       --template dumps/packfile/gw2_packfile.json --work <scratch folder> --types MODL --per-type 6000
+```
+
+`--mode glb`, `npc` or `armor` does the exports. Codes that are the game's own: `FLAT` (a one-colour picture),
+`MATERIAL_RANGE` (a mesh without a material: an editor helper), `MATERIAL_OTHER_SET` (its material is only in another
+set of the model), `CLOUD_MATERIAL`, `EMITTER_RANGE`, `HUGE_CLIP` and `BIND_OFF` (stored so), `GLB_zero-normal`,
+`NO_PREVIEW` on an empty sound bank or page list.
+
+All 201,165 models take about 3 to 4 hours with `--jobs 6` on a busy PC. The run can be stopped at any time: the same
+command goes on where it stopped. `--lods` writes only the last column, how a model stores its levels of detail
+and which meshes look like a low-detail copy of others (`tools/sweep/lod_copies.h`): all models in about 5 minutes.
 
 ## Adding a test
 

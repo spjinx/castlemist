@@ -61,6 +61,7 @@ struct LookUi {
     HWND tabs[kTabCount]{}, swatches[kColours]{}, names[kColours]{};
     HWND sliders_panel = nullptr;  // the Face details tab
     std::vector<HWND> sliders;
+    std::vector<castlemist::face::Slider> face;  // what `sliders` set, in the same order
     ch::CharacterManifest manifest;
     std::string dat_path;
     ch::CharacterLook look;
@@ -494,12 +495,11 @@ void draw_swatch(const DRAWITEMSTRUCT* di) {
 LRESULT CALLBACK SlidersProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_HSCROLL && g_lk) {
         HWND t = reinterpret_cast<HWND>(lparam);
-        const auto& names = rp::face_slider_names();
-        for (size_t i = 0; i < g_lk->sliders.size() && i < names.size(); ++i)
+        for (size_t i = 0; i < g_lk->sliders.size() && i < g_lk->face.size(); ++i)
             if (g_lk->sliders[i] == t) {
                 const int pos = static_cast<int>(SendMessageW(t, TBM_GETPOS, 0, 0));
-                g_lk->look.sliders[names[i]] = pos / 100.0f;
-                set_status(utf8_to_wide(names[i]) + L": " + std::to_wstring(pos) + L"% (50 = middle) - Save look to keep it.");
+                g_lk->look.sliders[g_lk->face[i].name] = pos / 100.0f;
+                set_status(utf8_to_wide(g_lk->face[i].name) + L": " + std::to_wstring(pos) + L"% (50 = middle) - Save look to keep it.");
             }
         return 0;
     }
@@ -656,24 +656,29 @@ void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest
         g_lk->tabs[i] = mk(L"BUTTON", kTabNames[i], BS_AUTORADIOBUTTON | BS_PUSHLIKE | (i == 0 ? WS_GROUP : 0),
                            10 + i * 92, 10, 88, 28, ID_LK_TAB0 + static_cast<UINT_PTR>(i));
     g_lk->grid = mk(L"Gw2LookGridWnd", L"", WS_VSCROLL | WS_BORDER | WS_TABSTOP, 10, 46, 690, H - 150, ID_LK_GRID);
-    // Face details: one slider per makeover-kit slider (0..100, 50 = the middle tick).
+    // Face details: the game's sliders for this race (0..100, 50 = the middle tick).
     g_lk->sliders_panel = CreateWindowExW(0, L"Gw2LookSlidersWnd", L"", WS_CHILD | WS_BORDER, 10, 46, 690, H - 150,
                                           g_lk->wnd, nullptr, g_hinstance, nullptr);
     {
-        const auto& names = rp::face_slider_names();
-        const int rows = (static_cast<int>(names.size()) + 1) / 2;
-        for (size_t i = 0; i < names.size(); ++i) {
+        for (const castlemist::face::SliderSet& s : *rp::face_slider_sets(g_app->data_gw2))
+            if (s.race == g_lk->manifest.race + g_lk->manifest.gender) {
+                g_lk->face = s.sliders;
+                g_lk->look.sliders = castlemist::face::match_sliders(s, g_lk->look.sliders);
+            }
+        const int rows = std::max(1, (static_cast<int>(g_lk->face.size()) + 1) / 2);
+        const int step = std::min(44, (H - 170) / rows);
+        for (size_t i = 0; i < g_lk->face.size(); ++i) {
             const int col = static_cast<int>(i) / rows, row = static_cast<int>(i) % rows;
-            const int x = 10 + col * 340, y = 10 + row * 44;
-            HWND l = CreateWindowExW(0, L"STATIC", utf8_to_wide(names[i]).c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT, x, y,
+            const int x = 10 + col * 340, y = 10 + row * step;
+            HWND l = CreateWindowExW(0, L"STATIC", utf8_to_wide(g_lk->face[i].name).c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT, x, y,
                                      320, 16, g_lk->sliders_panel, nullptr, g_hinstance, nullptr);
             SendMessageW(l, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             HWND t = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_AUTOTICKS, x, y + 16,
-                                     320, 26, g_lk->sliders_panel,
+                                     320, step - 18, g_lk->sliders_panel,
                                      reinterpret_cast<HMENU>(ID_LK_SLIDER0 + i), g_hinstance, nullptr);
             SendMessageW(t, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SendMessageW(t, TBM_SETTICFREQ, 50, 0);
-            auto it = g_lk->look.sliders.find(names[i]);
+            auto it = g_lk->look.sliders.find(g_lk->face[i].name);
             SendMessageW(t, TBM_SETPOS, TRUE, static_cast<LPARAM>((it == g_lk->look.sliders.end() ? 0.5f : it->second) * 100 + 0.5f));
             g_lk->sliders.push_back(t);
         }

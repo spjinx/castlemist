@@ -201,7 +201,7 @@ void ContentViewer::entry_applied(uint32_t base, int kind) {
     ensure_session(base);
     base_ = base;
     open_ = true;
-    fresh_ = !history_.enter(base ? app_.history_at : kLooseStep, base);
+    fresh_ = !history_.enter(base ? app_.history.at() : kLooseStep, base);
     reveal_ = false;
     show_place();
     app_.update_history_buttons();
@@ -558,10 +558,7 @@ void ContentViewer::go_to(const cm::ContentKey& k) {
     next.step = 2;
     history_.follow(std::move(next));
     // A new step: what Forward led to is gone, as when another entry is opened.
-    if (base_ && app_.history_at + 1 < app_.history.size()) {
-        app_.history.resize(app_.history_at + 1);
-        history_.cut(app_.history_at + 1);
-    }
+    if (base_ && app_.history.cut_forward()) history_.cut(app_.history.at() + 1);
     reveal_ = true;
     show_place();
     app_.update_history_buttons();

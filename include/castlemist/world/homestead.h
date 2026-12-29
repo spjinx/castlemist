@@ -18,7 +18,9 @@
 
 #include "castlemist/world/world_scene.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -41,21 +43,55 @@ struct HomesteadLayout {
     std::string mapName;
     int version = 0, type = 0;
     std::vector<HomesteadProp> props;
+    size_t broken = 0;         ///< `<prop>` entries left out: no id, or a place, turn or size that is no number
 };
 
-/// Parse the XML text. Returns false (and `err`) when there is no
-/// `<Decorations>` element; a `<prop>` missing id or pos is skipped and named in
-/// `warnings`.
+/// What the reader takes at most (castlemist's limits: the largest layouts seen hold 2,000
+/// decorations in under 1 MB).
+inline constexpr size_t kHomesteadMaxBytes = 16u * 1024 * 1024;
+inline constexpr size_t kHomesteadMaxProps = 10000;
+
+/// Parse the XML text, in one pass. Returns false (and `err`, a plain sentence) for text that is no
+/// decoration layout, is cut off or damaged, passes a limit above, or is of another kind than a whole
+/// homestead (`type` other than 0: the client looks those ids up in another list). A `<prop>` without a
+/// usable id, pos, rot or scl is skipped, counted in `broken` and named in `warnings`. A missing rot
+/// is 0 and a missing scl 1, as in the client.
 bool parse_homestead_xml(const std::string& xml, HomesteadLayout& out, std::string& err,
                          std::vector<std::string>* warnings = nullptr);
+
+/// parse_homestead_xml over the file @p path; also false when it cannot be read or is too large (its
+/// size is checked before a byte is read).
+bool read_homestead_file(const std::filesystem::path& path, HomesteadLayout& out, std::string& err,
+                         std::vector<std::string>* warnings = nullptr);
+
+/// The PropInstance::group of a placed decoration.
+inline constexpr const char* kHomesteadGroup = "homestead";
 
 /// Append `layout`'s props to `scene` as group `group`, each placed with
 /// client_world_matrix. `modelOf(decoration)` returns the model fileId (0 =
 /// unknown: the prop is skipped and counted). Models are shared with what
 /// `scene.models` already holds. Returns the number of props appended.
 size_t append_homestead(const HomesteadLayout& layout, const std::function<uint32_t(uint32_t)>& modelOf,
-                        WorldScene& scene, const std::string& group = "homestead",
+                        WorldScene& scene, const std::string& group = kHomesteadGroup,
                         std::vector<std::string>* warnings = nullptr);
+
+/// How a layout went on the map.
+struct HomesteadReport {
+    struct Missing { uint32_t decoration = 0; std::string name; size_t count = 0; };
+    size_t total = 0;                ///< entries in the file, the broken ones too
+    size_t placed = 0;
+    size_t broken = 0;               ///< HomesteadLayout::broken
+    std::vector<Missing> missing;    ///< kinds without a model, the most used first
+};
+/// `modelOf` as for append_homestead.
+HomesteadReport homestead_report(const HomesteadLayout& layout, const std::function<uint32_t(uint32_t)>& modelOf);
+/// It in plain words: "All 1,997 decorations are placed.", or how many are and which are not.
+std::string homestead_summary(const HomesteadReport& r);
+
+/// The middle of a layout's decorations and how far most of them reach from it, for a camera. The
+/// outermost twentieth on each side does not count: one lamp far away must not push the view back.
+/// False without a decoration.
+bool homestead_sphere(const WorldScene& scene, float centre[3], float& radius);
 
 /// Strip everything the base map already carries (terrain, props, models,
 /// collision, water, zone scatter, animated props, map lights), keeping the map

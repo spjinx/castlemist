@@ -9,7 +9,9 @@
 
 #include "detail/map_window.h"
 #include "detail/app_state.h"
+#include "detail/homestead_open.h"
 #include "detail/map_window_loader.h"
+#include "detail/map_window_sounds.h"
 
 #include <algorithm>
 #include <chrono>
@@ -17,10 +19,12 @@
 #include <cctype>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <windowsx.h>
@@ -226,6 +230,7 @@ using Clock = std::chrono::steady_clock;
 using castlemist::render::WorldLayer;
 
 constexpr int kToolbarH = 34;
+constexpr int kToolbarRowH = 28;   // each further row of the classic toolbar
 constexpr int kStatusH = 22;
 constexpr int kWarnW = 460;
 constexpr int kSurfaceW = 1280, kSurfaceH = 720;   // the default (and headless) surface size
@@ -249,7 +254,16 @@ struct MapWin {
     bool bare = false;
     HWND bWalk = nullptr, bFly = nullptr, bTerrain = nullptr, bProps = nullptr, bColl = nullptr, bWater = nullptr, bMaterials = nullptr, bMotion = nullptr,
          bReset = nullptr, bWarn = nullptr, bShader = nullptr, bSky = nullptr, bSkyApprox = nullptr, bFoliage = nullptr,
-         bInGame = nullptr, bFog = nullptr;
+         bInGame = nullptr, bFog = nullptr, bSounds = nullptr, bEffects = nullptr,
+         bHome = nullptr, bHomeOpen = nullptr, bHomeFrame = nullptr, bHomeOff = nullptr, homeText = nullptr;
+    /// The homestead layout on the map (detail/homestead_open.h), and what it came to.
+    std::shared_ptr<const castlemist::world::HomesteadPlan> homestead;
+    std::wstring homeNote, homeCount;
+    Clock::time_point homeSaidUntil = Clock::time_point::max();   ///< a refusal goes away again
+    std::optional<castlemist::world::HomesteadReport> homeReport;
+    std::optional<FlyState> startCamera;   ///< in place of the whole map: the camera of the window before
+    int toolbarH = kToolbarH;   ///< grows when the classic toolbar wraps
+    std::unique_ptr<MapWinSounds> sounds;   ///< what the Sounds button plays; null when headless
     uint64_t gen = 0;
     uint32_t mapFileId = 0;
     std::string datPath;
@@ -257,6 +271,7 @@ struct MapWin {
 
     castlemist::render::WorldView view;
     bool viewOk = false;
+    ULONGLONG lastLoss = 0;   ///< lost_again()
     std::shared_ptr<const castlemist::world::WorldScene> scene;
     std::shared_ptr<const castlemist::world::CollisionIndex> coll;
     std::unique_ptr<castlemist::world::Walker> walker;
@@ -274,6 +289,17 @@ struct MapWin {
     std::vector<float> addMs;
     /// Texture fileIds already being decoded (model pool + terrain thread).
     std::shared_ptr<MapWinTextureClaims> claims;
+    /// The props' particles: the models the pool found to have some (nothing more is done with them
+    /// until Effects is first on), then the queue that readies them and what came back (kept to
+    /// re-add after a lost device).
+    std::vector<uint32_t> effectModels;
+    std::shared_ptr<MapWinEffectQueue> effectQueue;
+    std::vector<castlemist::render::WorldEffectLoad> effectLoads;
+    bool weatherIn = false;      ///< the rain and snow's textures came
+    double effectsSeconds = 0;   ///< from the open to the last of them
+    /// The full-size textures around the camera (run_sharp).
+    std::shared_ptr<MapWinSharpQueue> sharpQueue;
+    Clock::time_point sharpAt{};   ///< when they were last listed
     bool terrainTexStarted = false, terrainTexDone = false;
     bool collDone = false;   ///< the collision build came back (index or error)
     /// The parsed dat the world came from (shared with the pools): the sky
@@ -386,17 +412,32 @@ void layout(MapWin& m) {
     if (m.bare) {
         // Every control stays (the shell drives them and reads them), without room.
         for (HWND c : {m.bWalk, m.bFly, m.bTerrain, m.bProps, m.bColl, m.bWater, m.bFoliage, m.bMaterials, m.bShader,
-                       m.bInGame, m.bFog, m.bMotion, m.bSky, m.bSkyApprox, m.bReset, m.bWarn, m.help, m.status,
-                       m.warnEdit})
+                       m.bInGame, m.bFog, m.bMotion, m.bSky, m.bSkyApprox, m.bReset, m.bWarn, m.bEffects, m.bSounds, m.help,
+                       m.bHome, m.bHomeOpen, m.bHomeFrame, m.bHomeOff, m.homeText, m.status, m.warnEdit})
             if (c) MoveWindow(c, 0, 0, 0, 0, FALSE);
         MoveWindow(m.surface, 0, 0, std::max(1, W), std::max(1, H), TRUE);
         return;
     }
+    // The toolbar: from left to right, on to another row where the window ends.
+    int x = 6, row = 0;
+    for (HWND c : {m.bWalk, m.bFly, m.bTerrain, m.bProps, m.bColl, m.bWater, m.bFoliage, m.bHome, m.bEffects, m.bSounds, m.bMaterials,
+                   m.bShader, m.bInGame, m.bFog, m.bMotion, m.bSky, m.bSkyApprox, m.bReset, m.bWarn, m.bHomeOpen, m.bHomeFrame,
+                   m.bHomeOff}) {
+        if (!c) continue;
+        RECT b;
+        GetWindowRect(c, &b);
+        const int w = b.right - b.left, h = b.bottom - b.top;
+        if (x > 6 && x + w > W) { x = 6; ++row; }
+        MoveWindow(c, x, 5 + row * kToolbarRowH, w, h, TRUE);
+        x += w + (c == m.bFly || c == m.bSounds || c == m.bSkyApprox || c == m.bWarn || c == m.bHomeOff ? 16 : 4);
+    }
+    MoveWindow(m.help, x, 10 + row * kToolbarRowH, std::max(1, W - x), 16, TRUE);
+    m.toolbarH = kToolbarH + row * kToolbarRowH;
     const bool warn = SendMessageW(m.bWarn, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const int surfH = std::max(1, H - kToolbarH - kStatusH);
+    const int surfH = std::max(1, H - m.toolbarH - kStatusH);
     const int warnW = warn ? std::min(kWarnW, W / 2) : 0;
-    MoveWindow(m.surface, 0, kToolbarH, std::max(1, W - warnW), surfH, TRUE);
-    MoveWindow(m.warnEdit, W - warnW, kToolbarH, warnW, surfH, TRUE);
+    MoveWindow(m.surface, 0, m.toolbarH, std::max(1, W - warnW), surfH, TRUE);
+    MoveWindow(m.warnEdit, W - warnW, m.toolbarH, warnW, surfH, TRUE);
     ShowWindow(m.warnEdit, warn ? SW_SHOW : SW_HIDE);
     MoveWindow(m.status, 6, H - kStatusH + 3, std::max(1, W - 12), kStatusH - 4, TRUE);
 }
@@ -473,6 +514,75 @@ void look_at(MapWin& m, const float p[3], float radius) {
     flash(m, buf, 8);
 }
 
+bool models_finished(const MapWin& m) {
+    return m.scene && (m.modelsArrived >= models_total(m) || (m.workers > 0 && m.workersDone >= m.workers));
+}
+
+/// The Sounds button, every frame: what the map has is read when it is first on (it takes all the
+/// content packs), and when that is nothing the button is greyed and the status line says why.
+void run_sounds(MapWin& m) {
+    if (!m.sounds) return;
+    const bool checked = SendMessageW(m.bSounds, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (m.scene && checked) m.sounds->read(m.scene, m.dat);
+    const MapWinSoundState state = m.sounds->state();
+    const bool can = mapwin_sound_enabled(state);
+    if (can != (IsWindowEnabled(m.bSounds) != FALSE)) {
+        EnableWindow(m.bSounds, can ? TRUE : FALSE);
+        if (!can) flash(m, mapwin_sound_tip(state) + L".", 10);
+    }
+    m.sounds->set_on(can && checked);
+    MapWinEar ear;
+    for (int k = 0; k < 3; ++k) ear.pos[k] = m.fly.pos[k];
+    fly_right(m.fly, ear.right);
+    ear.night = m.skyTime == castlemist::render::WorldSkyTime::Night;
+    ear.hidden = !IsWindowVisible(m.wnd) || IsIconic(GetAncestor(m.wnd, GA_ROOT));
+    m.sounds->tick(ear);
+}
+
+/// The Effects button, every frame: greyed once every model is in, none has particles and there is no light, rain or snow; first on, it
+/// starts the threads that ready them. Off, nothing of this is loaded, stepped or drawn.
+bool no_effects(const MapWin& m) { return m.effectModels.empty() && m.view.stats().lights == 0 && m.view.stats().weather == 0 && models_finished(m); }
+
+void run_effects(MapWin& m) {
+    if (!m.viewOk) return;
+    const bool can = !no_effects(m);
+    if (can != (IsWindowEnabled(m.bEffects) != FALSE)) EnableWindow(m.bEffects, can ? TRUE : FALSE);
+    const bool on = can && SendMessageW(m.bEffects, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (on != m.view.effects()) {
+        m.view.set_effects(on);
+        if (m.effectQueue) m.effectQueue->pause(!on);
+        m.dirty = true;
+    }
+    if (!on) return;
+    if (!m.effectQueue && (!m.effectModels.empty() || m.view.stats().weather > 0) && m.dat) {
+        m.effectQueue = std::make_shared<MapWinEffectQueue>(m.scene);
+        m.effectQueue->look(m.fly.pos);
+        for (uint32_t mi : m.effectModels) m.effectQueue->add(mi);
+        mapwin_start_effects(m.wnd, m.gen, m.dat, m.effectQueue, m.claims);
+    }
+    if (m.effectQueue && m.effectLoads.size() < m.effectModels.size()) m.effectQueue->look(m.fly.pos);
+}
+
+/// Full-size textures for what is near the camera: four times a second it lists the ones missing, and
+/// every frame takes a few of those decoded. @p now lists them at once.
+void run_sharp(MapWin& m, bool now = false) {
+    if (!m.viewOk || !m.dat || !m.scene) return;
+    if (m.sharpQueue)
+        if (const auto got = m.sharpQueue->take(kMapWinBatchTextureBytes); !got.empty()) {
+            m.view.add_sharp_textures(got);
+            m.dirty = true;
+        }
+    if (!now && Clock::now() - m.sharpAt < std::chrono::milliseconds(250)) return;
+    m.sharpAt = Clock::now();
+    const std::vector<uint32_t> ids = m.view.sharpen(m.fly.pos);
+    if (!m.sharpQueue) {
+        if (ids.empty()) return;
+        m.sharpQueue = std::make_shared<MapWinSharpQueue>();
+        mapwin_start_sharp(m.gen, m.dat, m.sharpQueue);
+    }
+    m.sharpQueue->want(ids);
+}
+
 void frame_map(MapWin& m) {
     if (!m.viewOk || !m.scene) return;
     float hint = 0;
@@ -481,12 +591,57 @@ void frame_map(MapWin& m) {
     if (m.walking) enter_fly(m);
 }
 
+/// Something solid in the way from an eye to a point, for mapwin_prop_camera: how much of the way is open.
+std::function<float(const float[3], const float[3], float)> open_way(const castlemist::world::CollisionIndex* coll) {
+    return [coll](const float eye[3], const float centre[3], float reach) {
+        if (!coll || coll->empty()) return 1.0f;
+        const float dir[3] = {centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2]};
+        const auto hit = coll->raycast(eye, dir, reach);
+        return hit && reach > 0 ? hit->t / reach : 1.0f;
+    };
+}
+
+/// The camera on the layout's decorations, most of them in view. False without any.
+bool frame_homestead(MapWin& m) {
+    float c[3], r = 0;
+    if (!m.viewOk || !m.scene || !castlemist::world::homestead_sphere(*m.scene, c, r)) return false;
+    if (m.walking) enter_fly(m);
+    set_camera(m, mapwin_prop_camera(camera(m), c, r, open_way(m.coll.get())));
+    m.fly.speed = std::clamp(r / 2, 200.0f, 5000.0f);
+    return true;
+}
+
+/// What the layout came to, for the status line and the shell's strip.
+void show_home_text(MapWin& m, const std::wstring& text, int seconds = 0) {
+    SetWindowTextW(m.homeText, text.c_str());
+    m.homeSaidUntil = seconds ? Clock::now() + std::chrono::seconds(seconds) : Clock::time_point::max();
+}
+void refresh_home_text(MapWin& m) {
+    show_home_text(m, m.homeNote + (m.homeNote.empty() || m.homeCount.empty() ? L"" : L" ") + m.homeCount);
+}
+
+/// Every model is in: a decoration whose model could not be read is not there either.
+void count_unread_decorations(MapWin& m) {
+    if (!m.homestead || !m.scene) return;
+    std::unordered_set<uint32_t> bad;
+    for (const auto& l : m.models)
+        if (!l.preview && l.model < m.scene->models.size()) bad.insert(m.scene->models[l.model].fileId);
+    if (bad.empty()) return;
+    m.homeReport = castlemist::world::homestead_report(m.homestead->layout, [&](uint32_t d) {
+        const uint32_t f = m.homestead->model_of(d);
+        return bad.count(f) ? 0u : f;
+    });
+    m.homeCount = widen(castlemist::world::homestead_summary(*m.homeReport));
+    refresh_home_text(m);
+}
+
 void apply_layer_buttons(MapWin& m) {
     auto on = [](HWND b) { return SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED; };
     m.view.set_layer(WorldLayer::Terrain, on(m.bTerrain));
     m.view.set_layer(WorldLayer::Props, on(m.bProps));
     m.view.set_layer(WorldLayer::Collision, on(m.bColl));
     m.view.set_layer(WorldLayer::Water, on(m.bWater));
+    m.view.set_layer(WorldLayer::Homestead, on(m.bHome));
     m.dirty = true;
 }
 
@@ -690,6 +845,37 @@ bool focus_animated_clear_shot(castlemist::render::WorldView& v, const castlemis
     return true;
 }
 
+/// GW2_MAPWIN_FOCUS=effects[:<model fileId>]: the prop with particles nearest the start camera @p cam (of that
+/// model), seen from a little above and from the first of eight sides with nothing of @p coll in the way (else
+/// the one with the most room).
+void focus_effects_shot(MapWin& m, castlemist::render::WorldCamera& cam) {
+    const std::string want = castlemist::core::env::text("GW2_MAPWIN_FOCUS");
+    if (want != "effects" && want.rfind("effects:", 0) != 0) return;
+    int model = -1;
+    if (unsigned long file = 0; std::sscanf(want.c_str(), "effects:%lu", &file) == 1) {
+        for (size_t i = 0; i < m.scene->models.size() && model < 0; ++i)
+            if (m.scene->models[i].fileId == file) model = static_cast<int>(i);
+        if (model < 0) return;
+    }
+    float centre[3], radius = 0;
+    if (!m.view.effect_sphere(cam.pos, model, centre, radius)) return;
+    const float back = std::max(3 * radius, 150.0f), pc = std::cos(0.2618f), ps = std::sin(0.2618f);   // 15 degrees down
+    float bestFree = -1;
+    for (int k = 0; k < 8; ++k) {
+        const float heading = static_cast<float>(k) * 3.14159265f / 4, hx = std::cos(heading), hy = std::sin(heading);
+        const float dir[3] = {hx * pc, hy * pc, ps}, maxT = 0.75f * back;   // short of the prop itself
+        const float at[3] = {centre[0] - dir[0] * back, centre[1] - dir[1] * back, centre[2] - dir[2] * back};
+        const auto hit = m.coll ? m.coll->raycast(at, dir, maxT) : decltype(m.coll->raycast(at, dir, maxT)){};
+        const float free = hit ? hit->t : maxT;
+        if (free <= bestFree) continue;
+        bestFree = free;
+        std::copy_n(at, 3, cam.pos);
+        cam.fwd[0] = hx * pc; cam.fwd[1] = hy * pc; cam.fwd[2] = ps;
+        cam.up[0] = hx * ps; cam.up[1] = hy * ps; cam.up[2] = -pc;
+        if (!hit) break;
+    }
+}
+
 /// No device: as a first-time creation failure, a message (none when
 /// headless, which writes its ok=0 stats line instead), then the window
 /// closes. The close is posted, not done here, because callers of
@@ -700,7 +886,7 @@ void device_failed(MapWin& m, const char* why) {
     if (m.headless) {
         if (!m.captured) headless_capture(m);
     } else {
-        MessageBoxW(m.wnd, L"The Direct3D 11 device for the Map window was lost and could not be recreated.",
+        MessageBoxW(m.wnd, L"The graphics card was reset and the map could not be shown again. Open the Map Window again to see it.",
                     L"Map Window", MB_ICONERROR);
     }
     PostMessageW(m.wnd, WM_CLOSE, 0, 0);
@@ -708,7 +894,7 @@ void device_failed(MapWin& m, const char* why) {
 
 /// After a removed device: a new device, the world again, every model kept.
 void recover_device(MapWin& m) {
-    if (!m.view.create(m.surface)) {
+    if (lost_again(m.lastLoss) || !m.view.create(m.surface)) {
         device_failed(m, "Direct3D device lost and could not be recreated");
         return;
     }
@@ -719,6 +905,7 @@ void recover_device(MapWin& m) {
         // The worker's grid went to the old world; a rare reset rebuilds it here.
         m.view.set_world(*m.scene);
         if (!m.models.empty()) m.view.add_models(m.models);
+        m.view.add_effects(m.effectLoads);
         if (!m.gameLoads.empty()) m.view.add_game_materials(m.gameLoads);
         if (!m.terrainLoads.empty()) m.view.add_terrain_game_materials(m.terrainLoads);
         for (const auto& l : m.waterLoads) m.view.add_water_game_material(l);
@@ -746,6 +933,7 @@ void render_now(MapWin& m) {
 }
 
 void update_status(MapWin& m) {
+    if (Clock::now() > m.homeSaidUntil) refresh_home_text(m);
     const auto st = m.view.stats();
     std::wstring s = m.stage;
     wchar_t buf[512];
@@ -771,28 +959,71 @@ void update_status(MapWin& m) {
         swprintf(buf, 512, L"  |  vis %d  draws %d  %d ktri  %.1f ms", st.visible, st.draws, st.ktris, st.ms);
         s += buf;
     }
+    if (m.sounds)
+        if (const std::wstring heard = m.sounds->status(); !heard.empty()) s += L"  |  " + heard;
     swprintf(buf, 512, L"  |  pos %.0f, %.0f, %.0f  |  %ls  speed %.0f", m.fly.pos[0], m.fly.pos[1], m.fly.pos[2],
              m.walking ? L"Walk" : L"Fly", m.walking ? m.walkSpeed : m.fly.speed);
     s += buf;
     if (!m.message.empty() && Clock::now() < m.messageUntil) s += L"  |  " + m.message;
+    if (!m.bare) {   // the shell has a line of its own for it
+        wchar_t home[400] = L"";
+        if (GetWindowTextW(m.homeText, home, 400)) s += std::wstring(L"  |  ") + home;
+    }
     wchar_t cur[1024];
     GetWindowTextW(m.status, cur, 1024);
     if (s != cur) SetWindowTextW(m.status, s.c_str());
 }
 
-/// GW2_MAPWIN_FOCUS=prop:<model fileId>[:<n>]: the camera the prop list flies to for
-/// the model's placement number n (0 first, scene order), without its green.
+/// GW2_MAPWIN_FOCUS=prop:<model fileId>[:<n>[:<gap>]]: the camera the prop list flies to for
+/// the model's placement number n (0 first, scene order), without its green; with a gap, moved
+/// ahead until something solid is that far in front.
 void focus_prop_shot(MapWin& m) {
     const std::string want = castlemist::core::env::text("GW2_MAPWIN_FOCUS");
-    unsigned long file = 0, n = 0;
-    if (std::sscanf(want.c_str(), "prop:%lu:%lu", &file, &n) < 1) return;
+    unsigned long file = 0, n = 0, gap = 0;
+    if (std::sscanf(want.c_str(), "prop:%lu:%lu:%lu", &file, &n, &gap) < 1) return;
     for (size_t i = 0; i < m.scene->props.size(); ++i) {
         const uint32_t mi = m.scene->props[i].model;
         if (m.scene->models[mi].fileId != file || n-- > 0) continue;
         mapwin_show_prop(mi, static_cast<uint32_t>(i));
         mapwin_clear_prop();
+        if (gap && m.coll) {
+            castlemist::render::WorldCamera cam = camera(m);
+            const auto hit = m.coll->raycast(cam.pos, cam.fwd, 1e6f);
+            const float t = hit ? hit->t - static_cast<float>(gap) : 0.0f;
+            for (int k = 0; k < 3; ++k) cam.pos[k] += cam.fwd[k] * std::max(t, 0.0f);
+            set_camera(m, cam);
+        }
         return;
     }
+}
+
+/// GW2_MAPWIN_FOCUS=homestead: the layout, as the Frame layout button; eye:x,y,z,turn,tilt: from a
+/// place in map space, turned from +X towards +Y and tilted down, in radians.
+void focus_homestead_shot(MapWin& m) {
+    const std::string want = castlemist::core::env::text("GW2_MAPWIN_FOCUS");
+    if (want == "homestead") frame_homestead(m);
+    float p[3], turn = 0, tilt = 0;
+    if (std::sscanf(want.c_str(), "eye:%f,%f,%f,%f,%f", &p[0], &p[1], &p[2], &turn, &tilt) != 5) return;
+    set_heading_pitch(m.fly, turn, tilt);
+    std::copy_n(p, 3, m.fly.pos);
+    m.dirty = true;
+}
+
+/// The median of the turns' medians, the worst of their worst.
+castlemist::render::WorldViewBench middle_bench(const std::vector<castlemist::render::WorldViewBench>& turns) {
+    using Bench = castlemist::render::WorldViewBench;
+    Bench out;
+    for (const auto& [median, worst] : {std::pair{&Bench::cpuMedian, &Bench::cpuMax}, std::pair{&Bench::gpuMedian, &Bench::gpuMax},
+                                        std::pair{&Bench::wallMedian, &Bench::wallMax}}) {
+        std::vector<float> v;
+        for (const Bench& t : turns) {
+            v.push_back(t.*median);
+            out.*worst = std::max(out.*worst, t.*worst);
+        }
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        out.*median = v[v.size() / 2];
+    }
+    return out;
 }
 
 /// GW2_MAPWIN: one frame at 1280x720, the BMP, one stats line, then quit.
@@ -802,13 +1033,13 @@ void headless_capture(MapWin& m) {
     bool shot = false;
     int animRect[4] = {-1, -1, -1, -1};
     int treeRect[4] = {-1, -1, -1, -1};
-    castlemist::render::WorldViewBench benchNoFol, benchNoWater;
+    castlemist::render::WorldViewBench benchNoFol, benchNoWater, benchNoFx;
     bool benchedNoFol = false, benchedNoWater = false;
     int shaderLeft = 0;
     float shaderPrepMs = 0;
     castlemist::render::WorldViewBench bench;
     int warmFrames = 0;
-    float warmWorstMs = 0, warmBuildMax = 0, warmSeconds = 0;
+    float warmWorstMs = 0, warmBuildMax = 0, warmSeconds = 0, sharpSeconds = 0;
     if (m.viewOk && m.scene) {
         MoveWindow(m.surface, 0, kToolbarH, kSurfaceW, kSurfaceH, FALSE);
         m.view.resize(kSurfaceW, kSurfaceH);
@@ -818,6 +1049,7 @@ void headless_capture(MapWin& m) {
         castlemist::render::WorldCamera cam = m.view.frame_all(&hint);
         if (m.headless->focusAnimated) m.view.focus_animated(cam);
         if (m.headless->focusProps) m.view.focus_props(cam);
+        focus_effects_shot(m, cam);
         if (m.headless->focusFoliage >= 0) m.view.focus_foliage(cam, m.headless->focusFoliage, m.headless->focusForest);
         if (m.headless->focusZoneTree && focus_zone_tree_shot(m.view, m.coll.get(), cam, treeRect))
             SendMessageW(m.bColl, BM_SETCHECK, BST_CHECKED, 0);   // focus_zone_tree turned the layer on
@@ -831,6 +1063,7 @@ void headless_capture(MapWin& m) {
             focus_animated_clear_shot(m.view, m.coll.get(), cam);
         set_camera(m, cam);
         focus_prop_shot(m);
+        focus_homestead_shot(m);
         if (m.headless->fixedTime) m.view.set_time(m.headless->time);
         // Shader: everything in range is built before the shot (no budget),
         // timed apart from the interactive per-frame budget.
@@ -852,6 +1085,14 @@ void headless_capture(MapWin& m) {
             shaderLeft = m.view.prepare_shader(camera(m), 0);
             shaderPrepMs = std::chrono::duration<float, std::milli>(Clock::now() - p0).count();
         }
+        // The full-size textures around the camera, all of them (at most a minute).
+        const auto s0 = Clock::now();
+        render_now(m);   // the plants in view
+        do {
+            run_sharp(m, true);
+            Sleep(5);
+        } while (m.sharpQueue && !m.sharpQueue->idle() && Clock::now() - s0 < std::chrono::seconds(60));
+        sharpSeconds = std::chrono::duration<float>(Clock::now() - s0).count();
         render_now(m);
         shot = m.view.save_screenshot(m.headless->shotPath.c_str());
         int r[4];
@@ -864,6 +1105,20 @@ void headless_capture(MapWin& m) {
                 m.view.set_layer(WorldLayer::Foliage, false);
                 benchedNoFol = m.view.bench(camera(m), m.headless->benchFrames, benchNoFol);
                 m.view.set_layer(WorldLayer::Foliage, true);
+            }
+            // And without the effects, in turns with them: what else the PC does then weighs on both alike.
+            if (m.view.effects()) {
+                constexpr int kTurns = 15;
+                std::vector<castlemist::render::WorldViewBench> with(kTurns), without(kTurns);
+                for (int i = 0; i < kTurns; ++i)
+                    for (const bool on : {i % 2 == 0, i % 2 != 0}) {
+                        m.view.set_effects(on);
+                        m.view.bench(camera(m), std::max(m.headless->benchFrames / 4, 1), (on ? with : without)[i]);
+                    }
+                bench = middle_bench(with);
+                benchNoFx = middle_bench(without);
+                m.view.set_effects(true);
+                render_now(m);   // stats() of a frame with them again
             }
             // And without water: its cost (In-game: the reflection, the copies and the water draw).
             if (m.view.layer(WorldLayer::Water)) {
@@ -928,14 +1183,23 @@ void headless_capture(MapWin& m) {
                   st.waterMB, benchedNoWater ? benchNoWater.cpuMedian : 0.0f,
                   benchedNoWater ? benchNoWater.cpuMax : 0.0f, benchedNoWater ? benchNoWater.gpuMedian : 0.0f,
                   benchedNoWater ? benchNoWater.gpuMax : 0.0f);
-    char line[5120];
+    char fx[800];
+    std::snprintf(fx, sizeof fx,
+                  "effects=%d effectModelsFound=%zu effectModels=%d effectPlacements=%d effectsShown=%d particles=%d lights=%d lightsShown=%d weather=%d weatherShown=%d effectFill=%.1f effectMs=%.2f "
+                  "effects_s=%.2f bench_noeffects_cpu_ms=%.2f/%.2f bench_noeffects_gpu_ms=%.2f/%.2f "
+                  "bench_noeffects_wall_ms=%.2f/%.2f sharpTextures=%d sharpMB=%.1f sharp_s=%.2f homestead=%zu/%zu ",
+                  st.effects ? 1 : 0, m.effectModels.size(), st.effectModels, st.effectPlacements, st.effectsShown, st.particles, st.lights, st.lightsShown, st.weather, st.weatherShown,
+                  st.effectFill, st.effectMs, m.effectsSeconds, benchNoFx.cpuMedian, benchNoFx.cpuMax, benchNoFx.gpuMedian, benchNoFx.gpuMax,
+                  benchNoFx.wallMedian, benchNoFx.wallMax, st.sharpTextures, st.sharpMB, sharpSeconds,
+                  m.homeReport ? m.homeReport->placed : 0, m.homeReport ? m.homeReport->total : 0);
+    char line[5632];
     std::snprintf(line, sizeof line,
                   "map=%u ok=%d models=%zu loaded=%d failed=%d empty=%d props=%zu visible=%d draws=%d ktris=%d ms=%.2f "
                   "chunks=%d collisionTris=%zu warnings=%zu world_s=%.2f collision_s=%.2f models_s=%.2f total_s=%.2f "
                   "add_batches=%zu add_ms_median=%.2f add_ms_max=%.2f "
                   "shading=%s time=%.2f textures=%d textureMB=%.1f texturesFailed=%d animated=%d unresolvedClips=%d clipsFailedDecode=%d "
                   "chunksUntextured=%d materialsUntextured=%d waterPreset=%d animRect=%d,%d,%d,%d "
-                  "swappedProps=%d swapSets=%d %s%sshot=%d timeout=%d error=\"%s\"\n",
+                  "swappedProps=%d swapSets=%d %s%s%sshot=%d timeout=%d error=\"%s\"\n",
                   m.mapFileId, (m.scene && m.viewOk) ? 1 : 0, models_total(m), st.modelsLoaded, st.modelsFailed, st.modelsEmpty,
                   m.scene ? m.scene->props.size() : size_t(0), st.visible, st.draws, st.ktris, st.ms, st.chunks,
                   m.coll ? m.coll->triangle_count() : size_t(0), m.scene ? m.scene->warnings.size() : size_t(0),
@@ -943,7 +1207,7 @@ void headless_capture(MapWin& m) {
                   shadingName,
                   m.view.time(), st.textures, st.textureMB, st.texturesFailed, st.animated, st.unresolvedClips, st.clipsFailedDecode,
                   st.chunksUntextured, st.materialsUntextured, st.waterPreset ? 1 : 0, animRect[0], animRect[1],
-                  animRect[2], animRect[3], st.swappedProps, st.swapSets, extra, fol, shot ? 1 : 0,
+                  animRect[2], animRect[3], st.swappedProps, st.swapSets, extra, fol, fx, shot ? 1 : 0,
                   elapsed >= kHeadlessTimeout ? 1 : 0, m.error.c_str());
     if (std::ofstream f(m.headless->statsPath, std::ios::binary); f) f << line;
     if (m.headless->quitWindow) PostMessageW(m.headless->quitWindow, WM_CLOSE, 0, 0);
@@ -962,7 +1226,11 @@ void maybe_capture(MapWin& m) {
                             (m.shaderStarted && (m.shaderArrived >= models_total(m) ||
                                                  (m.shaderWorkers > 0 && m.shaderWorkersDone >= m.shaderWorkers))) &&
                             (!m.terrainGameStarted || m.terrainGameDone);
-    if (failed || (modelsDone && m.collDone && texturesDone && skyDone && shaderDone) || elapsed >= kHeadlessTimeout)
+    // The colour layers' textures come after the models: the workers' last posts.
+    const bool layersDone = !modelsDone || m.workers <= 0 || m.workersDone >= m.workers;
+    if (!failed && modelsDone) run_effects(m);
+    const bool effectsDone = !m.headless->effects || (m.effectLoads.size() >= m.effectModels.size() && (m.weatherIn || !m.effectQueue));
+    if (failed || (modelsDone && m.collDone && texturesDone && layersDone && skyDone && shaderDone && effectsDone) || elapsed >= kHeadlessTimeout)
         headless_capture(m);
 }
 
@@ -977,14 +1245,22 @@ void on_world(MapWin& m, std::unique_ptr<MapWinWorldMsg> r) {
         return;
     }
     m.scene = std::move(r->scene);
+    if (r->homestead) {
+        m.homeReport = std::move(r->homestead);
+        m.homeCount = widen(castlemist::world::homestead_summary(*m.homeReport));
+        for (HWND b : {m.bHome, m.bHomeFrame}) EnableWindow(b, m.homeReport->placed > 0);
+        refresh_home_text(m);
+    }
     m.foliageGridSeconds = r->foliageSeconds;
     if (m.viewOk) {
         // The grid was built on the worker: set_world only takes it over (< 50 ms, spec Performance).
         const auto t0 = Clock::now();
-        m.view.set_world(*m.scene, std::move(r->foliage));
+        m.view.set_world(*m.scene, std::move(r->foliage), std::move(r->groundDecals));
         m.setWorldMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
         apply_layer_buttons(m);
         frame_map(m);
+        if (m.startCamera) m.fly = *m.startCamera;
+        else if (m.homestead) frame_homestead(m);
         if (MapLookAt at; g_look_at.take(m.mapFileId, m.gen, at)) look_at(m, at.pos, at.radius);
     }
     refresh_warnings(m);
@@ -1105,6 +1381,11 @@ void on_models(MapWin& m, std::unique_ptr<MapWinModelsMsg> r) {
             m.addMs.push_back(std::chrono::duration<float, std::milli>(Clock::now() - t0).count());
         }
         m.modelsArrived += r->batch.size();
+        for (const auto& p : r->batch) {
+            if (!p.preview || (p.preview->clouds.empty() && p.preview->effectLights.empty() && p.preview->lightning.empty())) continue;
+            m.effectModels.push_back(p.model);
+            if (m.effectQueue) m.effectQueue->add(p.model);
+        }
         for (auto& p : r->batch) m.models.push_back(std::move(p));
         m.dirty = true;
     }
@@ -1121,8 +1402,22 @@ void on_models(MapWin& m, std::unique_ptr<MapWinModelsMsg> r) {
         if (!m.warningsFinal) {   // once the last model is in, the view's warnings are settled
             m.warningsFinal = true;
             refresh_warnings(m);
+            count_unread_decorations(m);
         }
     }
+    maybe_capture(m);
+}
+
+void on_effects(MapWin& m, std::unique_ptr<MapWinEffectsMsg> r) {
+    if (m.viewOk) {
+        m.view.add_textures(r->textures);
+        m.view.add_effects(r->batch);
+    }
+    for (auto& l : r->batch) m.effectLoads.push_back(std::move(l));
+    if (r->weather) m.weatherIn = true;
+    if (m.effectLoads.size() >= m.effectModels.size())
+        m.effectsSeconds = std::chrono::duration<double>(Clock::now() - m.opened).count();
+    m.dirty = true;
     maybe_capture(m);
 }
 
@@ -1147,6 +1442,9 @@ void tick(MapWin& m) {
             m.dirty = true;
         }
     }
+    run_sounds(m);
+    run_effects(m);
+    run_sharp(m);
     // Stream around the live camera: re-sort what the pool has not taken yet.
     if (m.queue && now - m.lastReorder >= std::chrono::duration<double>(kReorderSeconds)) {
         const float dx = m.fly.pos[0] - m.reorderPos[0], dy = m.fly.pos[1] - m.reorderPos[1],
@@ -1314,6 +1612,9 @@ void destroy_state(HWND hwnd) {
     MSG q;
     while (PeekMessageW(&q, hwnd, WM_APP_MAPWIN_WORLD, WM_APP_MAPWIN_SHADER, PM_REMOVE))
         mapwin_free_payload(q.message, q.lParam);
+    while (PeekMessageW(&q, hwnd, WM_APP_MAPWIN_EFFECTS, WM_APP_MAPWIN_EFFECTS, PM_REMOVE))
+        mapwin_free_payload(q.message, q.lParam);
+    refuse_file_drops(hwnd);
     KillTimer(hwnd, TIMER_MW_FRAME);
     KillTimer(hwnd, TIMER_MW_STATUS);
     const bool hosted = g_mw->bare;
@@ -1352,6 +1653,9 @@ LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_APP_MAPWIN_SHADER:
         if (auto r = take<MapWinShaderMsg>(lparam, m)) on_shader(*m, std::move(r));
         return 0;
+    case WM_APP_MAPWIN_EFFECTS:
+        if (auto r = take<MapWinEffectsMsg>(lparam, m)) on_effects(*m, std::move(r));
+        return 0;
     case WM_SIZE:
         if (wparam == SIZE_MINIMIZED) return 0;   // keep the surface (and swap chain) at its size
         if (m) layout(*m);
@@ -1377,7 +1681,11 @@ LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         case ID_MW_TERRAIN:
         case ID_MW_PROPS:
         case ID_MW_COLLISION:
-        case ID_MW_WATER: apply_layer_buttons(*m); break;
+        case ID_MW_WATER:
+        case ID_MW_HOMESTEAD: apply_layer_buttons(*m); break;
+        case ID_MW_HOMESTEAD_OPEN: ask_homestead_layout(hwnd); break;
+        case ID_MW_HOMESTEAD_FRAME: frame_homestead(*m); break;
+        case ID_MW_HOMESTEAD_OFF: remove_homestead_layout(); break;
         case ID_MW_SHADER:
         case ID_MW_INGAME:
             // Shader and In-game are alternatives: checking one clears the other.
@@ -1393,6 +1701,18 @@ LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             if (!m->headless)
                 write_ui_pref_dword(L"MapWindowFog",
                                     SendMessageW(m->bFog, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1u : 0u);
+            break;
+        case ID_MW_SOUNDS:
+            run_sounds(*m);   // off: silent before the click is over
+            if (!m->headless)
+                write_ui_pref_dword(L"MapWindowSounds",
+                                    SendMessageW(m->bSounds, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1u : 0u);
+            break;
+        case ID_MW_EFFECTS:
+            run_effects(*m);
+            if (!m->headless)
+                write_ui_pref_dword(L"MapWindowEffects",
+                                    SendMessageW(m->bEffects, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1u : 0u);
             break;
         case ID_MW_SKY:
             m->skyTime = mapwin_next_sky(m->skyTime);
@@ -1490,6 +1810,12 @@ int mapwin_fog_from_text(const std::string& text) {
 }
 
 bool mapwin_fog_from_pref(std::optional<DWORD> stored) { return !stored || *stored != 0; }
+
+bool mapwin_effects_from_pref(std::optional<DWORD> stored) { return !stored || *stored != 0; }
+
+std::wstring mapwin_effects_tip(bool none) {
+    return none ? L"This map has no effects of its own" : L"Show the fire, smoke, water, dust, lightning and lamp light near you, and rain and snow";
+}
 
 const char* mapwin_shading_name(castlemist::render::WorldShading s) {
     switch (s) {
@@ -1606,9 +1932,41 @@ bool save_map_window_view(const char* bmpPath, RECT* screenRect) {
 
 namespace {
 
+/// What mapwin_keep_look() hands on to the next window.
+struct Look {
+    uint32_t mapFileId = 0;
+    std::vector<std::pair<int, bool>> checks;   ///< by control id
+    castlemist::render::WorldSkyTime skyTime{};
+    castlemist::render::WorldSkyKind skyKind{};
+    bool foliageOn = true;
+    castlemist::render::FoliageShow foliageShow{};
+    std::optional<FlyState> camera;
+};
+std::optional<Look> g_keep;
+
+/// GW2_MAPWIN_HOMESTEAD=<layout.xml>: read, looked up in the content map beside the program, here
+/// and now (nobody waits for a headless run). False, with why, when it cannot be shown.
+bool headless_homestead(MapWin& m) {
+    const std::string path = castlemist::core::env::text("GW2_MAPWIN_HOMESTEAD");
+    if (path.empty()) return true;
+    auto plan = std::make_shared<castlemist::world::HomesteadPlan>();
+    if (!castlemist::world::read_homestead_plan(std::filesystem::path(std::u8string(path.begin(), path.end())), *plan, m.error))
+        return false;
+    if (!content_map_usable()) {
+        m.error = "no content_map.bin of these game files beside the program";
+        return false;
+    }
+    castlemist::world::resolve_homestead(g_app->data_gw2, *plan);
+    m.homestead = std::move(plan);
+    return true;
+}
+
 /// open_map_window's body. @p host: null for the classic top-level window; else
 /// the shell's Map window, whose child this one becomes, bare (MapWin::bare).
 bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* headless, HWND host) {
+    HomesteadForWindow home = take_homestead(mapFileId);
+    const std::optional<Look> look = std::move(g_keep);
+    g_keep.reset();
     if (g_mw) DestroyWindow(g_mw->wnd);   // one map window at a time
     if (!g_app || !g_app->dat_loaded) {
         MessageBoxW(owner, L"Open the .dat first (File > Open .dat...).", L"Map Window", MB_ICONINFORMATION);
@@ -1682,9 +2040,25 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
     m->bSky = mk(L"BUTTON", L"Sky: Day", BS_PUSHBUTTON, next(75), y, 75, h, ID_MW_SKY);
     // Checked: the approximate sky (labelled inputs); unchecked: the proven-only bake.
     m->bSkyApprox = mk(L"BUTTON", L"Approx sky", BS_AUTOCHECKBOX | BS_PUSHLIKE, next(80), y, 80, h, ID_MW_SKY_APPROX);
+    // The props' particles (the last choice is kept in HKCU).
+    m->bEffects = mk(L"BUTTON", L"Effects", BS_AUTOCHECKBOX, next(65), y, 65, h, ID_MW_EFFECTS);
+    // The sounds near the camera (off by default; the last choice is kept in HKCU).
+    m->bSounds = mk(L"BUTTON", L"Sounds", BS_AUTOCHECKBOX, next(65), y, 65, h, ID_MW_SOUNDS);
     x += 12;
     m->bReset = mk(L"BUTTON", L"Reset", BS_PUSHBUTTON, next(70), y, 70, h, ID_MW_RESET);
     m->bWarn = mk(L"BUTTON", L"Warnings", BS_AUTOCHECKBOX | BS_PUSHLIKE, next(80), y, 80, h, ID_MW_WARNINGS);
+    // A homestead layout: its layer, open one, look at it, take it away; the text is part of the status line.
+    m->homestead = std::move(home.plan);
+    m->homeNote = std::move(home.note);
+    m->bHome = mk(L"BUTTON", L"Homestead", BS_AUTOCHECKBOX, next(80), y, 80, h, ID_MW_HOMESTEAD);
+    m->bHomeOpen = mk(L"BUTTON", L"Open layout...", BS_PUSHBUTTON, next(95), y, 95, h, ID_MW_HOMESTEAD_OPEN);
+    m->bHomeFrame = mk(L"BUTTON", L"Frame layout", BS_PUSHBUTTON, next(90), y, 90, h, ID_MW_HOMESTEAD_FRAME);
+    m->bHomeOff = mk(L"BUTTON", L"Take layout away", BS_PUSHBUTTON, next(110), y, 110, h, ID_MW_HOMESTEAD_OFF);
+    m->homeText = mk(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, ID_MW_HOMESTEAD_TEXT);
+    ShowWindow(m->homeText, SW_HIDE);
+    for (HWND b : {m->bHome, m->bHomeFrame}) EnableWindow(b, FALSE);   // until its decorations are placed
+    EnableWindow(m->bHomeOff, m->homestead != nullptr);
+    refresh_home_text(*m);
     x += 12;
     m->help = mk(L"STATIC",
        L"WASD move, Q/E down/up, Shift fast, Ctrl slow, right-drag look, wheel speed, Tab walk/fly, Space jump, "
@@ -1692,7 +2066,7 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
        SS_LEFT | SS_ENDELLIPSIS, x, y + 5, 2000, 16, 0);
     EnableWindow(m->bWalk, FALSE);   // until the collision index arrives
     SendMessageW(m->bFly, BM_SETCHECK, BST_CHECKED, 0);
-    for (HWND b : {m->bTerrain, m->bProps, m->bWater, m->bMaterials, m->bMotion})
+    for (HWND b : {m->bTerrain, m->bProps, m->bWater, m->bMaterials, m->bMotion, m->bHome})
         SendMessageW(b, BM_SETCHECK, BST_CHECKED, 0);
     if (m->headless && m->headless->geometry) SendMessageW(m->bMaterials, BM_SETCHECK, BST_UNCHECKED, 0);
     if (m->headless && m->headless->shader)
@@ -1701,6 +2075,16 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
         const bool fog = m->headless ? m->headless->fog != 0 : mapwin_fog_from_pref(read_ui_pref_dword(L"MapWindowFog"));
         SendMessageW(m->bFog, BM_SETCHECK, fog ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    {
+        const bool fx = m->headless ? m->headless->effects : mapwin_effects_from_pref(read_ui_pref_dword(L"MapWindowEffects"));
+        SendMessageW(m->bEffects, BM_SETCHECK, fx ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    if (m->headless) {
+        EnableWindow(m->bSounds, FALSE);   // a headless run is silent
+    } else {
+        m->sounds = std::make_unique<MapWinSounds>(m->gen, m->archive);
+        SendMessageW(m->bSounds, BM_SETCHECK, mapwin_sounds_from_pref(read_ui_pref_dword(L"MapWindowSounds")) ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     if (m->headless) m->skyTime = m->headless->sky;
     if (m->headless) m->skyKind = m->headless->skyKind;
     SendMessageW(m->bSkyApprox, BM_SETCHECK,
@@ -1708,6 +2092,16 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
     if (m->headless && m->headless->foliage >= 0) {
         m->foliageOn = m->headless->foliage > 0;
         if (m->headless->foliage == 2) m->foliageShow = castlemist::render::FoliageShow::All;
+    }
+
+    if (look && !m->headless && look->mapFileId == mapFileId) {
+        for (const auto& [id, on] : look->checks)
+            SendMessageW(GetDlgItem(m->wnd, id), BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        m->skyTime = look->skyTime;
+        m->skyKind = look->skyKind;
+        m->foliageOn = look->foliageOn;
+        m->foliageShow = look->foliageShow;
+        m->startCamera = look->camera;
     }
 
     m->surface = CreateWindowExW(0, kSurfaceClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, kToolbarH, kSurfaceW,
@@ -1754,12 +2148,18 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
         m->view.set_material_settings(ms);
     }
 
+    if (m->headless && !headless_homestead(*m)) {
+        headless_capture(*m);
+        DestroyWindow(m->wnd);
+        return false;
+    }
+    if (!m->headless) accept_file_drops(m->wnd, open_dropped_layout);
     if (!host) ShowWindow(m->wnd, SW_SHOW);
     SetFocus(m->surface);
     update_status(*m);
     SetTimer(m->wnd, TIMER_MW_FRAME, 16, nullptr);
     SetTimer(m->wnd, TIMER_MW_STATUS, 250, nullptr);
-    mapwin_start_world(m->wnd, m->gen, m->datPath, mapFileId);
+    mapwin_start_world(m->wnd, m->gen, m->datPath, mapFileId, m->homestead);
     return true;
 }
 
@@ -1772,6 +2172,8 @@ MapWinHostHooks& mapwin_host_hooks() {
 
 void open_map_window(HWND owner, uint32_t mapFileId, const MapWinHeadless* headless) {
     g_look_at = {};   // an open of its own: no start point waiting from the portal viewer
+    forget_homestead();   // nor a layout
+    g_keep.reset();
     open_map_window_at(owner, mapFileId, headless);
 }
 
@@ -1792,6 +2194,32 @@ void open_map_window_at(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
 
 bool open_map_window_hosted(HWND host, uint32_t mapFileId) {
     return host && open_map_window_in(host, mapFileId, nullptr, host);
+}
+
+std::shared_ptr<const castlemist::world::HomesteadPlan> mapwin_homestead() { return g_mw ? g_mw->homestead : nullptr; }
+
+bool mapwin_is_open() { return g_mw != nullptr; }
+
+bool mapwin_say_homestead(const std::wstring& text, int seconds) {
+    if (!g_mw || g_mw->headless) return false;
+    show_home_text(*g_mw, text, seconds);
+    return true;
+}
+
+void mapwin_keep_look(bool camera) {
+    g_keep.reset();
+    if (!g_mw || g_mw->headless) return;
+    const MapWin& m = *g_mw;
+    Look k;
+    k.mapFileId = m.mapFileId;
+    for (HWND b : {m.bTerrain, m.bProps, m.bColl, m.bWater, m.bMaterials, m.bShader, m.bInGame, m.bMotion, m.bSkyApprox, m.bWarn})
+        k.checks.emplace_back(GetDlgCtrlID(b), SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    k.skyTime = m.skyTime;
+    k.skyKind = m.skyKind;
+    k.foliageOn = m.foliageOn;
+    k.foliageShow = m.foliageShow;
+    if (camera && m.scene) k.camera = m.fly;
+    g_keep = std::move(k);
 }
 
 bool mapwin_frame_props() {
@@ -1835,14 +2263,7 @@ bool mapwin_show_prop(uint32_t model, uint32_t prop) {
     float c[3] = {p.world[12], p.world[13], p.world[14]}, r = 300;
     m.view.prop_sphere(prop, c, r);
     if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2]) || !std::isfinite(r)) return true;
-    const castlemist::world::CollisionIndex* coll = m.coll.get();
-    auto clear = [coll](const float eye[3], const float centre[3], float reach) {
-        if (!coll || coll->empty()) return 1.0f;
-        const float dir[3] = {centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2]};
-        const auto hit = coll->raycast(eye, dir, reach);
-        return hit && reach > 0 ? hit->t / reach : 1.0f;
-    };
-    const castlemist::render::WorldCamera cam = mapwin_prop_camera(camera(m), c, r, clear);
+    const castlemist::render::WorldCamera cam = mapwin_prop_camera(camera(m), c, r, open_way(m.coll.get()));
     if (m.walking) enter_fly(m);
     set_camera(m, cam);
     // Slow enough to look around it; a speed the user already set lower stays.
@@ -1941,6 +2362,15 @@ bool mapwin_parts(MapWinParts& out) {
     out.skyApprox = m.bSkyApprox;
     out.reset = m.bReset;
     out.warnings = m.bWarn;
+    out.effects = m.bEffects;
+    out.homestead = m.bHome;
+    out.homesteadOpen = m.bHomeOpen;
+    out.homesteadFrame = m.bHomeFrame;
+    out.homesteadOff = m.bHomeOff;
+    out.homesteadText = m.homeText;
+    out.effectsTip = mapwin_effects_tip(no_effects(m));
+    out.sounds = m.bSounds;
+    out.soundsTip = m.sounds ? mapwin_sound_tip(m.sounds->state()) : L"";
     out.bare = m.bare;
     out.mapFileId = m.mapFileId;
     out.walking = m.walking;
@@ -1955,8 +2385,7 @@ bool mapwin_parts(MapWinParts& out) {
         const auto st = m.view.stats();
         out.modelsDone = static_cast<size_t>(std::max(0, st.modelsLoaded + st.modelsFailed + st.modelsEmpty));
     }
-    out.modelsFinished =
-        m.scene && (m.modelsArrived >= models_total(m) || (m.workers > 0 && m.workersDone >= m.workers));
+    out.modelsFinished = models_finished(m);
     out.collisionDone = m.collDone;
     return true;
 }

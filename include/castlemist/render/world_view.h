@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "castlemist/render/world_decals.h"
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/world/world_scene.h"
@@ -28,7 +29,9 @@ namespace castlemist::render {
 /// @brief What the view can draw; each can be toggled with WorldView::set_layer.
 ///        Collision is off after create(); the rest are on. Foliage is the
 ///        scene's zone instances (spec D6), as set_foliage_show selects.
-enum class WorldLayer { Terrain = 0, Props, Collision, Water, Foliage, Count };
+///        Homestead is the decorations of a homestead layout (world/homestead.h): they show with the
+///        Props layer off too. A scene without them has nothing on it.
+enum class WorldLayer { Terrain = 0, Props, Collision, Water, Foliage, Homestead, Count };
 
 /// @brief How the view shades. Geometry is sub-project 2's look (flat tint,
 ///        hemisphere + sun, baked AO); Materials paints what has its textures
@@ -165,6 +168,8 @@ struct WorldViewStats {
     int foliageInstances = 0, foliagePlaced = 0, foliageVisible = 0, foliageDraws = 0, foliageKtris = 0,
         foliageTiles = 0, foliageCapped = 0, zoneTrees = 0, zoneUnlinked = 0, shaderFoliage = 0, shaderFoliageGame = 0,
         shaderFoliageFading = 0, shaderFoliagePending = 0, shaderFoliageNoShader = 0;
+    /// Decals (world_decals.h): the parts drawn last frame, their draw calls, and the parts there are so far.
+    int decals = 0, decalDraws = 0, decalParts = 0;
     float foliageCullMs = 0;   ///< CPU ms of last frame's foliage cull and bucketing
     /// In-game, last frame: terrain chunks drawn with their game material
     /// (lo-res AMAT), and those in view that kept the Materials terrain (no
@@ -184,6 +189,15 @@ struct WorldViewStats {
     /// waterMB: the water mesh and its targets on the GPU.
     int waterGame = 0, waterGameState = 0, waterReflDraws = 0;
     float waterMB = 0;
+    /// The props' particles (set_effects): whether they are on, the models given that have any and their
+    /// placements; last frame's placements and particles shown, and its CPU ms for them.
+    bool effects = false;
+    int effectModels = 0, effectPlacements = 0, effectsShown = 0, particles = 0;
+    int lights = 0, lightsShown = 0;      ///< the lights known (the map's own and its props'), and shining in the last frame
+    int weather = 0, weatherShown = 0;    ///< the map's rain and snow fields, and those drawn in the last frame
+    float effectMs = 0, effectFill = 0;   ///< effectFill: how many times over their sprites cover the screen
+    int sharpTextures = 0;   ///< full-size textures in use near the camera (sharpen), and their MB
+    float sharpMB = 0;
     int highlighted = 0;   ///< Last frame's placements drawn in green (set_highlight).
 };
 
@@ -242,8 +256,9 @@ public:
     ///        built on a worker) and records each zone instance's matrix;
     ///        they draw once add_models brings their model. A null @p grid,
     ///        or one not sized for @p s.zones.instances, is built here on
-    ///        the calling thread instead.
-    void set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid = nullptr);
+    ///        the calling thread instead. The same goes for @p groundDecals (terrain_decal_parts of @p s).
+    void set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid = nullptr,
+                   std::unique_ptr<std::vector<DecalPart>> groundDecals = nullptr);
     /// @brief Uploads streamed, already prepared prop models
     ///        (prepare_world_model_shared, typically on a load worker): GPU
     ///        buffers and instance placement only, no CPU prep. Instances of a
@@ -284,8 +299,25 @@ public:
     /// @brief The world sphere of placement @p prop (index into the scene's `props`).
     ///        False, outputs untouched, until its model has loaded.
     bool prop_sphere(uint32_t prop, float centre[3], float& radius) const;
+    /// @brief The textures to decode at full size (WorldMaterialSettings::sharpTextureSize) for a camera at
+    ///        @p from, nearest first: those of the props, plants and ground around it that still draw small
+    ///        ones, within a limit set by the graphics card's memory. Far ones go back to small when room is
+    ///        needed. Give the decoded ones to add_sharp_textures. None under Geometry.
+    std::vector<uint32_t> sharpen(const float from[3]);
+    void add_sharp_textures(const std::vector<std::shared_ptr<const CappedTexture>>& batch);
     /// @brief Shows or hides one layer (all but Collision are on after create()).
     void set_layer(WorldLayer l, bool on);
+    /// @brief Shows or hides the props' particles (off after create()): the nearest placements in view, up to a
+    ///        limit (src/render/world_fx.h). Not under Geometry, nor with the Props layer off. They run with
+    ///        set_time's clock.
+    void set_effects(bool on);
+    bool effects() const;
+    /// @brief Takes models' particles (prepare_world_effects) for set_effects. Their textures come through
+    ///        add_textures (world_effect_texture_ids). The view steps them: give them to one view only.
+    void add_effects(const std::vector<WorldEffectLoad>& batch);
+    /// @brief The sphere the particles fill at the placement nearest @p from: of scene model @p model, or any (-1).
+    ///        False without one.
+    bool effect_sphere(const float from[3], int model, float centre[3], float& radius) const;
     /// @brief Whether layer @p l is shown.
     bool layer(WorldLayer l) const;
     /// @brief Numbers from the last presented frame, plus upload counts.

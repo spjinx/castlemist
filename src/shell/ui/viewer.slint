@@ -150,11 +150,33 @@ export global ModelFactsView {
     callback more-shares();
 }
 
+// One model like the one on show.
+export struct SimilarItem {
+    base: int,
+    name: string,
+    id: string,
+    kind: string,       // "Shares 2 of 5 meshes"
+    picture: image,
+    has-picture: bool,
+}
+
+// The Inspect panel's similar models (src/shell/shell_similar.cpp).
+export global SimilarView {
+    in-out property <bool> open: false; // closed, nothing is searched
+    in property <string> title;
+    in property <[SimilarItem]> rows;
+    in property <string> more;          // "" when every one is listed
+    in-out property <int> jump;         // counted up: scroll to the section
+    callback opened(int);
+    callback more-rows();
+}
+
 // One part (submesh) of the model on show.
 export struct ModelPartItem {
     index: int,
     name: string,
     mesh: string,       // "mesh 3" beside a name
+    vertices: string,   // "1,234 verts"
     shown: bool,
     picked: bool,       // the user's choice
 }
@@ -231,6 +253,7 @@ export component ToolButton inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <string> tip;
+    out property <bool> hovered: touch.has-hover;   // never while greyed
     callback clicked;
     height: 28px;
     width: max(28px, row.preferred-width);
@@ -251,13 +274,13 @@ export component ToolButton inherits Rectangle {
             text: root.glyph;
             font-family: Theme.icons;
             font-size: 13px;
-            color: !root.enabled ? Theme.hairline.brighter(30%) : root.checked ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
+            color: !root.enabled ? Theme.edge(30%) : root.checked ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
             vertical-alignment: center;
         }
         if root.text != "" : Text {
             text: root.text;
             font-size: Theme.small;
-            color: !root.enabled ? Theme.muted.darker(30%) : root.checked ? Theme.accent : Theme.text;
+            color: !root.enabled ? (Theme.dark ? Theme.muted.darker(30%) : Theme.muted.brighter(30%)) : root.checked ? Theme.accent : Theme.text;
             vertical-alignment: center;
         }
     }
@@ -669,7 +692,7 @@ component PartRow inherits Rectangle {
     border-radius: Theme.radius;
     background: touch.has-hover ? Theme.hover : transparent;
     accessible-role: checkbox;
-    accessible-label: root.part.name + (root.part.mesh != "" ? ", " + root.part.mesh : "");
+    accessible-label: root.part.name + (root.part.mesh != "" ? ", " + root.part.mesh : "") + ", " + root.part.vertices;
     accessible-checked: root.part.shown;
     accessible-action-default => { root.toggled(); }
     touch := TouchArea {
@@ -701,6 +724,7 @@ component PartRow inherits Rectangle {
         }
         Text { horizontal-stretch: 1; text: root.part.name; color: root.part.shown ? Theme.text : Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
         Text { text: root.part.picked ? "your choice" : root.part.mesh; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+        Text { min-width: 68px; text: root.part.vertices; color: Theme.muted; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
     }
 }
 
@@ -722,6 +746,45 @@ component ShapeRow inherits VerticalLayout {
     }
 }
 
+// One similar model: its picture, name, base ID and what it is to the model on show.
+component SimilarRow inherits Rectangle {
+    in property <SimilarItem> item;
+    callback opened();
+    height: 64px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Open " + root.item.name + ", " + root.item.kind + ", base " + root.item.id;
+    accessible-action-default => { root.opened(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.opened(); }
+    }
+    HorizontalLayout {
+        padding: 2px;
+        padding-right: 6px;
+        spacing: 8px;
+        Rectangle {
+            width: 60px;
+            border-radius: Theme.radius;
+            background: Theme.dark ? #4b5262 : #dde1e8;   // a middle tone: dark and pale models both show
+            clip: true;
+            if root.item.has-picture : Image { width: 100%; height: 100%; source: root.item.picture; image-fit: contain; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { horizontal-stretch: 1; min-width: 0px; text: root.item.name; color: Theme.text; font-size: Theme.small; overflow: elide; }
+                Text { text: root.item.id; color: Theme.muted; font-size: 11px; }
+            }
+            Text { text: root.item.kind; color: Theme.muted; font-size: 11px; overflow: elide; }
+        }
+    }
+}
+
 export component InspectPanel inherits Rectangle {
     in property <[ControlItem]> controls;
     // The colour-by legend; empty while the view shows shading.
@@ -730,7 +793,9 @@ export component InspectPanel inherits Rectangle {
     callback click(int);
     callback set(int, int, bool);
     callback choice-open(int, length, length);
-    PanelScroll {  // the Flickable it was, with a scroll bar and the keyboard (scrolling.slint)
+    property <int> jump: SimilarView.jump;
+    changed jump => { scroll.scroll-by(similar-at.y - scroll.scroll-y); }
+    scroll := PanelScroll {  // the Flickable it was, with a scroll bar and the keyboard (scrolling.slint)
         content-height: col.preferred-height;
         col := VerticalLayout {
             width: root.width;
@@ -883,6 +948,26 @@ export component InspectPanel inherits Rectangle {
                 if ModelFactsView.share-more != "" : HorizontalLayout {
                     alignment: start;
                     ToolButton { text: ModelFactsView.share-more; clicked => { ModelFactsView.more-shares(); } }
+                }
+            }
+            // Models like this one; closed until asked for, so the panel stays short
+            similar-at := Rectangle { height: 0px; }
+            SectionHead { title: "Similar models"; open: SimilarView.open; toggled => { SimilarView.open = !SimilarView.open; } }
+            if SimilarView.open : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                Text {
+                    text: SimilarView.title;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                for s[i] in SimilarView.rows : SimilarRow { item: s; opened => { SimilarView.opened(i); } }
+                if SimilarView.more != "" : HorizontalLayout {
+                    alignment: start;
+                    ToolButton { text: SimilarView.more; clicked => { SimilarView.more-rows(); } }
                 }
             }
             // Textures & Materials
@@ -1215,7 +1300,7 @@ component SeekRow inherits Rectangle {
             font-size: Theme.small;
             font-family: "Consolas";
             // Narrow: "0:05 / 0:56" without the frame count.
-            max-width: root.narrow ? 84px : 1000px;
+            width: root.narrow ? 85px : self.preferred-width;
             overflow: clip;
             vertical-alignment: center;
         }
@@ -1238,7 +1323,10 @@ export component MediaBar inherits Rectangle {
     property <bool> two-rows: root.video && (root.width < 340px || (root.width < 540px
         && root.controls[Ctl.video-track].applies && root.controls[Ctl.video-clip].applies));
     property <bool> tight: root.video && root.width < 220px;
-    height: root.two-rows ? 78px : 44px;
+    // The menus would run off the first row (its buttons take 240px): they get one of their own.
+    property <int> menus: (root.controls[Ctl.video-track].applies ? 1 : 0) + (root.controls[Ctl.video-clip].applies ? 1 : 0);
+    property <bool> menu-row: root.two-rows && root.menus > 0 && root.width < 240px + root.menus * 100px;
+    height: root.menu-row ? 112px : root.two-rows ? 78px : 44px;
     min-width: 0px;
     clip: true;
     background: Theme.panel;
@@ -1279,13 +1367,13 @@ export component MediaBar inherits Rectangle {
         }
         // Its text says why it is greyed out ("No subtitles"); none when there is nothing to say.
         if root.video : ToolButton { glyph: VGlyph.subtitles; text: root.narrow ? "" : root.controls[Ctl.video-subs].text; tip: root.controls[Ctl.video-subs].text == "" ? "Subtitles" : root.controls[Ctl.video-subs].text; enabled: root.controls[Ctl.video-subs].enabled; checked: root.controls[Ctl.video-subs].checked; clicked => { root.click(Ctl.video-subs); } }
-        if root.video && root.controls[Ctl.video-track].applies : ChoiceButton {
+        if root.video && !root.menu-row && root.controls[Ctl.video-track].applies : ChoiceButton {
             width: root.narrow ? 96px : 170px;
             text: root.controls[Ctl.video-track].text;
             tip: "Audio track";
             open(x, y) => { root.choice-open(Ctl.video-track, x, y); }
         }
-        if root.video && root.controls[Ctl.video-clip].applies : ChoiceButton {
+        if root.video && !root.menu-row && root.controls[Ctl.video-clip].applies : ChoiceButton {
             width: root.narrow ? 96px : 150px;
             text: root.controls[Ctl.video-clip].text;
             tip: "Clip";
@@ -1299,14 +1387,35 @@ export component MediaBar inherits Rectangle {
             moved(v, f) => { root.set(root.seek, v, f); }
         }
     }
-    if root.two-rows : SeekRow {
+    if root.menu-row : HorizontalLayout {
         x: 10px;
         y: 42px;
+        width: root.width - 20px;
+        height: 28px;
+        spacing: 4px;
+        if root.controls[Ctl.video-track].applies : ChoiceButton {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.controls[Ctl.video-track].text;
+            tip: "Audio track";
+            open(x, y) => { root.choice-open(Ctl.video-track, x, y); }
+        }
+        if root.controls[Ctl.video-clip].applies : ChoiceButton {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.controls[Ctl.video-clip].text;
+            tip: "Clip";
+            open(x, y) => { root.choice-open(Ctl.video-clip, x, y); }
+        }
+    }
+    if root.two-rows : SeekRow {
+        x: 10px;
+        y: root.menu-row ? 76px : 42px;
         width: root.width - 22px;
         height: 28px;
         position: root.controls[root.seek];
         time: root.controls[root.time].text;
-        narrow: true;
+        narrow: root.width < 340px;
         moved(v, f) => { root.set(root.seek, v, f); }
     }
 }
@@ -1338,13 +1447,15 @@ export component MapView inherits Rectangle {
                 ot := TouchArea { clicked => { root.open-map-window(); } }
             }
         }
-        // Figures: four to a row, placed by hand (no layout sizes itself from them).
+        // Figures: up to four to a row, as many as the longest label leaves room for; placed by hand
+        // (no layout sizes itself from them).
         tiles := Rectangle {
-            property <length> tile-w: (root.width - 32px - 24px) / 4;
-            height: ((root.tiles.length + 3) / 4).floor() * 66px;
+            property <int> cols: max(1, min(4, floor((root.width - 24px) / 136px)));
+            property <length> tile-w: (root.width - 24px) / tiles.cols - 8px;
+            height: ceil(root.tiles.length / tiles.cols) * 66px;
             for t[i] in root.tiles : Rectangle {
-                x: mod(i, 4) * (tiles.tile-w + 8px);
-                y: (i / 4).floor() * 66px;
+                x: mod(i, tiles.cols) * (tiles.tile-w + 8px);
+                y: floor(i / tiles.cols) * 66px;
                 width: tiles.tile-w;
                 height: 58px;
                 border-radius: Theme.radius;

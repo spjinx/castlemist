@@ -27,7 +27,7 @@ namespace r = castlemist::render;
 
 const wchar_t* const kSurfaceClass = L"Gw2ToolModelWnd";
 
-constexpr UINT_PTR kTickTimer = 1;
+constexpr UINT_PTR kTickTimer = 1, kDeviceTimer = 2;
 
 r::RenderMode render_mode(ModelSurface::Mode m) {
     switch (m) {
@@ -108,14 +108,17 @@ std::unique_ptr<ModelSurface> ModelSurface::create(HWND parent) {
         }
     }
     if (!ok) return nullptr;   // ~ModelSurface destroys the window and the view
+    SetTimer(s->hwnd_, kDeviceTimer, kLostViewsMs, nullptr);
     return s;
 }
 
 ModelSurface::~ModelSurface() {
     if (hwnd_) {
         KillTimer(hwnd_, kTickTimer);
+        KillTimer(hwnd_, kDeviceTimer);
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
     }
+    shot_.reset();
     view_.reset();   // the swap chain goes before its window
     model_.reset();
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
@@ -146,6 +149,10 @@ void ModelSurface::hide() {
 void ModelSurface::set_model(std::shared_ptr<const ModelPreview> model, bool keep_view) {
     {
         r::ViewScope scope(CM_SURFACE_VIEW);
+        if (model && (down_ || r::device_lost())) {
+            last_loss_ = GetTickCount64();
+            down_ = !r::recover_device(hwnd_, nullptr);
+        }
         r::set_playing(false);
         if (model) {
             const bool keep = keep_view && model_;
@@ -164,6 +171,8 @@ void ModelSurface::set_model(std::shared_ptr<const ModelPreview> model, bool kee
         }
     }
     model_ = std::move(model);
+    moved_.clear();
+    ++version_;
     sync_timer();
     redraw();
 }
@@ -183,6 +192,12 @@ bool ModelSurface::update_vertices(const std::vector<MeshVertices>& meshes) {
         r::ViewScope scope(CM_SURFACE_VIEW);
         for (const MeshVertices& m : meshes) ok = r::update_vertices(first[m.mesh], m.vertices.data(), m.vertices.size()) && ok;
     }
+    for (const MeshVertices& m : meshes) {
+        const auto had = std::find_if(moved_.begin(), moved_.end(), [&](const MeshVertices& o) { return o.mesh == m.mesh; });
+        if (had == moved_.end()) moved_.push_back(m);
+        else had->vertices = m.vertices;
+    }
+    ++version_;
     redraw();
     return ok;
 }
@@ -345,6 +360,102 @@ void ModelSurface::set_light(const preview::Light& light) {
     redraw();
 }
 
+ModelSurface::Snapshot ModelSurface::snapshot() const {
+    Snapshot s;
+    s.model = model_;
+    s.moved = moved_;
+    s.mode = mode_;
+    s.light = light_;
+    r::ViewScope scope(CM_SURFACE_VIEW);
+    s.camera = r::camera();
+    s.home = r::at_home_view();
+    s.clip = model_ ? r::current_animation() : -1;
+    s.time = s.clip >= 0 ? r::anim_time() : 0.0f;
+    s.playing = s.clip >= 0 && r::is_playing();
+    return s;
+}
+
+void ModelSurface::show(const Snapshot& s) {
+    set_model(s.model);
+    if (!s.moved.empty()) update_vertices(s.moved);
+    set_mode(s.mode);
+    set_light(s.light);
+    if (!s.model) return;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        if (!s.home) r::set_camera(s.camera);
+    }
+    if (s.clip >= 0) {
+        pose_clip(s.clip, s.time);
+        if (s.playing) set_playing(true);
+    }
+}
+
+void ModelSurface::set_backdrop(const r::Backdrop& backdrop) {
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::set_backdrop(backdrop);
+    }
+    redraw();
+}
+
+void ModelSurface::turn(float yaw, float pitch) {
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::orbit_in_focus(-yaw, -pitch);   // the model follows the drag (orbit_by_drag)
+    }
+    redraw();
+}
+
+void ModelSurface::zoom(float factor) {
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::zoom(factor);
+    }
+    redraw();
+}
+
+void ModelSurface::move(float right, float up) {
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::move_view(right, up);
+    }
+    redraw();
+}
+
+bool ModelSurface::begin_photo(int width, int height, bool clear, std::string& error) {
+    if (!model_) {
+        error = "There is no model to take a picture of yet.";
+        return false;
+    }
+    r::ViewScope scope(CM_SURFACE_VIEW);
+    // Without a graphics card a big frame takes seconds.
+    shot_ = r::PhotoShot::begin(width, height, clear, r::drawn_in_software() ? 4 : 16, error);
+    return shot_ != nullptr;
+}
+
+bool ModelSurface::step_photo(std::string& error) {
+    if (!shot_) return false;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        if (shot_->step()) return true;
+    }
+    error = shot_->error();
+    drop_photo();
+    return false;
+}
+
+r::PhotoSums ModelSurface::take_photo() {
+    r::PhotoSums sums = shot_ ? shot_->take() : r::PhotoSums{};
+    drop_photo();
+    return sums;
+}
+
+void ModelSurface::drop_photo() {
+    shot_.reset();
+    redraw();
+}
+
 ModelSurface::Stats ModelSurface::stats() const {
     Stats s;
     if (!model_) return s;
@@ -392,6 +503,20 @@ void ModelSurface::sync_timer() {
     else KillTimer(hwnd_, kTickTimer);
 }
 
+// As check_lost_views, for this view.
+void ModelSurface::check_device() {
+    if (down_) return;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        if (!r::device_lost()) return;
+        down_ = lost_again(last_loss_) || !r::recover_device(hwnd_, model_.get());
+        if (down_) r::shutdown();
+    }
+    if (down_) return say_view_gone(GetAncestor(hwnd_, GA_ROOT));
+    sync_timer();
+    redraw();
+}
+
 void ModelSurface::redraw() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -417,6 +542,10 @@ LRESULT ModelSurface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
+        if (shot_) {   // a picture is being taken of this very moment: the last frame stays
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
         {
             r::ViewScope scope(CM_SURFACE_VIEW);
             // The renderer runs a clip in real time: at another speed, what the frame added is scaled.
@@ -437,41 +566,66 @@ LRESULT ModelSurface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
         {
             r::ViewScope scope(CM_SURFACE_VIEW);
             resized = r::on_resize(LOWORD(lparam), HIWORD(lparam));
+            if (resized && model_) r::refit_home_view(aspect());
         }
         if (resized) redraw();
         return 0;
     }
     case WM_TIMER:
         if (wparam == kTickTimer) redraw();
+        if (wparam == kDeviceTimer) check_device();
         return 0;
     case WM_MOUSEWHEEL: {
         r::ViewScope scope(CM_SURFACE_VIEW);
-        zoom_by_wheel(GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA);
+        zoom_by_wheel(wheel_notches(wparam));
         redraw();
         return 0;
     }
+    case WM_KEYDOWN:
+        if (on_key && on_key(wparam)) return 0;
+        break;
+    case WM_RBUTTONDOWN:
+        if (!free_camera_ || dragging_) break;
+        [[fallthrough]];
     case WM_LBUTTONDOWN:
+        if (dragging_) return 0;
         SetFocus(hwnd);   // the wheel goes to the window with the focus
         SetCapture(hwnd);
         dragging_ = true;
+        moving_ = free_camera_ && (msg == WM_RBUTTONDOWN || (wparam & MK_SHIFT));
         drag_last_ = POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         return 0;
     case WM_MOUSEMOVE:
         if (dragging_) {
             const POINT now{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (shot_) {
+                drag_last_ = now;
+                return 0;
+            }
             {
                 r::ViewScope scope(CM_SURFACE_VIEW);
-                orbit_by_drag(drag_last_, now);
+                if (moving_) {
+                    RECT rc{};
+                    GetClientRect(hwnd, &rc);
+                    const float h = static_cast<float>(std::max(1L, rc.bottom));
+                    r::move_view(static_cast<float>(now.x - drag_last_.x) / h, static_cast<float>(drag_last_.y - now.y) / h);
+                } else if (free_camera_) {
+                    r::orbit_in_focus(static_cast<float>(drag_last_.x - now.x) * 0.01f, static_cast<float>(drag_last_.y - now.y) * 0.01f);
+                } else {
+                    orbit_by_drag(drag_last_, now);
+                }
             }
             drag_last_ = now;
             redraw();
         }
         return 0;
+    case WM_RBUTTONUP:
     case WM_LBUTTONUP:
-        if (dragging_) {
+        if (dragging_ && !(free_camera_ && (wparam & (MK_LBUTTON | MK_RBUTTON)))) {
             dragging_ = false;
             ReleaseCapture();
         }
+        if (msg == WM_RBUTTONUP) break;
         return 0;
     case WM_CAPTURECHANGED:
         dragging_ = false;

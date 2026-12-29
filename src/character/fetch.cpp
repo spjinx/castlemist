@@ -1,6 +1,20 @@
 #include "castlemist/character/fetch.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace castlemist::character {
+
+std::vector<uint32_t> worn_infusions(const EquipmentTab& tab) {
+    static const char* const kNotOnShow[] = {"HelmAquatic", "WeaponAquaticA", "WeaponAquaticB", "WeaponB1", "WeaponB2"};
+    std::vector<uint32_t> out;
+    for (const EquipmentEntry& e : tab.equipment) {
+        if (std::find(std::begin(kNotOnShow), std::end(kNotOnShow), e.slot) != std::end(kNotOnShow)) continue;
+        for (const uint32_t id : e.infusions)
+            if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+    }
+    return out;
+}
 
 FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<int> tab,
                             const AssetLookup& assets) {
@@ -23,6 +37,7 @@ FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<
     auto skins = api.skins(collect_skin_ids(*chosen, items, assets));
     auto colors = api.colors(collect_color_ids(*chosen, skins, &assets));
     r.manifest = resolve_character(core, *chosen, items, skins, colors, assets);
+    r.infusions = worn_infusions(*chosen);
     return r;
 }
 

@@ -23,8 +23,8 @@
 ///     ("PackCompositeBoneScaleV20", "...RegionV20", "...ParamV20", "...MorphWeightV20")
 ///     and its payload matches the template's PackCompositeBoneScale* structs of that
 ///     version field for field (checked on all 65 files of the 2026-12 archive). The
-///     region and bone names are token64 names. What `flags`, `min` and `max` do, and
-///     whether rotate/scale/translate are the offsets at the slider's end, is UNPROVEN.
+///     region and bone names are token64 names. How the values apply -- a
+///     turn, and factors on the size and the place -- is in ripper/bone_rule.h.
 
 #pragma once
 

@@ -1,10 +1,11 @@
 #include "castlemist/render/d3d_renderer.h"
+#include "castlemist/render/device_maker.h"
 #include "castlemist/render/texture_span.h"
+#include "detail/shader_compile.h"
 
 #include <algorithm>
 #include <cstring>
 #include <d3d11.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 namespace castlemist::gfx {
@@ -172,34 +173,19 @@ bool create_device_and_swapchain(HWND hwnd) {
     scd.Windowed = TRUE;
     scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    D3D_FEATURE_LEVEL obtained{};
-
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels,
-                                                ARRAYSIZE(levels), D3D11_SDK_VERSION, &scd, &g_swapchain, &g_device,
-                                                &obtained, &g_context);
-    if (FAILED(hr)) {
-        // Fall back to the software rasterizer so the app still runs on a
-        // machine without a usable GPU driver.
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, ARRAYSIZE(levels),
-                                            D3D11_SDK_VERSION, &scd, &g_swapchain, &g_device, &obtained, &g_context);
-    }
-    return SUCCEEDED(hr);
+    return SUCCEEDED(render::make_device(scd, &g_swapchain, &g_device, &g_context));
 }
 
 bool create_shaders() {
     ComPtr<ID3DBlob> vs_blob;
     ComPtr<ID3DBlob> ps_blob;
-    ComPtr<ID3DBlob> error_blob;
 
-    HRESULT hr = D3DCompile(kShaderSource, sizeof(kShaderSource) - 1, "castlemist_image_shader", nullptr, nullptr, "VSMain",
-                             "vs_4_0", 0, 0, &vs_blob, &error_blob);
+    HRESULT hr = render::compile_shader(kShaderSource, "VSMain", "vs_4_0", &vs_blob);
     if (FAILED(hr)) {
         return false;
     }
 
-    hr = D3DCompile(kShaderSource, sizeof(kShaderSource) - 1, "castlemist_image_shader", nullptr, nullptr, "PSMain", "ps_4_0",
-                     0, 0, &ps_blob, &error_blob);
+    hr = render::compile_shader(kShaderSource, "PSMain", "ps_4_0", &ps_blob);
     if (FAILED(hr)) {
         return false;
     }
@@ -252,6 +238,10 @@ void upload_view_cbuffer() {
 
 } // namespace
 
+std::vector<render::ShaderText> shader_texts() {
+    return {{kShaderSource, "VSMain", "vs_4_0"}, {kShaderSource, "PSMain", "ps_4_0"}};
+}
+
 bool initialize(HWND target_window) {
     g_hwnd = target_window;
 
@@ -287,6 +277,17 @@ void shutdown() {
     g_context.Reset();
     g_device.Reset();
     g_hwnd = nullptr;
+}
+
+bool device_lost() { return render::device_gone(g_device.Get()); }
+
+bool recover_device(HWND window) {
+    shutdown();
+    g_has_texture = false;
+    g_video_width = g_video_height = 0;
+    if (initialize(window)) return true;
+    shutdown();
+    return false;
 }
 
 bool on_resize(int width, int height) {
@@ -467,7 +468,7 @@ int channel() {
 }
 
 void render() {
-    if (!g_context || !g_rtv || !g_swapchain) {
+    if (!g_context || !g_rtv || !g_swapchain || device_lost()) {
         return;
     }
 

@@ -1,11 +1,16 @@
 /// @file
 /// @brief The STAR star-field preview: a dome or panorama map of a sky's stars,
-///        each drawn with its own atlas sprite, additively (gw2-sky.md §8).
+///        each drawn with its own atlas sprite, additively (gw2-sky.md §8), or the
+///        real star dome in 3D.
 ///
-/// One self-contained child window: a toolbar row (Dome / Panorama, Grid, the
-/// zoom buttons, the size slider, Export CSV..., Open atlas) above the map. The
-/// wheel zooms about the pointer, a drag pans, a double click or Reset shows the
-/// whole sky again.
+/// One self-contained child window: a toolbar row (2D / 3D, Dome / Panorama or
+/// Inside / Outside, Grid, the zoom buttons, the size slider, Save 3D model...,
+/// Export CSV..., Open atlas) above the map. The wheel zooms about the pointer, a
+/// drag pans, a double click or Reset shows the whole sky again.
+///
+/// In 3D (star_view_3d.cpp) a drag looks around or turns the dome. Each view is
+/// drawn at once, in the paint: it takes a few milliseconds, and a turned dome has
+/// no old picture that could stand in for it.
 ///
 /// The stars are drawn on the CPU (star_view_model.cpp's render_stars) into a
 /// cached picture, drawn again only when the view changes. The first picture of a
@@ -17,8 +22,10 @@
 #include "detail/latest_job.h"
 #include "detail/posted_result.h"
 #include "detail/star_view.h"
+#include "detail/star_view_3d.h"
 
 #include "castlemist/core/write_atomic.h"
+#include "castlemist/exportgltf/star_export.h"
 #include "castlemist/ui/theme.h"
 
 #include <algorithm>
@@ -47,6 +54,11 @@ constexpr UINT_PTR ID_STAR_ATLAS = 2275;
 constexpr UINT_PTR ID_STAR_ZOOM_OUT = 2276;
 constexpr UINT_PTR ID_STAR_ZOOM_IN = 2277;
 constexpr UINT_PTR ID_STAR_RESET = 2278;
+constexpr UINT_PTR ID_STAR_2D = 2279;
+constexpr UINT_PTR ID_STAR_3D = 2280;
+constexpr UINT_PTR ID_STAR_INSIDE = 2281;
+constexpr UINT_PTR ID_STAR_OUTSIDE = 2282;
+constexpr UINT_PTR ID_STAR_GLB = 2283;
 constexpr UINT WM_APP_STAR_DRAWN = WM_APP + 48;   // lparam: Picture* (owned by the receiver)
 /// The size slider counts quarter steps of View::size (0.5 .. 8).
 constexpr int kSizeSteps = 4;
@@ -69,6 +81,8 @@ struct StarView {
     HWND hwnd = nullptr;
     HWND dome = nullptr, panorama = nullptr, grid = nullptr, size_label = nullptr, size = nullptr;
     HWND csv = nullptr, atlas_btn = nullptr;
+    HWND flat = nullptr, solid = nullptr, inside = nullptr, outside = nullptr, glb = nullptr;
+    int toolbar_h = kToolbarHeight;   // more rows of it in a narrow pane
     HWND zoom_out = nullptr, zoom_label = nullptr, zoom_in = nullptr, reset = nullptr;
 
     bool loaded = false;
@@ -85,6 +99,13 @@ struct StarView {
     int wheel = 0;            // wheel travel not yet turned into a step
     bool dragging = false;
     POINT mouse{};            // the last pointer position, client pixels
+
+    bool in_3d = false;
+    st::Look look = st::Look::Inside;
+    st::Camera camera[2] = {st::default_camera(st::Look::Inside), st::default_camera(st::Look::Outside)};
+    float star_size_3d = 4;   // 1: the game's size, less than a pixel for most stars in a pane
+    st::DomeView drawn_3d;    // what pixels_3d shows
+    std::vector<uint32_t> pixels_3d;   // empty: draw again
 
     Picture picture;          // the last one drawn; no pixels: none yet
     st::View asked;           // the view the worker was last asked for
@@ -104,7 +125,7 @@ uint64_t g_star_first_job = 0;   // drawings asked for before this one are no lo
 RECT canvas_rect() {
     RECT rc{};
     GetClientRect(g_sv.hwnd, &rc);
-    rc.top = std::min<LONG>(rc.bottom, kToolbarHeight);
+    rc.top = std::min<LONG>(rc.bottom, g_sv.toolbar_h);
     return rc;
 }
 
@@ -125,30 +146,50 @@ st::View current_view() {
     return v;
 }
 
+st::Camera& camera() { return g_sv.camera[g_sv.look == st::Look::Outside ? 1 : 0]; }
+
+st::DomeView dome_view() {
+    const RECT rc = canvas_rect();
+    return {camera(), static_cast<int>(rc.right - rc.left), static_cast<int>(rc.bottom - rc.top), g_sv.star_size_3d};
+}
+
+/// The size the slider sets: each of 2D and 3D has its own.
+float& shown_size() { return g_sv.in_3d ? g_sv.star_size_3d : g_sv.star_size; }
+
 void update_size_label() {
     wchar_t buf[32];
-    std::swprintf(buf, 32, L"Size ×%.2f", static_cast<double>(g_sv.star_size));
+    std::swprintf(buf, 32, L"Size ×%.2f", static_cast<double>(shown_size()));
     SetWindowTextW(g_sv.size_label, buf);
 }
 
 void sync_zoom() {
-    const std::wstring text = st::zoom_text(g_sv.zoom.zoom);
+    const float zoom = g_sv.in_3d ? camera().zoom : g_sv.zoom.zoom;
+    const float lo = g_sv.in_3d ? st::camera_zoom_min(g_sv.look) : st::kZoomMin;
+    const float hi = g_sv.in_3d ? st::camera_zoom_max(g_sv.look) : st::kZoomMax;
+    const bool moved = g_sv.in_3d ? camera() != st::default_camera(g_sv.look) : g_sv.zoom != st::ZoomPan{};
+    const std::wstring text = st::zoom_text(zoom);
     wchar_t old[32] = {};
     GetWindowTextW(g_sv.zoom_label, old, 32);
     if (text != old) SetWindowTextW(g_sv.zoom_label, text.c_str());
     const bool on = g_sv.loaded && g_sv.scene->field.ok();
-    EnableWindow(g_sv.zoom_out, on && g_sv.zoom.zoom > st::kZoomMin ? TRUE : FALSE);
-    EnableWindow(g_sv.zoom_in, on && g_sv.zoom.zoom < st::kZoomMax ? TRUE : FALSE);
-    EnableWindow(g_sv.reset, on && g_sv.zoom != st::ZoomPan{} ? TRUE : FALSE);
+    EnableWindow(g_sv.zoom_out, on && zoom > lo ? TRUE : FALSE);
+    EnableWindow(g_sv.zoom_in, on && zoom < hi ? TRUE : FALSE);
+    EnableWindow(g_sv.reset, on && moved ? TRUE : FALSE);
 }
 
 void sync_controls() {
     sync_zoom();
+    auto check = [](HWND button, bool on) { SendMessageW(button, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); };
+    check(g_sv.flat, !g_sv.in_3d);
+    check(g_sv.solid, g_sv.in_3d);
+    check(g_sv.inside, g_sv.look == st::Look::Inside);
+    check(g_sv.outside, g_sv.look == st::Look::Outside);
     SendMessageW(g_sv.dome, BM_SETCHECK, g_sv.proj == st::Projection::Dome ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_sv.panorama, BM_SETCHECK, g_sv.proj == st::Projection::Panorama ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_sv.grid, BM_SETCHECK, g_sv.show_grid ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_sv.size, TBM_SETPOS, TRUE, std::lround(g_sv.star_size * kSizeSteps));
+    SendMessageW(g_sv.size, TBM_SETPOS, TRUE, std::lround(shown_size() * kSizeSteps));
     update_size_label();
+    EnableWindow(g_sv.glb, g_sv.loaded && g_sv.scene->field.ok() ? TRUE : FALSE);
     EnableWindow(g_sv.csv, g_sv.loaded && g_sv.scene->field.ok() ? TRUE : FALSE);
     EnableWindow(g_sv.atlas_btn, g_sv.loaded && g_sv.scene->field.atlas ? TRUE : FALSE);
 }
@@ -156,32 +197,28 @@ void sync_controls() {
 void place_controls() {
     RECT rc{};
     GetClientRect(g_sv.hwnd, &rc);
-    constexpr int y = 3, h = 22;
-    struct Control { HWND hwnd; int width; bool shown; };
-    Control row[] = {{g_sv.dome, 60, true},     {g_sv.panorama, 80, true},   {g_sv.grid, 50, true},
-                     {g_sv.zoom_out, 24, true}, {g_sv.zoom_label, 52, true}, {g_sv.zoom_in, 24, true},
-                     {g_sv.reset, 50, true},    {g_sv.size_label, 70, true}, {g_sv.size, 60, true},
-                     {g_sv.csv, 100, true},     {g_sv.atlas_btn, 90, true}};
-    auto needed = [&] {
-        int w = kToolbarGap;
-        for (const Control& c : row)
-            if (c.shown) w += c.width + kToolbarGap;
-        return w;
-    };
-    // In a narrow pane what is least needed goes first (a double click resets too),
-    // so no button is cut off.
-    for (const HWND least : {g_sv.size_label, g_sv.reset, g_sv.size, g_sv.atlas_btn})
-        for (Control& c : row)
-            if (c.hwnd == least && needed() > rc.right) c.shown = false;
-    const int spare = std::clamp<int>(rc.right - needed(), 0, 60);   // the slider's
-    int x = kToolbarGap;
+    constexpr int h = 22;
+    struct Control { HWND hwnd; int width; };
+    // The same two places choose the map in 2D and the camera in 3D.
+    for (HWND w : {g_sv.dome, g_sv.panorama}) ShowWindow(w, g_sv.in_3d ? SW_HIDE : SW_SHOWNA);
+    for (HWND w : {g_sv.inside, g_sv.outside}) ShowWindow(w, g_sv.in_3d ? SW_SHOWNA : SW_HIDE);
+    Control row[] = {{g_sv.flat, 34},     {g_sv.solid, 34},
+                     {g_sv.in_3d ? g_sv.inside : g_sv.dome, 60}, {g_sv.in_3d ? g_sv.outside : g_sv.panorama, 80},
+                     {g_sv.grid, 50},
+                     {g_sv.zoom_out, 24}, {g_sv.zoom_label, 52}, {g_sv.zoom_in, 24},
+                     {g_sv.reset, 50},    {g_sv.size_label, 70}, {g_sv.size, 90},
+                     {g_sv.glb, 122},     {g_sv.csv, 100},       {g_sv.atlas_btn, 90}};
+    // A control that would pass the pane's edge starts the next row.
+    int x = kToolbarGap, y = 3;
     for (const Control& c : row) {
-        ShowWindow(c.hwnd, c.shown ? SW_SHOWNA : SW_HIDE);
-        if (!c.shown) continue;
-        const int width = c.width + (c.hwnd == g_sv.size ? spare : 0);
-        MoveWindow(c.hwnd, x, y, width, h, TRUE);
-        x += width + kToolbarGap;
+        if (x > kToolbarGap && x + c.width + kToolbarGap > rc.right) {
+            x = kToolbarGap;
+            y += h + 4;
+        }
+        MoveWindow(c.hwnd, x, y, c.width, h, TRUE);
+        x += c.width + kToolbarGap;
     }
+    g_sv.toolbar_h = y + h + 3;
 }
 
 std::vector<uint32_t> draw_stars(const Scene& scene, const st::View& view) {
@@ -220,6 +257,7 @@ void drop_picture() {
     g_star_first_job = g_star_job;
     g_sv.picture = {};
     g_sv.asked = {};
+    g_sv.pixels_3d.clear();
 }
 
 BITMAPINFO bgra_info(int w, int h) {
@@ -290,16 +328,50 @@ void draw_compass(HDC dc, const st::Layout& l, int oy) {
         draw_text_at(dc, L"N", l.left + l.w, std::min(l.top + l.h + st::kMargin / 2.0f, l.height - 10.0f) + oy, kColAccent);
 }
 
-/// A ring around the hovered star and the card with its details and sprite.
-void draw_hover(HDC dc, const st::View& v, const RECT& canvas) {
-    if (g_sv.hover < 0 || static_cast<size_t>(g_sv.hover) >= g_sv.scene->field.stars.size()) return;
+/// The dome's horizon ring, its grid and labels, and the compass.
+void draw_dome_lines(HDC dc, const st::DomeView& v, int oy) {
+    const COLORREF rim = RGB(0x4A, 0x5A, 0x74), rim_far = RGB(0x2E, 0x38, 0x48);
+    const COLORREF line = RGB(0x2A, 0x33, 0x44), line_far = RGB(0x1A, 0x20, 0x2B);
+    HPEN pens[4] = {CreatePen(PS_SOLID, 1, rim), CreatePen(PS_SOLID, 1, rim_far), CreatePen(PS_SOLID, 1, line),
+                    CreatePen(PS_SOLID, 1, line_far)};
+    HGDIOBJ old_pen = SelectObject(dc, pens[0]);
+    SetBkMode(dc, TRANSPARENT);
+    std::vector<POINT> pts;
+    auto draw = [&](const std::vector<st::Stroke>& strokes, int first) {
+        for (const bool far_side : {true, false}) {   // the near side over the far one
+            SelectObject(dc, pens[first + (far_side ? 1 : 0)]);
+            for (const st::Stroke& s : strokes) {
+                if (s.far_side != far_side) continue;
+                pts.clear();
+                for (const st::Point& p : s.points) pts.push_back({std::lround(p.x), std::lround(p.y) + oy});
+                Polyline(dc, pts.data(), static_cast<int>(pts.size()));
+            }
+        }
+    };
+    float x, y;
+    if (g_sv.show_grid) {
+        const int step = st::dome_grid_step(v);
+        draw(st::dome_grid(v, step), 2);
+        for (int el = step; el < 90; el += step)
+            if (st::project_dome(v, st::compass_azimuth(st::Compass::N), el * 3.14159265f / 180, x, y))
+                draw_text_at(dc, (std::to_wstring(el) + L"°").c_str(), x + 14, y + oy, RGB(0x60, 0x70, 0x88));
+    }
+    draw(st::dome_horizon(v), 0);
+    static const struct { st::Compass c; const wchar_t* name; } kDirs[] = {
+        {st::Compass::N, L"N"}, {st::Compass::E, L"E"}, {st::Compass::S, L"S"}, {st::Compass::W, L"W"}};
+    for (const auto& d : kDirs)
+        if (st::dome_compass_point(v, d.c, x, y))
+            draw_text_at(dc, d.name, x, y + oy, d.c == st::Compass::N ? kColAccent : kColSubtle);
+    SelectObject(dc, old_pen);
+    for (HPEN pen : pens) DeleteObject(pen);
+}
+
+/// A ring of radius @p reach + 3 around the hovered star, which is at (x, y), and
+/// the card with its details and sprite.
+void draw_hover(HDC dc, float x, float y, float reach, const RECT& canvas) {
     const st::Star& s = g_sv.scene->field.stars[static_cast<size_t>(g_sv.hover)];
     const int oy = canvas.top;
-    float x, y;
-    if (!st::project(v.layout, s.e0, s.e1, x, y)) return;
-    float hu, hv;
-    st::sprite_half_px(v, g_sv.scene->field.scale, s, hu, hv);
-    const int r = static_cast<int>(std::ceil(std::max(5.0f, std::sqrt(hu * hu + hv * hv) + 3)));
+    const int r = static_cast<int>(std::ceil(std::max(5.0f, reach + 3)));
     HPEN ring = CreatePen(PS_SOLID, 1, kColAccent);
     HGDIOBJ old_pen = SelectObject(dc, ring);
     HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -309,7 +381,7 @@ void draw_hover(HDC dc, const st::View& v, const RECT& canvas) {
     SelectObject(dc, old_pen);
     DeleteObject(ring);
 
-    const std::wstring text = st::hover_text(g_sv.scene->field, g_sv.hover, v.atlas_w, v.atlas_h);
+    const std::wstring text = st::hover_text(g_sv.scene->field, g_sv.hover, g_sv.scene->atlas.width, g_sv.scene->atlas.height);
     RECT tr{0, 0, 600, 0};
     DrawTextW(dc, text.c_str(), -1, &tr, DT_CALCRECT | DT_NOPREFIX);
     const bool zoom = g_sv.scene->atlas.ok();
@@ -353,6 +425,53 @@ void draw_hover(HDC dc, const st::View& v, const RECT& canvas) {
     }
 }
 
+const st::Star* hovered_star() {
+    const std::vector<st::Star>& stars = g_sv.scene->field.stars;
+    return g_sv.hover >= 0 && static_cast<size_t>(g_sv.hover) < stars.size() ? &stars[static_cast<size_t>(g_sv.hover)] : nullptr;
+}
+
+void paint_map(HDC dc, const RECT& canvas) {
+    const st::View v = current_view();
+    ensure_picture(v);
+    // Hidden or tiny: nothing was drawn.
+    const st::Layout& drawn = g_sv.picture.view.layout;
+    if (!g_sv.picture.pixels.empty()) {
+        const BITMAPINFO bi = bgra_info(drawn.width, drawn.height);
+        if (drawn == v.layout) {
+            SetDIBitsToDevice(dc, 0, canvas.top, drawn.width, drawn.height, 0, 0, 0, drawn.height,
+                              g_sv.picture.pixels.data(), &bi, DIB_RGB_COLORS);
+        } else {
+            // The last picture in the new view's place, until the worker's is here.
+            const st::PictureRect p = st::picture_rect(drawn, v.layout);
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchDIBits(dc, std::lround(p.x), std::lround(p.y) + canvas.top, std::lround(p.w), std::lround(p.h), 0, 0,
+                          drawn.width, drawn.height, g_sv.picture.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        }
+    }
+    draw_grid(dc, v.layout, canvas.top);
+    draw_compass(dc, v.layout, canvas.top);
+    float x, y, hu, hv;
+    if (const st::Star* s = hovered_star(); s && st::project(v.layout, s->e0, s->e1, x, y)) {
+        st::sprite_half_px(v, g_sv.scene->field.scale, *s, hu, hv);
+        draw_hover(dc, x, y, std::sqrt(hu * hu + hv * hv), canvas);
+    }
+}
+
+void paint_dome(HDC dc, const RECT& canvas) {
+    const st::DomeView v = dome_view();
+    if (g_sv.pixels_3d.empty() || g_sv.drawn_3d != v) {
+        st::render_dome(v, g_sv.scene->field, g_sv.scene->atlas.ok() ? &g_sv.scene->atlas : nullptr, g_sv.pixels_3d);
+        g_sv.drawn_3d = v;
+    }
+    if (g_sv.pixels_3d.empty()) return;   // no room
+    const BITMAPINFO bi = bgra_info(v.width, v.height);
+    SetDIBitsToDevice(dc, 0, canvas.top, v.width, v.height, 0, 0, 0, v.height, g_sv.pixels_3d.data(), &bi, DIB_RGB_COLORS);
+    draw_dome_lines(dc, v, canvas.top);
+    float x, y;
+    if (const st::Star* s = hovered_star(); s && st::project_dome(v, s->e0, s->e1, x, y))
+        draw_hover(dc, x, y, st::dome_star_reach(v, g_sv.scene->field.scale, *s), canvas);
+}
+
 void paint(HDC target) {
     RECT client{};
     GetClientRect(g_sv.hwnd, &client);
@@ -364,36 +483,15 @@ void paint(HDC target) {
     ensure_ui_fonts();
     HGDIOBJ old_font = SelectObject(dc, g_ui_font);
 
-    RECT band{0, 0, cw, std::min(ch, kToolbarHeight)};
+    RECT band{0, 0, cw, std::min<int>(ch, g_sv.toolbar_h)};
     FillRect(dc, &band, theme_brush(kColBand));
     const RECT canvas = canvas_rect();
     FillRect(dc, &canvas, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
     if (g_sv.loaded && g_sv.scene->field.ok()) {
-        const st::View v = current_view();
-        ensure_picture(v);
-        // Hidden or tiny: nothing was drawn.
-        const st::Layout& drawn = g_sv.picture.view.layout;
-        if (!g_sv.picture.pixels.empty()) {
-            const BITMAPINFO bi = bgra_info(drawn.width, drawn.height);
-            if (drawn == v.layout) {
-                SetDIBitsToDevice(dc, 0, canvas.top, drawn.width, drawn.height, 0, 0, 0, drawn.height,
-                                  g_sv.picture.pixels.data(), &bi, DIB_RGB_COLORS);
-            } else {
-                // The last picture in the new view's place, until the worker's is here.
-                const st::PictureRect p = st::picture_rect(drawn, v.layout);
-                const int saved = SaveDC(dc);
-                IntersectClipRect(dc, canvas.left, canvas.top, canvas.right, canvas.bottom);
-                SetStretchBltMode(dc, COLORONCOLOR);
-                StretchDIBits(dc, std::lround(p.x), std::lround(p.y) + canvas.top, std::lround(p.w), std::lround(p.h), 0, 0,
-                              drawn.width, drawn.height, g_sv.picture.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
-                RestoreDC(dc, saved);
-            }
-        }
         const int saved = SaveDC(dc);   // a zoomed map's lines and labels stay off the toolbar
         IntersectClipRect(dc, canvas.left, canvas.top, canvas.right, canvas.bottom);
-        draw_grid(dc, v.layout, canvas.top);
-        draw_compass(dc, v.layout, canvas.top);
-        draw_hover(dc, v, canvas);
+        if (g_sv.in_3d) paint_dome(dc, canvas);
+        else paint_map(dc, canvas);
         RestoreDC(dc, saved);
         if (!g_sv.scene->atlas.ok()) {
             SetBkMode(dc, TRANSPARENT);
@@ -423,8 +521,9 @@ void refresh_hover() {
         set_hover(-1);
         return;
     }
-    set_hover(st::hit_test(current_view(), g_sv.scene->field, static_cast<float>(g_sv.mouse.x),
-                           static_cast<float>(g_sv.mouse.y - canvas.top)));
+    const float mx = static_cast<float>(g_sv.mouse.x), my = static_cast<float>(g_sv.mouse.y - canvas.top);
+    set_hover(g_sv.in_3d ? st::hit_test_dome(dome_view(), g_sv.scene->field, mx, my)
+                         : st::hit_test(current_view(), g_sv.scene->field, mx, my));
 }
 
 void set_zoom(const st::ZoomPan& zoom) {
@@ -435,9 +534,27 @@ void set_zoom(const st::ZoomPan& zoom) {
     InvalidateRect(g_sv.hwnd, nullptr, FALSE);
 }
 
+void set_camera(const st::Camera& c) {
+    if (c == camera()) return;
+    camera() = c;
+    sync_zoom();
+    refresh_hover();
+    InvalidateRect(g_sv.hwnd, nullptr, FALSE);
+}
+
+/// The whole sky again.
+void reset_view() {
+    if (g_sv.in_3d) set_camera(st::default_camera(g_sv.look));
+    else set_zoom({});
+}
+
 /// One zoom step about (mx, my) of the map's area.
 void step_zoom(int direction, float mx, float my) {
     if (!g_sv.loaded || !g_sv.scene->field.ok()) return;
+    if (g_sv.in_3d) {
+        set_camera(st::zoom_camera(dome_view(), direction, mx, my));
+        return;
+    }
     set_zoom(st::zoom_at(fit_layout(), g_sv.zoom, st::zoom_step(g_sv.zoom.zoom, direction), mx, my));
 }
 void step_zoom_centre(int direction) {
@@ -445,7 +562,11 @@ void step_zoom_centre(int direction) {
     step_zoom(direction, l.width / 2.0f, l.height / 2.0f);
 }
 
-void pan(float dx, float dy) { set_zoom(st::pan_by(fit_layout(), g_sv.zoom, dx, dy)); }
+/// The sky follows the pointer by (dx, dy) pixels.
+void pan(float dx, float dy) {
+    if (g_sv.in_3d) set_camera(st::drag_camera(dome_view(), dx, dy));
+    else set_zoom(st::pan_by(fit_layout(), g_sv.zoom, dx, dy));
+}
 
 void on_wheel(int delta, POINT screen) {
     ScreenToClient(g_sv.hwnd, &screen);
@@ -467,7 +588,7 @@ bool on_key(WPARAM key) {
     case VK_OEM_MINUS: step_zoom_centre(-1); return true;
     case '0':
     case VK_NUMPAD0:
-    case 'F': set_zoom({}); return true;
+    case 'F': reset_view(); return true;
     case VK_LEFT: pan(48, 0); return true;
     case VK_RIGHT: pan(-48, 0); return true;
     case VK_UP: pan(0, 48); return true;
@@ -486,36 +607,67 @@ void on_mouse_move(int mx, int my) {
     else refresh_hover();
 }
 
-/// Export CSV...: every star (format::star_field_csv), written atomically.
-void export_csv() {
-    if (!g_sv.scene->field.ok()) return;
+/// Asks where to save, with "star_field_<file id>" as the name. @p path takes MAX_PATH.
+bool ask_star_path(wchar_t* path, const wchar_t* filter, const wchar_t* extension) {
     std::wstring name = L"star_field";
     if (g_app) {
         const std::vector<uint32_t> fids = get_by_file_id(g_app->data_gw2, g_app->current_mft_index + 1);
         if (!fids.empty()) name += L"_" + std::to_wstring(fids.front());
     }
-    wchar_t path[MAX_PATH];
-    std::swprintf(path, MAX_PATH, L"%ls.csv", name.c_str());
+    std::swprintf(path, MAX_PATH, L"%ls.%ls", name.c_str(), extension);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_app ? g_app->hwnd_main : g_sv.hwnd;
-    ofn.lpstrFilter = L"CSV (*.csv)\0*.csv\0All Files\0*.*\0";
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"csv";
+    ofn.lpstrDefExt = extension;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
+    return GetSaveFileNameW(&ofn) != FALSE;
+}
+
+/// Says how a save went: in the status line, or in a box when it failed.
+void tell_saved(const std::string& error, const wchar_t* what, const std::wstring& done) {
+    if (!error.empty()) {
+        const std::wstring msg = L"Could not write the " + std::wstring(what) + L":\n" + utf8_to_wide(error);
+        MessageBoxW(g_app ? g_app->hwnd_main : g_sv.hwnd, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
+    } else if (g_app) {
+        SetWindowTextW(g_app->hwnd_status_label, done.c_str());
+    }
+}
+
+/// Export CSV...: every star (format::star_field_csv), written atomically.
+void export_csv() {
+    // Held while the dialog is open: another star map can take its place.
+    const std::shared_ptr<const Scene> scene = g_sv.scene;
+    wchar_t path[MAX_PATH];
+    if (!scene->field.ok() || !ask_star_path(path, L"CSV (*.csv)\0*.csv\0All Files\0*.*\0", L"csv")) return;
     std::string error;
-    if (!castlemist::core::write_atomic(std::filesystem::path(path), castlemist::format::star_field_csv(g_sv.scene->field),
-                                        error)) {
-        const std::wstring msg = L"Could not write the CSV:\n" + std::wstring(error.begin(), error.end());
-        MessageBoxW(ofn.hwndOwner, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
-        return;
-    }
-    if (g_app) {
-        const std::wstring status = L"Wrote " + std::to_wstring(g_sv.scene->field.stars.size()) + L" stars to " + path;
-        SetWindowTextW(g_app->hwnd_status_label, status.c_str());
-    }
+    if (!castlemist::core::write_atomic(std::filesystem::path(path), castlemist::format::star_field_csv(scene->field),
+                                        error) && error.empty())
+        error = "unknown error";
+    tell_saved(error, L"CSV", L"Wrote " + std::to_wstring(scene->field.stars.size()) + L" stars to " + path);
+}
+
+/// Save 3D model...: the dome with every star at the game's size (exportgltf::write_star_dome_glb).
+void export_glb() {
+    const std::shared_ptr<const Scene> scene = g_sv.scene;
+    wchar_t path[MAX_PATH];
+    if (!scene->field.ok() || !ask_star_path(path, L"3D model (*.glb)\0*.glb\0All Files\0*.*\0", L"glb")) return;
+    const castlemist::exportgltf::StarAtlas atlas{scene->atlas.width, scene->atlas.height, scene->atlas.rgba};
+    const auto r = castlemist::exportgltf::write_star_dome_glb(scene->field, atlas, wide_to_utf8(path));
+    tell_saved(r.error, L"3D model", L"Wrote " + std::to_wstring(r.stars) + L" stars to " + path);
+}
+
+/// Another way to look: redraws and shows its own buttons, zoom and size.
+void view_changed() {
+    g_sv.hover = -1;
+    g_sv.wheel = 0;
+    drop_picture();
+    place_controls();
+    sync_controls();
+    refresh_hover();
+    InvalidateRect(g_sv.hwnd, nullptr, FALSE);
 }
 
 LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -539,7 +691,7 @@ LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_LBUTTONDOWN:
         SetFocus(hwnd);   // the keys, and the wheel where it follows the focus
         g_sv.mouse = {static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
-        if (g_sv.zoom.zoom > st::kZoomMin && g_sv.mouse.y >= canvas_rect().top) {
+        if ((g_sv.in_3d || g_sv.zoom.zoom > st::kZoomMin) && g_sv.mouse.y >= canvas_rect().top) {
             SetCapture(hwnd);
             g_sv.dragging = true;
             set_hover(-1);
@@ -556,7 +708,7 @@ LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         }
         return 0;
     case WM_LBUTTONDBLCLK:
-        if (static_cast<short>(HIWORD(lparam)) >= canvas_rect().top) set_zoom({});
+        if (static_cast<short>(HIWORD(lparam)) >= canvas_rect().top) reset_view();
         return 0;
     case WM_MOUSEWHEEL:
         on_wheel(static_cast<short>(HIWORD(wparam)),
@@ -591,7 +743,7 @@ LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_HSCROLL:
         if (reinterpret_cast<HWND>(lparam) == g_sv.size) {
             const int pos = static_cast<int>(SendMessageW(g_sv.size, TBM_GETPOS, 0, 0));
-            g_sv.star_size = std::clamp(pos / static_cast<float>(kSizeSteps), st::kSizeMin, st::kSizeMax);
+            shown_size() = std::clamp(pos / static_cast<float>(kSizeSteps), st::kSizeMin, st::kSizeMax);
             update_size_label();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -608,6 +760,17 @@ LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             sync_controls();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case ID_STAR_2D:
+        case ID_STAR_3D:
+            if (g_sv.in_3d == (LOWORD(wparam) == ID_STAR_3D)) return 0;
+            g_sv.in_3d = !g_sv.in_3d;
+            view_changed();
+            return 0;
+        case ID_STAR_INSIDE:
+        case ID_STAR_OUTSIDE:
+            g_sv.look = LOWORD(wparam) == ID_STAR_INSIDE ? st::Look::Inside : st::Look::Outside;
+            view_changed();
+            return 0;
         case ID_STAR_GRID:
             g_sv.show_grid = SendMessageW(g_sv.grid, BM_GETCHECK, 0, 0) == BST_CHECKED;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -616,8 +779,11 @@ LRESULT CALLBACK StarViewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         case ID_STAR_ZOOM_IN:
         case ID_STAR_RESET:
             SetFocus(hwnd);   // the button may go grey, and the keys work from here
-            if (LOWORD(wparam) == ID_STAR_RESET) set_zoom({});
+            if (LOWORD(wparam) == ID_STAR_RESET) reset_view();
             else step_zoom_centre(LOWORD(wparam) == ID_STAR_ZOOM_IN ? 1 : -1);
+            return 0;
+        case ID_STAR_GLB:
+            export_glb();
             return 0;
         case ID_STAR_CSV:
             export_csv();
@@ -664,8 +830,12 @@ HWND star_view_create(HWND parent) {
         return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, g_sv.hwnd,
                                reinterpret_cast<HMENU>(id), g_hinstance, nullptr);
     };
+    g_sv.flat = button(L"2D", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, ID_STAR_2D);
+    g_sv.solid = button(L"3D", BS_AUTORADIOBUTTON | BS_PUSHLIKE, ID_STAR_3D);
     g_sv.dome = button(L"Dome", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, ID_STAR_DOME);
     g_sv.panorama = button(L"Panorama", BS_AUTORADIOBUTTON | BS_PUSHLIKE, ID_STAR_PANORAMA);
+    g_sv.inside = button(L"Inside", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, ID_STAR_INSIDE);
+    g_sv.outside = button(L"Outside", BS_AUTORADIOBUTTON | BS_PUSHLIKE, ID_STAR_OUTSIDE);
     g_sv.grid = button(L"Grid", BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_GROUP, ID_STAR_GRID);
     g_sv.zoom_out = button(L"\x2212", BS_PUSHBUTTON, ID_STAR_ZOOM_OUT);
     g_sv.zoom_label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE, 0, 0, 0, 0,
@@ -678,6 +848,7 @@ HWND star_view_create(HWND parent) {
                                 g_sv.hwnd, reinterpret_cast<HMENU>(ID_STAR_SIZE), g_hinstance, nullptr);
     SendMessageW(g_sv.size, TBM_SETRANGE, TRUE,
                  MAKELPARAM(std::lround(st::kSizeMin * kSizeSteps), std::lround(st::kSizeMax * kSizeSteps)));
+    g_sv.glb = button(L"Save 3D model...", BS_PUSHBUTTON, ID_STAR_GLB);
     g_sv.csv = button(L"Export CSV...", BS_PUSHBUTTON, ID_STAR_CSV);
     g_sv.atlas_btn = button(L"Open atlas", BS_PUSHBUTTON, ID_STAR_ATLAS);
     sync_controls();
@@ -704,6 +875,8 @@ void star_view_set_entry(const StarFieldPreview* sf) {
     g_sv.scene = std::move(scene);
     g_sv.hover = -1;
     g_sv.zoom = {};
+    for (st::Look look : {st::Look::Inside, st::Look::Outside})
+        g_sv.camera[look == st::Look::Outside ? 1 : 0] = st::default_camera(look);
     g_sv.wheel = 0;
     drop_picture();
     sync_controls();

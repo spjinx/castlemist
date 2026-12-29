@@ -28,15 +28,15 @@ namespace Castlemist
                 return null;
             }
 
-            /// kind -> (material entries, models by fileId, AMATs), filled by the materials step for every model it reads.
-            readonly SortedDictionary<string, (int mats, HashSet<long> models, HashSet<long> amats)> waterKinds =
-                new SortedDictionary<string, (int, HashSet<long>, HashSet<long>)>();
+            /// kind -> (material entries, models by ModelEntry.Position, AMATs), filled by the materials step for every model it reads.
+            readonly SortedDictionary<string, (int mats, HashSet<int> models, HashSet<long> amats)> waterKinds =
+                new SortedDictionary<string, (int, HashSet<int>, HashSet<long>)>();
 
-            void NoteWater(long model, MaterialsFile.MaterialEntry me)
+            void NoteWater(int model, MaterialsFile.MaterialEntry me)
             {
                 string k = WaterKind(me.Profile, me.Amat);
                 if (k == null) return;
-                if (!waterKinds.TryGetValue(k, out var v)) v = (0, new HashSet<long>(), new HashSet<long>());
+                if (!waterKinds.TryGetValue(k, out var v)) v = (0, new HashSet<int>(), new HashSet<long>());
                 v.models.Add(model);
                 v.amats.Add(me.Amat);
                 waterKinds[k] = (v.mats + 1, v.models, v.amats);
@@ -48,8 +48,6 @@ namespace Castlemist
                 lines.Add(m.Water == null ? "manifest: no water block" :
                           "manifest: sea plane " + (m.Water.HasMaterial ? "preset" : "no preset") + ", z " + m.Water.Z.ToString("F0") + ", " +
                           m.Water.Surfaces.Count + " raised surface(s) stored");
-                var posByFile = new Dictionary<long, int>();
-                foreach (WorldManifest.ModelEntry me in m.Models) posByFile[me.FileId] = me.Position;
                 var placements = new Dictionary<int, int>();
                 foreach (WorldManifest.CellEntry c in m.Cells)
                     foreach (WorldManifest.InstanceEntry i in c.Instances)
@@ -58,7 +56,7 @@ namespace Castlemist
                 if (kinds.Count == 0) lines.Add("water props: none on this map's materials");
                 foreach (var kv in kinds)
                 {
-                    int place = kv.Value.models.Sum(f => posByFile.TryGetValue(f, out int p) && placements.TryGetValue(p, out int n) ? n : 0);
+                    int place = kv.Value.models.Sum(p => placements.TryGetValue(p, out int n) ? n : 0);
                     lines.Add("water props, " + kv.Key + ": " + kv.Value.mats + " material(s) on " + kv.Value.models.Count + " model(s), " +
                               place + " placement(s); AMAT " + string.Join(", ", kv.Value.amats.OrderBy(a => a)));
                     if (kv.Key.Contains("not ported")) sum.warnings.Add("water: " + kv.Key + " on " + place + " placement(s)");

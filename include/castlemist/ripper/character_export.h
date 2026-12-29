@@ -23,6 +23,7 @@ std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* err
 
 struct CharacterExportReport {
     std::vector<std::pair<std::string, PieceExportResult>> pieces;  // (slot, result), manifest order
+    std::string note;   // one line for the user: what the single pieces do not carry, "" for nothing
     std::string error;  // set when nothing could be exported at all (no dat / no Composite / no folder)
     size_t exported() const;
 };

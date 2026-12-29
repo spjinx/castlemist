@@ -57,7 +57,10 @@ namespace Castlemist
         const int MaxAlive = 2000;
 
         /// The <fileId>_particles.json beside a model's materials.json, or null.
-        public static string SidecarFor(string modelFolder, long fileId)
+        public static string SidecarFor(string modelFolder, long fileId) { return SidecarFor(modelFolder, fileId.ToString()); }
+
+        /// The same for a world export's model: its AssetId.
+        public static string SidecarFor(string modelFolder, string fileId)
         {
             string p = modelFolder + "/" + fileId + "_particles.json";
             return File.Exists(p) ? p : null;

@@ -441,6 +441,62 @@ CM_TEST(unity_export, a_failed_export_removes_only_what_it_made) {
     CHECK(sb.intact());
 }
 
+CM_TEST(unity_export, a_failed_first_export_leaves_no_empty_folders) {
+    castlemist::test::FsSandbox sb("unity_export", "no_empty_folders");
+    const fs::path p = make_project(sb.dir / "P");
+    const fs::path exports = p / "Assets" / "Castlemist_Exports";
+    for (const UnityKind kind : {UnityKind::Model, UnityKind::World}) {
+        const UnityTarget t = plan_unity_export(p, kind, "first", "source 1");
+        const UnityClaim c = claim_unity_target(t);
+        CHECK(c.ok);
+        CHECK_EQ(c.made.size(), size_t(kind == UnityKind::World ? 1 : 2));   // Castlemist_Exports, and Models
+        put(c.writeTo / "half.glb", "half");
+        put(fs::path(c.made.back().path) += ".meta", "guid");   // Unity looked in meanwhile
+        put(fs::path(c.made.front().path) += ".meta", "guid");
+        if (kind == UnityKind::World) put(fs::path(t.folder) += ".meta", "guid");
+        abandon_unity_export(t, c);
+        CHECK_FALSE(fs::exists(exports));
+        CHECK_FALSE(fs::exists(p / "Assets" / "Castlemist_Exports.meta"));
+    }
+    // The .meta files were there before the export (version control keeps no empty folder): they stay.
+    for (const UnityKind kind : {UnityKind::Model, UnityKind::World}) {
+        const fs::path meta = p / "Assets" / "Castlemist_Exports.meta";
+        put(meta, "mine");
+        const UnityTarget t = plan_unity_export(p, kind, "first", "source 1");
+        const UnityClaim c = claim_unity_target(t);
+        CHECK(c.ok);
+        abandon_unity_export(t, c);
+        CHECK_FALSE(fs::exists(exports));
+        CHECK_EQ(text_of(meta), std::string("mine"));
+        fs::remove(meta);
+    }
+    {
+        const fs::path meta = exports / "first.meta";   // a world's own
+        put(meta, "mine");
+        const UnityTarget t = plan_unity_export(p, UnityKind::World, "first", "source 1");
+        const UnityClaim c = claim_unity_target(t);
+        CHECK(c.ok);
+        CHECK_EQ(t.folder.filename().string(), std::string("first"));
+        abandon_unity_export(t, c);
+        CHECK_FALSE(fs::exists(t.folder));
+        CHECK_EQ(text_of(meta), std::string("mine"));
+        fs::remove_all(exports);
+    }
+    // A file of the user's in it, or a folder that was there before: they stay.
+    const UnityTarget t = plan_unity_export(p, UnityKind::Model, "second", "source 2");
+    UnityClaim c = claim_unity_target(t);
+    put(exports / "notes.txt", "mine");
+    abandon_unity_export(t, c);
+    CHECK_EQ(text_of(exports / "notes.txt"), std::string("mine"));
+    CHECK_FALSE(fs::exists(t.folder.parent_path()));
+    fs::remove(exports / "notes.txt");
+    c = claim_unity_target(t);
+    CHECK_EQ(c.made.size(), size_t(1));
+    abandon_unity_export(t, c);
+    CHECK(fs::exists(exports));   // it was there, if empty
+    CHECK(sb.intact());
+}
+
 CM_TEST(unity_export, blend_files_are_never_committed) {
     castlemist::test::FsSandbox sb("unity_export", "blend_files");
     const fs::path p = make_project(sb.dir / "P");

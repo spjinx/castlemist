@@ -37,6 +37,7 @@ struct ArmorPreviewTextures {
     /// it sits in the atlas; empty when it is self-textured. What a caller that
     /// composites several parts into one atlas copies of each.
     std::vector<std::array<uint32_t, 4>> rects;
+    bool by_slots = false;             ///< `rects` are the piece's slots (piece_regions), not a guess by its UVs
     std::array<uint32_t, 2> anchor{};  ///< the atlas pixel the piece's texture starts at
     /// build_part_preview() of a worn piece: what it paints on the skin: over what is there by its alpha inside
     /// `skin_rects`, and where it is solid (kSolidAlpha) inside `solid_rects`. On the face only what the piece's own meshes read: a character's face stays bare (assemble.cpp).
@@ -119,7 +120,9 @@ std::optional<ArmorPreviewTextures> build_part_preview(Gw2Dat& dat, uint32_t mft
 /// Points every material slot that samples the runtime atlas (reconstruction
 /// diffuse/normal and the game shader's samplers) at @p tex, appended to the
 /// model's textures. Idempotent: a model already carrying them is left alone.
-void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex);
+/// The see-through surfaces that read the atlas are baked too, which can take a second; with @p later
+/// they are not, and their materials are named there, for extract::make_surfaces() elsewhere.
+void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex, std::vector<uint32_t>* later = nullptr);
 
 } // namespace castlemist::ripper
 

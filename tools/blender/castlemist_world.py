@@ -16,7 +16,7 @@ Commands run in order, in one Blender session:
     --to-fbx-file <file.glb>      that one .glb to a .fbx beside it, always (the Unity
                                   export names each file it wrote; nothing else in the
                                   folder is touched). Prints TO_FBX_FAIL on a failure.
-    --import <exportDir> [--no-colliders] [--no-dark-decal] [--no-sounds] [--scale 1.0] [--verify]
+    --import <exportDir> [--no-colliders] [--no-dark-decal] [--no-sounds] [--lights day|night|off] [--scale 1.0] [--verify]
                          [--save <file.blend>]
                                   builds the scene (spec D6 "Blender"), see import_world();
                                   every foliage record (world-foliage D8) becomes a point of
@@ -39,7 +39,8 @@ Frame of a .glb. Every world .glb has the root GW2_MapToGltf = map_to_gltf_root(
 a reflection; imported raw, every object under it has det < 0. bake_objects()
 removes it before anything is measured, instanced or exported:
   * meshes get their world transform applied into the vertex data, and the
-    mirrored ones their winding flipped back (Mesh.flip_normals);
+    mirrored ones their winding flipped back (Mesh.flip_normals); the .glb's own
+    normals are set again after that;
   * an armature is rebuilt at identity in the same un-mirrored frame: with W its
     world matrix (W = s Q, Q orthogonal, det W < 0) and F = diag(1, 1, -1) in bone
     space, every rest bone R becomes Q R F with its head at W head, and every pose
@@ -64,6 +65,8 @@ shared pool (../../textures/<fileId>.png) and a cell's at its own PNGs, the file
 already in the folder. Unity's importer builds its materials from materials.json
 (spec D6) and only needs the FBX for geometry, rig and clips.
 """
+import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -74,6 +77,7 @@ import sys
 import time
 
 import bpy
+import numpy as np
 from io_scene_fbx import parse_fbx
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.kdtree import KDTree
@@ -434,6 +438,10 @@ def check_skinned_probe(path):
 
 # ------------------------------------------------------------------- the bake --
 
+LOADING_SCENE = "~Castlemist loading"   # sorts after any other: the glTF importer keeps its clip list on the first scene
+BONE_SHAPES = "glTF_not_exported"       # the glTF importer's collection for its bone shapes
+
+
 def apply_transforms(objs):
     # The shared-data copy step of castlemist_vrchat.py: transform_apply refuses
     # shared data, and the glTF importer shares one mesh between nodes that
@@ -454,22 +462,53 @@ def unparent_keep(o):
     o.matrix_world = world
 
 
+def corner_vertices(me):
+    """The vertex of each face corner, and the corners sorted by face, then vertex: an order that
+    turning the faces round does not change."""
+    vertex = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("vertex_index", vertex)
+    size = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get("loop_total", size)
+    return vertex, np.lexsort((vertex, np.repeat(np.arange(len(size)), size)))
+
+
+def corner_normals_of(o):
+    """The world-space normal of each face corner of `o`, in corner_vertices' order."""
+    out = np.empty(len(o.data.loops) * 3, np.float32)
+    o.data.corner_normals.foreach_get("vector", out)
+    # Rows: n M^-1 is the inverse transpose of M on n.
+    out = out.reshape(-1, 3) @ np.array(o.matrix_world.to_3x3().inverted_safe(), np.float32)
+    out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-20)
+    return out[corner_vertices(o.data)[1]]
+
+
+def set_corner_normals(me, normals):
+    """Gives `me` the normals corner_normals_of read."""
+    out = np.empty_like(normals)
+    out[corner_vertices(me)[1]] = normals
+    me.normals_split_custom_set(out)
+
+
 def bake_meshes(meshes):
     """Every transform (the reflected GW2_MapToGltf root included) into the
     vertex data; no mesh is left with det < 0."""
     if not meshes:
         return
     mirrored = [o for o in meshes if o.matrix_world.determinant() < 0]
+    # Blender keeps a custom normal relative to the faces around it, and the mirroring turns one that is
+    # far from them the wrong way (dark patches). So they are read here and set again at the end.
+    normals = [(o, corner_normals_of(o)) for o in meshes if o.data.has_custom_normals]
     for o in meshes:
         if o.parent is not None:
             unparent_keep(o)
     apply_transforms(meshes)
     # Blender 4.5's transform_apply moves the vertices through a reflection
-    # but keeps the winding (measured by the Task 1 probe: every face and
-    # corner normal ends up pointing inward). Flip those meshes back;
-    # Mesh.flip_normals also flips custom split normals.
+    # but keeps the winding (measured by the Task 1 probe: every face
+    # ends up pointing inward). Flip those meshes back.
     for o in mirrored:
         o.data.flip_normals()
+    for o, own in normals:
+        set_corner_normals(o.data, own)
 
 
 _POSE_PATH = re.compile(r'^pose\.bones\["(.+)"\]\.(location|rotation_quaternion|rotation_euler|rotation_axis_angle)$')
@@ -564,6 +603,30 @@ def owning_armature(o):
     return None
 
 
+def leave_collections(o):
+    """Takes `o` out of its collections. Blender's users_collection goes through every collection there is, so
+    first where an import puts an object; only another collection is still a user of it then."""
+    here = bpy.context.scene.collection
+    for c in [here] + list(here.children):
+        if o.name in c.objects:
+            c.objects.unlink(o)
+    if o.users:
+        for c in list(o.users_collection):
+            c.objects.unlink(o)
+
+
+def discard(objs):
+    """Removes objects that only collections hold and nothing is parented to. Blender's own way (do_unlink) goes
+    through all data for the users of each one, which takes longer with every model that is loaded."""
+    if not objs:
+        return
+    for o in objs:
+        leave_collections(o)
+    bpy.context.view_layer.update()   # the scene forgets them before they go
+    for o in objs:
+        bpy.data.objects.remove(o, do_unlink=o.users > 0)
+
+
 def bake_objects(objs, actions=None):
     """After a .glb import of `objs`: no object is left with det < 0 (module
     docstring). Meshes are baked; armatures rebuilt at identity, with their
@@ -584,10 +647,9 @@ def bake_objects(objs, actions=None):
                 if pb.custom_shape is not None:
                     shapes.add(pb.custom_shape.name)
                     pb.custom_shape = None
-    for n in shapes:
-        bpy.data.objects.remove(bpy.data.objects[n])
-    junk = bpy.data.collections.get("glTF_not_exported")
-    if junk is not None and not junk.objects:
+    discard([bpy.data.objects[n] for n in shapes])
+    junk = bpy.data.collections.get(BONE_SHAPES)
+    if junk is not None and not junk.objects and bpy.context.scene.name != LOADING_SCENE:   # there the next import uses it
         bpy.data.collections.remove(junk)
     names = [n for n in names if n not in shapes]
     objs = alive()
@@ -630,10 +692,11 @@ def bake_objects(objs, actions=None):
             o.parent_type = 'OBJECT'
             o.matrix_parent_inverse = Matrix.Identity(4)
             o.matrix_world = Matrix.Identity(4)
-    for o in [o for o in alive() if o.type == 'EMPTY']:
-        for c in list(o.children):
+    empties = [o for o in alive() if o.type == 'EMPTY']
+    for c in alive():
+        if c.parent in empties:
             unparent_keep(c)
-        bpy.data.objects.remove(o)
+    discard(empties)
     bpy.context.view_layer.update()
     return arms
 
@@ -847,8 +910,7 @@ def layer_collection(col, lc=None):
 
 
 def move_to(o, col):
-    for c in list(o.users_collection):
-        c.objects.unlink(o)
+    leave_collections(o)
     col.objects.link(o)
 
 
@@ -856,12 +918,75 @@ def alive(names):
     return [bpy.data.objects[n] for n in names if n in bpy.data.objects]
 
 
+def hide_stand_ins(col, names, models_col):
+    """Takes the objects named in `names` out of a model's collection: they stay in the file, in no
+    collection's instances. Returns the count."""
+    gone = [o for o in col.objects if o.type == 'MESH' and base_name(o.name) in names]
+    if not gone:
+        return 0
+    far = new_collection(col.name + " far", models_col)
+    far.hide_render = far.hide_viewport = True
+    for o in gone:
+        move_to(o, far)
+    return len(gone)
+
+
+def show_parts(objs, hidden):
+    for o in objs:
+        if o.type == 'MESH':
+            off = o.get(PART_NAME, base_name(o.name)) in hidden
+            o.hide_render = o.hide_viewport = off
+            if PART_NAME not in o:
+                o[PART_NAME] = base_name(o.name)
+
+
+@contextlib.contextmanager
+def quick_helper_removal():
+    """Blender's glTF importer makes a helper object per mesh and removes it again, which goes through all data
+    for its users (at the end of map 191265 half of an import's time). It has none: here it goes without that."""
+    try:
+        from io_scene_gltf2.blender.imp import mesh as importer
+        own = importer.bpy
+    except (ImportError, AttributeError):   # another version's importer: as it is
+        yield
+        return
+
+    class Objects:
+        def __getattr__(self, name):
+            return getattr(own.data.objects, name)
+
+        def __getitem__(self, name):
+            return own.data.objects[name]
+
+        def remove(self, ob, **how):
+            own.data.objects.remove(ob, **(how or {"do_unlink": ob.users > 0}))
+
+    class Data:
+        objects = Objects()
+
+        def __getattr__(self, name):
+            return getattr(own.data, name)
+
+    class Bpy:
+        data = Data()
+
+        def __getattr__(self, name):
+            return getattr(own, name)
+
+    importer.bpy = Bpy()
+    try:
+        yield
+    finally:
+        importer.bpy = own
+
+
 def import_glb(path):
     """Imports into the scene's own collection; returns (object names, actions) it created."""
     before_o = set(o.name for o in bpy.data.objects)
     before_a = set(a.name for a in bpy.data.actions)
     bpy.context.view_layer.active_layer_collection = bpy.context.view_layer.layer_collection
-    import_gltf(path)
+    with quick_helper_removal():
+        import_gltf(path)
     names = [o.name for o in bpy.data.objects if o.name not in before_o]
     acts = [a for a in bpy.data.actions if a.name not in before_a]
     return names, acts
@@ -908,7 +1033,7 @@ def base_color_images(mat):
     return found or image_nodes_of(mat)
 
 
-def add_uv_scroll(mat, uv_index, scroll, uv_name):
+def add_uv_scroll(mat, uv_index, scroll, uv_name, scene):
     """A Mapping node before each base-colour image, its Location driven by
     frame / fps * scroll. glTF V is flipped in Blender's UVs, so V scrolls
     with the opposite sign. Returns the count of nodes driven."""
@@ -939,7 +1064,7 @@ def add_uv_scroll(mat, uv_index, scroll, uv_name):
             var.name = "fps"
             var.type = 'SINGLE_PROP'
             var.targets[0].id_type = 'SCENE'
-            var.targets[0].id = bpy.context.scene
+            var.targets[0].id = scene
             var.targets[0].data_path = "render.fps"
             drv.expression = "frame / fps * (%r)" % rate
         mapping["castlemist_uv_scroll"] = [float(scroll[0]), float(scroll[1])]
@@ -958,7 +1083,152 @@ def make_dark_decal(mat):
         mat.surface_render_method = 'BLENDED'
 
 
+SPACE_COPIES = {}   # (file, colour space) -> the name of the image that reads it so
+LAYER_COLOUR = "Placement colour (layer)"   # the multiply on each layer that takes instances[].color
+
+
+def image_in_space(path, space):
+    """The image of `path` read as `space`; its own copy, as the space is the image's in Blender."""
+    img = bpy.data.images.load(path, check_existing=True)
+    if img.users == 0 or img.colorspace_settings.name == space:
+        img.colorspace_settings.name = space
+        img.alpha_mode = "CHANNEL_PACKED"   # as the glTF importer: alpha is data, not see-through
+        return img
+    img = bpy.data.images.get(SPACE_COPIES.get((os.path.normcase(os.path.abspath(path)), space), ""))
+    if img is not None:
+        return img
+    img = bpy.data.images.load(path, check_existing=False)
+    SPACE_COPIES[(os.path.normcase(os.path.abspath(path)), space)] = img.name
+    img.alpha_mode = "CHANNEL_PACKED"   # as the glTF importer: alpha is data, not see-through
+    img.colorspace_settings.name = space
+    return img
+
+
+def add_color_layers(mat, layers, uv_names, export_dir):
+    """The material's other colour textures over its first one (models[].colorLayers), as its GW2 shader
+    adds them up: in the stored numbers, then to linear. False when it cannot (nothing is changed)."""
+    nt = mat.node_tree if mat.use_nodes else None
+    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None) if nt else None
+    base = bsdf.inputs["Base Color"] if bsdf else None
+    if base is None or not base.is_linked:
+        return False
+    entries = [e for l in layers for e in [l] + l["weight"] + l["multiply"]]
+    if any(e["uv"] >= len(uv_names) or not os.path.isfile(os.path.join(export_dir, "textures", "%d.png" % e["texture"]))
+           for e in entries):
+        return False
+    old = base_color_images(mat)
+    x0, y0 = bsdf.location.x - 1500, bsdf.location.y + 900
+    count = [0]
+
+    def node(kind, col, **attrs):
+        n = nt.nodes.new(kind)
+        for k, v in attrs.items():
+            setattr(n, k, v)
+        count[0] += 1
+        n.location = (x0 + col * 200, y0 - 60 * count[0])
+        return n
+
+    def math(op, a, b, c=None, clamp=False):
+        n = node('ShaderNodeMath', 3, operation=op, use_clamp=clamp)
+        for i, v in enumerate((a, b, c)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                nt.links.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    def vec(op, a, *consts):
+        n = node('ShaderNodeVectorMath', 4, operation=op)
+        nt.links.new(a, n.inputs[0])
+        for i, v in enumerate(consts):
+            if isinstance(v, tuple):
+                n.inputs[i + 1].default_value = v
+            else:
+                nt.links.new(v, n.inputs[i + 1])
+        return n
+
+    made = {}
+
+    def image(e, scroll_from=None):
+        by = float(e.get("uvScale", 1.0))
+        at = (e["texture"], e["uv"], by, scroll_from is not None)
+        if at not in made:
+            n = node('ShaderNodeTexImage', 1)
+            n.image = image_in_space(os.path.join(export_dir, "textures", "%d.png" % e["texture"]), "Non-Color")
+            if scroll_from is not None and scroll_from.inputs["Vector"].is_linked:
+                nt.links.new(scroll_from.inputs["Vector"].links[0].from_socket, n.inputs["Vector"])
+            else:
+                uv = node('ShaderNodeUVMap', 0, uv_map=uv_names[e["uv"]])
+                nt.links.new(uv.outputs["UV"], n.inputs["Vector"])
+            if by != 1.0:   # Blender's V is 1 - V
+                scale = node('ShaderNodeMapping', 0)
+                scale.inputs["Scale"].default_value = (by, by, 1.0)
+                scale.inputs["Location"].default_value = (0.0, 1.0 - by, 0.0)
+                nt.links.new(n.inputs["Vector"].links[0].from_socket, scale.inputs["Vector"])
+                nt.links.new(scale.outputs["Vector"], n.inputs["Vector"])
+            made[at] = n
+        return made[at]
+
+    def channel(e):
+        n = image(e)
+        if e["channel"] == "a":
+            return n.outputs["Alpha"]
+        sep = node('ShaderNodeSeparateXYZ', 2)
+        nt.links.new(n.outputs["Color"], sep.inputs[0])
+        return sep.outputs["rgb".index(e["channel"])]
+
+    curves = {"2x": (2, 0), "x": (1, 0), "1-x": (-1, 1), "2x-1": (2, -1), "2-2x": (-2, 2)}
+    colour = None
+    for l in layers:
+        first = colour is None
+        rgb = image(l, old[0] if first and old else None).outputs["Color"]
+        if l.get("color"):
+            rgb = vec('MULTIPLY', rgb, tuple(l["color"])).outputs[0]
+        for m in l["multiply"]:
+            f = m["fade"]
+            by = vec('MULTIPLY_ADD', image(m).outputs["Color"], (2 * f,) * 3, (1 - f,) * 3).outputs[0]
+            rgb = vec('MULTIPLY', rgb, by).outputs[0]
+        if l.get("placementColor"):
+            n = vec('MULTIPLY', rgb, (1.0, 1.0, 1.0))
+            n.label = LAYER_COLOUR
+            rgb = n.outputs[0]
+        if first:
+            colour = rgb
+            continue
+        w = None
+        for e in l["weight"]:
+            k, add = curves[e["curve"]]
+            f = math('MULTIPLY_ADD', channel(e), k, add, clamp=True)
+            w = f if w is None else math('MULTIPLY', w, f)
+        if l.get("upFall"):   # snow and the like: only where the surface faces up
+            geo, sep = node('ShaderNodeNewGeometry', 1), node('ShaderNodeSeparateXYZ', 2)
+            nt.links.new(geo.outputs["Normal"], sep.inputs[0])
+            half = math('MULTIPLY_ADD', sep.outputs[2], 0.5, 0.5)
+            up = node('ShaderNodeMapRange', 3, interpolation_type='SMOOTHSTEP')
+            nt.links.new(math('MULTIPLY', half, half), up.inputs["Value"])
+            up.inputs["From Min"].default_value = l["upFall"][0]
+            up.inputs["From Max"].default_value = max(l["upFall"][1], l["upFall"][0] + 1e-5)
+            w = up.outputs[0] if w is None else math('MULTIPLY', w, up.outputs[0])
+        if l.get("strength") is not None:
+            w = math('MULTIPLY', w, float(l["strength"]), clamp=True)
+        mix = node('ShaderNodeMix', 5, data_type='RGBA')   # sockets: 0 the factor, 6 and 7 the colours
+        nt.links.new(w, mix.inputs[0])
+        nt.links.new(colour, mix.inputs[6])
+        nt.links.new(rgb, mix.inputs[7])
+        colour = mix.outputs[2]
+    gamma = node('ShaderNodeGamma', 6)
+    gamma.inputs["Gamma"].default_value = 2.2
+    nt.links.new(colour, gamma.inputs["Color"])
+    nt.links.new(gamma.outputs["Color"], base)
+    mat["castlemist_color_layers"] = len(layers)
+    return True
+
+
 MATERIAL_KEY = "castlemistMaterialKey"   # glTF material extras (Task 15d): the material's content key
+PART_NAME = "castlemist_part"   # an object's mesh name in the export, for its copies
+TAKES_COLOR = "castlemist_placement_color"   # set on the materials instances[].color tints (models[].colorMaterials)
 MATERIAL_VARIANT = "castlemist_variant"   # set on the one Blender material kept per variant
 
 
@@ -1001,7 +1271,7 @@ def share_materials(objs, shared, dark_names, scrolls, names):
                     o.data.materials[i] = have
         replaced += 1
         if mat.users == 0:
-            bpy.data.materials.remove(mat)
+            bpy.data.materials.remove(mat, do_unlink=False)   # no users: no search through all data for them
     return kept, replaced
 
 
@@ -1026,6 +1296,7 @@ class ModelEntry:
         self.lod_cols = {}      # level -> collection of its LOD meshes (Task 15b)
         self.lod_levels = 1     # models[].lods.levels
         self.swappable = {}     # material key -> {blit name: the fileId it replaces} (materials.json "blit")
+        self.hidden = {}        # clip name ("" = none) -> the parts it hides (models[].hiddenParts)
         self.swap_cols = {}     # (clip collection, swaps) -> its collection with other textures
 
 
@@ -1101,10 +1372,7 @@ def swap_material(mat, swaps, variants, export_dir):
             if f is None:
                 continue
             space = n.image.colorspace_settings.name
-            n.image = bpy.data.images.load(os.path.join(export_dir, "textures", f), check_existing=True)
-            n.image.alpha_mode = "CHANNEL_PACKED"   # as the glTF importer: alpha is data, not see-through
-            if n.image.colorspace_settings.name != space and n.image.users <= 1:
-                n.image.colorspace_settings.name = space
+            n.image = image_in_space(os.path.join(export_dir, "textures", f), space)
         variants[key] = v
     return variants[key]
 
@@ -1131,6 +1399,71 @@ def swap_collection(entry, col, blit, models_col, variants, export_dir, missing)
     return entry.swap_cols[key]
 
 
+def placed_tint(color):
+    """instances[].color (as stored: B, G, R, A) as what the shaders multiply the texture by, x 2 of it,
+    in linear: 0x80 changes nothing."""
+    return tuple((c / 255.0 * 2.0) ** 2.2 for c in (color[2], color[1], color[0]))
+
+
+def tint_material(mat, tint, variants):
+    """One copy of `mat` per colour, with a multiply before its base colour and its glow."""
+    key = (mat.name, "tint", tuple(round(c, 4) for c in tint))
+    if key not in variants:
+        v = mat.copy()
+        v.name = "%s tint %.2f %.2f %.2f" % ((mat.name,) + key[2])
+        if isinstance(mat.get(MATERIAL_VARIANT), str):
+            v[MATERIAL_VARIANT] = mat[MATERIAL_VARIANT] + "|tint:%s,%s,%s" % key[2]
+        nt = v.node_tree
+        own = [n for n in nt.nodes if n.label == LAYER_COLOUR]
+        for n in own:   # a layered material: only on the layers that take it, in stored numbers
+            n.inputs[1].default_value = tuple(c ** (1 / 2.2) for c in tint)
+        for bsdf in [n for n in nt.nodes if n.type in ('BSDF_PRINCIPLED', 'EMISSION')]:
+            if own or mat.get("castlemist_color_layers"):
+                break
+            for name in ("Base Color", "Emission Color", "Color"):
+                sock = bsdf.inputs.get(name)
+                if sock is None:
+                    continue
+                if not sock.is_linked:
+                    c = sock.default_value
+                    sock.default_value = (c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], c[3])
+                    continue
+                mul = nt.nodes.new('ShaderNodeVectorMath')
+                mul.operation = 'MULTIPLY'
+                mul.label = "Placement colour"
+                mul.location = (bsdf.location.x - 180, bsdf.location.y)
+                mul.inputs[1].default_value = tint
+                nt.links.new(sock.links[0].from_socket, mul.inputs[0])
+                nt.links.new(mul.outputs[0], sock)
+        variants[key] = v
+    return variants[key]
+
+
+def tint_collection(entry, col, color, models_col, variants):
+    """`col` with one placement's colour (instances[].color) on the materials that take one; `col`
+    itself when none does."""
+    if not any(m.get(TAKES_COLOR) for m in materials_of(col.objects) + slot_materials(col.objects)):
+        return col
+    key = (col.name, "tint", tuple(color))
+    if key not in entry.swap_cols:
+        out, copies = copy_collection(col, "%s tint%d" % (col.name, len(entry.swap_cols) + 1), models_col)
+        tint = placed_tint(color)
+        for o in copies:
+            if o.type != 'MESH':
+                continue
+            for slot in o.material_slots:
+                mat = slot.material
+                if mat is not None and mat.use_nodes and mat.get(TAKES_COLOR):
+                    slot.link = 'OBJECT'
+                    slot.material = tint_material(mat, tint, variants)
+        entry.swap_cols[key] = out
+    return entry.swap_cols[key]
+
+
+def slot_materials(objs):
+    return [s.material for o in objs if o.type == 'MESH' for s in o.material_slots if s.material is not None]
+
+
 def clip_collection(entry, clip, models_col, warnings):
     """`<fileId>_<clip>`: a copy of the model's objects (data shared) whose
     armature plays that clip, looping."""
@@ -1143,6 +1476,7 @@ def clip_collection(entry, clip, models_col, warnings):
         entry.clip_cols[clip] = entry.col
         return entry.col
     col, copies = copy_collection(entry.col, "%d_%s" % (entry.file_id, clip), models_col)
+    show_parts(copies, entry.hidden.get(clip) or ())
     for c in copies:
         if c.type == 'ARMATURE':
             assign_action(c, act)
@@ -1173,6 +1507,116 @@ def read_foliage(path):
                           a[9], a[10], a[11], 1.0],
                     "unity": {"t": list(v[16:19]), "r": list(v[19:23]), "s": v[23]}})
     return out
+
+
+def read_foliage_colors(path, records):
+    """Gives each of `records` its colour of one foliage/<cell>.colors.bin (cells[].foliage.colors): "tint",
+    what its texture is multiplied by in linear, and "tint_all", whether that is on every material."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != 4 * len(records):
+        raise ValueError("%d bytes for %d records" % (len(data), len(records)))
+    for k, r in enumerate(records):
+        if data[k * 4 + 3] & 1:
+            r["tint"] = tuple((c / 255.0 * 2.0) ** 2.2 for c in data[k * 4:k * 4 + 3])
+            r["tint_all"] = bool(data[k * 4 + 3] & 2)
+
+
+def vertex_colour_uses(export_dir, model, cache):
+    """{material key or name: what of the mesh colour its GW2 shader draws, "colour" and/or "opacity"} from
+    the model's materials.json and the export's shader facts. An effect's shader fades and tints by it; one
+    that is not listed only takes weights from it. `cache`: {path: facts}, one dict per import."""
+    path = os.path.join(export_dir, model.get("materials") or "")
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            doc = json.loads(f.read().decode("utf-8"))
+        facts_path = os.path.normpath(os.path.join(os.path.dirname(path), doc.get("shaderFactsFile") or ""))
+        if facts_path not in cache:
+            cache[facts_path] = {}
+            with open(facts_path, "rb") as f:
+                cache[facts_path] = json.loads(f.read().decode("utf-8")).get("facts") or {}
+    except (OSError, ValueError):
+        return out
+    for e in [e for e in doc.get("materials") or [] if isinstance(e, dict)]:
+        fact = cache[facts_path].get(e.get("shaderFactsRef")) or {}
+        feeds = ((fact.get("inputs") or {}).get("vertexColor") or {}).get("feeds") or []
+        uses = set()
+        if "opacity" in feeds:
+            uses = {"colour", "opacity"}
+        elif any(x.get("vertexColor") for x in fact.get("emission") or []):
+            uses = {"colour"}
+        if uses:
+            out[e.get("key") or e.get("name")] = uses
+    return out
+
+
+def drop_vertex_colour(mat, keep=()):
+    """Takes the mesh colour out of `mat`: Blender's glTF import multiplies the base colour and the opacity
+    by it, but in GW2 it holds wind and shading weights (a plant's opacity there is 0 to 0.2, so plants
+    and trees did not show). `keep`: what stays, of "colour" and "opacity" (vertex_colour_uses). The colours
+    stay on the mesh. True when something was taken out."""
+    nt = mat.node_tree if mat.use_nodes else None
+    colours = [n for n in nt.nodes if n.type == 'VERTEX_COLOR'] if nt else []
+    dropped = False
+    for n in colours:
+        for link in [l for s in n.outputs for l in s.links]:
+            if ("opacity" if link.from_socket.name == "Alpha" else "colour") in keep:
+                continue
+            dropped = True
+            by, into = link.to_node, link.to_socket
+            multiply = (by.type == 'MATH' and by.operation == 'MULTIPLY') or \
+                       (by.type == 'MIX' and by.blend_type == 'MULTIPLY')
+            if not multiply:   # nothing to multiply: it was the colour itself
+                nt.links.remove(link)
+                if into.type == 'RGBA':
+                    into.default_value = (1.0, 1.0, 1.0, 1.0)
+                elif into.type == 'VALUE':
+                    into.default_value = 1.0
+                continue
+            other = [s for s in by.inputs if s.enabled and s != into and s.type == into.type and s.name != "Factor"][0]
+            for out in [l for s in by.outputs for l in s.links]:
+                to = out.to_socket
+                if other.is_linked:
+                    nt.links.new(other.links[0].from_socket, to)
+                else:
+                    nt.links.remove(out)
+                    to.default_value = other.default_value
+            nt.nodes.remove(by)
+        if not any(s.is_linked for s in n.outputs):
+            nt.nodes.remove(n)
+            dropped = True
+    return dropped
+
+
+PLANT_TINT = "cm_tint"           # point attribute: the plant's colour - 1, so an object without it keeps its look
+PLANT_TINT_ALL = "cm_tint_all"   # the same, only where the colour is on every material
+
+
+def add_plant_tint(mat, attribute):
+    """A multiply by 1 + the instancer's `attribute` before the base colour of `mat` (once)."""
+    nt = mat.node_tree if mat.use_nodes else None
+    if nt is None or any(n.type == 'ATTRIBUTE' and n.attribute_name in (PLANT_TINT, PLANT_TINT_ALL) for n in nt.nodes):
+        return
+    for bsdf in [n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED']:
+        sock = bsdf.inputs["Base Color"]
+        att = nt.nodes.new('ShaderNodeAttribute')
+        att.attribute_type = 'INSTANCER'
+        att.attribute_name = attribute
+        att.label = "Plant colour"
+        mul = nt.nodes.new('ShaderNodeVectorMath')
+        mul.operation = 'MULTIPLY_ADD'   # colour x attribute + colour
+        mul.label = "Plant colour"
+        x, y = bsdf.location
+        att.location, mul.location = (x - 400, y + 200), (x - 200, y + 100)
+        nt.links.new(att.outputs["Vector"], mul.inputs[1])
+        if sock.is_linked:
+            src = sock.links[0].from_socket
+            nt.links.new(src, mul.inputs[0])
+            nt.links.new(src, mul.inputs[2])
+        else:
+            mul.inputs[0].default_value = mul.inputs[2].default_value = sock.default_value[:3]
+        nt.links.new(mul.outputs[0], sock)
 
 
 def euler_xyz(r):
@@ -1247,6 +1691,11 @@ def foliage_object(name, col, records, S, collection):
     a.data.foreach_set("vector", [v for t in trs for v in t[1]])
     a = me.attributes.new("cm_scale", 'FLOAT_VECTOR', 'POINT')
     a.data.foreach_set("vector", [v for t in trs for v in t[2]])
+    for attribute, only_all in ((PLANT_TINT, False), (PLANT_TINT_ALL, True)):
+        own = [r.get("tint") if not only_all or r.get("tint_all") else None for r in records]
+        if any(own):
+            a = me.attributes.new(attribute, 'FLOAT_VECTOR', 'POINT')
+            a.data.foreach_set("vector", [v for t in own for v in ((t[0] - 1, t[1] - 1, t[2] - 1) if t else (0.0, 0.0, 0.0))])
     ob = bpy.data.objects.new(name, me)
     col.objects.link(ob)
     mod = ob.modifiers.new(FOLIAGE_GROUP, 'NODES')
@@ -1256,6 +1705,44 @@ def foliage_object(name, col, records, S, collection):
 
 
 SPEAKERS_MUTED_FROM = 32   # more prop sounds than this: the speakers start muted
+
+
+def open_loading_scene():
+    """Makes an empty scene the current one, for import_world to load its files in. Every import and every
+    operator works through all that the current scene shows, so in the map's own scene each model took longer
+    than the one before (map 191265: 0.4 s each at first, 2.3 s after 300 of 1216)."""
+    own = bpy.context.scene
+    loading = bpy.data.scenes.new(LOADING_SCENE)
+    loading.unit_settings.scale_length = own.unit_settings.scale_length   # what the glTF importer reads of a scene
+    for k in ("fps", "fps_base"):
+        setattr(loading.render, k, getattr(own.render, k))
+    loading.frame_start, loading.frame_current = own.frame_start, own.frame_current
+    loading["own"] = own
+    bpy.context.window.scene = loading
+
+
+def close_loading_scene():
+    """Back to the scene from before open_loading_scene; the loading scene goes, and what an import that stopped
+    half way left in it."""
+    loading = bpy.data.scenes[LOADING_SCENE]
+    bpy.context.window.scene = loading["own"]
+    bpy.data.batch_remove(list(loading.collection.all_objects))
+    bpy.data.scenes.remove(loading)
+    junk = bpy.data.collections.get(BONE_SHAPES)
+    if junk is not None and not junk.objects:
+        bpy.data.collections.remove(junk)
+
+
+def closes_loading_scene(run):
+    """For import_world: an error in it does not leave the user in the loading scene."""
+    @functools.wraps(run)
+    def guarded(*args, **kwargs):
+        try:
+            return run(*args, **kwargs)
+        finally:
+            if LOADING_SCENE in bpy.data.scenes:
+                close_loading_scene()
+    return guarded
 
 
 def add_prop_speakers(export_dir, col, to_scene, scale, warnings):
@@ -1332,8 +1819,45 @@ def add_prop_speakers(export_dir, col, to_scene, scale, warnings):
     return made, muted and made > 0, skipped, more
 
 
+LIGHTS_HIDDEN_FROM = 128   # more lights than this: they start hidden (Blender slows down)
+
+
+def add_map_lights(man, col, to_scene, scale, night=False):
+    """One Point or Spot light per light the map places (mapLights), in its day or night state. The game's light
+    falls evenly from `near` to nothing at `far`; Blender's falls with the square of the distance, so the power is
+    set to give the same light half way out, and the light is cut off at `far`. Returns (lights, hidden). An
+    export without `strength` (made before 0.6.3) gives none."""
+    todo = [l for l in (man.get("mapLights") or {}).get("lights") or []
+            if l.get("state") == int(night) and (l.get("strength") or 0) > 0 and (l.get("far") or 0) > 0 and l.get("map")]
+    for i, l in enumerate(todo):
+        spot = bool(l.get("spot")) and bool(l.get("mapDirection"))
+        d = bpy.data.lights.new("Map light %d" % i, 'SPOT' if spot else 'POINT')
+        d.color = [float(v) for v in l["color"]]
+        far = float(l["far"]) * scale
+        d.energy = 0.5 * math.pi ** 2 * float(l["strength"]) * far * far
+        d.use_custom_distance = True
+        d.cutoff_distance = far
+        ob = bpy.data.objects.new(d.name, d)
+        col.objects.link(ob)
+        ob.location = to_scene @ Vector([float(v) for v in l["map"]])
+        if spot:
+            outer, inner = float(l.get("outerAngle") or 0.8), float(l.get("innerAngle") or 0.0)
+            d.spot_size = max(0.02, min(math.pi, 2.0 * outer))
+            d.spot_blend = max(0.0, min(1.0, 1.0 - inner / max(outer, 0.01)))
+            way = (to_scene.to_3x3() @ Vector([float(v) for v in l["mapDirection"]])).normalized()
+            ob.rotation_mode = 'QUATERNION'
+            ob.rotation_quaternion = way.to_track_quat('-Z', 'Y')
+        ob["castlemist_strength"] = float(l["strength"])
+        ob["castlemist_near"] = float(l.get("near") or 0.0)
+        ob["castlemist_far"] = float(l["far"])
+    hidden = len(todo) > LIGHTS_HIDDEN_FROM
+    if hidden:
+        col.hide_viewport = col.hide_render = True
+    return len(todo), hidden
+
+
 def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=False, foliage_mode="all",
-                 foliage_density=1.0, sounds=True):
+                 foliage_density=1.0, sounds=True, lights="day"):
     """Builds the scene from <export_dir>/manifest.json (spec D6 "Blender"):
       GW2 <fileId>
         Models (excluded from the view layer): <fileId> per model from its .glb,
@@ -1351,16 +1875,20 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         and counted.
         Frame Probe (probe.glb at frameProbe.map), Spawn, Sun
         Sounds: a Speaker per prop sound (add_prop_speakers; off with sounds=False)
+        Lights: the lights the map places (add_map_lights; lights="day", "night" or "off")
       World: sky.equirect as an Environment Texture, else the ambient colour.
     Materials (Task 15d): one per material key (glTF extras castlemistMaterialKey) and per
     dark-decal / uvScroll variant, shared by every model and LOD level that uses it and named
     by the manifest's sharedMaterials table; an export without keys keeps one per model.
     A placement's texture swaps (instances[].blit) give it a copy of the model's collection, one per
-    set of swaps, with the meshes shared and one material copy per (material, swaps).
+    set of swaps, with the meshes shared and one material copy per (material, swaps); its colour
+    (instances[].color) the same way. A model's far stand-ins (lods.farMeshes) and the parts its clip
+    hides (hiddenParts) are not shown. instances[].constants are not used: these materials have no such inputs.
     Dark-decal materials get blend_method 'BLEND' (unless dark_decal is off);
     uvScroll entries get a Mapping-node driver frame / fps * scroll. Returns
     True, or with verify the verification's result."""
     t0 = time.time()
+    export_dir = os.path.abspath(export_dir)   # Blender reads a relative image path from the .blend's folder
     with open(os.path.join(export_dir, "manifest.json"), "rb") as f:
         man = json.loads(f.read().decode("utf-8"))
     if bpy.app.background:
@@ -1372,12 +1900,17 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
     root = new_collection("GW2 %s" % file_id, scene.collection)
     models_col = new_collection("Models", root)
     cells_col = new_collection("Cells", root)
+    open_loading_scene()
 
     # Models, baked once each. Task 15d: one Blender material per material key (and variant), shared
     # by every model and LOD level that uses it.
     entries = {}
-    n_decal = n_scroll = n_lod = n_replaced = 0
+    n_decal = n_scroll = n_lod = n_replaced = n_stand_ins = n_layered = 0
+    tint_names = {f.get("model"): set(f.get("tintMaterials") or [])
+                  for f in ((man.get("foliage") or {}).get("models") or [])}
+    tint_keys = set()   # keys of the materials a plant's colour is on
     shared_mats = {}
+    shader_facts = {}   # vertex_colour_uses' cache
     key_names = {e.get("key"): e.get("name") for e in ((man.get("sharedMaterials") or {}).get("entries") or [])
                  if isinstance(e, dict)}
     for k, m in enumerate(man.get("models") or []):
@@ -1415,12 +1948,30 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         entries[k] = ModelEntry(k, m.get("fileId"), col, {base_name(a.name): a for a in acts})
         entries[k].lod_cols = lod_cols
         entries[k].swappable = read_swappable(export_dir, m)
+        # Every part is in the model's collection. Its far stand-ins lie over the real meshes and show
+        # only far away in the game: hidden, unless the model has nothing else. So are the parts the
+        # clip (here: none) never shows.
+        lods = m.get("lods") or {}
+        stand_ins = set(lods.get("hiddenMeshes") or [])
+        far = set(lods.get("farMeshes") or [])
+        if any(o.type == 'MESH' and base_name(o.name) not in far | stand_ins for o in col.objects):
+            stand_ins |= far
+        n_stand_ins += hide_stand_ins(col, stand_ins, models_col)
+        entries[k].hidden = m.get("hiddenParts") or {}
+        show_parts(col.objects, entries[k].hidden.get("") or ())
         entries[k].lod_levels = int((m.get("lods") or {}).get("levels") or 1)
         dark_names = set(m.get("darkDecalMaterials") or []) if dark_decal else set()
         scrolls = {}
         for sc in m.get("uvScroll") or []:
             if isinstance(sc, dict) and sc.get("material") not in scrolls and len(sc.get("scroll") or ()) == 2:
                 scrolls[sc.get("material")] = sc
+        colour_uses = vertex_colour_uses(export_dir, m, shader_facts)
+        for mat in materials_of(objs):   # before they are shared and renamed
+            drop_vertex_colour(mat, colour_uses.get(mat.get(MATERIAL_KEY) or base_name(mat.name), ()))
+            if base_name(mat.name) in tint_names.get(k, ()):
+                mat[PLANT_TINT] = True
+                tint_keys.add(mat.get(MATERIAL_KEY) or None)
+        tint_keys.discard(None)
         # Only this model's new materials get the switches below; a shared one already has them.
         mats, replaced = share_materials(objs, shared_mats, dark_names, scrolls, key_names)
         n_replaced += replaced
@@ -1430,6 +1981,10 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                 if base_name(mat.name) in names:
                     make_dark_decal(mat)
                     n_decal += 1
+        takes = set(m.get("colorMaterials") or [])
+        for mat in mats:
+            if base_name(mat.name) in takes:
+                mat[TAKES_COLOR] = True
         for sc in m.get("uvScroll") or []:
             uv_index = int(sc.get("uvIndex", 0))
             for mat in mats:
@@ -1438,15 +1993,29 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                 users = [o for o in objs if o.type == 'MESH' and mat.name in [x.name for x in o.data.materials if x]]
                 layers = users[0].data.uv_layers if users else []
                 uv_name = layers[uv_index].name if uv_index < len(layers) else ""
-                n_scroll += add_uv_scroll(mat, uv_index, sc.get("scroll", [0, 0]), uv_name)
+                n_scroll += add_uv_scroll(mat, uv_index, sc.get("scroll", [0, 0]), uv_name, scene)
+        layered = {e.get("key"): e for e in m.get("colorLayers") or [] if isinstance(e, dict)}
+        for mat in mats:   # last: the textures above are the first layer's
+            e = layered.get(mat.get(MATERIAL_KEY))
+            if e is None:
+                continue
+            users = [o for o in objs if o.type == 'MESH' and mat.name in [x.name for x in o.data.materials if x]]
+            uv_names = [u.name for u in users[0].data.uv_layers] if users else []
+            if add_color_layers(mat, e["layers"], uv_names, export_dir):
+                n_layered += 1
+                if any(l.get("placementColor") for l in e["layers"]):
+                    mat[TAKES_COLOR] = True
+            else:
+                warnings.append("model %s: %s keeps only its first colour texture" % (m.get("fileId"), mat.name))
         name_shared(mats, key_names)
 
     # Cells.
     cell_info = []
     placed = {}
     swap_mats = {}          # (material, swaps) -> its copy
+    tint_mats = {}          # (material, colour) -> its copy
     swap_missing = set()
-    n_swapped = 0
+    n_swapped = n_tinted = 0
     skipped = 0
     errors = []
     foliage = []          # (object, records, cell)
@@ -1494,6 +2063,10 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                 own = swap_collection(entry, col, inst["blit"], models_col, swap_mats, export_dir, swap_missing)
                 n_swapped += own is not col
                 col = own
+            if inst.get("color"):
+                own = tint_collection(entry, col, inst["color"], models_col, tint_mats)
+                n_tinted += own is not col
+                col = own
             e = bpy.data.objects.new("%s p%d" % (entry.file_id, inst.get("prop", 0)), None)
             e.instance_type = 'COLLECTION'
             e.instance_collection = col
@@ -1518,6 +2091,11 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                     recs = read_foliage(path)
                 except (OSError, ValueError) as ex:
                     errors.append("foliage: cell %s: %s: %s" % (cid, fol["file"], ex))
+                try:
+                    if recs and fol.get("colors"):
+                        read_foliage_colors(os.path.join(export_dir, fol["colors"]), recs)
+                except (OSError, ValueError) as ex:
+                    errors.append("foliage: cell %s: %s: %s" % (cid, fol["colors"], ex))
                 if recs is not None and len(recs) != fol.get("records"):
                     errors.append("foliage: cell %s: %s holds %d records, the manifest says %s"
                                   % (cid, fol["file"], len(recs), fol.get("records")))
@@ -1539,8 +2117,16 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                                         float(scale), entry.col)
                     ob["castlemist_cell"] = cid
                     ob["castlemist_foliage_model"] = mi
+                    if any(r.get("tint") for r in by_model[mi]):
+                        every = any(r.get("tint_all") for r in by_model[mi])
+                        for mat in materials_of(entry.col.objects):
+                            if mat.get(PLANT_TINT) or mat.get(MATERIAL_KEY) in tint_keys:
+                                add_plant_tint(mat, PLANT_TINT)
+                            elif every:
+                                add_plant_tint(mat, PLANT_TINT_ALL)
                     foliage.append((ob, by_model[mi], cell))
         cell_info.append(ci)
+    close_loading_scene()
     if swap_missing:
         warnings.append("texture swaps: %d files are not in the export; those props keep the model's own" % len(swap_missing))
     if fol_skipped:
@@ -1613,8 +2199,14 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
     n_speakers = n_sound_skipped = n_sound_more = 0
     speakers_muted = False
     if sounds:
+        sounds_col = new_collection("Sounds", root)
+        open_loading_scene()   # each speaker is an operator call
         n_speakers, speakers_muted, n_sound_skipped, n_sound_more = add_prop_speakers(
-            export_dir, new_collection("Sounds", root), S @ C_B, float(scale), warnings)
+            export_dir, sounds_col, S @ C_B, float(scale), warnings)
+        close_loading_scene()
+        if n_speakers:   # the last one is selected, as a new speaker always is
+            for o in [o for o in scene.objects if o.select_get() and o != sounds_col.objects[-1]]:
+                o.select_set(False)
         if speakers_muted:
             warnings.append("sounds: %d speakers start muted (more than %d); unmute the ones you want" % (
                 n_speakers, SPEAKERS_MUTED_FROM))
@@ -1626,6 +2218,13 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                             "prop" % n_sound_more)
     print("IMPORT_SOUNDS speakers=%d muted=%d skipped=%d more=%d" % (n_speakers, int(speakers_muted), n_sound_skipped, n_sound_more))
 
+    if lights != "off":
+        n_lights, lights_hidden = add_map_lights(man, new_collection("Lights", root), S @ C_B, float(scale), lights == "night")
+        if lights_hidden:
+            warnings.append("lights: the %d lights start hidden (more than %d slow Blender down); show the Lights "
+                            "collection to use them" % (n_lights, LIGHTS_HIDDEN_FROM))
+        print("IMPORT_LIGHTS lights=%d hidden=%d" % (n_lights, int(lights_hidden)))
+
     bpy.context.view_layer.update()
     for w in warnings:
         print("IMPORT_WARN " + w)
@@ -1633,14 +2232,18 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         print("IMPORT_ERROR " + e)
     print("IMPORT models=%d cells=%d instances=%d skipped=%d foliageObjects=%d foliageRecords=%d "
           "foliageSkipped=%d darkDecal=%d uvScroll=%d lodObjects=%d sharedMaterials=%d materialsReplaced=%d "
-          "swappedProps=%d swapMaterials=%d "
+          "swappedProps=%d swapMaterials=%d tintedProps=%d tintMaterials=%d standIns=%d "
           "seconds=%.1f" % (
               len(entries), len(cell_info), len(placed), skipped, len(foliage), sum(len(f[1]) for f in foliage),
               fol_skipped, n_decal, n_scroll, n_lod, len(shared_mats), n_replaced, n_swapped, len(swap_mats),
+              n_tinted, len(tint_mats), n_stand_ins,
               time.time() - t0))
     if not verify:
         return not errors
     return verify_world(man, placed, cell_info, probe_result, colliders, S, foliage, errors, entries)
+
+
+import_world = closes_loading_scene(import_world)
 
 
 def verify_foliage(foliage, S, fails):
@@ -1685,13 +2288,16 @@ def verify_foliage(foliage, S, fails):
         kd.balance()
         hit = [0] * len(recs)
         for M in got:
-            _co, k, _d = kd.find(M.translation)
+            # Two layers can put a plant on one spot: of those there, the one turned like this.
+            near = kd.find_n(M.translation, 4)
+            k = min((n for n in near if n[2] <= near[0][2] + 1e-3),
+                    key=lambda n: sum(abs(M[i][j] - exp[n[1]][i][j]) for i in range(3) for j in range(3)))[1]
             hit[k] += 1
             B = exp[k]
             for i in range(3):
                 for j in range(3):
                     err_r = max(err_r, abs(M[i][j] - B[i][j]))
-                err_t = max(err_t, abs(M[i][3] - B[i][3]) / max(1.0, abs(B[i][3])))
+                err_t = max(err_t, abs(M[i][3] - B[i][3]) / max(1.0, B.translation.length))
         if any(h != 1 for h in hit):
             fails.append("foliage %s: %d records not matched by exactly one instance"
                          % (name, sum(1 for h in hit if h != 1)))
@@ -1854,12 +2460,12 @@ def main():
             i += 2
         elif cmd == "--import":
             opts = {"colliders": True, "dark_decal": True, "scale": 1.0, "verify": False,
-                    "foliage_mode": "all", "foliage_density": 1.0, "sounds": True}
+                    "foliage_mode": "all", "foliage_density": 1.0, "sounds": True, "lights": "day"}
             save = None
             export_dir = args[i + 1]
             i += 2
             while i < len(args) and args[i] in ("--no-colliders", "--no-dark-decal", "--no-sounds", "--scale", "--verify", "--save",
-                                         "--foliage", "--foliage-density"):
+                                         "--foliage", "--foliage-density", "--lights"):
                 a = args[i]
                 if a == "--no-colliders":
                     opts["colliders"] = False
@@ -1869,7 +2475,7 @@ def main():
                     opts["sounds"] = False
                 elif a == "--verify":
                     opts["verify"] = True
-                elif a in ("--scale", "--save", "--foliage", "--foliage-density"):
+                elif a in ("--scale", "--save", "--foliage", "--foliage-density", "--lights"):
                     if i + 1 >= len(args):
                         raise SystemExit(a + " needs a value")
                     if a == "--scale":
@@ -1880,6 +2486,10 @@ def main():
                         if args[i + 1] not in FOLIAGE_MODES:
                             raise SystemExit("--foliage must be one of " + "|".join(FOLIAGE_MODES))
                         opts["foliage_mode"] = args[i + 1]
+                    elif a == "--lights":
+                        if args[i + 1] not in ("day", "night", "off"):
+                            raise SystemExit("--lights must be day, night or off")
+                        opts["lights"] = args[i + 1]
                     elif a == "--foliage-density":
                         opts["foliage_density"] = float(args[i + 1])
                         if not 0.0 <= opts["foliage_density"] <= 1.0:

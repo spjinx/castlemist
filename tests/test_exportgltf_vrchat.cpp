@@ -3,6 +3,7 @@
 ///        profiles, map building, the export folder.
 
 #include "test_framework.h"
+#include "internal.h"
 
 #include "castlemist/exportgltf/blend_mode.h"
 #include "castlemist/exportgltf/shader_profiles.h"
@@ -524,6 +525,61 @@ CM_TEST(vrchat, alpha_bands_with_clipping_profile) {
     }
     CHECK(m.smoothSource == "diffuseAlpha");
     CHECK(m.specularSource == "diffuseAlpha");
+}
+
+/// The recipe of the paint shader 188773 (ps 27): o0.w = sat(2 t0.a), discarded below AlphaRef, blended, no depth.
+std::shared_ptr<castlemist::extract::ShaderRecipe> paint_recipe() {
+    auto r = std::make_shared<castlemist::extract::ShaderRecipe>();
+    r->psIndex = 27;
+    r->decoded = true;
+    r->alpha.output = "opacity";
+    r->effect.depthWrite = false;
+    castlemist::extract::RecipeSampler s;
+    s.slot = 0;
+    s.textureIndex = 0;   // no role: the model names none
+    s.channels[3].uses = {"discard", "lit", "opacity"};
+    s.channels[3].curves = {"0.8549(sat(2a-1))", "sat(2a)"};
+    r->samplers = {s};
+    return r;
+}
+
+CM_TEST(vrchat, blended_paint_keeps_its_thin_alpha) {
+    // Map 969663: thin paint (alpha at most 70) was baked solid, so it stood as pure white patches.
+    for (uint32_t amat : {188773u, 189639u}) {   // prop-lit; legacy-untagged without its opacity texture
+        ModelPreview model;
+        ModelMaterialCPU mat = mat_with_file(amat);
+        mat.diffuseTex = add_tex(model, tex_from(4, 1, {{255, 255, 255, 0}, {255, 255, 255, 20},
+                                                        {255, 255, 255, 70}, {255, 255, 255, 200}}, 996366));
+        mat.textureFileIds = {996366};
+        mat.recipe = paint_recipe();
+        const int want[4] = {0, 40, 140, 255};
+        MaterialMaps m = build(model, mat, BlendPreset::TransClipping);
+        CHECK(m.baseColor.present);
+        for (int i = 0; i < 4; ++i) CHECK_EQ(px(m.baseColor.tex, i, 3), want[i]);
+        if (amat == 189639u) {   // with the opacity texture (187842's shader): the two multiply
+            ModelPreview both = model;
+            ModelMaterialCPU m2 = mat;
+            add_tex(both, solid(4, 1, {128, 0, 0, 255}, 186149));
+            m2.textureFileIds = {996366, 1, 186149};
+            // 1261260: the shader does not read that texture as opacity, so nothing is proved.
+            CHECK_EQ(px(build(both, m2, BlendPreset::TransClipping).baseColor.tex, 2, 3), 128);
+            auto masked = paint_recipe();
+            castlemist::extract::RecipeSampler s;
+            s.slot = s.textureIndex = 2;
+            s.channels[0].uses = {"discard", "opacity"};
+            masked->samplers.push_back(s);
+            m2.recipe = masked;
+            const MaterialMaps o = build(both, m2, BlendPreset::TransClipping);
+            CHECK_EQ(px(o.baseColor.tex, 2, 3), 70);
+            CHECK_EQ(px(o.baseColor.tex, 3, 3), 128);
+        }
+        // The same shader on a solid state, or one that writes depth, still cuts or stays as it was.
+        CHECK_EQ(px(build(model, mat, BlendPreset::Cutout).baseColor.tex, 2, 3), 255);
+        auto solid = paint_recipe();
+        solid->effect.depthWrite = true;
+        mat.recipe = solid;
+        CHECK_EQ(px(build(model, mat, BlendPreset::TransClipping).baseColor.tex, 2, 3), 255);
+    }
 }
 
 CM_TEST(vrchat, alpha_bands_without_clipping) {
@@ -1428,6 +1484,36 @@ CM_TEST(vrchat, folder_layout) {
         CHECK(fs::exists(dir / fs::path(maps[key]["file"].get<std::string>())));
 }
 
+CM_TEST(vrchat, every_material_gets_its_own_maps_when_pictures_repeat) {
+    ModelPreview model = glow_quad();   // the pictures repeat: each is encoded once, for many files
+    for (int i = 0; i < 6; ++i) {
+        ModelMaterialCPU mat = model.materials[0];
+        mat.materialName = "Blade" + std::to_string(i);
+        if (i % 2) std::swap(mat.diffuseTex, mat.normalTex);
+        model.materials.push_back(mat);
+    }
+    const fs::path dir = fresh_dir("repeats");
+    const VrchatFolderResult r = write_vrchat_folder(model, dir.string(), "Dagger", 1);
+    CHECK(r.ok);
+    size_t files = 0;
+    for (const ModelMaterialCPU& mat : model.materials) {
+        const MaterialShading shading = material_shading(mat);
+        const MaterialMaps maps = build_material_maps(model, mat, shading.blend, *shading.profile);
+        const std::pair<const MapSlot*, const char*> slots[] = {{&maps.baseColor, "BaseColor"}, {&maps.normal, "Normal"},
+                                                                {&maps.packed, "Packed"}, {&maps.emissionMap, "EmissionMap"}};
+        for (const auto& [slot, name] : slots) {
+            const fs::path file = dir / "Textures" / (mat.materialName + " - " + name + ".png");
+            CHECK_EQ(fs::exists(file), slot->present);
+            if (!slot->present) continue;
+            ++files;
+            std::ifstream in(file, std::ios::binary);
+            const std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(png == encode_png(slot->tex));
+        }
+    }
+    CHECK(files >= 14);
+}
+
 CM_TEST(vrchat, failed_texture_write_names_model_material_role_and_file) {
     ModelPreview model = glow_quad();
     const fs::path dir = fresh_dir("missing_textures");
@@ -1780,6 +1866,36 @@ CM_TEST(vrchat, gltf_alpha_mode_from_profile) {
     json h = glb_json(dir / "b.glb");
     CHECK(h["materials"][0].value("alphaMode", std::string("OPAQUE")) == "OPAQUE");
     CHECK_FALSE(h["materials"][0].contains("alphaCutoff"));
+}
+
+CM_TEST(vrchat, gltf_blended_paint_is_not_a_cutout) {
+    ModelPreview model = glow_quad();
+    ModelMaterialCPU& mat = model.materials[0];
+    ModelTextureCPU& t = model.textures[static_cast<size_t>(mat.diffuseTex)];
+    t.fileId = 996366;
+    t.hasCutout = true;
+    mat.materialFile = 188773;
+    mat.hasRenderState = true;
+    mat.renderState = 0x10006565000;   // SrcAlpha / InvSrcAlpha
+    mat.textureFileIds = {996366};
+    fs::path dir = fresh_dir("alpha_paint");
+    fs::create_directories(dir);
+    CHECK(export_model_gltf(model, (dir / "a.glb").string()).ok);   // no recipe: nothing proves it
+    CHECK(glb_json(dir / "a.glb")["materials"][0]["alphaMode"] == "MASK");
+    mat.recipe = paint_recipe();
+    CHECK(export_model_gltf(model, (dir / "b.glb").string()).ok);
+    const json g = glb_json(dir / "b.glb");
+    CHECK(g["materials"][0]["alphaMode"] == "BLEND");
+    CHECK_FALSE(g["materials"][0].contains("alphaCutoff"));
+    const size_t tex = g["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"].get<size_t>();
+    const size_t img = g["textures"][tex]["source"].get<size_t>();
+    CHECK(g["images"][img].value("name", std::string()).find("_opacity") != std::string::npos);
+    // Unity's Standard fallback blends only what says so: hair and leaves write depth and stay cut.
+    CHECK(write_vrchat_folder(model, (dir / "p").string(), "Paint", 1).ok);
+    CHECK(read_json(dir / "p" / "materials.json")["materials"][0]["thinPaint"] == true);
+    mat.recipe = nullptr;
+    CHECK(write_vrchat_folder(model, (dir / "h").string(), "Hair", 1).ok);
+    CHECK(read_json(dir / "h" / "materials.json")["materials"][0]["thinPaint"] == false);
 }
 
 CM_TEST(vrchat, gltf_alpha_mask_kept_for_baked_textures_without_game_shader) {
@@ -2314,6 +2430,26 @@ CM_TEST(vrchat, materials_json_opacity_mask_and_glb_base_color) {
     CHECK(pbr.contains("baseColorTexture"));
     CHECK(pbr.value("baseColorTexture", json::object()).value("index", -1) >= 0);
     CHECK_FALSE(pbr.value("baseColorTexture", json::object()).contains("texCoord"));
+}
+
+CM_TEST(vrchat, a_baked_material_shows_its_baked_picture) {
+    // 842652 takes its colour from another layer. A bake folds the layers into one picture and
+    // drops them: that picture is then the colour, or the material came out white.
+    ModelPreview model = glow_quad();
+    ModelMaterialCPU axe = parallax_mat(model);
+    axe.index = 1;
+    axe.extraTextures.clear();
+    axe.diffuseTex = add_tex(model, solid(4, 4, {10, 20, 90, 255}, 0x80000001u));
+    axe.diffuseUv = 0;
+    axe.hasRenderState = true;
+    axe.renderState = 0x10006565000;  // SrcA/InvSrcA, as Astralaria's stars
+    model.materials.push_back(axe);
+    model.meshes.push_back(quad_mesh(1));
+    const fs::path path = fresh_dir("bakedlayer") / "axe.glb";
+    CHECK(export_model_gltf(model, path.string()).ok);
+    const json g = glb_json(path);
+    CHECK(g["materials"][1]["pbrMetallicRoughness"].contains("baseColorTexture"));
+    CHECK(g["materials"][1]["alphaMode"] == "BLEND");  // a clear picture is clear, not black
 }
 
 CM_TEST(vrchat, glb_effect_emissive_bakes_colour_layer) {

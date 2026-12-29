@@ -54,8 +54,7 @@ std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* err
     }
     try {
         const MftData& e = dat.mft_data_list[base - 1];
-        std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-        std::vector<uint8_t> bytes = e.compression_flag ? cmp::decompress_entry(raw) : std::move(raw);
+        const std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, e);
         return composite::parse_composite(bytes, error);
     } catch (const std::exception& e) {
         if (error) *error = std::string("cannot read the Composite file: ") + e.what();
@@ -82,6 +81,7 @@ CharacterExportReport export_character(const character::CharacterManifest& manif
         return rep;
     }
 
+    if (manifest.infusion) rep.note = "Single pieces do not carry the infusion. Export the whole character to take it along.";
     PieceContext ctx{&dat, &*comp, manifest.race + manifest.gender};
     json report = json::array();
     for (size_t i = 0; i < manifest.pieces.size(); ++i) {

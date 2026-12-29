@@ -4,7 +4,11 @@
 
 #include "castlemist/exportgltf/world_foliage.h"
 
+#include "internal.h"
+
 #include "castlemist/world/cells.h"
+#include "castlemist/world/world_scene.h"
+#include "castlemist/world/zone_tint.h"
 #include "castlemist/world/zones.h"
 
 #include <algorithm>
@@ -79,6 +83,7 @@ std::vector<FoliageRecord> cell_foliage_records(const cw::WorldScene& s, const c
         r.model = z.model;
         r.layer = z.layer >= 0xFFFFu ? uint16_t(0xFFFF) : uint16_t(z.layer);
         r.placement = z.placement;
+        r.tint = cw::zone_instance_tint(s.zones, z);
         uint16_t flags = uint16_t((uint16_t(z.source) & 3u) << kFoliageSourceShift);
         if (z.source == cw::ZoneSource::Collider) flags |= kFoliageFlagCollider;
         if (terrain && !cw::point_in_chunk_grid(s.terrain, z.world[12], z.world[13])) flags |= kFoliageFlagOutsideTerrain;
@@ -108,6 +113,27 @@ std::vector<FoliageRecord> cell_foliage_records(const cw::WorldScene& s, const c
     });
     out.reserve(keyed.size());
     for (const Keyed& k : keyed) out.push_back(k.r);
+    return out;
+}
+
+std::vector<uint8_t> foliage_colors(const std::vector<FoliageRecord>& recs) {
+    std::vector<uint8_t> out;
+    if (std::none_of(recs.begin(), recs.end(), [](const FoliageRecord& r) { return r.tint != 0; })) return out;
+    out.reserve(recs.size() * 4);
+    for (const FoliageRecord& r : recs) {
+        const uint32_t c = r.tint ? r.tint : 0x808080;
+        out.insert(out.end(), {uint8_t(c), uint8_t(c >> 8), uint8_t(c >> 16), uint8_t((r.tint >> 24) & 3)});
+    }
+    return out;
+}
+
+std::vector<std::string> model_tint_materials(const ModelPreview& p) {
+    std::vector<std::string> out;
+    for (const ModelMaterialCPU& mat : p.materials) {
+        if (!mat.placement_tints()) continue;
+        std::string name = material_name(mat);
+        if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(std::move(name));
+    }
     return out;
 }
 
@@ -187,6 +213,7 @@ json foliage_manifest_json(const cw::WorldScene& s, const std::vector<ManifestMo
                       {"fadeFar", anyFade ? json(fadeFar) : json(nullptr)},
                       {"wind", wind},
                       {"terrainDetail", m.ok && m.meshes == 1 && m.materialCount == 1 && detailType}});
+        if (!m.tintMaterials.empty()) fm.back()["tintMaterials"] = m.tintMaterials;
     }
 
     const char* scatter = z.mode == cw::ZoneScatterMode::Exact            ? "exact"

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -43,6 +44,7 @@ static_assert(sizeof(MapVtx) == 16, "MapVtx must stay 16 bytes -- the input layo
 struct SubRange {
     uint32_t first = 0, count = 0;   ///< into the flattened index buffer
     uint32_t material = 0;           ///< ModelMeshCPU::materialIndex
+    int mesh = -1;                   ///< ModelMeshCPU::sourceIndex
 };
 
 /// @brief One material-pass vertex: MapVtx's 16 bytes (same offsets, so the
@@ -100,11 +102,14 @@ void parallel_for(size_t count, F fn) {
     std::atomic<size_t> next{0};
     std::vector<std::thread> pool;
     pool.reserve(workers);
+    auto work = [&] {
+        for (size_t i = next++; i < count; i = next++) fn(i);
+    };
+    // Windows may refuse a thread when it is short of memory: go on with those that started.
     for (size_t w = 0; w < workers; ++w) {
-        pool.emplace_back([&] {
-            for (size_t i = next++; i < count; i = next++) fn(i);
-        });
+        try { pool.emplace_back(work); } catch (const std::system_error&) { break; }
     }
+    if (pool.empty()) work();
     for (auto& t : pool) t.join();
 }
 

@@ -36,11 +36,28 @@ Click the **Outfit** slot. The wardrobe then lists the outfits.
 - An outfit wears its own first dyes.
 - Outfit 137 has no name yet. Type its number to find it.
 
+## Infusions
+
+Click **Infusion**, the last row under the slots, and pick one in the wardrobe.
+It changes the body and what is worn on it, in all views. **None** takes it off.
+Weapons and back items stay as they are. Particles around the body and glowing
+eyes are not shown.
+
 ## The Slot page
 
 Paste a skin id, an item id, a model file or a chat link, and press **Apply**.
 **<** and **>** try the next look. **Remove** empties the slot. For weapons you
 can also pick held or stowed, and the bones.
+
+## The Face page
+
+Click **Face** to change the face. These are the game's own sliders, and each
+race has its own list.
+
+- The middle is the game's own start. **Reset face** puts all of them there.
+- They move the ears, horns and hair too.
+- You see the change in all views, also in **Game 1:1**.
+- A slider that does nothing on this face says so.
 
 ## The 3D view
 
@@ -68,4 +85,5 @@ Pick a clip, then press **Play** or **Pause**. Drag the bar to any frame. The
 line next to it shows the frame and the time. Clips run at 30 frames a second.
 
 **See also:** [Character Ripper](character-ripper.md) for your own characters.
-**Show in Game 1:1** there opens the character here.
+**Show in Game 1:1** there opens the character here. [Photo mode](photo-mode.md)
+takes a picture.

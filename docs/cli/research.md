@@ -16,10 +16,12 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `profile-audit --map-dir C:\cm\sv` | the materials of a world export |
 | `fvf-census` | every model's vertex format |
 | `morph-census` | every model with blend shapes, and the animations that move them |
-| `cloth-census` | every cloth piece's own bone weights |
+| `cloth-census` | every cloth piece's own bone weights; with `--parts 1` also its size, material and which mesh it lies on |
 | `humanoid-census` | which skeletons are a human body |
 | `clip-census` | which animations the basic choice keeps, for each skeleton |
 | `terrain-census` | every map's terrain heights |
+| `map-overrides` | what the maps change on the objects they place |
+| `map-layers` | the colour layers of the materials on those objects |
 | `audio-bank-census` | every audio bank |
 | `sniff-census --stride 10` | whether `sniff` and the app agree on every file |
 | `cntc-dump --out-dir packs` | every content pack, unpacked |

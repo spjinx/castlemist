@@ -14,6 +14,8 @@
 #include "castlemist/render/world_prep.h"
 #include "castlemist/render/world_sky.h"
 #include "castlemist/render/world_view.h"
+#include "castlemist/exportgltf/world_lods.h"
+#include "castlemist/world/zone_tint.h"
 #include "castlemist/world/load_world.h"
 #include "castlemist/world/terrain.h"
 
@@ -35,6 +37,7 @@
 #include <set>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace castlemist::render;
@@ -592,6 +595,111 @@ CM_TEST(world_game, placements_draw_with_their_own_shader_values) {
     CHECK_EQ(v.stats().shaderModels, 1);
 }
 
+// A placement's colour is the shaders' ModelColor (they double it): in every look, on the
+// materials that read it only. A part its clip hides is not drawn.
+CM_TEST(world_game, placements_draw_with_their_own_colour_and_parts) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    castlemist::world::WorldScene s = one_prop(400);   // east: no colour
+    auto add = [&](float x, float y) -> castlemist::world::PropInstance& {
+        castlemist::world::PropInstance p = s.props[0];
+        p.world[12] = x;
+        p.world[13] = y;
+        return s.props.emplace_back(p);
+    };
+    const uint8_t red[4] = {0, 0, 0x80, 0x80};   // B, G, R, A
+    std::copy(red, red + 4, add(0, 400).color);  // north
+    add(-400, 0).animSequence = 463;             // west: its clip hides the cube
+    for (const bool reads : {true, false}) {
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(s);
+        auto cube = std::make_shared<ModelPreview>(*plain_cube());
+        cube->meshes[0].sourceIndex = 0;
+        cube->materials[0].modelColor = cube->materials[0].modelColorAll = reads;
+        WorldModelLoad load(0u, cube, prepare_world_model_shared(*cube, false));
+        load.hidden[463] = {0};
+        v.add_models({load});
+        CHECK_EQ(v.stats().swappedProps, reads ? 2 : 1);
+        auto game = std::make_shared<ModelPreview>(*game_cube());
+        GameMaterial& m = game->gameMaterials[0];
+        m.psDXBC = compile("cbuffer U : register(b0) { float4 ModelColor; };\n"
+                           "Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+                           "float4 PSMain(float4 p : SV_Position) : SV_Target {"
+                           " return float4(ModelColor.rgb * 2.0 * t0.Sample(s0, float2(0.5, 0.5)).rgb, 1.0); }\n", "PSMain", "ps_5_0");
+        m.psUniforms = {{"ModelColor", 2, 1, 0, 1}};
+        m.psConsts.clear();
+        v.add_textures({white_701()});
+        v.add_game_materials({{0u, game}});
+        for (const WorldShading look : {WorldShading::Materials, WorldShading::InGame}) {
+            v.set_shading(look);
+            struct Side { float x, y; int want; };   // 0 as it is, 1 red, 2 nothing there
+            for (const Side& d : {Side{1, 0, 0}, Side{0, 1, reads ? 1 : 0}, Side{-1, 0, 2}, Side{0, -1, 2}}) {
+                WorldCamera cam;
+                cam.farDist = 5000;
+                cam.fwd[0] = d.x;
+                cam.fwd[1] = d.y;
+                v.prepare_shader(cam, 0);
+                v.render(cam);
+                int px[3];
+                CHECK(centre_pixel(v, W, H, px));
+                std::printf("      reads %d look %d side %.0f,%.0f: %d %d %d\n", reads, static_cast<int>(look), d.x, d.y,
+                            px[0], px[1], px[2]);
+                if (d.want == 0) CHECK(px[0] > 60 && px[1] > 60);
+                if (d.want == 1) CHECK(px[0] > 60 && px[1] < 10);
+                static int empty[3];
+                if (d.want == 2 && d.x < 0) std::copy(px, px + 3, empty);
+                if (d.want == 2 && d.x == 0) CHECK(std::abs(px[0] - empty[0]) <= 2 && std::abs(px[1] - empty[1]) <= 2);
+            }
+        }
+    }
+}
+
+// A part only a clip shows: the copy without a clip leaves it out in every look, and a click
+// goes through it. The copy with the clip has it.
+CM_TEST(world_game, a_still_copy_beside_a_clip_copy_hides_its_parts) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    castlemist::world::WorldScene s = one_prop(400);   // east: still
+    castlemist::world::PropInstance p = s.props[0];
+    p.world[12] = -400;                                // west: its clip shows the cube
+    p.animSequence = 463;
+    s.props.push_back(p);
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(s);
+    auto cube = std::make_shared<ModelPreview>(*plain_cube());
+    cube->meshes[0].sourceIndex = 0;
+    WorldModelLoad load(0u, cube, prepare_world_model_shared(*cube, false));
+    load.hidden[0] = {0};
+    v.add_models({load});
+    CHECK_EQ(v.stats().swappedProps, 1);
+    v.add_textures({white_701()});
+    v.add_game_materials({{0u, game_cube()}});
+    for (const WorldShading look : {WorldShading::Geometry, WorldShading::Materials, WorldShading::InGame}) {
+        v.set_shading(look);
+        int px[2][3];
+        for (const bool west : {false, true}) {
+            WorldCamera cam;
+            cam.farDist = 5000;
+            cam.fwd[0] = west ? -1.0f : 1.0f;
+            cam.fwd[1] = 0;
+            v.prepare_shader(cam, 0);
+            v.render(cam);
+            CHECK(centre_pixel(v, W, H, px[west]));
+            CHECK_EQ(v.pick(W / 2, H / 2, cam), west ? 1 : -1);
+            CHECK_EQ(v.stats().draws > 0, west);
+        }
+        std::printf("      look %d: still %d %d %d, clip %d %d %d\n", static_cast<int>(look), px[0][0], px[0][1], px[0][2],
+                    px[1][0], px[1][1], px[1][2]);
+        CHECK(std::abs(px[0][0] - px[1][0]) + std::abs(px[0][2] - px[1][2]) > 20);
+    }
+}
+
 CM_TEST(world_game, unusable_game_material_falls_back) {
     HWND wnd = game_window(160, 120);
     if (!wnd) SKIP_NO_DEVICE("no window");
@@ -1069,6 +1177,71 @@ CM_TEST(world_game, ingame_foliage_draws_with_its_game_shader) {
     CHECK_EQ(v.stats().shaderDraws, 0);
 }
 
+// A plant's own colour goes in its game shader's ModelColor, per instance;
+// without one the material's stored constant stays.
+CM_TEST(world_game, ingame_foliage_takes_the_plant_colour) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    auto game = std::make_shared<ModelPreview>(*game_cube());
+    GameMaterial& m = game->gameMaterials[0];
+    m.vsDXBC = compile("cbuffer U : register(b0) { float4x4 WorldViewProjection; float4 ModelColor; };\n"
+                       "struct O { float4 p : SV_Position; float4 c : TEXCOORD0; };\n"
+                       "O VSMain(float3 p : POSITION) { O o; o.p = mul(float4(p, 1.0), WorldViewProjection);"
+                       " o.c = ModelColor; return o; }\n", "VSMain", "vs_5_0");
+    m.psDXBC = compile("Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+                       "float4 PSMain(float4 p : SV_Position, float4 c : TEXCOORD0) : SV_Target {"
+                       " return c * t0.Sample(s0, float2(0.5, 0.5)); }\n", "PSMain", "ps_5_0");
+    m.vsUniforms.push_back({"ModelColor", 2, 1, 64, 1});
+    GameConstOverride c;
+    c.byteOff = 64;
+    for (float& f : c.value) f = 0.5f;
+    m.vsConsts = {c};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    WorldCamera cam;
+    cam.farDist = 5000;
+    auto centre = [&](uint32_t layerFlags, int (&px)[3]) {
+        castlemist::world::WorldScene s;
+        s.hasBounds = true;
+        s.bounds[0] = -1000; s.bounds[1] = -1000; s.bounds[2] = 5144; s.bounds[3] = 5144;
+        s.models.push_back({9001});
+        castlemist::world::ZoneLayer L;
+        L.type = 3;
+        L.fadeRange[0] = 50000; L.fadeRange[1] = 60000;
+        L.layerFlags = layerFlags;
+        L.hslRanges[0][0] = L.hslRanges[0][1] = 0;   // 204, 102, 102
+        L.hslRanges[1][0] = L.hslRanges[1][1] = 0.5f;
+        L.hslRanges[2][0] = L.hslRanges[2][1] = 0.8f;
+        s.zones.present = true;
+        s.zones.layers.push_back(L);
+        castlemist::world::ZoneInstance zi;
+        zi.model = 0;
+        zi.layer = 0;
+        zi.world[0] = zi.world[5] = zi.world[10] = zi.world[15] = 1;
+        zi.world[12] = 400;
+        s.zones.instances.push_back(zi);
+        v.set_world(s, std::make_unique<FoliageGrid>(build_foliage_grid(s)));
+        v.add_models({{0u, plain_cube()}});
+        v.add_textures({white_701()});
+        v.add_game_materials({{0u, game}});
+        v.set_shading(WorldShading::InGame);
+        v.render(cam);
+        v.prepare_shader(cam, 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderFoliageGame, 1);
+        CHECK(centre_pixel(v, W, H, px));
+    };
+    int px[3];
+    centre(0, px);
+    for (int k = 0; k < 3; ++k) CHECK_NEAR(px[k], 128, 2);
+    centre(castlemist::world::kZoneLayerTinted, px);
+    CHECK_NEAR(px[0], 204, 2);
+    CHECK_NEAR(px[1], 102, 2);
+    CHECK_NEAR(px[2], 102, 2);
+}
+
 // In-game fogs the game shaders from the map's haze (per frame, GameDyn);
 // Shader leaves the fog uniforms zero, as before.
 CM_TEST(world_game, ingame_fog_uniforms_reach_the_game_shader) {
@@ -1298,6 +1471,24 @@ CM_TEST(world_game, real_state_words_settle_glow_and_rock) {
     CHECK(mode(80005, 69856, true) == WorldAlpha::Opaque);
 }
 
+// The house 2599212's roof tiles (AMAT 60027) keep a mask in the diffuse's alpha and its shaders never cut:
+// the Materials look cut 39% of the roof away. The banner tower 1836584's vines (AMAT 60319) are really cut.
+CM_TEST(world_game, real_roof_has_no_holes_and_leaves_do) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    MaterialBlendWords words;
+    ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+    opts.blendWords = &words;
+    for (const auto& [file, amat, want] : {std::tuple{2599212u, 60027u, WorldAlpha::Opaque}, std::tuple{1836584u, 60319u, WorldAlpha::Clip}}) {
+        const auto pv = load_model_by_fileid(dat, file, opts);
+        CHECK(pv != nullptr);
+        bool seen = false;
+        if (pv)
+            for (const ModelMaterialCPU& m : pv->materials)
+                if (m.materialFile == amat) { seen = true; CHECK(world_alpha_mode(m, true, false) == want); }
+        CHECK(seen);
+    }
+}
+
 // Map 1839188 places the yellow sulfur rock 1493553 only with other textures: the rock
 // it draws is grey.
 CM_TEST(world_game, real_rock_draws_with_the_maps_textures) {
@@ -1365,6 +1556,35 @@ CM_TEST(world_game, real_rock_draws_with_the_maps_textures) {
         CHECK(centre_pixel(v, W, H, px));
         std::printf("    %s: %d %d %d\n", swapped ? "the map's" : "the model's", px[0], px[1], px[2]);
         CHECK_EQ(px[0] - px[2] > 40, !swapped);   // yellow: far less blue than red
+    }
+}
+
+// Rock 71469 has a snow-white far copy of itself as a second mesh: a placement draws the rock only.
+// Model 89185, a tree the maps colour, says which of its materials take the colour.
+CM_TEST(world_game, real_rock_without_its_far_copy_and_a_tree_that_takes_a_colour) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    MaterialBlendWords words;
+    ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+    opts.blendWords = &words;
+    const auto rock = load_model_by_fileid(dat, 71469, opts);
+    CHECK(rock != nullptr);
+    if (!rock) return;
+    CHECK_EQ(rock->meshes.size(), size_t(2));
+    CHECK_EQ(castlemist::exportgltf::keep_placed_parts(*rock, {0}), 1);
+    CHECK_EQ(rock->meshes.size(), size_t(1));
+    CHECK_EQ(rock->meshes[0].meshFlags, 0u);
+    const auto tree = load_model_by_fileid(dat, 89185, opts);
+    CHECK(tree != nullptr);
+    if (!tree) return;
+    CHECK(std::any_of(tree->materials.begin(), tree->materials.end(), [](const ModelMaterialCPU& m) { return m.modelColor; }));
+    // What the colour is on: everything (57644 and 56795, foliage), or the glow (195330), a layer
+    // over the texture (88452, 86258), a masked part (81779, 75035).
+    for (const auto& [amat, token, all] : {std::tuple{57644u, 0ull, true}, {75035u, 190350863ull, false}, {56795u, 0ull, true}, {234662u, 0ull, true},
+                                           {195330u, 190350863ull, false}, {88452u, 0ull, false}, {86258u, 190350863ull, false},
+                                           {81779u, 0ull, false}}) {
+        const MaterialBlendWords::Word w = words.get(dat, amat, token);
+        CHECK(w.modelColor);
+        CHECK_EQ(w.modelColorAll, all);
     }
 }
 

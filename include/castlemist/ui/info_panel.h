@@ -27,6 +27,9 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
 /// field of the last archive entry stays behind.
 void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring& path, uint64_t file_bytes);
 
+/// A model a tool made, not a file: its name, what it is, and what the model reports.
+void show_made_info(HWND panel, const ExtractedEntry& entry, const std::wstring& title, const std::wstring& note);
+
 } // namespace castlemist::info
 
 #endif // GW2_INFO_PANEL_H

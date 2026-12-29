@@ -2,6 +2,8 @@
 /// @brief build_material_maps: GW2 material layers -> Poiyomi maps (BaseColor,
 ///        Normal, Packed, emission, distortion, decal, raw extras), per shader profile.
 
+#include "internal.h"
+
 #include "castlemist/exportgltf/vrchat_maps.h"
 
 #include <algorithm>
@@ -413,6 +415,8 @@ private:
             opacity = resolve(what, texIndex, src->uv, fid);
         }
 
+        // The shader itself says so (AMAT 188773, 58246, 189639): the alpha is how thick the paint is.
+        const bool blends = src == &diffuse_ && diffuse_alpha_blends(model_, mat_, blend_, profile_);
         ModelTextureCPU t = blank(w, h, d.fileId);
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
@@ -424,7 +428,10 @@ private:
                                         ? static_cast<uint8_t>((d.rgba[i + c] * a + 127) / 255)
                                         : d.rgba[i + c];
                 uint8_t outA = 255;
-                if (profile_.opacityTexture >= 0) {
+                if (blends) {
+                    outA = doubled_alpha(a);   // x the opacity layer where there is one (187842)
+                    if (opacity.usable()) outA = static_cast<uint8_t>((outA * opacity.at(x, y, w, h, 0) + 127) / 255);
+                } else if (profile_.opacityTexture >= 0) {
                     if (opacity.usable()) outA = opacity.at(x, y, w, h, 0);
                 } else if (alphaIsOpacity_ || profile_.diffuseAlpha == AlphaUse::Intensity ||
                            profile_.diffuseAlpha == AlphaUse::Opacity) {

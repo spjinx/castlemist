@@ -117,7 +117,11 @@ the manifest changes.
    checks the shader has no compile errors; `-castlemistExpectShader "<name>"`
    fails the run on any other shader, and `-castlemistScreenshot <png>` (not
    with `-nographics`) renders a few props (`SCREENSHOT … OK`: no shader
-   errors, no magenta). `BatchEntry.LockProbe -castlemistWorld Assets/<export>`
+   errors, no magenta). On a Castlemist shader, a colour, cutoff or main texture
+   the check does not expect is a `CASTLEMIST warning:` line and counts in
+   `unexpected=`; add `-castlemistStrict` to fail the run on it.
+   `LOOKS … OK` says every placed prop draws the textures and shader values its
+   placement asks for (`models[].looks`). `BatchEntry.LockProbe -castlemistWorld Assets/<export>`
    locks a few materials with ThryEditor (by reflection), checks the locked
    shaders compile, and unlocks them. The importer never locks: the VRChat
    SDK's world build locks every material in the scene (ThryEditor's
@@ -344,6 +348,8 @@ measured is `"unavailable"`, never 0.
 
 | date | editor | export | item | result |
 |---|---|---|---|---|
+| 2026-12-29 | 2022.3.22f1 batchmode with graphics, bare project; VRChat SDK 3.10.4 + Light Volumes 3.0.1 for the flicker (particle fields and map lights) | regions of maps 1666233 (rain), 2224545 (snow), 3560860 (stars), 969663 | - | PASS. Rain, snow and the always-on stars show, nothing did before. The fields that blink: the same picture as before at 6 times on 3560860 (at most 2 pixels off by 1). Map lights: 106 instead of 90 on 1666233, 197 instead of 239 on 969663 (one per pair of records), each at the export's strength; 969663 without `strength`, `state` and `mapDirection` gives the same lights as before. Thin paint on the Standard fallback (969663): Fade, no depth write, queue 3000; the other TransClipping materials stay cut out. `GW2LightFlicker` compiles in UdonSharp; its lights average to the export's strength within 6 %. Not tried: inside VRChat, a light bake |
+| 2026-12-29 | 2022.3.22f1 batchmode with graphics, bare project (`colorLayers`) | regions of maps 2645519, 191265 and 1839188 | - | PASS. Every layer of a map object is drawn: 631, 249 and 343 layered materials, none kept back, no import errors. Shader variants unchanged (GW2 781, Tessellated 1562); texture memory 554 to 565, 310 to 309 and 413 to 426 MB. An export without `colorLayers` gives the same 530 `.mat` files as before. `ColorLayerTests` reads the shader's sum back and compares it with the CPU sum, tilted, upside down and tinted. Not tried: inside VRChat, a full lightmap bake |
 | 2026-10-15 | 2022.3.22f1 batchmode, no Poiyomi (Standard fallback) | fixture | 1 | PASS: `PLAN materials=4 prefabs=2 controllers=1 cells=1 instances=4 colliders=1 terrainColliders=1 water=1 lights=1 skybox=0`, equal to the dry run |
 | 2026-10-15 | 2022.3.22f1 batchmode | fixture | 2 | PASS: no `error CS` or `warning CS` from Assets/Castlemist |
 | 2026-10-15 | 2022.3.22f1 batchmode | fixture | 3 | PASS: `PROBE east=(1.000,0.000,0.000) north=(0.000,0.000,1.000) up=(0.000,1.000,0.000) negScale=0 OK`; skinned probe OK (rest, start, end) |

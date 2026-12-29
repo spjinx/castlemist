@@ -10,7 +10,7 @@ namespace Castlemist
 {
     public class GW2ParticleFieldGUI : GW2GUIBase
     {
-        static readonly string[] Types = { "Type 1 (horizontal wobble, TwinkleStar)", "Type 2 (full wobble, stars / motes)" };
+        static readonly string[] Types = { "Type 0 (rain: streaks along the fall)", "Type 1 (horizontal wobble, TwinkleStar)", "Type 2 (full wobble, stars / motes)" };
 
         public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
         {
@@ -30,12 +30,16 @@ namespace Castlemist
                     EditorGUI.showMixedValue = type.hasMixedValue;
                     EditorGUI.BeginChangeCheck();
                     int t = EditorGUILayout.Popup(new GUIContent("type", "The client's shader by field type"),
-                                                  type.floatValue < 1.5f ? 0 : 1, Types);
-                    if (EditorGUI.EndChangeCheck()) type.floatValue = t + 1;
+                                                  Mathf.Clamp(Mathf.RoundToInt(type.floatValue), 0, 2), Types);
+                    if (EditorGUI.EndChangeCheck()) type.floatValue = t;
                     EditorGUI.showMixedValue = false;
                 }
                 Prop("_Extent", "extent (tile size, GW2 units)", "The tile's edge; particleCount of them fill it (fixed in the mesh)");
-                Prop("_Visibility", "Visibility", "The client's time-of-day / height factor (flags 0x2, 0x4); 1 here");
+                Prop("_Visibility", "Visibility", "More or less of it all; 1 as in the game");
+                Prop("_ShowIn", "shows by day (x), by night (y), under water (z)", "Flags 0x2, 0x4 and 0x8. -1: made before 0.6.3, import the map again");
+                Prop("_WaterZ", "the water's height (map z, down is +)");
+                Prop("_DayWeight", "day (1) or night (0)", "GW2DayNight turns it");
+                Prop("_DstBlend", "blend", "Add: glows. Over: snow, rain, pollen");
                 EndSection();
             }
             if (Section("Motion"))
@@ -47,13 +51,13 @@ namespace Castlemist
             }
             if (Section("Life"))
             {
-                Vec2Pair("_Life", "period (min, max) s", "Hidden part of each particle's cycle",
+                Vec2Pair("_Life", "period (min, max) s", "Hidden part of each particle's cycle; all 0: always on",
                          "lifetime (min, max) s", "Visible part of the cycle (the order is a reading, UNPROVEN)");
                 EndSection();
             }
             if (Section("Texture"))
             {
-                Tex("_MainTex", "texPath", "Drawn x 2, additive; alpha x the particle's");
+                Tex("_MainTex", "texPath", "Drawn x 2; alpha x the particle's");
                 MaterialProperty fr = P("_Frames");
                 if (fr != null)
                 {

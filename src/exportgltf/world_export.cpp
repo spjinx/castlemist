@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 
 namespace castlemist::exportgltf {
 
@@ -280,7 +281,13 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
     std::error_code ec;
     if (outPath.has_parent_path()) fs::create_directories(outPath.parent_path(), ec);
 
-    std::vector<uint8_t> glb = w.finish();
+    std::vector<uint8_t> glb;
+    try {
+        glb = w.finish();
+    } catch (const std::exception& e) {   // too big for one .glb
+        rep.error = "Could not build '" + glbPath + "': " + e.what();
+        return rep;
+    }
     report("save", glb.size(), glb.size());
     std::ofstream out(outPath, std::ios::binary);
     if (!out) {
@@ -288,6 +295,7 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
         return rep;
     }
     out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    out.close();   // a full disk can show only here
     if (!out) {
         rep.error = "Failed writing '" + glbPath + "'.";
         return rep;

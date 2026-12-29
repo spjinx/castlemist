@@ -341,7 +341,8 @@ namespace Castlemist
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(man));
             GameObject mapRoot = MapRoots.All(EditorSceneManager.GetActiveScene()).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) return d;
-            foreach (WorldManifest.MapLight l in m.MapLights)
+            // The two states of a light share a place: only the one that was placed counts.
+            foreach (WorldManifest.MapLight l in m.HasLightStrength ? GW2Lights.Names(m).Keys.Select(i => m.MapLights[i]) : m.MapLights)
             {
                 if (l.Unity == null || !(l.Far > 0)) continue;
                 Vector3 w = mapRoot.transform.TransformPoint(new Vector3((float)l.Unity[0], (float)l.Unity[1], (float)l.Unity[2]));

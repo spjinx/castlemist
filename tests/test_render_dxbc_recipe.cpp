@@ -8,6 +8,7 @@
 #include "test_framework.h"
 #include "amat_fixtures.h"
 
+#include "castlemist/extract/color_layers.h"
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/gw2model.hpp"
@@ -584,4 +585,95 @@ CM_TEST(time_use, blend_factors_that_read_an_alpha) {
     CHECK(!blend_reads_source_alpha(0x2828) && blend_reads_target_alpha(0x2828));   // One, InvDstAlpha
     CHECK(blend_reads_source_alpha(0x222b) && blend_reads_target_alpha(0x222b));    // SrcAlphaSat, One
     CHECK(!blend_reads_target_alpha(0x7722));   // the alpha's own factors change no colour
+}
+
+// ---- extract/color_layers.h: the layers read off made-up shaders with the game's own sums ----
+
+namespace {
+using castlemist::extract::ColorLayerRules;
+using castlemist::extract::LayerCurve;
+
+/// `body` works out float3 c from d (t0), e (t2), m (t3), p (t4), g (t5); then the light.
+ColorLayerRules layers_of(const std::string& body) {
+    const std::string src = std::string(kPsHead) + R"(
+Texture2D t4 : register(t4); Texture2D t5 : register(t5);
+cbuffer C : register(b0) { float4 modfade; float4 deccol; float4 prjfall; float4 ModelColor; float4 odd; float4 decuvs; };
+float4 main(PI i) : SV_Target {
+    float4 d = t0.Sample(s0, i.uv.xy), e = t2.Sample(s0, i.uv.zw), m = t3.Sample(s0, i.uv.zw),
+           p = t4.Sample(s0, i.uv.xy), g = t5.Sample(s0, i.uv.zw);
+    float3 c;
+)" + body + "\n    return float4(c * t14.Sample(s14, i.uv.xy).rgb, 1);\n}";
+    const auto ps = compile(src.c_str(), "ps_5_0");
+    CHECK(!ps.empty());
+    AmatSet set;
+    set.shaders.push_back(shader(bgfx('F', {{"modfade", 0, 1}, {"deccol", 16, 1}, {"prjfall", 32, 1}, {"ModelColor", 48, 1}, {"odd", 64, 1}, {"decuvs", 80, 1}}, ps),
+                                 true, {{0, 0}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {14, 34}}));
+    return castlemist::extract::find_color_layers(set, 0);
+}
+}  // namespace
+
+CM_TEST(color_layers, a_decal_with_a_mask_and_a_dirt_map) {
+    const ColorLayerRules r = layers_of("c = lerp(d.rgb, e.rgb, saturate(2 * e.a) * m.r) * g.rgb * 2;");
+    CHECK_EQ(r.why, std::string());
+    CHECK_EQ(r.layers.size(), size_t(2));
+    if (r.layers.size() != 2) return;
+    CHECK_EQ(r.layers[0].texture, 0);
+    CHECK_EQ(r.layers[1].texture, 2);
+    CHECK_EQ(r.layers[1].weight.size(), size_t(2));
+    if (r.layers[1].weight.size() != 2) return;
+    CHECK(r.layers[1].weight[0].texture == 2 && r.layers[1].weight[0].channel == 3 && r.layers[1].weight[0].curve == LayerCurve::Twice);
+    CHECK(r.layers[1].weight[1].texture == 3 && r.layers[1].weight[1].channel == 0 && r.layers[1].weight[1].curve == LayerCurve::Plain);
+    for (const auto& l : r.layers) {
+        CHECK_FALSE(l.facing);
+        CHECK(l.times.size() == 1 && l.times[0].texture == 5 && l.times[0].fade.empty());
+    }
+}
+
+CM_TEST(color_layers, snow_on_top_of_a_decal) {
+    const ColorLayerRules r = layers_of(R"(
+    float3 n = normalize(i.col.xyz);
+    float up = (1 - n.z) * 0.5;
+    c = lerp(d.rgb, e.rgb, saturate(2 * e.a)) * 2 * g.rgb;
+    c = lerp(c, p.rgb, saturate(2 * p.a) * smoothstep(prjfall.x, prjfall.y, up * up));)");
+    CHECK_EQ(r.why, std::string());
+    CHECK_EQ(r.layers.size(), size_t(3));
+    if (r.layers.size() != 3) return;
+    CHECK(r.layers[1].texture == 2 && !r.layers[1].facing && r.layers[1].times.size() == 1);
+    CHECK(r.layers[2].texture == 4 && r.layers[2].facing && r.layers[2].times.empty());
+}
+
+CM_TEST(color_layers, a_faded_dirt_map_and_the_placement_colour) {
+    const ColorLayerRules r = layers_of(R"(
+    float3 b = d.rgb * ModelColor.rgb * 2;
+    b = lerp(b, b * g.rgb * 2, modfade.x);
+    c = lerp(b, e.rgb, e.a);)");
+    CHECK_EQ(r.why, std::string());
+    CHECK_EQ(r.layers.size(), size_t(2));
+    if (r.layers.size() != 2) return;
+    CHECK(r.layers[0].times.size() == 1 && r.layers[0].times[0].fade == "modfade");
+    CHECK(r.layers[0].modelColor);
+    CHECK_FALSE(r.layers[1].modelColor);
+    CHECK(r.layers[1].times.empty());
+    CHECK(r.layers[1].weight.size() == 1 && r.layers[1].weight[0].curve == LayerCurve::Plain);
+}
+
+CM_TEST(color_layers, a_sum_it_does_not_know_gives_no_rule) {
+    CHECK(layers_of("c = lerp(d.rgb, e.rgb, sin(3 * m.g) * e.a);").layers.empty());
+    CHECK(layers_of("c = lerp(d.rgb * pow(odd.x, 3), e.rgb, e.a);").layers.empty());   // a constant it cannot place
+    CHECK(layers_of("e = t2.Sample(s0, i.uv.zw + decuvs.x); c = lerp(d.rgb, e.rgb, e.a);").layers.empty());   // moved
+    const ColorLayerRules one = layers_of("c = d.rgb;");
+    CHECK(one.layers.size() == 1 && one.layers[0].times.empty());
+}
+
+CM_TEST(color_layers, a_scaled_texture_and_the_material_s_own_colours) {
+    const ColorLayerRules r = layers_of("e = t2.Sample(s0, i.uv.zw * decuvs.x); c = lerp(d.rgb, e.rgb * deccol.rgb * 2, saturate(2 * e.a));");
+    CHECK_EQ(r.why, std::string());
+    CHECK_EQ(r.layers.size(), size_t(2));
+    if (r.layers.size() != 2) return;
+    CHECK(r.layers[0].tints.empty());
+    CHECK(r.layers[1].tints == std::vector<std::string>{"deccol"});
+    CHECK_EQ(r.layers[1].gain, 2.0f);
+    CHECK(r.uvScale.size() == 1 && r.uvScale.count(2) && r.uvScale.at(2) == "decuvs");
+    const ColorLayerRules one = layers_of("c = d.rgb * deccol.rgb * t14.Sample(s14, i.uv.xy).rgb;");   // alone: read off the whole sum, lit as the game does (the light buffer squared)
+    CHECK(one.layers.size() == 1 && one.layers[0].tints.size() == 1 && one.layers[0].gain == 1.0f);
 }

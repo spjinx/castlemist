@@ -3,6 +3,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/fxsim/lightning.h"
 #include "castlemist/fxsim/sim.h"
 #include "castlemist/fxsim/stats.h"
 #include "castlemist/fxsim/features.h"
@@ -974,4 +975,193 @@ CM_TEST(fxsim, emitter_bones_finds_each_emitters_bone_by_token) {
     CHECK_EQ(none[0], -1);
     fxsim::SimInput loose = steady(0.1f, 1.0f);   // on no bone
     CHECK_EQ(fxsim::emitter_bones(loose, 4, [&](size_t i) { return rig[i]; })[0], -1);
+}
+
+namespace {
+
+/// A beam from the origin to (0, 0, 100) between two joints: struck ten times a second, a second long, no wobble.
+ModelPreview beam_model() {
+    ModelPreview m;
+    m.materials.resize(1);
+    ModelJoint a, b;
+    a.name = "a";
+    b.name = "b";
+    b.pos[2] = b.localPos[2] = 100;
+    m.joints = {a, b};
+    LightningBoltCPU l;
+    l.nodes.resize(2);
+    l.nodes[0].joint = 0;
+    l.nodes[0].children = {1};
+    l.nodes[0].flags = 2;   // a start
+    l.nodes[1].joint = 1;
+    l.nodes[0].updatePos = l.nodes[1].updatePos = 1;
+    for (int k = 0; k < 3; ++k) { l.colorBegin[k] = 0xffff0000; l.colorEnd[k] = 0xff0000ff; }   // red to blue
+    l.colorFalloff[1] = 1;
+    l.lifetime[0] = l.lifetime[1] = 1;
+    l.thicknessRange[0] = l.thicknessRange[1] = 5;
+    l.numSegments = 4;
+    l.frequency = 10;
+    l.probability = 100;
+    l.groupMin = l.groupMax = 1;
+    m.lightning = {l};
+    return m;
+}
+
+std::vector<std::vector<fxsim::BoltCorner>> ribbons_of(const fxsim::Lightning& l, fx::Vec3 toEye = {1, 0, 0}) {
+    std::vector<std::vector<fxsim::BoltCorner>> out;
+    l.ribbons(toEye, [&](uint32_t, const std::vector<fxsim::BoltCorner>& c) { out.push_back(c); });
+    return out;
+}
+
+}  // namespace
+
+// A strike makes one ribbon along its nodes, as wide as it says and flat to the eye.
+CM_TEST(fxsim, a_bolt_runs_from_node_to_node) {
+    fxsim::Lightning l(beam_model(), 1);
+    CHECK_FALSE(l.empty());
+    l.step(0.1f);
+    CHECK_EQ(l.live(), size_t{1});
+    CHECK_EQ(l.segments(), size_t{4});
+    const auto r = ribbons_of(l);
+    CHECK_EQ(r.size(), size_t{1});
+    if (r.size() != 1) return;
+    CHECK_EQ(r[0].size(), size_t{24});
+    float lo = 1e9f, hi = -1e9f;
+    for (const auto& c : r[0]) {
+        CHECK_NEAR(c.pos.x, 0, 1e-4f);
+        CHECK_NEAR(std::fabs(c.pos.y), 5, 1e-3f);
+        CHECK_NEAR(c.u, c.pos.z / 100, 1e-4f);
+        lo = std::min(lo, c.pos.z);
+        hi = std::max(hi, c.pos.z);
+    }
+    CHECK_NEAR(lo, 0, 1e-4f);
+    CHECK_NEAR(hi, 100, 1e-3f);
+    // It lives a second; ten a second keep about ten alive.
+    for (int i = 0; i < 100; ++i) l.step(0.05f);
+    CHECK(l.live() >= 9 && l.live() <= 11);
+    // The same dice give the same bolts.
+    fxsim::Lightning a(beam_model(), 3), b(beam_model(), 3);
+    for (int i = 0; i < 30; ++i) { a.step(0.03f); b.step(0.03f); }
+    CHECK_EQ(a.live(), b.live());
+}
+
+// The wobble stays off at 0; with a variance the middle leaves the line, and a new seed bends it anew.
+CM_TEST(fxsim, a_bolt_bends_by_its_variance) {
+    ModelPreview m = beam_model();
+    m.lightning[0].variance = 10;
+    m.lightning[0].noise = 1;
+    m.lightning[0].numSegments = 16;
+    m.lightning[0].fps = 0;
+    m.lightning[0].frequency = 0.5f;
+    m.lightning[0].lifetime[0] = m.lightning[0].lifetime[1] = 1.5f;
+    const auto shape = [](const fxsim::Lightning& l) {
+        std::vector<float> x;
+        const auto r = ribbons_of(l);   // named: a loop over ribbons_of(l).at(0) would read it after it is gone
+        for (const auto& c : r.at(0)) x.push_back(c.pos.x);
+        return x;
+    };
+    const auto run = [&](float fps) {
+        m.lightning[0].fps = fps;
+        fxsim::Lightning l(m, 5);
+        while (l.live() == 0) l.step(0.05f);
+        const auto before = shape(l);
+        l.step(0.2f);
+        return std::pair(before, shape(l));
+    };
+    const auto still = run(0), quick = run(20);
+    CHECK(*std::max_element(still.first.begin(), still.first.end()) - *std::min_element(still.first.begin(), still.first.end()) > 1);
+    for (float x : still.first) CHECK(std::fabs(x) < 60);
+    CHECK(still.first == still.second);
+    CHECK(quick.first != quick.second);
+}
+
+// Colours go from begin to end over the life, back and forth with a period; the bytes are B, G, R, A.
+CM_TEST(fxsim, a_bolt_changes_colour_over_its_life) {
+    const float whole[2] = {0, 1};
+    CHECK_NEAR(fxsim::bolt_colour_weight(0.25f, 1, whole), 0.25f, 1e-6f);
+    CHECK_NEAR(fxsim::bolt_colour_weight(0.75f, 2, whole), 0.5f, 1e-6f);    // on the way back
+    CHECK_NEAR(fxsim::bolt_colour_weight(0.75f, 0, whole), 0, 1e-6f);       // no period
+    const float step[2] = {0.5f, 0.5f};
+    CHECK_NEAR(fxsim::bolt_colour_weight(0.9f, 1, step), 0, 1e-6f);         // the client: 0 for an empty range
+    ModelPreview m = beam_model();
+    m.lightning[0].colorPeriod = 1;
+    m.lightning[0].frequency = 0.5f;
+    fxsim::Lightning l(m, 5);
+    while (l.live() == 0) l.step(0.01f);
+    CHECK_NEAR(ribbons_of(l).at(0)[0].colour[0], 1, 0.02f);
+    l.step(0.5f);
+    const auto c = ribbons_of(l).at(0)[0];
+    CHECK_NEAR(c.colour[0], 0.5f, 0.02f);
+    CHECK_NEAR(c.colour[2], 0.5f, 0.02f);
+    CHECK_NEAR(c.colour[3], 1, 1e-5f);
+}
+
+// The nodes go with their bones (updatePos 1) or stay where the bolt struck (0); a hidden bone strikes no more.
+CM_TEST(fxsim, bolts_follow_their_bones) {
+    ModelPreview m = beam_model();
+    m.lightning[0].boneJoint = 0;
+    m.lightning[0].nodes[0].updatePos = 0;
+    fxsim::Lightning l(m, 1);
+    l.step(0.1f);
+    std::vector<granny::PoseXform> w(2);
+    for (auto& x : w) for (int k = 0; k < 9; ++k) x.lin[k] = k % 4 == 0 ? 1.0f : 0.0f;
+    for (auto& x : w) x.pos[0] = x.pos[1] = x.pos[2] = 0;
+    w[0].pos[1] = w[1].pos[1] = 200;
+    w[1].pos[2] = 100;
+    l.set_joints(w);
+    const auto r = ribbons_of(l).at(0);
+    CHECK(std::fabs(r[0].pos.y) < 10);
+    CHECK_NEAR(r.back().pos.y, 200, 10);
+    w[0].pos[0] = std::nanf("");
+    l.set_joints(w);   // kept
+    CHECK_EQ(ribbons_of(l).size(), size_t{1});
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    l.grow_box(lo, hi);
+    CHECK_NEAR(lo[1], 195, 1e-3f);
+    CHECK_NEAR(hi[2], 105, 1e-3f);
+    l.set_hidden([](int j) { return j == 0; });
+    for (int i = 0; i < 40; ++i) l.step(0.05f);
+    CHECK_EQ(l.live(), size_t{0});
+}
+
+// Damaged files: a tree that loops or explodes, wild numbers, nothing to run along.
+CM_TEST(fxsim, damaged_bolts_stay_small) {
+    ModelPreview m = beam_model();
+    LightningBoltCPU& b = m.lightning[0];
+    b.nodes.resize(40);
+    for (size_t i = 0; i < 40; ++i) {
+        b.nodes[i].children.clear();
+        for (uint16_t c = static_cast<uint16_t>(i + 1); c < 40; ++c) b.nodes[i].children.push_back(c);   // 2^38 paths
+        b.nodes[i].children.push_back(60000);
+    }
+    b.nodes[39].children = {5};   // a loop
+    b.groupMin = b.groupMax = 0xffffffffu;
+    b.frequency = 1e9f;
+    b.numSegments = 65535;
+    fxsim::Lightning l(m, 1);
+    for (int i = 0; i < 20; ++i) l.step(0.05f);
+    CHECK(l.live() <= fxsim::Lightning::kMaxLive);
+    for (const auto& r : ribbons_of(l)) CHECK(r.size() <= size_t{6} * fxsim::Lightning::kMaxPoints);
+    m = beam_model();
+    m.lightning[0].variance = std::nanf("");
+    CHECK(fxsim::Lightning(m, 1).empty());
+    m = beam_model();
+    m.lightning[0].materialIndex = 9;
+    CHECK(fxsim::Lightning(m, 1).empty());
+    m = beam_model();
+    m.lightning[0].flags = 0x40;   // once, when the effect starts
+    CHECK(fxsim::Lightning(m, 1).empty());
+    m = beam_model();
+    m.lightning[0].nodes[0].flags = 0;   // no start
+    CHECK(fxsim::Lightning(m, 1).empty());
+    m = beam_model();
+    m.lightning[0].nodes[1].flags = 1;   // the only way on is not used
+    fxsim::Lightning cut(m, 1);
+    cut.step(1);
+    CHECK_EQ(cut.live(), size_t{0});
+    m = beam_model();
+    m.lightning[0].type = 7;       // no such path
+    fxsim::Lightning none(m, 1);
+    none.step(1);
+    CHECK(ribbons_of(none).empty());
 }

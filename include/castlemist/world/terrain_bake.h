@@ -41,8 +41,8 @@ float linear_to_srgb(float c);
 
 /// @brief T*T*3 bytes RGB, row 0 north, T = texelsPerChunk. Texel (i, j) samples
 ///        s = (i+0.5)/T, t = (j+0.5)/T. A page without a file (or whose texture is
-///        unavailable) uses pickerSolid / picker2Solid bytes / 255 (stored order,
-///        UNPROVEN), as the map view does. Returns false and writes byte 128
+///        unavailable) uses pickerSolid / picker2Solid bytes / 255 (R, G,
+///        B, A), as the map view does. Returns false and writes byte 128
 ///        everywhere when the chunk is unresolved or no colour slot is available.
 bool bake_chunk_albedo(const TerrainChunk& c, const TextureLookup& tex, const BakeSettings& s,
                        std::vector<uint8_t>& rgbOut);

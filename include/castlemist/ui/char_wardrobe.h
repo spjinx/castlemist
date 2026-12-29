@@ -17,6 +17,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -24,7 +25,9 @@
 #include <utility>
 #include <vector>
 
+#include "castlemist/format/composite.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/infusions.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ui/char_editor_source.h"
 
@@ -49,7 +52,11 @@ struct WardrobeSkin {
 struct WardrobePieces {
     std::set<std::pair<uint64_t, int>> pieces;   ///< (appearance token, Slot) it has a model for
     std::set<uint64_t> any_tokens;               ///< the tokens some race has a model for
+    std::string race;                            ///< "CharrMale"; for the infusions
 };
+
+/// What @p race and the race it shares pieces with have.
+WardrobePieces wardrobe_pieces(const composite::Composite& comp, const composite::CompositeRace& race);
 
 /// The same, matched to a race.
 struct WardrobeRow {
@@ -61,9 +68,19 @@ struct WardrobeRow {
     bool fits = true;               ///< the race can wear it
     bool outfit = false;            ///< an outfit: skin is its id
     bool model = true;              ///< some race can; false: no piece or no model is known
+    bool infusion = false;          ///< an infusion: skin is its item's id, 0 for "None"
+    std::string detail;             ///< an infusion's second line
+    std::string hint;               ///< and what of it no picture here shows, "" for nothing
     /// What its icon is kept by: an outfit and a skin can have the same number.
-    uint32_t icon_key() const { return outfit ? skin | 0x80000000u : skin; }
+    uint32_t icon_key() const { return outfit ? skin | 0x80000000u : infusion ? skin | 0x40000000u : skin; }
 };
+
+/// WardrobeRow::slots of an infusion: a bit no Slot has.
+inline constexpr uint32_t kInfusionBit = 1u << static_cast<int>(Slot::Count);
+/// "None", then the infusions by name, as @p race ("CharrMale") shows them: what does nothing to it does not fit.
+/// @p name: an item's name, "" when it is not known.
+std::vector<WardrobeRow> infusion_rows(const infusion::Table& table, const std::string& race,
+                                       const std::function<std::string(uint32_t)>& name);
 
 /// The slots a skin can go in, a bit each; 0 for tools and what is not known. Two-handed weapons,
 /// scepters and bundles go in the main hand; focus, torch and warhorn in the off hand.
@@ -83,6 +100,8 @@ std::vector<WardrobeRow> match_wardrobe(const std::vector<WardrobeSkin>& skins, 
 /// the slot has one.
 /// Bundles come last, together, also those without a name (most of them); "bundle" finds them.
 std::vector<uint32_t> find_in_wardrobe(const std::vector<WardrobeRow>& rows, Slot slot, std::string_view query);
+/// The same for more than one slot at once: a bit each in @p slots.
+std::vector<uint32_t> find_in_wardrobe(const std::vector<WardrobeRow>& rows, uint32_t slots, std::string_view query);
 
 /// "Heavy", "Greatsword", "Back item", "Outfit"; "Not made for Charr Male" when it does not fit; "No piece for
 /// any race" (armor) or "No model found" when it fits none.
@@ -130,6 +149,13 @@ struct WardrobeIcon {
     std::vector<uint8_t> rgba;
 };
 
+/// A skin's files in the order to try them for its icon: a record names the model first, then the icon.
+std::vector<uint32_t> icon_order(std::vector<uint32_t> files);
+/// The same for a skin by its number. Reads the content map: UI thread, while it is there and not being built.
+std::vector<uint32_t> skin_icon_files(uint32_t skin);
+/// The first of @p files that is a picture, at most CharWardrobe::kIconSide wide. Workers only.
+WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files);
+
 class Editor;
 
 class CharWardrobe {
@@ -160,6 +186,8 @@ public:
 
     /// Matches the skins to the race @p editor has built. On a worker; on_rows when done.
     void load(const Editor& editor);
+    /// The same for a race's pieces known otherwise (wardrobe_pieces); none: no race yet.
+    void load(std::optional<WardrobePieces> race);
     const std::vector<WardrobeRow>& rows() const { return rows_; }
 
     /// The icon of a row on show; null while it is not there, and then it is asked for.

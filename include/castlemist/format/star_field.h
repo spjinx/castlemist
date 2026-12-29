@@ -55,6 +55,26 @@ struct StarFieldRange {
 };
 StarFieldRange star_field_range(const StarField& field);
 
+/// @brief The radius of the star dome in map units when only the star file is at
+///        hand: 0.5 x the sky distance of map 187611 (§8.5).
+///
+/// The star file does not say how big the dome is. The game takes half of the
+/// map's own sky distance, so on a map with a shorter one the stars are larger.
+inline constexpr float kStarDomeRadius = 18432.0f;
+
+/// @brief A star's quad on the dome (§8.3), in map axes (+X east, +Y north, up = -Z).
+///
+/// Its corners are normalize(c +- au eL +- av eD) x radius: the u0 side is +eL,
+/// the v1 side +eD. The file has no distance per star: all are on one dome.
+struct StarQuad {
+    float c[3] = {0, 0, 0};     ///< the star's direction
+    float eL[3] = {0, 0, 0};    ///< toward the u0 side: the viewer's left, seen from inside
+    float eD[3] = {0, 0, 0};    ///< toward the v1 side: down
+    float au = 0, av = 0;       ///< tangents of the half-size along eL and eD; 0: nothing to draw
+};
+/// @p scale is StarField::scale, @p radius the dome's in map units.
+StarQuad star_quad(const Star& star, float scale, float radius = kStarDomeRadius);
+
 /// @brief The stars as CSV: a header `index,azimuth,elevation,u0,u1,v0,v1`, then
 ///        one row per star; angles in radians, every float with 9 significant
 ///        digits (it reads back to the same float). Lines end with "\n".

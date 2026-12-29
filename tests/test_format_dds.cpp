@@ -208,6 +208,39 @@ CM_TEST(dds, decode_rgba8_rejects_bcn_and_truncated_pixels) {
     CHECK_FALSE(castlemist::dds::decode_rgba8(shortf.data(), shortf.size(), w, h, rgba));
 }
 
+// The three small layouts the archive also holds: one 8-bit channel (503 files), A4R4G4B4 (5) and
+// one float a pixel, FourCC 114 (43, such as 3317433), whose own range becomes black to white.
+CM_TEST(dds, decode_rgba8_reads_one_channel_16_bit_and_float_files) {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    auto masks = [](std::vector<uint8_t> f, uint32_t flags, uint32_t bits, uint32_t r, uint32_t a) {
+        std::memcpy(&f[80], &flags, 4);
+        std::memcpy(&f[88], &bits, 4);
+        std::memcpy(&f[92], &r, 4);
+        std::memcpy(&f[104], &a, 4);
+        return f;
+    };
+    const auto grey = masks(make_rgb32_dds(2, 1, 0, 0, 0, 0, {7, 200}), 0x20000u, 8, 0xFF, 0);
+    CHECK(castlemist::dds::decode_rgba8(grey.data(), grey.size(), w, h, rgba));
+    CHECK_EQ(w, 2u);
+    CHECK_EQ(h, 1u);
+    CHECK(rgba == (std::vector<uint8_t>{7, 7, 7, 255, 200, 200, 200, 255}));
+    CHECK_FALSE(castlemist::dds::decode_rgba8(grey.data(), grey.size() - 1, w, h, rgba));
+
+    const auto argb4 = masks(make_rgb32_dds(1, 1, 0, 0, 0, 0, {0x21, 0xF3}), 0x41u, 16, 0x0F00, 0xF000);
+    CHECK(castlemist::dds::decode_rgba8(argb4.data(), argb4.size(), w, h, rgba));
+    CHECK(rgba == (std::vector<uint8_t>{0x33, 0x22, 0x11, 0xFF}));
+    CHECK_FALSE(castlemist::dds::decode_rgba8(argb4.data(), argb4.size() - 1, w, h, rgba));
+
+    const float px[3] = {0.5f, 0.75f, 1.0f};
+    auto r32f = make_dds("r\0\0\0", 3, 1, 0, sizeof px);
+    std::memcpy(&r32f[128], px, sizeof px);
+    CHECK(castlemist::dds::decode_rgba8(r32f.data(), r32f.size(), w, h, rgba));
+    CHECK_EQ(w, 3u);
+    CHECK(rgba == (std::vector<uint8_t>{0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255}));
+    CHECK_FALSE(castlemist::dds::decode_rgba8(r32f.data(), r32f.size() - 1, w, h, rgba));
+}
+
 // ---------------------------------------------------------------------------
 // parse_texture_2d / rgba8_mip: the stored mip chain. The cases follow upstream
 // castlemist 3f7674e's gw2bgfx selftest (Ridwan Hidayatullah, MIT).

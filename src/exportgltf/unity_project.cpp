@@ -203,15 +203,35 @@ bool no_links_down(const fs::path& project, const fs::path& folder, bool may_be_
     return true;
 }
 
-/// Makes @p rel's folders below @p base one at a time, each checked: no link, no file.
-bool make_checked_dirs(const fs::path& base, const fs::path& rel, std::string& why) {
+/// The .meta file Unity keeps beside @p folder.
+fs::path meta_of(fs::path folder) {
+    folder += ".meta";
+    return folder;
+}
+
+bool has_meta(const fs::path& folder) {
+    std::error_code ec;
+    return entry_kind(meta_of(folder), ec) != EntryKind::None;
+}
+
+void remove_meta(const fs::path& folder) {
+    std::error_code ec;
+    if (entry_kind(meta_of(folder), ec) == EntryKind::File) fs::remove(long_path(meta_of(folder)), ec);
+}
+
+/// Makes @p rel's folders below @p base one at a time, each checked: no link, no file. @p made
+/// gets those that were not there.
+bool make_checked_dirs(const fs::path& base, const fs::path& rel, std::string& why,
+                       std::vector<UnityMadeFolder>* made = nullptr) {
     fs::path cur = base;
     for (const fs::path& part : rel) {
         cur /= part;
         if (!real_folder(cur, true, why)) return false;
         std::error_code ec;
         if (entry_kind(cur, ec) == EntryKind::None) {
-            fs::create_directory(long_path(cur), ec);
+            const bool hadMeta = has_meta(cur);
+            const bool created = fs::create_directory(long_path(cur), ec);
+            if (created && made) made->push_back({cur, hadMeta});
             if (ec) {
                 why = "Castlemist can't make the folder " + utf8(cur) + ": " + ec.message();
                 return false;
@@ -220,6 +240,16 @@ bool make_checked_dirs(const fs::path& base, const fs::path& rel, std::string& w
         }
     }
     return true;
+}
+
+/// Removes the folders a claim made that are empty, the inner one first. Unity may have given one
+/// its .meta file meanwhile: that goes with its folder, but not one that was there before.
+void remove_made(const std::vector<UnityMadeFolder>& made) {
+    for (auto it = made.rbegin(); it != made.rend(); ++it) {
+        std::error_code ec;
+        if (entry_kind(it->path, ec) != EntryKind::Directory || !fs::remove(long_path(it->path), ec)) return;   // not empty: it stays
+        if (!it->hadMeta) remove_meta(it->path);
+    }
 }
 
 /// Moves @p from over or onto @p to (same volume).
@@ -420,6 +450,12 @@ UnityCommit commit_world(const UnityTarget& t) {
 
 UnityClaim claim_unity_target(const UnityTarget& t) {
     UnityClaim c;
+    struct DropMade {   // a refused claim leaves no empty folder either
+        const UnityClaim& c;
+        ~DropMade() {
+            if (!c.ok) remove_made(c.made);
+        }
+    } drop{c};
     if (!t.ok) {
         c.why = t.why.empty() ? "No export folder." : t.why;
         return c;
@@ -431,9 +467,10 @@ UnityClaim claim_unity_target(const UnityTarget& t) {
     }
     // Again, just before writing: the planning may be a while ago (a question in between).
     if (!no_links_down(t.project, t.folder, true, c.why)) return c;
-    if (!make_checked_dirs(t.project, parent.lexically_relative(t.project), c.why)) return c;
+    if (!make_checked_dirs(t.project, parent.lexically_relative(t.project), c.why, &c.made)) return c;
     std::error_code ec;
     if (t.kind == UnityKind::World) {
+        c.folderHadMeta = has_meta(t.folder);
         // Made here, exclusively: a folder that appeared since the plan is not used.
         if (!fs::create_directory(long_path(t.folder), ec) || ec) {
             c.why = "Something else is now in " + t.assetsPath + ". Export again.";
@@ -477,11 +514,13 @@ UnityCommit commit_unity_export(const UnityTarget& t, const UnityClaim& claim) {
     // The staging folder goes however this ends: it is this export's alone.
     struct DropStage {
         const fs::path& stage;
+        const std::vector<UnityMadeFolder>& made;
         ~DropStage() {
             std::error_code ec;
             if (!stage.empty()) remove_tree(stage, ec);
+            remove_made(made);   // empty ones only: after a refused commit
         }
-    } drop{claim.stage};
+    } drop{claim.stage, claim.made};
 
     // What the export wrote, but no Blender file and no marker of its own.
     std::vector<std::pair<std::string, uint64_t>> staged;
@@ -578,8 +617,12 @@ void abandon_unity_export(const UnityTarget& t, const UnityClaim& claim) {
         remove_tree(claim.stage, ec);
     } else if (t.kind == UnityKind::World && claim.writeTo == t.folder && !t.folder.empty()) {
         std::string why;
-        if (no_links_down(t.project, t.folder, false, why)) remove_tree(t.folder, ec);   // claimed new by this export
+        if (no_links_down(t.project, t.folder, false, why)) {   // claimed new by this export
+            remove_tree(t.folder, ec);
+            if (!claim.folderHadMeta && entry_kind(t.folder, ec) == EntryKind::None) remove_meta(t.folder);
+        }
     }
+    remove_made(claim.made);
 }
 
 std::string unity_marker_source(const fs::path& folder) {

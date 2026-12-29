@@ -145,7 +145,7 @@ component MtNumber inherits Rectangle {
     horizontal-stretch: 1;
     border-radius: 4px;
     border-width: 1px;
-    border-color: root.typing ? Theme.accent : touch.has-hover ? Theme.hairline.brighter(30%) : Theme.hairline;
+    border-color: root.typing ? Theme.accent : touch.has-hover ? Theme.edge(30%) : Theme.hairline;
     background: root.typing ? Theme.bg : Theme.raised;
     clip: true;
     accessible-role: spinbox;
@@ -628,7 +628,7 @@ export component MaterialsPopup inherits Window {
                                             horizontal-stretch: 1;
                                             border-radius: Theme.radius;
                                             border-width: 1px;
-                                            border-color: shader-touch.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+                                            border-color: shader-touch.has-hover ? Theme.edge(25%) : Theme.hairline;
                                             background: Theme.raised;
                                             accessible-role: combobox;
                                             accessible-label: "Shader";
@@ -659,7 +659,7 @@ export component MaterialsPopup inherits Window {
                                                     background: Theme.panel;
                                                     border-radius: Theme.radius;
                                                     border-width: 1px;
-                                                    border-color: Theme.hairline.brighter(30%);
+                                                    border-color: Theme.edge(30%);
                                                     drop-shadow-blur: 12px;
                                                     drop-shadow-color: #00000066;
                                                     VerticalLayout {
@@ -1207,7 +1207,7 @@ export component MaterialsPopup inherits Window {
             background: Theme.panel;
             border-radius: Theme.radius;
             border-width: 1px;
-            border-color: Theme.hairline.brighter(30%);
+            border-color: Theme.edge(30%);
             drop-shadow-blur: 12px;
             drop-shadow-color: #00000066;
             VerticalLayout {
@@ -1242,7 +1242,7 @@ export component MaterialsPopup inherits Window {
             background: Theme.panel;
             border-radius: Theme.radius;
             border-width: 1px;
-            border-color: Theme.hairline.brighter(30%);
+            border-color: Theme.edge(30%);
             drop-shadow-blur: 12px;
             drop-shadow-color: #00000066;
             colour-editor := ColourEditor {

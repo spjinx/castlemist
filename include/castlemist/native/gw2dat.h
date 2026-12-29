@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <fstream>
+#include <functional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,6 +46,9 @@ struct MftData {
     uint32_t counter = 0;
     uint32_t crc = 0;
     uint32_t uncompressed_size = 0;
+    // A CRC-32C follows every 0xFFFC bytes (cmp_crc32c.hpp). Not so for the archive's own
+    // three rows: its header (row 0), the file-id table (row 1) and the MFT itself.
+    bool framed = true;
 };
 
 struct MftFileIdData {
@@ -99,6 +104,21 @@ void load_dat_file(Gw2Dat& data_gw2, const std::string& file_path);
 // `file_path` outlive the call, which is easiest to guarantee by copying
 // them (both are cheap: a path string and one small POD struct).
 std::vector<uint8_t> read_entry_bytes(const std::string& file_path, const MftData& entry);
+
+// One entry's finished bytes, checked: read in pieces, each piece's CRC-32C compared
+// (when entry.framed) and unpacked as it comes, so the packed bytes are never in memory
+// as a whole. Thread-safe like read_entry_bytes().
+// Throws castlemist::cmp::entry_damaged for a wrong CRC, cmp::decode_error for a stream
+// that does not unpack or an entry over cmp::max_entry_output, std::runtime_error when the
+// archive cannot be read or ends inside the entry.
+// max_output: only the first bytes, and only the pieces they need are read and checked.
+std::vector<uint8_t> read_entry(const std::string& file_path, const MftData& entry, size_t max_output = SIZE_MAX);
+
+// A stored (not packed) entry's bytes, checked and given to `piece` as they are read, so a
+// 100 MB movie needs next to no memory. Throws as read_entry(): pieces given before a
+// damaged one were good, but the file is not whole.
+void read_stored_entry(const std::string& file_path, const MftData& entry,
+                       const std::function<void(std::span<const uint8_t>)>& piece);
 
 // Convenience wrapper: looks up data_gw2.mft_data_list[mft_index] and calls
 // read_entry_bytes(). Only safe to call from the thread that owns data_gw2

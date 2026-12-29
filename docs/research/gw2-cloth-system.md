@@ -19,28 +19,128 @@ metadata:
   modified: 2026-07-24T23:02:12.384Z
 ---
 
-GW2 cloth physics lives in `Arena\Engine\Gr\GrCloth.cpp` (distinct from the MODL cloudData/lightData effects in [[gw2-particle-system]]). It is a classic Verlet / Position-Based-Dynamics solver, fixed 30 Hz step.
+> Tidied 2026-12-29. Function addresses are from the July 2026 IDA database (imagebase 0x140000000).
 
-**Key funcs (imagebase 0x140000000):**
-- `sub_140A8FE50` = GrCloth::Simulate — force accum (gravity 384 + wind + character-motion inertia), Verlet integrate free verts, then `m_numIterations` (a1+532) relax passes; drives locked verts from skeleton first. dt=1/30 (0.033333335), dt²=0.0011111113. drag = 0.99999899 − windResistance·0.7.
-- `sub_140A90F30` / `sub_140A91210` = distance-constraint solvers (clamped vs max-stretch). Edge packed as 4×u16 = [idxA, idxB, flags, restLenHalf]; restLen is a **half-float** decoded inline. flags bit0 clear → asymmetric split by weld blend, set → 50/50. Stiffness picks stretch vs compress by (dist>restLen). Both end with a **weld pass** copying pos vert→vert (GR_CLOTH_CONSTRAINT_RELATIONSHIP_WELD).
-- `sub_140A922A0` = sphere obstacle (type 0), `sub_140A91950` = capsule (type 1, swept-sphere/segment, asserts GR_OBSTACLE_TYPE_CAPSULE). Obstacles ride skeleton bones (world = bone·local per frame).
-- `sub_140A92A50` = GrCloth::Finalize — frame-fraction lerp between physics frames + skin to output vertex buffer; rebuilds normals/tangents/bitangents (sub_140A98DD0/97CB0).
-- `sub_140A97CB0` = normal/tangent/bitangent rebuild: per output vert, blends adjacent per-face tangent frames. m_vertGroups (a1+896, 16B stride [count,ptr]) holds baked adjacency; facelist = 8B [faceIdx u32, weight f32]; faceFrames buffer = 48B/face (3×vec4 = N/T/B rows). Weighted-sum + affine apply. Per-face frames computed by sub_140A97450 during Simulate.
+GW2 cloth physics is `Arena\Engine\Gr\GrCloth.cpp` (not the MODL cloudData/lightData effects of [[gw2-particle-system]]):
+a classic Verlet / Position-Based-Dynamics solver with a fixed 30 Hz step.
 
-**File format:** ModelClothData in MODL packfile, versions V19–V33 (obstacles added V29). Chunks: ModelClothConstraint, ModelClothBoneWeight, ModelClothMeshGroup, ModelClothData, ModelClothObstacle, ModelClothSoftLock, ModelClothGroupBinding. First `m_numLockedVerts` (a1+672) verts are skeleton-driven Dirichlet anchors. On-disk layout driven by ArenaNet pf reflection typeinfo (32-byte field records `[name,subtype,size,typecode]` @0x141ee9500../0x141f08130..; type-code enum NOT yet decoded — read field NAMES/ORDER from there, sizes from the header row size field 0xDE=222 etc).
+## Key functions
 
-**Byte-exact layouts (confirmed from disasm):**
-- `ModelClothConstraint` = **8 B**, proven by loader `sub_140A95430` (reads file from base+6 backwards): `@0 distance`(half rest-len), `@2 relationship`(0=asym,1=sym,2=WELD), `@4 vertIndexA`, `@6 vertIndexB`. Welds = relationship==2 run at tail (assert `!weldsHit`). Rest positions come from mesh geoData, NOT the cloth chunk.
-- `ModelClothObstacle` = **50 B** (sub_140CE1FF0): `@0 affinity`, `@4 bone`(u64 token), `@12 type`(u8 sphere0/capsule1), `@13 response`, `@14 flags`, `@26` 16B transform, `@42 length`, `@46 width`(radius=width/2).
-- `ModelClothData` sim params (float block @4..@31 + @0xD0..) proven from setter call site 0x140ce27b4 → sub_140A97120 (clamps+stores): `@4 rigidness`→+512 windResistance[0,1], `@8 gravityCoef`→+516 gravityScale[-2,2], `@0xC`→+524 stretchStiffness(1-x)[0,1], `@0x10`→+536 weldBlend[0,1], `@0x14`→+528 compressStiffness(1-x)[0.3,1], `@0x18`→+520 inertiaMass[1,10], `@0x1C dragCoef`→+544 windCoef[-2,2], `@0xD0 flags`(bit6→maxDistSolver +576, bit7), `@0xD1 iterations`(u8)→+532[1,8], `@0xD2`→+540[0,1]. Constructor sub_140A8E510 seeds defaults (iter=1, windCoef=0.5, others 1.0/0.0). solveEdges stiffness proven at call site 0x140a90849 (xmm1/2/3 ← obj+0x20C/0x210/0x218 = +524/+528/+536): a2=stretch(+524, used when dist>restLen), a3=compress(+528), a4=weldBlend(+536, asym split). Inertia params (sub_140A8FE50 @0x140a903a0): accum += dir·(-speed)/+520·(1.0-+540) into +234/238/23C; +520=inertiaMass[1,10] (@0x18), +540=motionFollow[0,1] (@0xD2); higher mass/follow → cloth rigidly follows body. (flt const=1.0f @0x14191FBDC). `loadClothParams()` in ModelClothData.cpp fills full ClothParams (windResistance/gravityScale/windCoef/iterations/maxDistSolver + stretch/compress/weld stiffness) with exact clamps + the 1-x inversion (validated).
-- `ModelClothData` = **222 B** (0xDE): `@0 geoData`, `@32 fvf`, `@60 vertexCount`, `@64` boneWeightGroups ptr (12B group `{u32 count; ptr@+4}` → 9B entries `{u64 bone; u8 w/255}`), `@84/88` softLockCount/ptr (3B `{u8 w; u16 idx}`), `@96/100` constraints0(LOD0), `@108/112` constraints1(LOD1), `@156/160` obstacleIndexCount/ptr, `@208 flags2`, `@214 rootBone`. Chunk root: `@20/24` obstacleCount/arr, `@48/52` clothCount/arr(222 stride).
-- Reader `minieditor/ModelClothData.h/.cpp`: opaque-blob + offset-exact accessors (never guesses padding) → ClothLoadResult (edges/welds/boneWeights/obstacles) for GrCloth. Validated: half-decode, weld split, locked-count, capsule radius all correct.
+- `sub_140A8FE50` = GrCloth::Simulate: adds forces (gravity 384 + wind + character-motion inertia), Verlet-integrates the
+  free verts, then runs `m_numIterations` (a1+532) relax passes; locked verts follow the skeleton first. dt=1/30
+  (0.033333335), dt²=0.0011111113. drag = 0.99999899 − windResistance·0.7.
+- `sub_140A90F30` / `sub_140A91210` = distance-constraint solvers (clamped vs max-stretch). Edge = 4×u16
+  [idxA, idxB, flags, restLenHalf]; restLen is a **half-float** decoded inline. flags bit0 clear → asymmetric split by weld
+  blend, set → 50/50. dist>restLen picks stretch or compress stiffness. Both end with a **weld pass** copying pos
+  vert→vert (GR_CLOTH_CONSTRAINT_RELATIONSHIP_WELD).
+- `sub_140A922A0` = sphere obstacle (type 0), `sub_140A91950` = capsule (type 1, swept-sphere/segment, asserts
+  GR_OBSTACLE_TYPE_CAPSULE). Obstacles ride skeleton bones (world = bone·local per frame).
+- `sub_140A92A50` = GrCloth::Finalize: lerp between physics frames + skin to the output vertex buffer; rebuilds
+  normals/tangents/bitangents (sub_140A98DD0/97CB0).
+- `sub_140A97CB0` = that rebuild: per output vert a weighted sum of the adjacent per-face tangent frames + affine apply.
+  m_vertGroups (a1+896, 16B stride [count,ptr]) holds the baked adjacency; facelist = 8B [faceIdx u32, weight f32];
+  faceFrames = 48B/face (3×vec4 = N/T/B rows), computed by sub_140A97450 during Simulate.
 
-**castlemist integration (2026-07):** `castlemist/include/cloth_sim.h` + `src/cloth_sim.cpp` (`castlemist::cloth::ClothSim`) bridges a live `ModelMeshCPU`→GrCloth→back into `GVertex` (px/py/pz+normals). `buildFromMesh` reorders verts so the auto-pinned top band (pinAxis=Z, GW2 Z-up, top 12%) is the locked prefix GrCloth needs, builds edge constraints from unique LOD0 triangle edges, keeps a cloth-idx→mesh-idx remap for writeBack. `buildFromClothData` is the file-driven path. **The MODL template `gw2_packfile.json` DOES define the full cloth family** (ModelClothData/Constraint/MeshGroup/BoneWeight V19–V66, Obstacle V29+, SoftLock V52+; `ModelFileDataV*.clothData`=array_ptr<ModelClothDataV*>) — reachable via the existing template parser; the "not in template" note was a minified-JSON grep artifact. Per-version layout differs: V19 `ModelClothConstraint{vertIndexA word,vertIndexB word,distance float}` and `ModelClothData{materialIndex,flags,gravity,weight,wind,rigidness,mesh,indices,lockCount,groups,softLocks,lod0Constraints,lod1Constraints,…}`; the V33 8-byte packed layout I RE'd (distance=half+relationship) is a later revision. Wiring `gw2model.hpp` to read `clothData` → `buildFromClothData` is the remaining step; the demo still auto-pins live geometry until then.
+## File format
 
-**Real cloth models FOUND (2026-07):** added CLI `scancloth` command (gw2mcp/native/main.cpp — loads dat+template once, parses a `--ids` list of MFT indices, reports MODLs with clothData count>0). Drove it with the 800 largest MODL chunks (cloth inflates the MODL chunk) from the index → **100% of the top-20 largest MODLs carry cloth**. Best test subjects (fileId): **2213170** (mftIdx 610497, v65, **9 cloth pieces**), 2213253 (8), 2213194 (6), 2213227 (5). Verified clothData fully parses: e.g. 2213170 cloth[0] = materialIndex 20, lod0Constraints **705**, lockCount **220**, groups 572, softLocks 352, params drag=0.6/gravity=1.2/wind=0.5/rigidness=5/translateWeight=0.7 — **confirms the RE'd params**. v65 ModelClothData field names: materialIndex, drag, gravity, compressibility, slack, stretchiness, weight, wind, indices, groups, groupBindings, softLocks, lod0/lod1Constraints, lockCount, lockedNormals/Tangents/Bitangents, flags, rigidness, translateWeight, visBone. The file-driven path is fully viable; each cloth piece binds to a submesh via materialIndex.
+ModelClothData in the MODL packfile; the family is ModelClothData/Constraint/MeshGroup/BoneWeight, Obstacle, SoftLock,
+GroupBinding. The template `gw2_packfile.json` **defines all of it**: V19–V66, Obstacle V29+, SoftLock V52+;
+`ModelFileDataV*.clothData` = array_ptr<ModelClothDataV*>. (The disassembly work covered V19–V33.) The first
+`m_numLockedVerts` (a1+672) verts are anchors driven by the skeleton. ArenaNet's reflection typeinfo: 32-byte field records
+`[name,subtype,size,typecode]` @0x141ee9500../0x141f08130..; the type-code enum is NOT decoded: take field names and order
+from there, sizes from the header row (field 0xDE=222 etc).
 
-**File-driven cloth PARSED + PROVEN (2026-07):** GW2 cloth is a self-contained low-res **proxy** — `ModelClothDataV65.mesh` = inline `PackVertexType` (its OWN vertex buffer w/ positions+tangent frame; decode identical to render geometry via decodeVertices), plus own `indices`(word), `lod0Constraints`, `lockCount`. The render submesh (materialIndex, e.g. mat20 = 26062 verts across 3 meshes) does NOT match the cloth vertexCount (572) — the hi-res mesh follows the proxy via barycentric/binding (render-follow mechanism still to wire). `gw2model.hpp`: added `struct ClothPiece{materialIndex,lockCount,drag,gravity,wind,weight,rigidness,translateWeight, verts(own proxy mesh), indices, edges}` + `Extractor::parseCloth()` (reuses fieldOffset/arrayAt/typeSize + decodeVertices; ConstraintV65 = distance(half)/relationship/vertIndexA/vertIndexB). **VERIFIED headless on fileId 2213170**: 9 pieces parse exactly (piece0 mat20/572v/705edges/220lock), **705 constraint rest-lengths match decoded vertex distances meanErr=0.0002, 0% mismatch** (proves byte-correct parse), GrCloth sim holds the 220 locked verts (move 0.0), free verts drape (309), finite/stable. **Render integration DONE (2026-07, Option A):** `ModelPreview::clothPieces` (ClothPieceCPU) → `ClothSim::buildFromPieces` (combine pieces, pinned-first, file constraints, assemble proxy mesh + per-material draw ranges) → renderer `render_cloth_proxy` draws each simulated proxy textured with its material and hides the static submesh it replaces (`g_cloth_hide_mat`). Toggle prefers file cloth, falls back to whole-mesh demo. VERIFIED visually on fileId 2245424 (winged cape droops/ripples rest→draped) + 2213170. **Barycentric is NOT the hi-res-follow mechanism** (2026-07): checked 2213170 + 2245424 — every piece has `barycentricCoords`/`barycentricIndices` count=0. So the render mesh does NOT follow the proxy via stored barycentric weights; the follow (for coarse-cage pieces, small proxy + big shared-material render mesh) uses a runtime bind not yet RE'd (likely the vertGroups/tangent-frame path sub_140A97CB0 or a virtual-bone skin). Two proxy kinds: **direct** (proxy IS the visible geometry — its material has no static render mesh, e.g. 2245424 piece0 mat17 = 13320-vert cape) vs **cage** (tiny proxy, e.g. 216/328 verts, sharing a material with a 20k-vert body mesh). Renderer now filters to **direct pieces only** (`proxyVerts*2 >= renderVertsForMaterial`, or material has no static mesh) and hides a static submesh ONLY where a direct proxy genuinely replaces it (`g_render_verts_per_mat`) — fixes an over-hide bug where hiding by materialIndex removed non-cloth body sharing the material. Result: the cape simulates at its own (hi) res, body stays hi-res static. Cage-piece follow needs runtime RE (separate effort). model_renderer.cpp: globals g_cloth/g_cloth_enabled/g_cloth_rest/g_cloth_lod0/g_vb_cloth(DYNAMIC); set_model stores rest+LOD0 idx+makes dynamic VB; `set_cloth_enabled/cloth_enabled/has_cloth/set_cloth_wind` API; render() reconstruction path steps sim + streams into g_vb_cloth (mirrors g_vb_skinned). main.cpp: "Cloth" push-toggle (ID_CLOTH_TOGGLE 2089, single-model only, shown when has_cloth) + TIMER_ANIM pump. Build adds `-I ../minieditor -I ../minieditor/external/glm-1.0.3` + `../minieditor/GrCloth.cpp ../minieditor/ModelClothData.cpp`. Full build clean; bridge headless-validated (grid drapes, top pinned, normals unit). Runtime GUI check on a real cloth model still pending. See [[castlemist-app]].
+**The layout differs per version.** V19: `ModelClothConstraint{vertIndexA word, vertIndexB word, distance float}` and
+`ModelClothData{materialIndex,flags,gravity,weight,wind,rigidness,mesh,indices,lockCount,groups,softLocks,lod0Constraints,
+lod1Constraints,…}`. V65 fields: materialIndex, drag, gravity, compressibility, slack, stretchiness, weight, wind, indices,
+groups, groupBindings, softLocks, lod0/lod1Constraints, lockCount, lockedNormals/Tangents/Bitangents, flags, rigidness,
+translateWeight, visBone.
 
-**Reconstruction:** `minieditor/GrCloth.h` + `GrCloth.cpp` — self-contained C++/glm CPU port. Validated (g++ -Wall -Wextra clean): drapes under gravity, edge lengths preserved, wind push, locked anchors held, sphere collision no penetration. `GrCloth::halfToFloat` is the bit-exact port of the inline half decoder. `init()` takes a real triangle **index buffer** + optional **UVs**: normals rebuilt area-weighted from faces (viewer equivalent of the vertGroups face-frame blend), tangent/bitangent via Lengyel's method (Gram-Schmidt + handedness) → orthonormal N/T/B; edge-graph normal estimate kept as fallback when no indices.
+**V33, byte-exact from the disassembly:**
+- `ModelClothConstraint` = **8 B**, proven by loader `sub_140A95430` (reads from base+6 backwards): `@0 distance`(half rest
+  length), `@2 relationship`(0=asym,1=sym,2=WELD), `@4 vertIndexA`, `@6 vertIndexB`. Welds are the run at the tail (assert
+  `!weldsHit`). Rest positions come from the mesh geoData, NOT the cloth chunk.
+- `ModelClothObstacle` = **50 B** (sub_140CE1FF0): `@0 affinity`, `@4 bone`(u64 token), `@12 type`(u8 sphere0/capsule1),
+  `@13 response`, `@14 flags`, `@26` 16B transform, `@42 length`, `@46 width`(radius=width/2).
+- `ModelClothData` = **222 B** (0xDE): `@0 geoData`, `@32 fvf`, `@60 vertexCount`, `@64` boneWeightGroups ptr (12B group
+  `{u32 count; ptr@+4}` → 9B entries `{u64 bone; u8 w/255}`), `@84/88` softLockCount/ptr (3B `{u8 w; u16 idx}`), `@96/100`
+  constraints0(LOD0), `@108/112` constraints1(LOD1), `@156/160` obstacleIndexCount/ptr, `@208 flags2`, `@214 rootBone`.
+  Chunk root: `@20/24` obstacleCount/arr, `@48/52` clothCount/arr(222 stride).
+
+**Sim parameters of `ModelClothData`** (floats @4..@31 and @0xD0.., proven from the setter call 0x140ce27b4 →
+sub_140A97120, which clamps and stores):
+
+| file | runtime | meaning, clamp |
+|---|---|---|
+| `@4 rigidness` | +512 | windResistance [0,1] |
+| `@8 gravityCoef` | +516 | gravityScale [-2,2] |
+| `@0xC` | +524 | stretchStiffness, 1-x, [0,1] |
+| `@0x10` | +536 | weldBlend [0,1] |
+| `@0x14` | +528 | compressStiffness, 1-x, [0.3,1] |
+| `@0x18` | +520 | inertiaMass [1,10] |
+| `@0x1C dragCoef` | +544 | windCoef [-2,2] |
+| `@0xD0 flags` | +576 | bit6 → maxDistSolver; bit7 seen, no meaning noted |
+| `@0xD1 iterations` (u8) | +532 | [1,8] |
+| `@0xD2` | +540 | motionFollow [0,1] |
+
+Constructor sub_140A8E510 seeds iter=1, windCoef=0.5, others 1.0/0.0. Stiffness use proven at call site 0x140a90849
+(xmm1/2/3 ← obj+0x20C/0x210/0x218 = +524/+528/+536): stretch when dist>restLen, else compress, weldBlend for the asymmetric
+split. Inertia (sub_140A8FE50 @0x140a903a0): accum += dir·(-speed)/+520·(1.0-+540) into +234/238/23C (1.0f @0x14191FBDC);
+higher mass/follow → the cloth follows the body rigidly.
+
+## Real models (2026-07)
+
+`scancloth` (CLI, `--ids` list of MFT indices) over the 800 largest MODL chunks: **all of the 20 largest MODLs carry
+cloth**. Test subjects (fileId): **2213170** (mftIdx 610497, v65, **9 pieces**), 2213253 (8), 2213194 (6), 2213227 (5).
+2213170 cloth[0]: materialIndex 20, lod0Constraints **705**, lockCount **220**, groups 572, softLocks 352, drag=0.6,
+gravity=1.2, wind=0.5, rigidness=5, translateWeight=0.7.
+
+**Cloth is a mesh of its own.** `ModelClothDataV65.mesh` = inline `PackVertexType` (own vertex buffer, decoded like
+render geometry) plus own `indices`(word), `lod0Constraints`, `lockCount`. The render submesh of the same materialIndex
+does NOT match it (mat20 = 26062 verts across 3 meshes, the cloth has 572).
+
+Verified headless on 2213170: 9 pieces parse exactly (piece0 mat20/572v/705edges/220lock); **705 rest lengths match the
+decoded vertex distances, meanErr=0.0002, 0% mismatch**; the sim holds the 220 locked verts (move 0.0), 309 free verts
+drape, finite/stable.
+
+**Every piece is a drawn surface (2026-12-29).** Until 0.6.2 castlemist split the pieces in "direct" ones and coarse "cages"
+that would drive a mesh of the same material (a 216-vertex piece beside a 20k-vertex body). No such cage exists.
+`gw2dat_cli cloth-census --parts 1` over all 201,165 MODL entries (8,406 models with cloth, 9,210 pieces, 5,424,090 vertices):
+
+- 2,567 pieces in 2,213 models use a material no plain mesh has; 700 models are cloth alone (32725, 544751).
+- Of the 3,968 pieces the old rule called cages, 3,783 have less than a tenth of their free vertices on a mesh of their
+  material: they are the flap beside the body, not a copy over it.
+- Nothing in the file ties a piece to another mesh. `barycentricCoords` / `barycentricIndices` / `lod1VertexCount` are the
+  piece's own second level of detail: in all 1,629 pieces that have them, coords = vertices - lod1VertexCount and
+  indices = 3 x coords.
+- All but 4 pieces (1761159 twice, 3673445, 3768751) have UVs. None has vertex colours.
+- Three models hold a piece's very surface as a plain mesh too (3845803, 3712468, 3712471).
+- 21 pieces have no constraints: every vertex is pinned (3255311, 84921).
+
+**`visBone` shows and hides a piece**, as it does a mesh: 1,779 pieces name one, and the clips' visibility keys toggle it. A net
+and the same net ripped (2598319: `mesh01`, `ripped01`), a banner's looks and a back item's variants lie in one place, one
+shown at a time. 214 pieces in 123 models are hidden at rest.
+
+## In castlemist
+
+- `GrCloth.h/.cpp` (`src/sim`, first in `minieditor/`): own C++/glm CPU port. Validated: drapes under gravity, edge lengths
+  kept, wind push, locked anchors held, no penetration of a sphere. `halfToFloat` is the bit-exact port of the inline half
+  decoder. `init()` takes a triangle **index buffer** + optional **UVs**: normals area-weighted from faces, tangents by
+  Lengyel's method (Gram-Schmidt + handedness); without indices an edge-graph normal estimate.
+- `ModelClothData.h/.cpp`: reader of the V33 layout with offset-exact accessors (never guesses padding);
+  `loadClothParams()` fills ClothParams with the clamps and the 1-x inversion. Validated: half-decode, weld split, locked
+  count, capsule radius.
+- `gw2model.hpp` `Extractor::parseCloth()` → `ClothPiece`; `ClothSim::buildFromPieces` joins the pieces, pinned verts first.
+- `extract/cloth_mesh.h` makes the pieces meshes in the shape the file stores, on the file's own bone weights: one place
+  for the model view, Game 1:1, maps, cutscenes and every export. A piece is a part like any mesh (part number
+  `kClothPart` + k). "Cloth" in the model view moves those meshes and nothing else. In a map or a Unity world a piece has no
+  bones: Unity hangs it on the nearest one and moves it by the wave mask.
+- Without file cloth, the whole-mesh demo: `buildFromMesh` pins the top band (the lowest 12% of Z: a model's up is -Z,
+  [[gw2-world-frame]]) and makes edges from the unique LOD0 triangle edges.
+- **Up is -Z (fixed 2026-12-29).** The port pulled along -Z and every cape rose. Gravity is +Z; 0 in a file is kept.
+- **Welds:** `vertIndexA` is the double on a seam and goes where `vertIndexB` goes. Counted: 28,825 welds in 100 models,
+  A never has a link of its own. The port did it the other way round, so doubles fell off the seams.
+- **Passes:** ten are too few for cloth of more than ten rows (up to 1.6x its length on average, single links 8x).
+  `relax_passes` takes four per row, 10 to 80: 107 of 110 pieces stay within 5%.
+- Seen working on fileId 2245424 (winged cape droops and ripples) and 2213170. A runtime GUI check on a real cloth model was
+  still pending in July. See [[castlemist-app]].

@@ -28,8 +28,9 @@ namespace ar = castlemist::armor;
 namespace ch = castlemist::character;
 namespace rp = castlemist::ripper;
 
-constexpr int kPreviewJob = 1, kLoadJob = 2;   // ToolWorker keys: the newest replaces a queued one
+constexpr int kPreviewJob = 1, kLoadJob = 2, kIconJob = 3;   // ToolWorker keys: the newest replaces a queued one
 constexpr UINT_PTR kRestTimer = 1, kNamesTimer = 2;
+constexpr size_t kIconLimit = 512;
 constexpr const char* kNoFile = "Open Gw2.dat first (File > Open).";
 constexpr const char* kMapBuilding = "The content map is being built. This happens once and takes a few minutes.";
 
@@ -164,7 +165,11 @@ struct ArmorTool::Impl {
     bool has_model = false;        // the preview shows a model
     std::string model_body;        // the body it stands on: the view stays while that does
     unsigned preview_gen = 0;
+    char_editor::RecentCache<Icon> icons{kIconLimit};   // by skin
+    std::vector<uint32_t> icons_asked;   // the skins of the newest icon job
+    unsigned icon_gen = 0;               // counts the archives: an older one's icons are dropped
     ToolWorker worker;             // last: its results use everything above
+    ToolWorker icon_worker;        // of its own, so icons never wait for a preview
 };
 
 ArmorTool::Host ArmorTool::app_host() {
@@ -188,6 +193,8 @@ ArmorTool::Host ArmorTool::app_host() {
         if (g_app && g_app->hwnd_main) SendMessageW(g_app->hwnd_main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, 0);
     };
     h.getting_names = [] { return names_download_active(); };
+    h.icon_files = char_editor::skin_icon_files;
+    h.read_icon = [](Gw2Dat* dat, const std::vector<uint32_t>& files) { return dat ? char_editor::read_icon(*dat, files) : Icon{}; };
     return h;
 }
 
@@ -317,6 +324,11 @@ void ArmorTool::set_catalogue(std::shared_ptr<const ar::Catalogue> sets, std::sh
     im.entries.clear();
     im.shown.clear();
     im.current = -1;
+    if (im.dat != host_.dat_path()) {
+        im.icons = char_editor::RecentCache<Icon>(kIconLimit);
+        im.icons_asked.clear();
+        ++im.icon_gen;
+    }
     im.dat = host_.dat_path();
     im.cat = std::move(sets);
     im.comp = std::move(comp);
@@ -364,7 +376,7 @@ void ArmorTool::set_catalogue(std::shared_ptr<const ar::Catalogue> sets, std::sh
     refill();
     fill_page();
     fill_dyes();
-    set_status(names_missing() ? "There are no game names yet, so the sets show their hidden codes. Click Get names."
+    set_status(names_missing() ? "There are no names for the sets, so they show their hidden codes. Click Get names."
                : entry()       ? ""
                                : "Pick a set to see it.");
     emit(Page | Dyes | Palette);
@@ -573,9 +585,10 @@ void ArmorTool::fill_page() {
             row.in_set = true;
             row.options = 1 + static_cast<int>(s->alternates.size());
             row.name = piece_label(s->primary);
+            row.skin = s->primary.skin_id;
             const std::string name = ar::slot_name(slot);
             for (const ch::ManifestPiece& p : all.manifest.pieces)
-                if (p.slot == name) row.fits = true, row.name = p.skin_name.empty() ? row.name : p.skin_name;
+                if (p.slot == name) row.fits = true, row.name = p.skin_name.empty() ? row.name : p.skin_name, row.skin = p.skin_id;
             row.on = row.fits && (i == kAquaticRow ? aquatic_ : !off_.count(slot));
             if (!ready) row.note = "Waiting for the content map";
             else if (!row.fits) {
@@ -588,6 +601,43 @@ void ArmorTool::fill_page() {
         }
         pieces_[static_cast<size_t>(i)] = std::move(row);
     }
+    ask_icons();
+}
+
+// The icons the page shows and that are not there yet, in one job.
+void ArmorTool::ask_icons() {
+    Impl& im = *impl_;
+    if (!host_.icon_files || !host_.read_icon || !entry() || !host_.map_ready() || host_.dat_path() != im.dat) return;
+    std::vector<uint32_t> skins;
+    for (const PieceRow& p : pieces_)
+        if (p.skin && !im.icons.find(p.skin)) skins.push_back(p.skin);
+    if (skins.empty() || skins == im.icons_asked) return;
+    im.icons_asked = skins;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> files;
+    for (uint32_t skin : skins) files.emplace_back(skin, host_.icon_files(skin));
+    im.icon_worker.post(kIconJob, im.dat, [this, gen = im.icon_gen, skins = std::move(skins), files = std::move(files),
+                                           read = host_.read_icon](Gw2Dat* dat) -> ToolWorker::Done {
+        std::vector<std::pair<uint32_t, Icon>> icons;
+        for (const auto& [skin, f] : files) {
+            Icon icon;
+            try {
+                icon = read(dat, f);
+            } catch (const std::exception&) {   // the row stays without one
+            }
+            icons.emplace_back(skin, std::move(icon));
+        }
+        return [this, gen, skins, icons = std::move(icons)]() mutable {
+            if (gen != impl_->icon_gen) return;
+            if (impl_->icons_asked == skins) impl_->icons_asked.clear();
+            for (auto& [skin, icon] : icons) impl_->icons.put(skin, std::move(icon));
+            emit(Icons);
+        };
+    });
+}
+
+const ArmorTool::Icon* ArmorTool::piece_icon(int row) const {
+    if (row < 0 || row >= kSlots || !pieces_[static_cast<size_t>(row)].skin) return nullptr;
+    return impl_->icons.find(pieces_[static_cast<size_t>(row)].skin);
 }
 
 // Something about the set or its body changed: the page, then the preview.
@@ -877,7 +927,8 @@ void ArmorTool::export_set(Export kind, const std::wstring& target) {
     set_status(kind == Export::VRChat ? "Saving " + title() + " for VRChat. Blender runs in the background..."
                                       : "Saving " + title() + "...");
     auto reader = std::make_shared<MapReader>();
-    w->job = begin_export_job(ExportOwner::Armor, (kind == Export::VRChat ? "VRChat export: " : "Armor export: ") + title(), kind == Export::VRChat);
+    w->job = begin_export_job(ExportOwner::Armor, (kind == Export::VRChat ? "VRChat export: " : "Armor export: ") + title(), true);
+    w->assembly.options.cancel = w->job->cancel_flag();   // the work holds the job
     if (kind != Export::VRChat) w->job->next("Building the character");
     impl_->worker.run([this, kind, out, work = std::move(*w), run = host_.write, reader]() mutable -> ToolWorker::Done {
         Written r;
@@ -889,9 +940,9 @@ void ArmorTool::export_set(Export kind, const std::wstring& target) {
         reader.reset();
         const bool cancelled = work.job->cancelled() && !r.ok;
         work.job->finish();
-        return [this, out, cancelled, r = std::move(r)] {
+        return [this, kind, out, cancelled, r = std::move(r)] {
             --busy_;
-            if (cancelled) return set_status("Export cancelled. The folder is not complete: " + out);
+            if (cancelled) return set_status(kind == Export::Character ? "Export cancelled. No file was saved." : "Export cancelled. The folder is not complete: " + out);
             set_status(r.ok ? r.message : "Could not save the set: " + r.message);
         };
     });

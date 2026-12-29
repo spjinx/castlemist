@@ -177,7 +177,7 @@ component Cell inherits Rectangle {
         : root.chip ? Theme.raised.with-alpha(0.5) : transparent;
     border-radius: root.chip ? 9px : 0px;
     border-width: root.chip ? 1px : 0px;
-    border-color: root.chip && root.cell.kind == 2 ? Theme.hairline.brighter(30%) : Theme.hairline;
+    border-color: root.chip && root.cell.kind == 2 ? Theme.edge(30%) : Theme.hairline;
     accessible-role: button;
     accessible-enabled: root.live;
     accessible-label: root.shown;
@@ -214,14 +214,22 @@ component Section inherits Rectangle {
     property <int> chip-cols: max(1, floor(root.width / root.chip-w));
     property <int> pair-cols: max(1, floor(root.width / root.pair-w));
     property <int> table-cols: max(1, root.section.columns.length);
-    property <length> row-h: root.section.kind == 2 ? 26px : 24px;
+    // Facts in a narrow pane: the value goes under its label.
+    property <bool> stacked: root.section.kind == 1 && root.width < 320px;
+    property <length> row-h: root.section.kind == 2 ? 26px : root.stacked ? 38px : 24px;
+    // A table wider than the pane moves sideways, by its bar.
+    property <length> table-w: root.section.first-w * 1px + (root.table-cols - 1) * root.section.col-w * 1px;
+    property <bool> sideways: root.section.kind == 3 && root.table-w > root.width;
+    property <length> table-x: 0px;
+    property <length> table-at: root.sideways ? clamp(root.table-x, root.width - root.table-w, 0px) : 0px;
+    property <length> bar-h: root.sideways ? 12px : 0px;
     property <int> rows: root.section.kind == 1 ? root.section.cells.length
         : root.section.kind == 2 ? ceil(root.section.cells.length / root.chip-cols)
         : root.section.kind == 3 ? ceil(root.section.cells.length / root.table-cols)
         : ceil(root.section.cells.length / root.pair-cols);
     property <length> head-h: root.section.kind == 3 ? 22px : 0px;
     property <length> note-h: root.section.note == "" ? 0px : note.preferred-height + 6px;
-    height: 26px + root.head-h + root.rows * root.row-h + root.note-h + 12px;
+    height: 26px + root.head-h + root.rows * root.row-h + root.bar-h + root.note-h + 12px;
 
     HorizontalLayout {
         y: 0;
@@ -244,10 +252,13 @@ component Section inherits Rectangle {
     }
     // A table's headings.
     if root.section.kind == 3 : Rectangle {
+        x: 0;
         y: 26px;
+        width: root.width;
         height: 22px;
+        clip: root.sideways;
         for col[c] in root.section.columns : Text {
-            x: c == 0 ? 0px : root.section.first-w * 1px + (c - 1) * root.section.col-w * 1px;
+            x: root.table-at + (c == 0 ? 0px : root.section.first-w * 1px + (c - 1) * root.section.col-w * 1px);
             width: c == 0 ? root.section.first-w * 1px : root.section.col-w * 1px;
             height: 22px;
             text: col;
@@ -259,14 +270,17 @@ component Section inherits Rectangle {
         Rectangle {
             y: parent.height - 1px;
             height: 1px;
-            width: min(root.width, root.section.first-w * 1px + (root.table-cols - 1) * root.section.col-w * 1px);
+            width: min(root.width, root.table-w);
             x: 0;
             background: Theme.hairline;
         }
     }
     Rectangle {
         y: 26px + root.head-h;
+        x: 0;
+        width: root.width;
         height: root.rows * root.row-h;
+        clip: root.sideways;
         for cell[i] in root.section.cells : Rectangle {
             property <int> cc: root.section.kind == 2 ? mod(i, root.chip-cols)
                 : root.section.kind == 3 ? mod(i, root.table-cols)
@@ -275,7 +289,7 @@ component Section inherits Rectangle {
                 : root.section.kind == 3 ? floor(i / root.table-cols)
                 : root.section.kind == 4 ? floor(i / root.pair-cols) : i;
             x: root.section.kind == 2 ? self.cc * root.chip-w
-                : root.section.kind == 3 ? (self.cc == 0 ? 0px : root.section.first-w * 1px + (self.cc - 1) * root.section.col-w * 1px)
+                : root.section.kind == 3 ? root.table-at + (self.cc == 0 ? 0px : root.section.first-w * 1px + (self.cc - 1) * root.section.col-w * 1px)
                 : root.section.kind == 4 ? self.cc * root.pair-w : 0px;
             y: self.rr * root.row-h;
             width: root.section.kind == 2 ? root.chip-w - 6px
@@ -283,7 +297,24 @@ component Section inherits Rectangle {
                 : root.section.kind == 4 ? root.pair-w - 16px : root.width;
             height: root.row-h;
             // Facts: the label, then its value.
-            if root.section.kind == 1 : HorizontalLayout {
+            if root.stacked : VerticalLayout {
+                Text {
+                    height: 17px;
+                    text: cell.text;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Cell {
+                    height: 18px;
+                    cell: cell;
+                    shown: cell.sub;
+                    mono: cell.kind == 1;
+                }
+                Rectangle { }
+            }
+            if root.section.kind == 1 && !root.stacked : HorizontalLayout {
                 spacing: 8px;
                 Text {
                     width: 120px;
@@ -328,8 +359,28 @@ component Section inherits Rectangle {
             }
         }
     }
+    if root.sideways : Rectangle {
+        x: 0;
+        y: 26px + root.head-h + root.rows * root.row-h + 3px;
+        width: root.width;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.raised.with-alpha(0.5);
+        Rectangle {
+            x: -root.table-at / root.table-w * root.width;
+            width: root.width * (root.width / root.table-w);
+            border-radius: 4px;
+            background: drag.has-hover || drag.pressed ? Theme.muted : Theme.edge(30%);
+            drag := TouchArea {
+                moved => {
+                    root.table-x = clamp(root.table-at - (self.mouse-x - self.pressed-x) * (root.table-w / root.width),
+                                         root.width - root.table-w, 0px);
+                }
+            }
+        }
+    }
     note := Text {
-        y: 26px + root.head-h + root.rows * root.row-h + 4px;
+        y: 26px + root.head-h + root.rows * root.row-h + root.bar-h + 4px;
         width: root.width;
         visible: root.section.note != "";
         text: root.section.note;
@@ -421,7 +472,8 @@ component AtlasCard inherits Rectangle {
 
 // The file's overview: what it is, and every atlas layout.
 component FileOverview inherits Rectangle {
-    property <length> card: 236px;
+    property <length> side: clamp(root.width - 44px, 120px, 224px);
+    property <length> card: root.side + 12px;
     property <int> cols: max(1, floor((root.width - 36px) / root.card));
     flick := Flickable {
         content-y <=> CompositeView.overview-scroll-y;
@@ -457,10 +509,11 @@ component FileOverview inherits Rectangle {
                 wrap: word-wrap;
             }
             Rectangle {
-                height: ceil(CompositeView.atlases.length / root.cols) * (224px + 42px + 14px);
+                height: ceil(CompositeView.atlases.length / root.cols) * (root.side + 42px + 14px);
                 for a[i] in CompositeView.atlases : AtlasCard {
                     x: mod(i, root.cols) * root.card;
-                    y: floor(i / root.cols) * (224px + 42px + 14px);
+                    y: floor(i / root.cols) * (root.side + 42px + 14px);
+                    side: root.side;
                     atlas: a;
                 }
             }
@@ -617,27 +670,57 @@ component IdCell inherits Rectangle {
     }
 }
 
+// Where a part's cells go, for the heading and the rows: on one line when there is room, else
+// the dye masks on a second line, else the file ids on a second and the dye masks on a third.
+component PartColumns inherits Rectangle {
+    in property <int> lines: 1;
+    out property <length> cell-h: root.lines == 1 ? 26px : 19px;
+    out property <length> top: root.lines == 1 ? 0px : 3px;
+    out property <length> slot-w: root.lines == 1 ? 84px : 72px;
+    out property <length> ids-x: root.lines == 3 ? 12px : 148px + root.slot-w;
+    out property <length> ids-y: root.lines == 3 ? root.top + root.cell-h : root.top;
+    out property <length> dye-x: root.lines == 3 ? 12px : root.lines == 2 ? root.ids-x : root.ids-x + 216px;
+    out property <length> dye-y: root.top + (root.lines - 1) * root.cell-h;
+    out property <length> dye-step: root.lines == 3 ? 54px : 64px;
+    height: root.lines * root.cell-h + 2 * root.top;
+}
+
+component PartHead inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
 component PartsHeader inherits Rectangle {
-    in property <bool> narrow;
-    height: 26px;
+    in property <int> lines;
+    // One line, whatever the rows take: of three, it names them in turn.
+    at := PartColumns { visible: false; lines: root.lines; }
+    height: root.lines == 2 ? at.height : 26px;
     background: Theme.panel;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 16px;
-        spacing: 8px;
-        Text { width: 120px; text: "Part"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { width: root.narrow ? 72px : 84px; text: "Slot"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { width: 64px; text: "Mesh"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { width: 64px; text: "Texture"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        if !root.narrow : Text { width: 64px; text: "Normal"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { horizontal-stretch: 1; text: "Dye masks"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+    if root.lines == 3 : PartHead {
+        x: 12px;
+        y: 0;
+        width: parent.width - 24px;
+        height: 26px;
+        text: "Part \u{00B7} mesh, texture, normal \u{00B7} dyes";
+        overflow: elide;
     }
+    if root.lines != 3 : PartHead { x: 12px; y: at.top; height: at.cell-h; text: "Part"; }
+    if root.lines != 3 : PartHead { x: 140px; y: at.top; height: at.cell-h; text: "Slot"; }
+    for label[c] in root.lines == 3 ? [] : ["Mesh", "Texture", "Normal"] : PartHead {
+        x: at.ids-x + c * 72px;
+        y: at.ids-y;
+        height: at.cell-h;
+        text: label;
+    }
+    if root.lines != 3 : PartHead { x: at.dye-x; y: at.dye-y; height: at.cell-h; text: "Dye masks"; }
 }
 
 component PartsList inherits Rectangle {
-    in property <bool> narrow;
-    property <length> row-h: 26px;
+    in property <int> lines;
+    property <length> row-h: root.lines == 1 ? 26px : root.lines * 19px + 6px;   // PartColumns
     property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
     function move-to(row: int) {
         if CompositeView.parts.length == 0 { return; }
@@ -664,8 +747,8 @@ component PartsList inherits Rectangle {
             horizontal-scrollbar-policy: always-off;
             accessible-label: "Parts";
             content-y <=> CompositeView.parts-scroll-y;
-            for p[i] in CompositeView.parts : Rectangle {
-                height: root.row-h;
+            for p[i] in CompositeView.parts : at := PartColumns {
+                lines: root.lines;
                 background: i == CompositeView.current-part ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
                 accessible-role: list-item;
                 accessible-label: p.name + ", slot " + p.slot + ", mesh " + p.mesh;
@@ -682,49 +765,46 @@ component PartsList inherits Rectangle {
                 }
                 Rectangle { x: 0; width: 2px; background: i == CompositeView.current-part ? Theme.accent : transparent; }
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 16px;
-                    spacing: 8px;
-                    HorizontalLayout {
-                        width: 120px;
-                        spacing: 4px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: p.name;
-                            color: Theme.text;
-                            font-size: Theme.small;
-                            font-family: "Consolas";
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        if p.repeat : Text {
-                            text: "\u{00D7}2";
-                            color: Theme.warning;
-                            font-size: 10px;
-                            vertical-alignment: center;
-                        }
-                    }
+                    x: 12px;
+                    y: at.top;
+                    width: 120px;
+                    height: at.cell-h;
+                    spacing: 4px;
                     Text {
-                        width: root.narrow ? 72px : 84px;
-                        text: p.slot;
-                        color: Theme.muted;
+                        horizontal-stretch: 1;
+                        text: p.name;
+                        color: Theme.text;
                         font-size: Theme.small;
+                        font-family: "Consolas";
+                        font-weight: 600;
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    IdCell { width: 64px; id: p.mesh; what: "mesh"; }
-                    IdCell { width: 64px; id: p.texture; what: "texture"; }
-                    if !root.narrow : IdCell { width: 64px; id: p.normal; what: "normal map"; }
-                    HorizontalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 4px;
-                        IdCell { width: 60px; id: p.dye1; what: "dye mask 1"; }
-                        IdCell { width: 60px; id: p.dye2; what: "dye mask 2"; }
-                        IdCell { width: 60px; id: p.dye3; what: "dye mask 3"; }
-                        IdCell { width: 60px; id: p.dye4; what: "dye mask 4"; }
+                    if p.repeat : Text {
+                        text: "\u{00D7}2";
+                        color: Theme.warning;
+                        font-size: 10px;
+                        vertical-alignment: center;
                     }
                 }
+                Text {
+                    x: 140px;
+                    y: at.top;
+                    width: root.lines == 3 ? parent.width - 156px : at.slot-w;
+                    height: at.cell-h;
+                    text: p.slot;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                IdCell { x: at.ids-x + 0px; y: at.ids-y; width: 64px; height: at.cell-h; id: p.mesh; what: "mesh"; }
+                IdCell { x: at.ids-x + 72px; y: at.ids-y; width: 64px; height: at.cell-h; id: p.texture; what: "texture"; }
+                IdCell { x: at.ids-x + 144px; y: at.ids-y; width: 64px; height: at.cell-h; id: p.normal; what: "normal map"; }
+                IdCell { x: at.dye-x + 0 * at.dye-step; y: at.dye-y; width: at.dye-step - 4px; height: at.cell-h; id: p.dye1; what: "dye mask 1"; }
+                IdCell { x: at.dye-x + 1 * at.dye-step; y: at.dye-y; width: at.dye-step - 4px; height: at.cell-h; id: p.dye2; what: "dye mask 2"; }
+                IdCell { x: at.dye-x + 2 * at.dye-step; y: at.dye-y; width: at.dye-step - 4px; height: at.cell-h; id: p.dye3; what: "dye mask 3"; }
+                IdCell { x: at.dye-x + 3 * at.dye-step; y: at.dye-y; width: at.dye-step - 4px; height: at.cell-h; id: p.dye4; what: "dye mask 4"; }
             }
         }
     }
@@ -749,6 +829,9 @@ component PartsList inherits Rectangle {
 
 // The part on show: its mesh drawn with its texture, and the texture alone.
 component PartPreview inherits Rectangle {
+    property <bool> single: root.width < 440px;   // room for one picture and its buttons
+    property <bool> texture;
+    property <length> picture-w: root.single ? root.width - 16px : (root.width - 24px) / 2;
     background: Theme.bg;
     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
     if !CompositeView.has-preview : Text {
@@ -773,6 +856,7 @@ component PartPreview inherits Rectangle {
                 font-weight: 600;
                 font-family: "Consolas";
                 vertical-alignment: center;
+                overflow: elide;
             }
             Text {
                 horizontal-stretch: 1;
@@ -783,11 +867,19 @@ component PartPreview inherits Rectangle {
                 overflow: elide;
             }
         }
+        if root.single : HorizontalLayout {
+            height: 28px;
+            spacing: 4px;
+            CmTab { label: "Mesh"; current: !root.texture; clicked => { root.texture = false; } }
+            CmTab { label: "Texture"; current: root.texture; clicked => { root.texture = true; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
         HorizontalLayout {
             spacing: 8px;
-            VerticalLayout {
+            if !root.single || !root.texture : VerticalLayout {
+                width: root.picture-w;
                 spacing: 4px;
-                ImageViewer { slot: CompositeView.mesh-slot; compact: true; }
+                ImageViewer { slot: CompositeView.mesh-slot; compact: true; tiny: root.width < 380px || (!root.single && root.width < 760px); }
                 Text {
                     text: CompositeView.preview-mesh-note;
                     color: Theme.muted;
@@ -795,9 +887,10 @@ component PartPreview inherits Rectangle {
                     overflow: elide;
                 }
             }
-            VerticalLayout {
+            if !root.single || root.texture : VerticalLayout {
+                width: root.picture-w;
                 spacing: 4px;
-                ImageViewer { slot: CompositeView.texture-slot; compact: true; }
+                ImageViewer { slot: CompositeView.texture-slot; compact: true; tiny: root.width < 380px || (!root.single && root.width < 760px); }
                 Text {
                     text: CompositeView.preview-texture-note;
                     color: Theme.muted;
@@ -884,8 +977,25 @@ component VariantList inherits Rectangle {
     }
 }
 
+component RaceFilter inherits SearchBox {
+    text <=> CompositeView.filter;
+    placeholder: CompositeView.tab == 1 ? "Filter by name or mesh id" : "Filter by name or part";
+    edited(t) => { CompositeView.filter-edited(t); }
+}
+
+component RaceTabs inherits HorizontalLayout {
+    in property <bool> short;       // without the counts, which the race list has too
+    spacing: 6px;
+    CmTab { y: 0; label: "Overview"; current: CompositeView.tab == 0; clicked => { CompositeView.tab-selected(0); } }
+    CmTab { y: 0; label: root.short ? "Parts" : CompositeView.parts-tab; current: CompositeView.tab == 1; clicked => { CompositeView.tab-selected(1); } }
+    CmTab { y: 0; label: root.short ? "Variants" : CompositeView.variants-tab; current: CompositeView.tab == 2; clicked => { CompositeView.tab-selected(2); } }
+    Rectangle { horizontal-stretch: 1; }
+}
+
 component RaceView inherits Rectangle {
-    property <bool> narrow: root.width < 640px;
+    property <bool> narrow: root.width < 740px;    // the tabs go under the name
+    property <bool> tight: root.width < 440px;     // and the filter under the tabs
+    property <int> part-lines: root.width >= 740px ? 1 : root.width >= 500px ? 2 : 3;
     VerticalLayout {
         // Placed, not sized from its content: its widths follow the card's.
         x: 0;
@@ -894,32 +1004,37 @@ component RaceView inherits Rectangle {
         height: parent.height;
         // The race's name, its tabs and the filter.
         Rectangle {
-            height: 48px;
+            height: !root.narrow ? 48px : root.tight && CompositeView.tab != 0 ? 116px : 80px;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 6px;
+                x: 12px;
+                y: 8px;
+                width: parent.width - 24px;
+                height: 32px;
+                spacing: 12px;
                 Text {
+                    horizontal-stretch: root.narrow ? 1 : 0;
                     text: CompositeView.race-title;
                     color: Theme.text;
                     font-size: Theme.title;
                     font-weight: 600;
                     vertical-alignment: center;
                 }
-                Rectangle { width: 6px; }
-                CmTab { y: 2px; label: "Overview"; current: CompositeView.tab == 0; clicked => { CompositeView.tab-selected(0); } }
-                CmTab { y: 2px; label: CompositeView.parts-tab; current: CompositeView.tab == 1; clicked => { CompositeView.tab-selected(1); } }
-                CmTab { y: 2px; label: CompositeView.variants-tab; current: CompositeView.tab == 2; clicked => { CompositeView.tab-selected(2); } }
-                Rectangle { horizontal-stretch: 1; }
-                if CompositeView.tab != 0 : SearchBox {
-                    width: root.narrow ? 150px : 220px;
-                    text <=> CompositeView.filter;
-                    placeholder: CompositeView.tab == 1 ? "Filter by name or mesh id" : "Filter by name or part";
-                    edited(t) => { CompositeView.filter-edited(t); }
-                }
+                if !root.narrow : RaceTabs { horizontal-stretch: 1; padding-top: 2px; }
+                if CompositeView.tab != 0 && !root.tight : RaceFilter { width: 220px; }
+            }
+            if root.narrow : RaceTabs {
+                x: 12px;
+                y: 44px;
+                width: parent.width - 24px;
+                height: 28px;
+                short: root.tight;
+            }
+            if CompositeView.tab != 0 && root.tight : RaceFilter {
+                x: 12px;
+                y: 78px;
+                width: parent.width - 24px;
+                height: 30px;
             }
         }
         if CompositeView.tab == 0 : Sections {
@@ -929,11 +1044,21 @@ component RaceView inherits Rectangle {
         }
         if CompositeView.tab == 1 : VerticalLayout {
             vertical-stretch: 1;
-            PartsHeader { narrow: root.narrow; }
-            PartsList { vertical-stretch: 1; narrow: root.narrow; }
-            PartPreview { height: max(180px, min(300px, root.height * 0.42)); }
+            PartsHeader { lines: root.part-lines; }
+            PartsList { vertical-stretch: 1; lines: root.part-lines; }
+            PartPreview { height: root.tight ? max(170px, min(260px, root.height * 0.36)) : max(180px, min(300px, root.height * 0.42)); }
         }
-        if CompositeView.tab == 2 : HorizontalLayout {
+        if CompositeView.tab == 2 && root.tight : VerticalLayout {
+            vertical-stretch: 1;
+            VariantList { vertical-stretch: 1; }
+            Rectangle { height: 1px; background: Theme.hairline; }
+            Sections {
+                height: root.height * 0.42;
+                sections: CompositeView.variant-detail;
+                scroll-y <=> CompositeView.detail-scroll-y;
+            }
+        }
+        if CompositeView.tab == 2 && !root.tight : HorizontalLayout {
             vertical-stretch: 1;
             VariantList { width: max(220px, root.width * 0.42); }
             Rectangle { width: 1px; background: Theme.hairline; }

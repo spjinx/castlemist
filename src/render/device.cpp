@@ -8,8 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <d3dcompiler.h>
 
+#include "castlemist/render/device_maker.h"
+#include "detail/shader_compile.h"
 #include "detail/shaders.h"
 
 namespace castlemist::render {
@@ -20,7 +21,11 @@ void create_targets() {
     ComPtr<ID3D11Texture2D> back;
     if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&back)))) return;
     g_dev->CreateRenderTargetView(back.Get(), nullptr, &g_rtv);
+    create_frame_targets();
+}
 
+void create_frame_targets() {
+    g_dsv.Reset();
     D3D11_TEXTURE2D_DESC dd{};
     dd.Width = static_cast<UINT>(g_w);
     dd.Height = static_cast<UINT>(g_h);
@@ -97,15 +102,7 @@ bool create_device(HWND hwnd) {
     sc.SampleDesc.Count = 1;
     sc.Windowed = TRUE;
     sc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    D3D_FEATURE_LEVEL got{};
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, ARRAYSIZE(levels),
-                                               D3D11_SDK_VERSION, &sc, &g_swap, &g_dev, &got, &g_ctx);
-    if (FAILED(hr)) {
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, ARRAYSIZE(levels),
-                                           D3D11_SDK_VERSION, &sc, &g_swap, &g_dev, &got, &g_ctx);
-    }
-    return SUCCEEDED(hr);
+    return SUCCEEDED(make_device(sc, &g_swap, &g_dev, &g_ctx));
 }
 
 // Fullscreen post-process: brighten the (correct but dark) game-shader output.
@@ -114,10 +111,10 @@ bool create_device(HWND hwnd) {
 // gamma to lift midtones. Kept LDR-safe with saturate().
 
 bool init_pipeline() {
-    ComPtr<ID3DBlob> vsb, psb, err;
-    if (FAILED(D3DCompile(shaders::kModel, std::strlen(shaders::kModel), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vsb, &err)))
+    ComPtr<ID3DBlob> vsb, psb;
+    if (FAILED(compile_shader(shaders::kModel, "VSMain", "vs_5_0", &vsb)))
         return false;
-    if (FAILED(D3DCompile(shaders::kModel, std::strlen(shaders::kModel), nullptr, nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psb, &err)))
+    if (FAILED(compile_shader(shaders::kModel, "PSMain", "ps_5_0", &psb)))
         return false;
     if (FAILED(g_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_vs))) return false;
     if (FAILED(g_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g_ps))) return false;
@@ -127,13 +124,13 @@ bool init_pipeline() {
         if (const char* e = std::getenv("GW2_POSTEXP"))   { double v = std::atof(e); if (v > 0.01) { g_post_exp = (float)v; g_post_exp_env = true; } }
         if (const char* e = std::getenv("GW2_POSTAMB"))   { double v = std::atof(e); if (v >= 0)   g_post_amb = (float)v; }
         if (const char* e = std::getenv("GW2_POSTGAMMA")) { double v = std::atof(e); if (v > 0.05) g_post_gamma = (float)v; }
-        ComPtr<ID3DBlob> pvs, pps, perr;
-        if (SUCCEEDED(D3DCompile(shaders::kPost, std::strlen(shaders::kPost), nullptr, nullptr, nullptr, "VSPost", "vs_5_0", 0, 0, &pvs, &perr)) &&
-            SUCCEEDED(D3DCompile(shaders::kPost, std::strlen(shaders::kPost), nullptr, nullptr, nullptr, "PSPost", "ps_5_0", 0, 0, &pps, &perr)) &&
+        ComPtr<ID3DBlob> pvs, pps;
+        if (SUCCEEDED(compile_shader(shaders::kPost, "VSPost", "vs_5_0", &pvs)) &&
+            SUCCEEDED(compile_shader(shaders::kPost, "PSPost", "ps_5_0", &pps)) &&
             SUCCEEDED(g_dev->CreateVertexShader(pvs->GetBufferPointer(), pvs->GetBufferSize(), nullptr, &g_postVS)) &&
             SUCCEEDED(g_dev->CreatePixelShader(pps->GetBufferPointer(), pps->GetBufferSize(), nullptr, &g_postPS))) {
             ComPtr<ID3DBlob> bps;
-            if (SUCCEEDED(D3DCompile(shaders::kPost, std::strlen(shaders::kPost), nullptr, nullptr, nullptr, "PSBehind", "ps_5_0", 0, 0, &bps, &perr)))
+            if (SUCCEEDED(compile_shader(shaders::kPost, "PSBehind", "ps_5_0", &bps)))
                 g_dev->CreatePixelShader(bps->GetBufferPointer(), bps->GetBufferSize(), nullptr, &g_behindPS);
             D3D11_BUFFER_DESC pd{};
             pd.Usage = D3D11_USAGE_DYNAMIC;
@@ -144,7 +141,7 @@ bool init_pipeline() {
         }
     }
 
-    const D3D11_INPUT_ELEMENT_DESC il[] = {
+    D3D11_INPUT_ELEMENT_DESC il[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -154,6 +151,10 @@ bool init_pipeline() {
         {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 128, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     if (FAILED(g_dev->CreateInputLayout(il, 7, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g_il))) return false;
+    for (UINT set = 1; set < 8; ++set) {
+        il[4].AlignedByteOffset = 48 + 8 * set;
+        if (FAILED(g_dev->CreateInputLayout(il, 7, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g_ilUv.set[set - 1]))) return false;
+    }
 
     D3D11_BUFFER_DESC cbd{};
     cbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -199,11 +200,9 @@ bool init_pipeline() {
     g_dev->CreateDepthStencilState(&dsk, &g_dssNoDepth);
 
     // Skeleton overlay pipeline (coloured line list).
-    ComPtr<ID3DBlob> lvsb, lpsb, lerr;
-    if (SUCCEEDED(D3DCompile(shaders::kLine, std::strlen(shaders::kLine), nullptr, nullptr, nullptr, "VSLine", "vs_5_0", 0, 0,
-                             &lvsb, &lerr)) &&
-        SUCCEEDED(D3DCompile(shaders::kLine, std::strlen(shaders::kLine), nullptr, nullptr, nullptr, "PSLine", "ps_5_0", 0, 0,
-                             &lpsb, &lerr))) {
+    ComPtr<ID3DBlob> lvsb, lpsb;
+    if (SUCCEEDED(compile_shader(shaders::kLine, "VSLine", "vs_5_0", &lvsb)) &&
+        SUCCEEDED(compile_shader(shaders::kLine, "PSLine", "ps_5_0", &lpsb))) {
         g_dev->CreateVertexShader(lvsb->GetBufferPointer(), lvsb->GetBufferSize(), nullptr, &g_lineVs);
         g_dev->CreatePixelShader(lpsb->GetBufferPointer(), lpsb->GetBufferSize(), nullptr, &g_linePs);
         const D3D11_INPUT_ELEMENT_DESC lil[] = {
@@ -217,11 +216,9 @@ bool init_pipeline() {
     // deliberately identical to kModel's, so g_il (built below from VSMain's
     // reflection) is reused as-is -- no separate input layout.
     {
-        ComPtr<ID3DBlob> hvsb, hpsb, herr;
-        if (SUCCEEDED(D3DCompile(shaders::kHighlight, std::strlen(shaders::kHighlight), nullptr, nullptr, nullptr,
-                                 "VSHighlight", "vs_5_0", 0, 0, &hvsb, &herr)) &&
-            SUCCEEDED(D3DCompile(shaders::kHighlight, std::strlen(shaders::kHighlight), nullptr, nullptr, nullptr,
-                                 "PSHighlight", "ps_5_0", 0, 0, &hpsb, &herr))) {
+        ComPtr<ID3DBlob> hvsb, hpsb;
+        if (SUCCEEDED(compile_shader(shaders::kHighlight, "VSHighlight", "vs_5_0", &hvsb)) &&
+            SUCCEEDED(compile_shader(shaders::kHighlight, "PSHighlight", "ps_5_0", &hpsb))) {
             g_dev->CreateVertexShader(hvsb->GetBufferPointer(), hvsb->GetBufferSize(), nullptr, &g_hiVs);
             g_dev->CreatePixelShader(hpsb->GetBufferPointer(), hpsb->GetBufferSize(), nullptr, &g_hiPs);
         }
@@ -231,11 +228,9 @@ bool init_pipeline() {
     // (debug_view.cpp, color_by_drawable), so a session that never uses it pays nothing.
 
     // Gizmo / grid / world-axis pipeline (position + per-vertex color line list).
-    ComPtr<ID3DBlob> gvsb, gpsb, gerr;
-    if (SUCCEEDED(D3DCompile(shaders::kGizmo, std::strlen(shaders::kGizmo), nullptr, nullptr, nullptr, "VSGiz", "vs_5_0", 0, 0,
-                             &gvsb, &gerr)) &&
-        SUCCEEDED(D3DCompile(shaders::kGizmo, std::strlen(shaders::kGizmo), nullptr, nullptr, nullptr, "PSGiz", "ps_5_0", 0, 0,
-                             &gpsb, &gerr))) {
+    ComPtr<ID3DBlob> gvsb, gpsb;
+    if (SUCCEEDED(compile_shader(shaders::kGizmo, "VSGiz", "vs_5_0", &gvsb)) &&
+        SUCCEEDED(compile_shader(shaders::kGizmo, "PSGiz", "ps_5_0", &gpsb))) {
         g_dev->CreateVertexShader(gvsb->GetBufferPointer(), gvsb->GetBufferSize(), nullptr, &g_gizVs);
         g_dev->CreatePixelShader(gpsb->GetBufferPointer(), gpsb->GetBufferSize(), nullptr, &g_gizPs);
         const D3D11_INPUT_ELEMENT_DESC gil[] = {
@@ -264,11 +259,11 @@ bool init_pipeline() {
     // ---- light pre-pass shaders + sun/ambient cbuffer (Option 2 lighting) ----
     if (const char* e = std::getenv("GW2_LIGHTPREPASS")) g_lightprepass_on = std::atoi(e) != 0;
     {
-        ComPtr<ID3DBlob> nvsb, npsb, lvsb2, lpsb2, lerr2;
-        if (SUCCEEDED(D3DCompile(shaders::kNormalGBuffer, std::strlen(shaders::kNormalGBuffer), nullptr, nullptr, nullptr, "VSNrm", "vs_5_0", 0, 0, &nvsb, &lerr2)) &&
-            SUCCEEDED(D3DCompile(shaders::kNormalGBuffer, std::strlen(shaders::kNormalGBuffer), nullptr, nullptr, nullptr, "PSNrm", "ps_5_0", 0, 0, &npsb, &lerr2)) &&
-            SUCCEEDED(D3DCompile(shaders::kLightAccum, std::strlen(shaders::kLightAccum), nullptr, nullptr, nullptr, "VSFS", "vs_5_0", 0, 0, &lvsb2, &lerr2)) &&
-            SUCCEEDED(D3DCompile(shaders::kLightAccum, std::strlen(shaders::kLightAccum), nullptr, nullptr, nullptr, "PSLight", "ps_5_0", 0, 0, &lpsb2, &lerr2))) {
+        ComPtr<ID3DBlob> nvsb, npsb, lvsb2, lpsb2;
+        if (SUCCEEDED(compile_shader(shaders::kNormalGBuffer, "VSNrm", "vs_5_0", &nvsb)) &&
+            SUCCEEDED(compile_shader(shaders::kNormalGBuffer, "PSNrm", "ps_5_0", &npsb)) &&
+            SUCCEEDED(compile_shader(shaders::kLightAccum, "VSFS", "vs_5_0", &lvsb2)) &&
+            SUCCEEDED(compile_shader(shaders::kLightAccum, "PSLight", "ps_5_0", &lpsb2))) {
             g_dev->CreateVertexShader(nvsb->GetBufferPointer(), nvsb->GetBufferSize(), nullptr, &g_nrmVs);
             g_dev->CreatePixelShader(npsb->GetBufferPointer(), npsb->GetBufferSize(), nullptr, &g_nrmPs);
             g_dev->CreateVertexShader(lvsb2->GetBufferPointer(), lvsb2->GetBufferSize(), nullptr, &g_lightVs);
@@ -292,13 +287,13 @@ bool init_pipeline() {
     if (const char* e = std::getenv("GW2_WIND")) g_fxWindGust = (float)std::atof(e);
     if (const char* e = std::getenv("GW2_WINDDIR")) { float x,y,z; if (sscanf(e, "%f,%f,%f", &x,&y,&z) == 3) g_fxWindDir = norm({x,y,z}); }
     {
-        ComPtr<ID3DBlob> pvsb, ppsb, perr;
-        if (SUCCEEDED(D3DCompile(shaders::kParticle, std::strlen(shaders::kParticle), nullptr, nullptr, nullptr, "VSPart", "vs_5_0", 0, 0, &pvsb, &perr)) &&
-            SUCCEEDED(D3DCompile(shaders::kParticle, std::strlen(shaders::kParticle), nullptr, nullptr, nullptr, "PSPart", "ps_5_0", 0, 0, &ppsb, &perr))) {
+        ComPtr<ID3DBlob> pvsb, ppsb;
+        if (SUCCEEDED(compile_shader(shaders::kParticle, "VSPart", "vs_5_0", &pvsb)) &&
+            SUCCEEDED(compile_shader(shaders::kParticle, "PSPart", "ps_5_0", &ppsb))) {
             g_dev->CreateVertexShader(pvsb->GetBufferPointer(), pvsb->GetBufferSize(), nullptr, &g_partVs);
             g_dev->CreatePixelShader(ppsb->GetBufferPointer(), ppsb->GetBufferSize(), nullptr, &g_partPs);
             ComPtr<ID3DBlob> psb2;
-            if (SUCCEEDED(D3DCompile(shaders::kParticle, std::strlen(shaders::kParticle), nullptr, nullptr, nullptr, "PSPartStraight", "ps_5_0", 0, 0, &psb2, &perr)))
+            if (SUCCEEDED(compile_shader(shaders::kParticle, "PSPartStraight", "ps_5_0", &psb2)))
                 g_dev->CreatePixelShader(psb2->GetBufferPointer(), psb2->GetBufferSize(), nullptr, &g_partPsStraight);
             D3D11_INPUT_ELEMENT_DESC il[] = {
                 {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -357,24 +352,43 @@ ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w,
     return out;
 }
 
-// Half-resolution SRV: box-downsamples the RGBA to w/2 x h/2 and uploads it. GW2's
-// "reduced" texture sibling is essentially the half-size version, so this is the
-// per-submesh "reduced texture" option without a second dat decode. Falls back to a
-// full-res SRV when the texture is already tiny.
-ComPtr<ID3D11ShaderResourceView> make_srv_half(const std::vector<uint8_t>& px, int w, int h) {
-    if (px.empty() || w <= 2 || h <= 2) return make_srv(px, w, h);
+// Half-resolution SRV of a make_srv() texture: box-downsamples its RGBA to w/2 x h/2 and
+// uploads it. GW2's "reduced" texture sibling is essentially the half-size version, so this is
+// the per-submesh "reduced texture" option without a second dat decode. The full-res one itself
+// when the texture is already tiny, null when it could not be made (the draw then uses the
+// full one). Reads the pixels back, so only for what a view asks for.
+ComPtr<ID3D11ShaderResourceView> make_srv_half(ID3D11ShaderResourceView* full) {
+    ComPtr<ID3D11ShaderResourceView> same(full);
+    if (!full) return same;
+    ComPtr<ID3D11Resource> res;
+    full->GetResource(&res);
+    ComPtr<ID3D11Texture2D> tex, staging;
+    if (FAILED(res.As(&tex))) return nullptr;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    const int w = static_cast<int>(td.Width), h = static_cast<int>(td.Height);
+    if (w <= 2 || h <= 2) return same;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &staging))) return nullptr;
+    g_ctx->CopyResource(staging.Get(), tex.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return nullptr;
+    const uint8_t* px = static_cast<const uint8_t*>(map.pData);
     int hw = w / 2, hh = h / 2;
     std::vector<uint8_t> out((size_t)hw * hh * 4);
     for (int y = 0; y < hh; ++y) {
         for (int x = 0; x < hw; ++x) {
             int sx = x * 2, sy = y * 2;
             for (int c = 0; c < 4; ++c) {
-                int s = px[((size_t)sy * w + sx) * 4 + c] + px[((size_t)sy * w + sx + 1) * 4 + c] +
-                        px[((size_t)(sy + 1) * w + sx) * 4 + c] + px[((size_t)(sy + 1) * w + sx + 1) * 4 + c];
+                const uint8_t *a = px + (size_t)sy * map.RowPitch + (size_t)sx * 4, *b = a + map.RowPitch;
+                int s = a[c] + a[4 + c] + b[c] + b[4 + c];
                 out[((size_t)y * hw + x) * 4 + c] = (uint8_t)(s >> 2);
             }
         }
     }
+    g_ctx->Unmap(staging.Get(), 0);
     return make_srv(out, hw, hh);
 }
 
@@ -447,6 +461,7 @@ void shutdown() {
     g_partVb.Reset(); g_partVbCap = 0;
     g_partCb.Reset(); g_partIl.Reset(); g_partPs.Reset(); g_partPsStraight.Reset(); g_partVs.Reset();
     g_blendAdd.Reset(); g_softDisc.Reset();
+    g_backPS.Reset(); g_backCB.Reset();
     g_island_srv.Reset();
     g_bonePaletteSRV.Reset();
     g_bonePalette.Reset();
@@ -458,7 +473,7 @@ void shutdown() {
     g_blendAlpha.Reset(); g_blendOpaque.Reset();
     g_dssNoWrite.Reset(); g_dss.Reset();
     g_rsWire.Reset(); g_rsSolid.Reset(); g_rsCullFront.Reset(); g_rsCullBack.Reset();
-    g_samp.Reset(); g_cb.Reset(); g_il.Reset(); g_ps.Reset(); g_vs.Reset();
+    g_samp.Reset(); g_cb.Reset(); g_il.Reset(); g_ilUv = {}; g_ps.Reset(); g_vs.Reset();
     g_postCB.Reset(); g_postPS.Reset(); g_postVS.Reset();
     g_lightCB.Reset(); g_lightPs.Reset(); g_lightVs.Reset(); g_nrmPs.Reset(); g_nrmVs.Reset();
     g_lightSRV.Reset(); g_lightRTV.Reset(); g_lightTex.Reset();

@@ -8,6 +8,7 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/ui/shell_image.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,10 @@ void set_export_enabled(bool enabled) {
     UINT flags = enabled ? MF_ENABLED : (MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_COMPRESSED, flags);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_DECOMPRESSED, flags);
+
+    const bool image = enabled && g_app != nullptr &&
+                       (shell::image_entry_decodable() || (g_app->current_entry().pimg_paged != nullptr));
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_PNG, image ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
 
     bool modelReady = enabled && g_app != nullptr &&
                       g_app->current_entry().kind == PreviewKind::Model && g_app->current_entry().model;

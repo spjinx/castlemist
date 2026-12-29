@@ -6,6 +6,7 @@
 
 #include "internal.h"
 
+#include "castlemist/exportgltf/png_cache.h"
 #include "castlemist/native/granny_anim.hpp"
 
 #include <algorithm>
@@ -119,71 +120,111 @@ std::vector<float> animation_sample_times(float duration, int fps) {
     return sampleTimes;
 }
 
+namespace {
+
+/// One clip's keys as the file holds them: for each joint with a track, its values at every time.
+struct SampledClip {
+    struct Joint {
+        size_t joint;
+        std::vector<float> t, r, s;
+    };
+    std::vector<float> times;
+    std::vector<Joint> joints;
+};
+
+bool plays(const castlemist::granny::Anim& clip) { return clip.valid && clip.duration > 0.0f; }
+
+SampledClip sample_clip(const ModelPreview& model, const castlemist::granny::Anim& clip, int fps) {
+    SampledClip out;
+    std::unordered_map<std::string, size_t> trackByName;
+    for (size_t i = 0; i < clip.tracks.size(); ++i) trackByName[clip.tracks[i].name] = i;
+    out.times = animation_sample_times(clip.duration, fps);
+    const size_t frames = out.times.size();
+    for (size_t ji = 0; ji < model.joints.size(); ++ji) {
+        const ModelJoint& j = model.joints[ji];
+        auto found = trackByName.find(j.name);
+        if (found == trackByName.end()) continue; // no track: node keeps its static bind-pose T/R/S
+        const castlemist::granny::Track& track = clip.tracks[found->second];
+
+        SampledClip::Joint& o = out.joints.emplace_back();
+        o.joint = ji;
+        o.t.reserve(frames * 3);
+        o.r.reserve(frames * 4);
+        o.s.reserve(frames * 3);
+        for (const float time : out.times) {
+            float pos[3] = {j.localPos[0], j.localPos[1], j.localPos[2]};
+            float quat[4] = {j.localQuat[0], j.localQuat[1], j.localQuat[2], j.localQuat[3]};
+            float ss[9]; std::memcpy(ss, j.localScale, sizeof(ss));
+            castlemist::granny::sample(track.pos, time, pos, 3);
+            castlemist::granny::sample(track.ori, time, quat, 4);
+            castlemist::granny::sample(track.sca, time, ss, 9);
+            o.t.insert(o.t.end(), pos, pos + 3);
+            o.r.insert(o.r.end(), quat, quat + 4);
+            o.s.insert(o.s.end(), {ss[0], ss[4], ss[8]});
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 std::vector<GltfEmittedAnimation> write_animations(GltfWriter& w, const ModelPreview& model,
-                                                   const std::vector<JointExportInfo>& joints, int fps) {
+                                                   const std::vector<JointExportInfo>& joints, int fps, bool parallel,
+                                                   const std::atomic<bool>* cancel) {
     std::vector<GltfEmittedAnimation> written;
     if (!model.hasAnimation || model.animClips.empty() || joints.empty()) return written;
     if (fps < 1) fps = 30;
 
+    // Sampled some clips ahead, on all cores; written in order.
+    constexpr size_t kAhead = 64;
+    std::vector<SampledClip> ahead;
+    size_t aheadFirst = 0;
+
     for (size_t clipIdx = 0; clipIdx < model.animClips.size(); ++clipIdx) {
         const castlemist::granny::Anim& clip = model.animClips[clipIdx];
-        if (!clip.valid || clip.duration <= 0.0f) continue;
+        if (clipIdx >= aheadFirst + ahead.size()) {
+            aheadFirst = clipIdx;
+            ahead.clear();
+            ahead.resize(parallel ? std::min(kAhead, model.animClips.size() - clipIdx) : 1);
+            const auto one = [&](size_t i) {
+                const castlemist::granny::Anim& c = model.animClips[aheadFirst + i];
+                if (plays(c)) ahead[i] = sample_clip(model, c, fps);
+            };
+            if (parallel) parallel_for(ahead.size(), one, {}, cancel);
+            else one(0);
+            if (cancel && cancel->load()) return written;
+        }
+        if (!plays(clip)) continue;
+        const SampledClip sampled = std::move(ahead[clipIdx - aheadFirst]);
         // Decided up front by the shared predicate; the times accessor below is still written
         // for a clip that animates no joint, as it always was (the bytes must not change).
         const bool emits = clip_emits_animation(model, clipIdx);
 
-        std::unordered_map<std::string, size_t> trackByName;
-        for (size_t i = 0; i < clip.tracks.size(); ++i) trackByName[clip.tracks[i].name] = i;
+        const size_t frameCount = sampled.times.size();
+        int timesAcc = w.add_accessor(sampled.times.data(), frameCount * sizeof(float), kFloat, "SCALAR", frameCount, 0);
 
-        const std::vector<float> sampleTimes = animation_sample_times(clip.duration, fps);
-        const int frameCount = static_cast<int>(sampleTimes.size());
-        int timesAcc = w.add_accessor(sampleTimes.data(), sampleTimes.size() * sizeof(float), kFloat, "SCALAR",
-                                      sampleTimes.size(), 0);
+        std::string channels, samplers;   // the items of the two JSON lists
+        int samplerCount = 0;
 
-        json channels = json::array();
-        json samplers = json::array();
-
-        for (size_t ji = 0; ji < model.joints.size(); ++ji) {
-            const ModelJoint& j = model.joints[ji];
-            auto found = trackByName.find(j.name);
-            if (found == trackByName.end()) continue; // no track: node keeps its static bind-pose T/R/S
-            const castlemist::granny::Track& track = clip.tracks[found->second];
-
-            std::vector<float> tvals, rvals, svals;
-            tvals.reserve(static_cast<size_t>(frameCount) * 3);
-            rvals.reserve(static_cast<size_t>(frameCount) * 4);
-            svals.reserve(static_cast<size_t>(frameCount) * 3);
-
-            for (int f = 0; f < frameCount; ++f) {
-                float pos[3] = {j.localPos[0], j.localPos[1], j.localPos[2]};
-                float quat[4] = {j.localQuat[0], j.localQuat[1], j.localQuat[2], j.localQuat[3]};
-                float ss[9]; std::memcpy(ss, j.localScale, sizeof(ss));
-                castlemist::granny::sample(track.pos, sampleTimes[static_cast<size_t>(f)], pos, 3);
-                castlemist::granny::sample(track.ori, sampleTimes[static_cast<size_t>(f)], quat, 4);
-                castlemist::granny::sample(track.sca, sampleTimes[static_cast<size_t>(f)], ss, 9);
-                tvals.push_back(pos[0]); tvals.push_back(pos[1]); tvals.push_back(pos[2]);
-                rvals.push_back(quat[0]); rvals.push_back(quat[1]); rvals.push_back(quat[2]); rvals.push_back(quat[3]);
-                svals.push_back(ss[0]); svals.push_back(ss[4]); svals.push_back(ss[8]);
-            }
-
+        for (const SampledClip::Joint& j : sampled.joints) {
             auto add_channel = [&](const char* path, const std::vector<float>& values, const char* type) {
-                int valAcc = w.add_accessor(values.data(), values.size() * sizeof(float), kFloat, type,
-                                            static_cast<size_t>(frameCount), 0);
-                samplers.push_back(json{{"input", timesAcc}, {"output", valAcc}, {"interpolation", "LINEAR"}});
-                int samplerIdx = static_cast<int>(samplers.size()) - 1;
-                channels.push_back(json{{"sampler", samplerIdx},
-                                        {"target", {{"node", joints[ji].nodeIndex}, {"path", path}}}});
+                int valAcc = w.add_accessor(values.data(), values.size() * sizeof(float), kFloat, type, frameCount, 0);
+                const char* comma = samplerCount ? "," : "";
+                samplers += comma + (R"({"input":)" + std::to_string(timesAcc)) + R"(,"interpolation":"LINEAR","output":)" +
+                            std::to_string(valAcc) + '}';
+                channels += comma + (R"({"sampler":)" + std::to_string(samplerCount++)) + R"(,"target":{"node":)" +
+                            std::to_string(joints[j.joint].nodeIndex) + R"(,"path":")" + path + "\"}}";
             };
-            add_channel("translation", tvals, "VEC3");
-            add_channel("rotation", rvals, "VEC4");
-            add_channel("scale", svals, "VEC3");
+            add_channel("translation", j.t, "VEC3");
+            add_channel("rotation", j.r, "VEC4");
+            add_channel("scale", j.s, "VEC3");
         }
 
         if (emits != !channels.empty()) std::abort();  // the predicate and the channels must agree
         if (emits) {
             std::string clipName = sanitize_name(clip.name.empty() ? ("Clip_" + std::to_string(clipIdx)) : clip.name);
             written.push_back({clipIdx, clipName});
-            w.add_animation(json{{"name", clipName}, {"channels", channels}, {"samplers", samplers}});
+            w.add_animation(clipName, channels, samplers);
         }
     }
     return written;

@@ -16,8 +16,11 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
+
+struct sqlite3;
 
 namespace castlemist::db {
 
@@ -39,6 +42,31 @@ namespace castlemist::db {
 
 bool open(const std::wstring& db_path, std::string& err);
 void close();
+
+/// While one of these lives, this thread's load_meta_map(), load_size_map(),
+/// load_catalog_entries(), load_model_words() and load_model_asset_paths() read the open
+/// index through a connection of their own. Two threads that each read all entries through
+/// the shared one take turns at every row, and take several times as long.
+class OwnConnection {
+public:
+    OwnConnection();
+    ~OwnConnection();
+    OwnConnection(const OwnConnection&) = delete;
+    OwnConnection& operator=(const OwnConnection&) = delete;
+
+private:
+    ::sqlite3* db_ = nullptr;   ///< null: the shared one serves
+};
+
+/// While one of these lives, this thread's reads of the index end within a moment once
+/// @p stop is true, as reads that failed. For a worker that must not hold up closing.
+class StopReads {
+public:
+    explicit StopReads(const std::atomic<bool>& stop);
+    ~StopReads();
+    StopReads(const StopReads&) = delete;
+    StopReads& operator=(const StopReads&) = delete;
+};
 bool is_open();
 /// Compares the destination with the file actually held by the current connection.
 bool is_open_file(const std::wstring& path);
@@ -139,6 +167,32 @@ std::vector<std::string> containers();  // distinct non-empty container, sorted
 /// in-memory lookup for the list columns (one query, no per-row round trips).
 void load_meta_map(const std::function<void(uint32_t base_id, const char* type, const char* container)>& cb);
 
+/// load_meta_map() and load_size_map() in one pass over the entries, and nothing else:
+/// the list waits for this one (load_catalog_entries() also looks up every model's chunks).
+void load_list_columns(
+    const std::function<void(uint32_t base_id, const char* type, const char* container, long long size)>& cb);
+
+/// The container of every entry, read in one pass. For a caller that asks about thousands of
+/// files: lookup() goes to the disk for each one. Holds about 2 bytes per entry.
+class ContainerTable {
+public:
+    /// "" for an entry without a container or outside the index.
+    const std::string& operator[](uint32_t base_id) const {
+        return names_[base_id < of_.size() ? of_[base_id] : 0];
+    }
+    /// Tells the two apart: "" for an entry without a container (a texture), nullopt for one outside the index.
+    std::optional<std::string> find(uint32_t base_id) const {
+        const uint16_t place = base_id < of_.size() ? of_[base_id] : 0;
+        return place ? std::optional<std::string>(names_[place]) : std::nullopt;
+    }
+    friend ContainerTable load_containers();
+
+private:
+    std::vector<std::string> names_{"", ""};  // names_[0] = not in the index, [1] = no container
+    std::vector<uint16_t> of_;                       // by base_id: a place in names_
+};
+ContainerTable load_containers();
+
 /// Streams every (base_id, size_final) row -- the REAL decompressed size, which the
 /// MFT header does not carry for compressed entries (its uncompressed_size field is
 /// 0 whenever comp_flag != 0). Lets the browser show/sort a true "Uncompressed"
@@ -219,7 +273,12 @@ bool load_catalog_entries(const std::function<void(const CatalogEntryRow& row)>&
 /// @brief What the browser's category tree files an entry by (index_builder.h
 /// EntryClues::kind, width and height), for every entry that has a row. Nothing unless
 /// status().fact_tables.
+/// A model's kind is its parts only.
 bool load_entry_facts(const std::function<void(uint32_t base_id, const char* kind, uint32_t width, uint32_t height)>& cb);
+
+/// The artist's own words for a model ("skullpile"), by base id: a guess at what it is,
+/// never its name. Nothing for an index from before clue revision 7.
+bool load_model_words(const std::function<void(uint32_t base_id, const char* words)>& cb);
 
 /// The base ids of the files the archive's bitmap font tables (AFNT) reference, each once
 /// (entry_links joined to the file-id table). Nothing unless status().fact_tables.
@@ -232,6 +291,17 @@ bool load_string_languages(const std::function<void(uint32_t base_id, int langua
 
 /// The model base ids and external rig file ids stored in entry_links, in base-id order.
 bool load_model_rig_links(const std::function<void(uint32_t base_id, uint32_t rig_file_id)>& cb);
+
+/// The fingerprint of every model with meshes (extract/model_similar.h reads the bytes, valid
+/// during the callback only) and the entry that holds its skeleton when that is another file
+/// (else 0), in base-id order. Nothing for an index from before clue revision 8. False when
+/// the index could not be read, or changed. Call on a worker.
+bool load_model_shapes(const std::function<void(uint32_t base_id, std::span<const uint8_t> shape, uint32_t rig_base)>& cb);
+/// Per entry of @p base_ids, the texture entries its materials use, ascending and each once.
+/// No value when the index could not be read. Call on a worker.
+std::optional<std::vector<std::vector<uint32_t>>> model_texture_bases(const std::vector<uint32_t>& base_ids);
+/// Per entry of @p base_ids, its lowest file id (0 = none). Otherwise as model_texture_bases().
+std::optional<std::vector<uint32_t>> lowest_file_ids(const std::vector<uint32_t>& base_ids);
 
 /// Streams (base_id, width, height) of every texture entry's first surface
 /// (texture_metadata). Nothing unless status().texture_tables.

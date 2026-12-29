@@ -59,13 +59,13 @@ bool is_gw2_profession(const std::string& name);
 /// --out, --index, --cmap) are recorded only with `identity`, and then as their
 /// base name: never a path.
 /// Free text is projected the same way with or without `identity` (a path can
-/// be typed anywhere): --sliders keeps only face_slider_names() entries
+/// be typed anywhere): --sliders keeps only known slider names (face::known_slider_name)
 /// ("slidersWithheld" counts the rest), and --clips is "all" / "locomotion" or
 /// {"prefixes": <count>} (the sidecar lists the clips they selected).
 nlohmann::json research_cli_record(const std::map<std::string, std::string>& args, bool identity);
 
 /// The applied look as the sidecar records it (`saved`: it came from the look
-/// store): every setting, with `sliders` holding only face_slider_names()
+/// store): every setting, with `sliders` holding only known slider name
 /// entries ("slidersWithheld" counts the others, which no morph reads).
 nlohmann::json research_look_record(const character::CharacterLook& look, bool saved);
 

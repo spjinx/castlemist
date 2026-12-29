@@ -8,7 +8,7 @@
 //
 // The GW2 MODL struct template does not (yet) define the ModelClothData chunk,
 // so a model's real per-cloth pin/constraint data cannot be pulled from file
-// here. Instead the bridge auto-pins the top band of the mesh (GW2 is Z-up) and
+// here. Instead the bridge auto-pins the top band of the mesh (up is -Z) and
 // simulates the whole mesh as cloth using the exact solver + its real
 // area-weighted / index-buffer normal rebuild. When cloth-chunk extraction is
 // added, feed loadModelClothData()'s ClothLoadResult into buildFromClothData().
@@ -25,7 +25,7 @@ namespace castlemist::cloth {
 class ClothSim {
 public:
     /// Build a cloth from a mesh. Pins the band of verts within `pinFraction` of
-    /// the maximum extent along `pinAxis` (0=X,1=Y,2=Z; Z-up => 2 pins the top),
+    /// the minimum extent along `pinAxis` (0=X,1=Y,2=Z; up is -Z => 2 pins the top),
     /// so the sheet hangs from that edge. Returns false if the mesh is unusable
     /// (too few verts, or no verts fall in the pin band).
     bool buildFromMesh(const ModelMeshCPU& mesh, int pinAxis = 2, float pinFraction = 0.12f);

@@ -124,7 +124,9 @@ void world_fog_ramp_off(float& start, float& end);
 /// (world_draw.cpp screen_lod: radius / distance above 0.20 -> 0, 0.06 -> 1,
 /// 0.02 -> 2, else 3), clamped to the model's @p lodCount LODs. 0 when
 /// @p lodCount <= 1 or the distance is not finite.
-int game_lod(float radiusW, float d2, int lodCount);
+/// @p switchAt (InstCPU::lodAt): nearer than the game's own two switch distances, measured
+/// to the sphere's edge, it keeps the game's finer LOD, unless it is a speck on screen.
+int game_lod(float radiusW, float d2, int lodCount, const float* switchAt = nullptr);
 
 /// @name In-game animated props (docs/research/map-game-look-plan.md §8)
 /// How a placement that plays a clip draws on its AMAT's game shaders. What

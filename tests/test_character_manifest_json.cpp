@@ -115,3 +115,14 @@ CM_TEST(manifest_json, token_is_hex_string) {
     nlohmann::json j = manifest_to_json(sample());
     CHECK_EQ(j["pieces"][0]["skin_token"].get<std::string>(), std::string("0x00000348C28A32A3"));
 }
+
+CM_TEST(manifest_json, an_infusion_is_there_only_when_one_is_worn) {
+    CharacterManifest m = sample();
+    CHECK(manifest_to_json(m).dump().find("infusion") == std::string::npos);
+    CHECK_EQ(manifest_from_json(manifest_to_json(m)).infusion, 0u);
+    m.infusion = 79639;
+    m.infusion_name = "Some Infusion";
+    const CharacterManifest b = manifest_from_json(manifest_to_json(m));
+    CHECK_EQ(b.infusion, 79639u);
+    CHECK_EQ(b.infusion_name, std::string("Some Infusion"));
+}

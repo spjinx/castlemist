@@ -27,20 +27,20 @@ did.
 ## Names and search
 
 **The Name column is empty.**
-The content map isn't built yet. Run **Tools > Download all game names**. It
-needs the index.
+The content map isn't built yet. Open **Tools > Decode Chat Link...** and press
+**Rebuild map**. It needs the index.
 
 **Names fill in slowly as I scroll.**
-Run **Tools > Download all game names** once. After that they come from the
-cache.
+Those names are locked in the game's data. They come from the GW2 API. To get
+them all at once, run **Tools > Download all game names**. This is optional.
 
 **"Game names stopped early (...)".**
 The reason is in the brackets, usually no internet or the API is down. Run it
 again later. It picks up where it stopped.
 
 **A name search finds nothing.**
-Names must be downloaded first. Text that is only numbers searches by ID:
-add a word.
+Some names are locked in the game's data. The optional **Tools > Download all
+game names** adds them. Text that is only numbers searches by ID: add a word.
 
 **New items from a patch have no name.**
 Rebuild the content map (**Tools > Decode Chat Link... > Rebuild map**), then

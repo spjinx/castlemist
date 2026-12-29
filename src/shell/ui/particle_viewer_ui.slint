@@ -412,6 +412,11 @@ export component ParticleViewer inherits Window {
 
     in-out property <length> list-width: 496px;
     in-out property <length> side-width: 392px;
+    // What the window has room for: both columns give way before the preview does.
+    property <length> side-w: min(root.side-width, max(300px, root.width - 700px));
+    property <length> list-w: min(root.list-width, max(320px, root.width - root.side-w - 380px));
+    // Too little room for every word under the preview.
+    property <bool> tight: root.width - root.side-w - root.list-w < 560px;
     property <length> list-drag-start;
     property <length> side-drag-start;
     property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
@@ -494,7 +499,7 @@ export component ParticleViewer inherits Window {
 
             // The list
             Rectangle {
-                width: root.list-width;
+                width: root.list-w;
                 background: Theme.bg;
                 VerticalLayout {
                     Rectangle {
@@ -503,7 +508,7 @@ export component ParticleViewer inherits Window {
                         Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
                         for c[ci] in root.columns : Text {
                             x: 12px + c.x;
-                            width: ci == root.columns.length - 1 ? max(c.width, root.list-width - 22px - c.x) : c.width - 6px;
+                            width: ci == root.columns.length - 1 ? max(c.width, root.list-w - 22px - c.x) : c.width - 6px;
                             height: parent.height;
                             text: c.title;
                             color: Theme.muted;
@@ -547,10 +552,10 @@ export component ParticleViewer inherits Window {
                                     Rectangle { x: 0; width: 2px; background: i == root.current-row ? Theme.accent : transparent; }
                                     for cell[ci] in row.cells : Text {
                                         x: 12px + root.columns[ci].x;
-                                        width: ci == root.columns.length - 1 ? max(root.columns[ci].width, root.list-width - 22px - root.columns[ci].x) : root.columns[ci].width - 6px;
+                                        width: ci == root.columns.length - 1 ? max(root.columns[ci].width, root.list-w - 22px - root.columns[ci].x) : root.columns[ci].width - 6px;
                                         height: parent.height;
                                         text: cell;
-                                        color: ci == 0 ? Theme.text : cell == "0" ? Theme.hairline.brighter(40%) : Theme.muted;
+                                        color: ci == 0 ? Theme.text : cell == "0" ? Theme.edge(40%) : Theme.muted;
                                         font-size: Theme.body;
                                         vertical-alignment: center;
                                         overflow: elide;
@@ -580,8 +585,8 @@ export component ParticleViewer inherits Window {
                 }
             }
             Splitter {
-                drag-started => { root.list-drag-start = root.list-width; }
-                dragged(d) => { root.list-width = clamp(root.list-drag-start + d, 320px, max(320px, root.width - root.side-width - 380px)); }
+                drag-started => { root.list-drag-start = root.list-w; }
+                dragged(d) => { root.list-width = clamp(root.list-drag-start + d, 320px, max(320px, root.width - root.side-w - 380px)); }
             }
 
             // The preview, its transport and the notes
@@ -691,31 +696,32 @@ export component ParticleViewer inherits Window {
                         HorizontalLayout {
                             spacing: 6px;
                             height: 28px;
-                            Text { text: "Seed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            if !root.tight : Text { text: "Seed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
                             NumberBox {
                                 text <=> root.seed-text;
                                 tip: "Seed";
                                 accepted(t) => { root.seed-accepted(t); }
                             }
-                            Text { text: "Speed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            if !root.tight : Text { text: "Speed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
                             ChoiceButton {
                                 width: 78px;
                                 text: root.speed-text;
                                 tip: "Speed";
                                 open(x, y) => { root.choice-open(FxCtl.speed, x, y); }
                             }
-                            ToolSep { }
+                            if !root.tight : ToolSep { }
                             ToolButton {
                                 glyph: VGlyph.loop;
-                                text: "Loop";
+                                text: root.tight ? "" : "Loop";
                                 checked: root.loop;
                                 tip: "Replay an effect that fires once when it has run out";
                                 clicked => { root.click(FxCtl.loop); }
                             }
                             ToolButton {
                                 glyph: VGlyph.grid;
-                                text: "Grid";
+                                text: root.tight ? "" : "Grid";
                                 checked: root.grid;
+                                tip: "Grid";
                                 clicked => { root.click(FxCtl.grid); }
                             }
                             ToolButton {
@@ -726,7 +732,7 @@ export component ParticleViewer inherits Window {
                             }
                             ToolButton {
                                 glyph: VGlyph.fit;
-                                text: "Reset view";
+                                text: root.tight ? "" : "Reset view";
                                 tip: "Reset the camera (double-click the preview)";
                                 clicked => { root.click(FxCtl.reset-view); }
                             }
@@ -799,13 +805,13 @@ export component ParticleViewer inherits Window {
                 }
             }
             Splitter {
-                drag-started => { root.side-drag-start = root.side-width; }
-                dragged(d) => { root.side-width = clamp(root.side-drag-start - d, 300px, max(300px, root.width - root.list-width - 380px)); }
+                drag-started => { root.side-drag-start = root.side-w; }
+                dragged(d) => { root.side-width = clamp(root.side-drag-start - d, 300px, max(300px, root.width - root.list-w - 380px)); }
             }
 
             // The inspector: the emitters, then the statistics
             Rectangle {
-                width: root.side-width;
+                width: root.side-w;
                 background: Theme.bg;
                 VerticalLayout {
                     PanelHead {

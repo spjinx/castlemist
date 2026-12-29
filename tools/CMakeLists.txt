@@ -27,6 +27,36 @@ function(castlemist_add_tool name)
 endfunction()
 
 # -----------------------------------------------------------------------------
+# castlemist_utf8_program(<name>) -- arguments and file names as UTF-8, by a manifest
+# (tools/manifest). windres runs in the .rc's folder on a bare file name, for the reason in
+# cmake/Resources.cmake. Without windres the program builds, and takes ANSI names only.
+# -----------------------------------------------------------------------------
+if (WIN32 AND CASTLEMIST_RC)
+    set(CASTLEMIST_UTF8_OBJ "${CMAKE_CURRENT_BINARY_DIR}/utf8_manifest.obj")
+    add_custom_command(
+        OUTPUT  "${CASTLEMIST_UTF8_OBJ}"
+        COMMAND "${CASTLEMIST_RC}" -O coff -i utf8.rc -o "${CASTLEMIST_UTF8_OBJ}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/manifest"
+        DEPENDS manifest/utf8.rc manifest/utf8.manifest
+        COMMENT "Compiling the UTF-8 manifest of the tools"
+        VERBATIM)
+    add_custom_target(castlemist_utf8_manifest DEPENDS "${CASTLEMIST_UTF8_OBJ}")
+    set_source_files_properties("${CASTLEMIST_UTF8_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+endif()
+
+function(castlemist_utf8_program name)
+    if (CASTLEMIST_UTF8_OBJ)
+        target_sources(${name} PRIVATE "${CASTLEMIST_UTF8_OBJ}")
+        add_dependencies(${name} castlemist_utf8_manifest)
+    endif()
+endfunction()
+
+# The window layer's tests read and write names as castlemist.exe does (src/app/castlemist.manifest).
+if (TARGET cm_test_ui)
+    castlemist_utf8_program(cm_test_ui)
+endif()
+
+# -----------------------------------------------------------------------------
 # gw2index -- builds dumps/index/gw2_index.db from a Gw2.dat
 #
 # Multithreaded and resumable: a full index is a few hundred thousand entries
@@ -37,6 +67,7 @@ castlemist_add_tool(gw2index
     SOURCES gw2index/gw2index.cpp
     # extract: the clue reader (read_index_clues) the build fills the clue tables with.
     DEPS    castlemist::db castlemist::extract shell32)   # shell32: CommandLineToArgvW (UTF-8 --out, T09b-F12)
+castlemist_utf8_program(gw2index)
 
 # -----------------------------------------------------------------------------
 # gw2dat_cli -- extract, decompress, decode and re-compress single entries
@@ -47,6 +78,7 @@ castlemist_add_tool(gw2index
 castlemist_add_tool(gw2dat_cli
     SOURCES gw2dat_cli/main.cpp
     DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::armor castlemist::skillfx castlemist::fxsim ext::json ext::stb shell32)
+castlemist_utf8_program(gw2dat_cli)
 # main.cpp's object passed COFF's 65535 sections (71525 on 2026-11-08): without big-obj the section indices
 # wrap and the link fails with "undefined reference to .refptr.std::runtime_error::~runtime_error".
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -127,4 +159,18 @@ if (CASTLEMIST_HAVE_BGFX)
     if (CASTLEMIST_BUILD_TESTS)
         add_test(NAME gw2bgfx_selftest COMMAND gw2bgfx_selftest)
     endif()
+endif()
+
+# -----------------------------------------------------------------------------
+# gw2sweep -- the real game file through every reader and the .glb exports, one
+# line per entry. Off by default: a check before a release, run by
+# tools/sweep/sweep.py, not a tool anyone needs day to day.
+# -----------------------------------------------------------------------------
+option(CASTLEMIST_SWEEP "Build the whole-archive check (tools/sweep)" OFF)
+if (CASTLEMIST_SWEEP)
+    castlemist_add_tool(gw2sweep
+        SOURCES sweep/gw2sweep.cpp
+        DEPS    castlemist::armor castlemist::npc castlemist::ripper castlemist::world castlemist::exportgltf
+                castlemist::extract castlemist::media castlemist::db castlemist::native ext::json psapi)
+    target_compile_options(gw2sweep PRIVATE -Wa,-mbig-obj)
 endif()

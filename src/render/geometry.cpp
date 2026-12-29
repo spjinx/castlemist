@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 
 namespace castlemist::render {
@@ -69,10 +70,6 @@ void clear_model() {
     g_cloth_work.clear();
     g_cloth_pieces.clear();
     g_cloth_file_active = false;
-    g_vb_clothproxy.Reset();
-    g_ib_clothproxy.Reset();
-    g_cloth_hide_mat.clear();
-    g_render_verts_per_mat.clear();
     g_mats.clear();
     g_subs.clear();
     g_game_mats.clear();
@@ -106,19 +103,33 @@ void clear_model() {
     // is displaying when both are live.
 }
 
+// The half-size copies "reduced textures" shows, made when it is first asked for.
+static void make_reduced_textures() {
+    std::map<ID3D11ShaderResourceView*, ComPtr<ID3D11ShaderResourceView>> made;   // a texture may serve many materials
+    auto half = [&](const ComPtr<ID3D11ShaderResourceView>& full, ComPtr<ID3D11ShaderResourceView>& out) {
+        if (!full || out) return;
+        auto& h = made[full.Get()];
+        if (!h) h = make_srv_half(full.Get());
+        out = h;
+    };
+    for (MaterialGPU& m : g_mats) {
+        half(m.srv, m.srvReduced);
+        half(m.srvNormal, m.srvNormalReduced);
+    }
+}
+
 // Reconstruction materials, by position in model.materials as meshes name them
 // (ModelMeshCPU::materialIndex; the file's own numbers can skip): textures + blend state.
-void build_materials(const ModelPreview& model) {
+// Returns the textures it uploaded, by position, for build_game_materials.
+std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview& model) {
     g_mats.clear();
     // One upload per texture, however many materials share it (a character's atlas).
-    struct Uploaded { ComPtr<ID3D11ShaderResourceView> full, half; };
-    std::vector<Uploaded> uploaded(model.textures.size());
-    auto upload = [&](int tex) -> const Uploaded& {
-        Uploaded& u = uploaded[static_cast<size_t>(tex)];
+    std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded(model.textures.size());
+    auto upload = [&](int tex) {
+        auto& full = uploaded[static_cast<size_t>(tex)];
         const auto& t = model.textures[static_cast<size_t>(tex)];
-        if (!u.full) u.full = make_srv(t.rgba, t.width, t.height);
-        if (!u.half) u.half = make_srv_half(t.rgba, t.width, t.height);
-        return u;
+        if (!full) full = make_srv(t.rgba, t.width, t.height);
+        return full;
     };
     for (const auto& m : model.materials) {
         MaterialGPU g;
@@ -128,32 +139,40 @@ void build_materials(const ModelPreview& model) {
         // A flat colour is a tool's, not the file's: no effect, fade, gate or glass (below) of the
         // material behind it may change or hide it.
         const bool own = m.flat == ModelMaterialCPU::Flat::None;
+        const bool surface = own && has_surface(m, model.textures);
         if (own) {
             const EffectLook look = effect_look(m);
             std::copy_n(look.tint, 4, g.tint);
             g.hidden = look.hidden;
             g.gateBlack = look.gateBlack;
-            g.isEffect = m.isEffect;
+            g.isEffect = m.isEffect || surface;
             g.effectMode = effect_alpha_mode(m);
+            if (surface) {   // baked with its fades and colours in it; it shows, so it draws something
+                g.hidden = g.gateBlack = false;
+                g.effectMode = surface_mode(m);
+                std::fill_n(g.tint, 4, 1.0f);
+            }
         }
-        if (own && (m.isEffect || !m.hasRenderState)) {
+        if (own && !surface && (m.isEffect || !m.hasRenderState)) {
             auto plan = castlemist::extract::build_clip_material_plan(
                 model.animClipUvs, model.animClipConsts, castlemist::extract::rest_clip_index(model.animClips), m.materialId, {});
             if (!plan.rest.consts.empty())
                 g.watched = std::make_shared<const WatchedMaterial>(WatchedMaterial{m, std::move(plan)});
         }
         // The diffuse, or the specular map of a surface whose diffuse is black all over.
-        if (const int base = material_base_texture(m, model.textures); base >= 0) {
-            g.srv = upload(base).full;
-            g.srvReduced = upload(base).half;
+        if (surface) {
+            g.srv = upload(m.surfaceTex);
+            g.uvSet = m.surfaceUv;
+        } else if (const int base = material_base_texture(m, model.textures); base >= 0) {
+            g.srv = upload(base);
             g.cutout = base == m.diffuseTex && model.textures[static_cast<size_t>(base)].hasCutout;
         }
-        if (!m.isEffect && m.normalTex >= 0 && m.normalTex < static_cast<int>(model.textures.size())) {
-            g.srvNormal = upload(m.normalTex).full;
-            g.srvNormalReduced = upload(m.normalTex).half;
+        if (!g.isEffect && m.normalTex >= 0 && m.normalTex < static_cast<int>(model.textures.size())) {
+            g.srvNormal = upload(m.normalTex);
         }
         if (m.hasRenderState) {
-            g.blend = make_blend_state_from_bgfx(m.renderState);
+            // Glass the game draws among its solids does not blend there: its surface does here.
+            if (m.isEffect || !surface) g.blend = make_blend_state_from_bgfx(m.renderState);
             g.partStraight = ((m.renderState >> 12) & 0xf) == 5;   // bgfx source factor SrcAlpha
             g.partGain = m.sceneDistortion ? -1.0f : m.colourTimesTwo ? 2.0f : 1.0f;   // -1: sprites not drawn
         }
@@ -162,16 +181,19 @@ void build_materials(const ModelPreview& model) {
     // gameMaterials runs parallel to materials.
     for (size_t i = 0; i < model.gameMaterials.size() && i < g_mats.size(); ++i)
         if (g_mats[i].flat == ModelMaterialCPU::Flat::None) {
+            // Glass on armor takes its colour from the character's atlas: its surface has that, the glass pass has not.
+            if (i < model.materials.size() && model.materials[i].atlasDiffuseUv >= 0 && has_surface(model.materials[i], model.textures)) continue;
             g_mats[i].glass = build_glass(model.gameMaterials[i], model);
             if (!g_mats[i].glass.on && i < model.materials.size())
                 g_mats[i].glass = build_gate(model.gameMaterials[i], model.materials[i], model);
         }
+    if (std::any_of(g_subs.begin(), g_subs.end(), [](const SubMesh& s) { return s.texReduced; })) make_reduced_textures();
+    return uploaded;
 }
 
 void refresh_model_materials(const ModelPreview& model) {
     if (!g_dev || !g_has_model) return;
-    build_materials(model);
-    build_game_materials(model);
+    build_game_materials(model, build_materials(model));
 }
 
 // Animated world transform of a bone: p_model = lin * p_local + pos (column-vec).
@@ -213,6 +235,7 @@ void set_model(const ModelPreview& model) {
         s.matIndex = m.materialIndex;
         s.hasSkin = m.hasSkin;
         s.discarded = m.uvDiscarded;
+        s.firstVertex = voff;
         // Submesh centroid (model space), for the game-shader transparent sort.
         double cx = 0, cy = 0, cz = 0;
         for (const auto& v : m.vertices) { cx += v.px; cy += v.py; cz += v.pz; }
@@ -263,6 +286,7 @@ void set_model(const ModelPreview& model) {
     g_lod_stats = castlemist::extract::lod_view_level_stats(model);
     if (g_lod_stats.size() != g_lod_levels.size()) g_lod_stats.clear();
 
+    std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded;   // build_materials' textures
     if (hasMesh) {
         D3D11_BUFFER_DESC bd{};
         D3D11_SUBRESOURCE_DATA sd{};
@@ -277,7 +301,7 @@ void set_model(const ModelPreview& model) {
         if (FAILED(g_dev->CreateBuffer(&bd, &sd, &g_ib))) { clear_model(); return; }
         if (!model.gameMaterials.empty()) build_twin_indices(verts, indices);
 
-        build_materials(model);
+        uploaded = build_materials(model);
 
         // Keep the rest mesh + LOD0 topology for the live cloth sim (built lazily
         // when the Cloth toggle is switched on). A DYNAMIC buffer receives each
@@ -289,28 +313,7 @@ void set_model(const ModelPreview& model) {
         g_cloth_lod0 = std::move(lod0idx);
         g_cloth_work.clear();
         g_cloth_pieces = model.clothPieces;   // authored cloth (file-driven path)
-        // Render-mesh vertex count per material -> tells a "direct" cloth piece (its
-        // proxy IS the visible geometry, no/low static mesh) from a coarse cage piece
-        // (a small proxy driving a big shared-material render mesh via a runtime bind
-        // we don't reproduce). Only direct pieces are simulated + drawn.
-        g_render_verts_per_mat.clear();
-        for (const auto& mm : model.meshes) {
-            // A mesh's materialIndex is only meaningful as an index into g_mats (built
-            // just above from model.materials); some real files carry a mesh with a
-            // huge/sentinel materialIndex (e.g. 0xFFFFFFFF, "no material"), and
-            // `mm.materialIndex + 1` on that wraps to 0, resizing this vector to
-            // EMPTY right before it gets indexed at 0xFFFFFFFF -- an out-of-bounds
-            // access that a debug/assertions libstdc++ build aborts on. Bound it to
-            // g_mats' already-sanitized size instead of trusting the file's value.
-            if (mm.materialIndex >= g_mats.size()) continue;
-            if (mm.materialIndex >= g_render_verts_per_mat.size())
-                g_render_verts_per_mat.resize(mm.materialIndex + 1, 0);
-            g_render_verts_per_mat[mm.materialIndex] += (uint32_t)mm.vertices.size();
-        }
         g_vb_cloth.Reset();
-        g_vb_clothproxy.Reset();
-        g_ib_clothproxy.Reset();
-        g_cloth_hide_mat.clear();
         {
             D3D11_BUFFER_DESC cbd{};
             cbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -338,7 +341,7 @@ void set_model(const ModelPreview& model) {
     if (g_half_extent[0] + g_half_extent[1] + g_half_extent[2] <= 1e-3f)
         for (float& h : g_half_extent) h = g_radius;
     g_has_model = true;
-    build_game_materials(model); // real bgfx DXBC shaders for the "Shader" mode; no-op with no materials
+    build_game_materials(model, std::move(uploaded)); // real bgfx DXBC shaders for the "Shader" mode; no-op with no materials
     build_skeleton(model);       // mesh-independent: bind pose + clips from model.joints/animClips
     update_parts();              // at rest now that the clips are in
     capture_effects(model);      // baked particle clouds + effect lights; no-op with none
@@ -368,6 +371,8 @@ bool update_vertices(size_t first, const GVertex* vertices, size_t count) {
     std::copy_n(vertices, count, g_cloth_rest.begin() + static_cast<std::ptrdiff_t>(first));
     if (g_cpu_verts.size() == g_cloth_rest.size())
         std::copy_n(vertices, count, g_cpu_verts.begin() + static_cast<std::ptrdiff_t>(first));
+    if (g_cloth_file_active && g_cloth_work.size() == g_cloth_rest.size())   // the moving cloth's place is set again each frame
+        std::copy_n(vertices, count, g_cloth_work.begin() + static_cast<std::ptrdiff_t>(first));
     D3D11_BUFFER_DESC bd{};
     g_vb->GetDesc(&bd);
     if (bd.Usage == D3D11_USAGE_DEFAULT) {
@@ -593,6 +598,11 @@ const char* submesh_mesh_name(int i) {
 int submesh_lod_count(int i) {
     return (i >= 0 && i < static_cast<int>(g_subs.size())) ? static_cast<int>(g_subs[i].lodRanges.size()) : 0;
 }
+int submesh_vertices(int i, int lod) {
+    if (i < 0 || i >= static_cast<int>(g_subs.size())) return 0;
+    const std::vector<int>& n = g_subs[i].lodVerts;
+    return lod >= 0 && lod < static_cast<int>(n.size()) ? n[static_cast<size_t>(lod)] : 0;
+}
 
 // -1 = no highlight. Out-of-range indices clamp to "none" rather than
 // crashing, since a stale index from a previously loaded model is otherwise
@@ -621,6 +631,7 @@ int submesh_lod(int i) {
     return (i >= 0 && i < static_cast<int>(g_subs.size())) ? g_subs[i].lod : 0;
 }
 void set_submesh_tex_reduced(int sub, bool reduced) {
+    if (reduced) make_reduced_textures();
     if (sub < 0) { for (auto& s : g_subs) s.texReduced = reduced; return; }
     if (sub < static_cast<int>(g_subs.size())) g_subs[sub].texReduced = reduced;
 }

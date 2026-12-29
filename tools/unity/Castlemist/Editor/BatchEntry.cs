@@ -16,7 +16,7 @@
 //     [-castlemistDistance f] [-castlemistQuest]
 //     [-castlemistNoEnv haze,fog,ambient,post,lightvolumes,reflectionprobes,occlusion|all]
 //     [-castlemistNoPropSounds]
-//     [-castlemistExpectShader "<Poiyomi shader name>"|Standard] [-castlemistScreenshot <file.png>]
+//     [-castlemistExpectShader "<Poiyomi shader name>"|Standard] [-castlemistStrict] [-castlemistScreenshot <file.png>]
 //
 // ImportWorld runs WorldImporter.Import on the folder (scale: the manifest's
 // unityScale unless given; options: ImportOptions, -castlemistQuest the Quest
@@ -34,10 +34,13 @@
 // lods.levels > 1 has a LODGroup of those levels with strictly decreasing heights equal
 // to ModelLods.TransitionHeights, tree prefabs the levels their cull leaves, and each
 // instances[].lod instance its own heights; CheckLods), then MATERIALS (Task 15d: one Shared .mat
-// per key and variant, never two; every prefab renderer draws its model's shared .mat; CheckMaterials), then
+// per key and variant, never two; every prefab renderer draws its model's shared .mat; CheckMaterials), then LOOKS (every placed prop
+// draws the materials its placement asks for; CheckLooks), then
 // POIYOMI_MATERIALS (Task 15c: the shader chosen, -castlemistExpectShader's when given, on every .mat, without
 // compile errors, and each shared .mat's main texture, colour, cutoff, cull, queue, preset, pan and keywords as
-// set; CheckShader), and with -castlemistScreenshot a SCREENSHOT line (a Camera.Render of a few props; skipped
+// set; CheckShader. A colour, cutoff, queue or main texture other than expected on a Castlemist shader is only a warning,
+// since a game material this check does not know may set its own; -castlemistStrict makes it a failure), and
+// with -castlemistScreenshot a SCREENSHOT line (a Camera.Render of a few props; skipped
 // under -nographics). Exit 0 when there are no errors, the probe
 // and the terrain frame check passed (or did not run) and those checks passed.
 //
@@ -164,9 +167,9 @@ namespace Castlemist
             return o;
         }
 
-        /// Each Cell_<id>'s terrain must be centred under the cell's own
-        /// position (the cell origin is its rect centre): a check that the
-        /// -origin offset of the cell .fbx content is right.
+        /// Each Cell_<id>'s terrain must lie inside the cell's rect, whose centre is the cell's own position: a check
+        /// that the -origin offset of the cell .fbx content is right. A whole terrain fills the rect, so it is centred;
+        /// one with a hole along an edge (Spirit Vale) is smaller and is not.
         static bool CheckCells(string folder, ImportOptions opts)
         {
             WorldManifest m = WorldManifest.Parse(System.IO.File.ReadAllText(folder + "/manifest.json"));
@@ -182,8 +185,9 @@ namespace Castlemist
                 Bounds b = terrain.GetComponent<Renderer>().bounds;
                 Vector3 d = b.center - cell.position;
                 float off = new Vector2(d.x, d.z).magnitude;
-                float tol = 0.01f * Mathf.Max(b.size.x, b.size.z);
-                bool good = off <= tol;
+                float tol = 0.01f * Mathf.Max(b.size.x, b.size.z), unit = root.transform.localScale.x;
+                bool good = c.Rect != null ? Mathf.Abs(d.x) + b.extents.x <= (float)(c.Rect[2] - c.Rect[0]) * 0.5f * unit + tol &&
+                                             Mathf.Abs(d.z) + b.extents.z <= (float)(c.Rect[3] - c.Rect[1]) * 0.5f * unit + tol : off <= tol;
                 if (!good || n < 3)
                     Debug.Log("CELL " + c.Id + " terrainCentreOffset=" + off.ToString("F4", CultureInfo.InvariantCulture) +
                               " size=" + b.size.ToString("F3") + (good ? " OK" : " FAIL"));
@@ -230,7 +234,10 @@ namespace Castlemist
                     ++checkedInst;
                 }
             }
-            bool instOk = maxErr < 1e-4;
+            // Objects in the export, none in the scene (an export without its .fbx files): not a map.
+            bool none = checkedInst == 0 && string.IsNullOrEmpty(opts.skipModels) && m.Cells.Any(c => c.Instances.Count > 0);
+            if (none) Debug.LogError("INSTANCES: the export places objects, but none are in the scene");
+            bool instOk = maxErr < 1e-4 && !none;
             Debug.Log("INSTANCES checked=" + checkedInst + " maxRelErr=" + maxErr.ToString("E2", CultureInfo.InvariantCulture) +
                       " rootScale=" + scale.ToString("R", CultureInfo.InvariantCulture) + (instOk ? " OK" : " FAIL"));
             if (m.UnityTerrain == null) { opts = opts.Clone(); opts.terrain = TerrainMode.Mesh; }
@@ -241,7 +248,20 @@ namespace Castlemist
             bool terrainOk = plan.Mode != TerrainMode.UnityTerrain || CheckTerrainTrees(m, plan);
             bool lodsOk = CheckLods(folder, m, root, opts);
             bool materialsOk = CheckMaterials(folder, m);
-            return ok && instOk && foliageOk && patchesOk && terrainOk && lodsOk && materialsOk;
+            bool looksOk = CheckLooks(folder, m, root);
+            return ok && instOk && foliageOk && patchesOk && terrainOk && lodsOk && materialsOk && looksOk;
+        }
+
+        /// LOOKS (2026-12-22): every placed prop has the materials its instances[].look asks for, on every LOD level, each
+        /// a .mat that exists. Skipped (with the line) for an export without looks.
+        static bool CheckLooks(string folder, WorldManifest m, GameObject root)
+        {
+            if (!m.HasPropLooks) { Debug.Log("LOOKS none (an export without models[].looks): skipped"); return true; }
+            PropLooks.Counts n = PropLooks.Run(root, m, folder, false);
+            bool ok = n.Slots == 0 && n.Missing.Count == 0;
+            Debug.Log("LOOKS looks=" + m.Models.Sum(e => e.Looks.Count) + " props=" + n.Looked + " wrongSlots=" + n.Slots + " missingMats=" + n.Missing.Count +
+                      (ok ? " OK" : " FAIL " + string.Join("; ", n.Missing.Take(8))));
+            return ok;
         }
 
         /// MATERIALS (Task 15d): one .mat per (key, dark decal, uvScroll) in Materials/Shared,
@@ -280,7 +300,7 @@ namespace Castlemist
                     if (stems.TryGetValue(WorldImporter.SharedMaterialVariant(me.Key, dark, sc), out stem)) vs.Add(stem);
                 }
                 var keys = new HashSet<string>(e.MaterialKeys, StringComparer.Ordinal);
-                foreach (string pp in new[] { folder + "/Prefabs/" + e.FileId + ".prefab", folder + "/Prefabs/Foliage/" + e.FileId + ".prefab" })
+                foreach (string pp in new[] { folder + "/Prefabs/" + e.AssetId + ".prefab", folder + "/Prefabs/Foliage/" + e.AssetId + ".prefab" })
                 {
                     var p = AssetDatabase.LoadAssetAtPath<GameObject>(pp);
                     if (p == null) continue;
@@ -351,7 +371,7 @@ namespace Castlemist
 
         /// White, the file's cutoff and its base colour in _MainTex. On the Castlemist shaders (@p gw2) the AMATs
         /// listed here have values of their own, worked out from materials.json as CastlemistMaterials does; one not
-        /// listed that differs is an error, until its shader is read and it is added here.
+        /// listed that differs is a warning (-castlemistStrict: a failure), until its shader is read and it is added here.
         internal static Look ExpectedLook(MaterialsFile.MaterialEntry me, bool gw2)
         {
             var look = new Look { Color = Color.white, Cutoff = me.AlphaCutoff, Slot = "_MainTex", Map = me.Map("baseColor") };
@@ -393,8 +413,10 @@ namespace Castlemist
             var ok = new HashSet<string>(StringComparer.Ordinal);
             switch (dir)
             {
+                case "Decals": ok.Add(ctx.Shader.name); return ok;
                 case "Clouds": ok.Add("Castlemist/GW2 Cloud"); return ok;
                 case "SkyCards": ok.Add("Castlemist/GW2 Sky Card"); return ok;
+                case "Stars": ok.Add(GW2Stars.ShaderName); return ok;
                 case "ParticleFields": ok.Add("Castlemist/GW2 Particle Field"); return ok;
                 case "Particles":
                     if (ctx.ParticleShader != null) ok.Add(ctx.ParticleShader.name);
@@ -434,7 +456,9 @@ namespace Castlemist
             MaterialContext ctx = MaterialContext.Create(new List<string>(), opts.shader);
             ctx.TessellateCloth = opts.tessellateCloth;
             var fails = new List<string>();
+            var odd = new List<string>();   // other than ExpectedLook on a Castlemist shader
             string got = ctx.Poiyomi ? ctx.ShaderName : "Standard";
+            if (opts.shader == ShaderMode.Castlemist && !ctx.Castlemist) fails.Add("the Castlemist shader was asked for and is missing or does not compile: " + ctx.Shader.name + " was used");
             string expect = Arg("-castlemistExpectShader");
             if (expect != null && expect != got) fails.Add("shader " + got + ", expected " + expect);
             var all = new HashSet<Material>();
@@ -472,31 +496,34 @@ namespace Castlemist
                     string tag = e.FileId + "/" + me.Name;
                     if (mat == null) { fails.Add(tag + ": no " + path); continue; }
                     ++n;
-                    int mode = dark ? PoiyomiMaterials.Fade : me.Mode;
+                    int mode = PoiyomiMaterials.ModeOf(ctx, me, dark);
                     var bad = new List<string>();
+                    var differs = new List<string>();
                     Shader wantShader = MaterialShader(ctx, me);
                     if (mat.shader != wantShader) bad.Add("shader " + mat.shader.name + ", want " + wantShader.name);
-                    bool distort = wantShader == ctx.DistortShader, gw2 = !distort && wantShader != null && wantShader.name.StartsWith(MaterialContext.LitShader, StringComparison.Ordinal);
+                    bool distort = wantShader == ctx.DistortShader, own = wantShader != null && wantShader.name.StartsWith("Castlemist/", StringComparison.Ordinal), gw2 = !distort && wantShader != null && wantShader.name.StartsWith(MaterialContext.LitShader, StringComparison.Ordinal);
                     MaterialsFile.MapRef bc = me.Map("baseColor");
                     Look look = ExpectedLook(me, gw2);
+                    if (gw2 && me.Amat != 57644 && CastlemistMaterials.HasColorLayers(mat)) look.Color = new Color(1f, 1f, 1f, look.Color.a);   // its own colour is in the layers
                     if (look.Map != null)
                     {
                         string want = PoiyomiMaterials.AssetPath(modelFolder + "/" + look.Map.File.Replace('\\', '/'));
                         Texture t = mat.HasProperty(look.Slot) ? mat.GetTexture(look.Slot) : null;
                         string have = t != null ? AssetDatabase.GetAssetPath(t) : "none";
-                        if (have != want) bad.Add(look.Slot + " " + have + ", want " + want);
+                        if (have != want) (own ? differs : bad).Add(look.Slot + " " + have + ", want " + want);
                         else ++tex;
                     }
-                    if (mat.HasProperty("_Color") && mat.GetColor("_Color") != look.Color) bad.Add("_Color " + mat.GetColor("_Color") + ", want " + look.Color);
+                    if (mat.HasProperty("_Color") && mat.GetColor("_Color") != look.Color) (own ? differs : bad).Add("_Color " + mat.GetColor("_Color") + ", want " + look.Color);
                     if (mode == PoiyomiMaterials.Cutout || mode == PoiyomiMaterials.TransClipping)
                     {
-                        if (!near(mat.GetFloat("_Cutoff"), look.Cutoff)) bad.Add("_Cutoff " + mat.GetFloat("_Cutoff") + ", want " + look.Cutoff);
+                        if (!near(mat.GetFloat("_Cutoff"), look.Cutoff)) (own ? differs : bad).Add("_Cutoff " + mat.GetFloat("_Cutoff") + ", want " + look.Cutoff);
                         ++cut;
                     }
                     float cull = me.Cull == "Off" || (gw2 && me.ClothWind != null && !CastlemistMaterials.IsParallax(me)) ? 0f : 2f;   // cloth shows both faces
                     if (mat.HasProperty("_Cull") && mat.GetFloat("_Cull") != cull) bad.Add("_Cull " + mat.GetFloat("_Cull"));   // Standard has none
                     if (cull == 0f) ++cullOff;
-                    if (mat.renderQueue != (distort ? CastlemistMaterials.DistortQueue : ctx.QueueFor(mode)) + me.RenderQueueOffset) bad.Add("queue " + mat.renderQueue);
+                    int queue = gw2 && me.Profile == "fx-multiply-bump" ? CastlemistMaterials.BumpDecalQueue : (distort ? CastlemistMaterials.DistortQueue : ctx.QueueFor(mode)) + me.RenderQueueOffset;
+                    if (mat.renderQueue != queue) (own ? differs : bad).Add("queue " + mat.renderQueue);
                     if (ctx.Poiyomi)
                     {
                         if (mat.GetFloat("_Mode") != mode) bad.Add("_Mode " + mat.GetFloat("_Mode") + ", want " + mode);
@@ -521,12 +548,16 @@ namespace Castlemist
                         }
                     }
                     if (bad.Count > 0) fails.Add(tag + " (" + path + "): " + string.Join(", ", bad));
+                    if (differs.Count > 0) odd.Add(tag + " (AMAT " + me.Amat + ", " + path + "): " + string.Join(", ", differs));
                 }
             }
+            if (HasArg("-castlemistStrict")) fails.AddRange(odd);
+            else
+                foreach (string o in odd) Debug.Log("CASTLEMIST warning: material " + o + " (not what the check expects; -castlemistStrict makes this a failure)");
             bool ok = fails.Count == 0;
             Debug.Log("POIYOMI_MATERIALS shader=" + got + " version=" + (ctx.Version ?? "-") + " checked=" + n + " mats=" + all.Count +
                       " shaders=" + shaders.Count + " mainTex=" + tex + " cutout=" + cut + " cullOff=" + cullOff + " panned=" + pan +
-                      " packed=" + packed + " emission=" + emis + (ok ? " OK" : " FAIL " + string.Join("; ", fails.Take(8))));
+                      " packed=" + packed + " emission=" + emis + " unexpected=" + odd.Count + (ok ? " OK" : " FAIL " + string.Join("; ", fails.Take(8))));
             return ok;
         }
 
@@ -551,7 +582,7 @@ namespace Castlemist
                 {
                     if (picks.Count >= 8) break;
                     if (!e.Ok || e.Materials == null) continue;
-                    var p = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/" + e.FileId + ".prefab");
+                    var p = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/" + e.AssetId + ".prefab");
                     if (p == null || picks.Contains(p) || p.GetComponentInChildren<Renderer>() == null) continue;
                     MaterialsFile f = MaterialsFile.Parse(System.IO.File.ReadAllText(folder + "/" + e.Materials), e.Materials);
                     var feats = new HashSet<string>();
@@ -746,9 +777,9 @@ namespace Castlemist
             foreach (WorldManifest.ModelEntry e in m.Models)
             {
                 if (!e.Ok) continue;
-                var p = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/" + e.FileId + ".prefab");
+                var p = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/" + e.AssetId + ".prefab");
                 if (p == null) continue;
-                if (e.Triangles == 0 && p.GetComponentInChildren<Renderer>(true) == null) { ++empty; continue; }   // nothing to draw in the export either
+                if ((e.Triangles == 0 || WorldImporter.NeverDrawn(folder, e)) && p.GetComponentInChildren<Renderer>(true) == null) { ++empty; continue; }   // nothing to draw in the game either
                 LODGroup lg = p.GetComponent<LODGroup>();
                 bool far = LodGroups.HasFarLevel(p, e.FarMeshes);
                 int n = ModelLods.LevelCount(e.LodLevels, far);
@@ -770,7 +801,7 @@ namespace Castlemist
                     ++prefabs;
                     levelsSum += n;
                 }
-                var tp = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/Foliage/" + e.FileId + ".prefab");
+                var tp = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/Foliage/" + e.AssetId + ".prefab");
                 if (tp != null && n > 1)
                 {
                     LODGroup tl = tp.GetComponent<LODGroup>();

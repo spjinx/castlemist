@@ -3,8 +3,10 @@
 ///        the main list's "~" Name cells and the info panel's "Name guess" section.
 ///
 /// Guesses live only here, in memory, for this session, this archive and this
-/// struct template. They are never written to content_names.tsv, never handed to
-/// the name search and never exported: a guess must not be mistaken for a name later.
+/// struct template. They are never written to content_names.tsv and never exported: a
+/// guess must not be mistaken for a name later. Only the words an artist left in a model
+/// are in the index (db::load_model_words), so the search finds them without reading
+/// every model: base_ids_matching_guess() keeps those hits apart from the real names.
 ///
 /// One producer makes every guess: the bounded MODL reader (read_guess_clues, via
 /// guess::guess_from_bytes). Two callers use it:
@@ -45,12 +47,16 @@
 /// textures at most guess::kSiblingMaxModels models use (name_guess.h for the rules).
 
 #include "detail/app_state.h"
+#include "detail/index_side.h"
+#include "detail/content_links.h"
 #include "detail/name_guess_worker.h"
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/extract/name_guess.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/struct_template.h"
+
+#include <cstring>
 
 namespace castlemist::ui {
 
@@ -92,6 +98,8 @@ struct Precomputed {
     std::shared_ptr<const guess::GuessResult> result;
     std::shared_ptr<const nlohmann::json> tpl;
 } g_precomputed;
+
+ModelWords g_words;   // of the open index
 
 // The open index can answer clue queries (status only: no query runs here).
 bool index_has_clues() {
@@ -218,10 +226,9 @@ const std::shared_ptr<const nlohmann::json>& current_template() {
 // and the list does not guess -- only a selected model gets one.
 bool indexed_as_model(uint32_t base_id) {
     if (!g_app->index_loaded) return false;
-    auto it = g_app->index_meta.find(base_id);
-    if (it == g_app->index_meta.end()) return false;
-    const uint32_t ci = it->second & 0xFFFF;
-    return ci < g_app->idx_cont_names.size() && g_app->idx_cont_names[ci] == "MODL";
+    IndexMeta::Entry meta;
+    return g_app->index_meta.get(base_id, meta) && meta.container < g_app->idx_cont_names.size() &&
+           g_app->idx_cont_names[meta.container] == "MODL";
 }
 
 void want_rig(uint32_t file_id);
@@ -285,23 +292,68 @@ bool has_real_name(uint32_t mft_index) {
 
 } // namespace
 
+const char* ModelWords::of(uint32_t base) const {
+    const auto it = std::lower_bound(at.begin(), at.end(), std::pair<uint32_t, uint32_t>(base, 0));
+    return it == at.end() || it->first != base ? nullptr : text.c_str() + it->second;
+}
+
+ModelWords read_model_words() {
+    ModelWords w;
+    if (!castlemist::db::usable_for_archive()) return w;
+    castlemist::db::load_model_words([&](uint32_t base, const char* words) {
+        w.at.emplace_back(base, static_cast<uint32_t>(w.text.size()));
+        w.text.append(words, std::strlen(words) + 1);
+    });
+    return w;
+}
+
+void set_model_words(ModelWords words) {
+    next_names_epoch();
+    g_words = std::move(words);
+}
+
+std::vector<uint32_t> base_ids_matching_guess(const std::wstring& key) {
+    std::vector<uint32_t> out;
+    find_guesses(key, out).finish();
+    return out;
+}
+
+Sliced find_guesses(std::wstring key, std::vector<uint32_t>& out) {
+    std::wstring shown;
+    const NameKey match(key);
+    size_t step = 0;
+    for (const auto& [base, at] : g_words.at) {
+        if (++step % 512 == 0) co_await Sliced::Pause{};
+        if (match(g_words.text.c_str() + at) &&
+            castlemist::mft::row_name_of(g_app->hwnd_list, base, false, shown) == castlemist::mft::RowNameTier::Guess)
+            out.push_back(base);
+    }
+}
+
 bool guess_for_row(uint32_t base_id, bool fetch, std::wstring& text) {
     // Runs inside the list's WM_NOTIFY: nothing may escape.
+    bool known = false;   // the index's words stand in until the model is read
     try {
         // While the content map builds, a blank Name may yet become a real one.
         if (!g_app || !g_app->dat_loaded || content_map_building()) return false;
-        if (const guess::GuessStore::Entry* e = g_store.find(base_id)) {
+        const guess::GuessStore::Entry* e = g_store.find(base_id);
+        if (!e || !e->done)
+            if (const char* words = g_words.of(base_id)) {
+                text = utf8_to_wide(words);
+                known = true;
+            }
+        if (e) {
             // Only what is stored: clues waiting for names are resolved by the pump.
-            if (!e->done || e->text.empty()) return false;
+            if (!e->done || e->text.empty()) return known;
             text = utf8_to_wide(e->text);
             return true;
         }
         if (!fetch || g_stopped || base_id == 0 || base_id > g_app->data_gw2.mft_data_list.size() ||
             !indexed_as_model(base_id))
-            return false;
+            return known;
         // No struct template yet (it loads with the first model previewed): nothing to
         // parse with, so ask again later rather than mark the row as unguessable.
-        if (!current_template()) return false;
+        if (!current_template()) return known;
         guess::GuessJob j;
         j.base_id = base_id;
         j.entry = g_app->data_gw2.mft_data_list[base_id - 1];
@@ -311,13 +363,18 @@ bool guess_for_row(uint32_t base_id, bool fetch, std::wstring& text) {
     } catch (...) {
         g_store.forget(base_id);
     }
-    return false;
+    return known;
+}
+
+void add_guessed_bases(std::vector<uint32_t>& out) {
+    g_store.each_guess([&](uint32_t base) { out.push_back(base); });
+    for (const auto& [base, at] : g_words.at) out.push_back(base);
 }
 
 bool guess_shown_peek(uint32_t base_id, const std::vector<uint32_t>& file_ids) {
     if (!g_app || !g_app->dat_loaded) return false;
     const guess::GuessStore::Entry* e = g_store.find(base_id);
-    if (!e || !e->done || e->text.empty()) return false;
+    if (e && e->done ? e->text.empty() : !g_words.of(base_id)) return false;
     return !content_map_building() && !real_name_peek(file_ids);
 }
 
@@ -481,7 +538,7 @@ std::wstring name_guess_text(uint32_t mft_index) {
     s += L"Guessed from " + utf8_to_wide(g.reason) + L".\r\n";
     if (g_selected.rig && g_store.rig_pending(g_selected.rig)) s += L"Its rig is being read; the guess may gain the rig's trait.\r\n";
     s += index_note;
-    s += L"A guess, not the game's name: shown greyed with \"~\" in the list, never saved or exported.\r\n";
+    s += L"A guess, not the game's name: shown greyed with \"~\" in the list, never exported.\r\n";
     return s;
 }
 

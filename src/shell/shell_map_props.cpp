@@ -53,7 +53,7 @@ class PropRowModel final : public slint::Model<mui::PropRow> {
 public:
     const cm::MapPropTree& tree;
     cm::MapPropCache<Picture>& pictures;
-    std::vector<uint32_t>& missed;   ///< file ids asked for and not kept, newest last
+    std::vector<uint32_t>& missed;   ///< scene models asked for and not kept, newest last
     int chosen = -1;                 ///< item of the tree
 
     PropRowModel(const cm::MapPropTree& t, cm::MapPropCache<Picture>& p, std::vector<uint32_t>& m)
@@ -75,11 +75,11 @@ public:
         const cm::MapPropModel& m = tree.models()[static_cast<size_t>(r.item)];
         out.detail = ss(grouped(r.placed) + " placed, file " + std::to_string(m.file_id));
         out.chosen = r.item == chosen;
-        if (const Picture* p = pictures.find(m.file_id)) {
+        if (const Picture* p = pictures.find(m.model)) {
             out.picture_state = p->ok ? 1 : 2;
             if (p->ok) out.picture = p->image;
         } else {
-            missed.push_back(m.file_id);
+            missed.push_back(m.model);
         }
         return out;
     }
@@ -97,7 +97,7 @@ struct MapPropsList::Impl {
     cm::MapPropTree tree;
     cm::MapPropCache<Picture> pictures{kPicturesKept};
     std::vector<uint32_t> missed;    ///< since the last tick
-    std::vector<uint32_t> wanted;    ///< file ids, newest first
+    std::vector<uint32_t> wanted;    ///< scene models, newest first
     std::shared_ptr<PropRowModel> rows = std::make_shared<PropRowModel>(tree, pictures, missed);
     std::unique_ptr<cm::MapPropPictures> maker;
     uint64_t stamp = 0, window = 0;  ///< what the tree was made from
@@ -138,7 +138,8 @@ struct MapPropsList::Impl {
         const size_t cut = m.path.find_last_of("\\/");
         const std::string id = std::to_string(m.file_id);
         win->set_prop_name(ss(m.path.empty() ? "File " + id : cut == std::string::npos ? m.path : m.path.substr(cut + 1)));
-        win->set_prop_detail(ss(cm::map_prop_effect_only(m.model) ? "Effect only: nothing turns green"
+        win->set_prop_detail(ss(cm::map_prop_hidden(m.model) ? "Hidden on this map: nothing turns green"
+                                : cm::map_prop_effect_only(m.model) ? "Effect only: nothing turns green"
                                 : m.path.empty() ? "No name known"
                                 : cut == std::string::npos ? "file " + id
                                                            : "file " + id + ", " + m.path.substr(0, cut)));
@@ -146,9 +147,9 @@ struct MapPropsList::Impl {
                                                          : std::string()));
         win->set_prop_position(ss(cm::map_prop_position(at, placements.size())));
         win->set_prop_can_step(placements.size() > 1);
-        const Picture* p = pictures.find(m.file_id);
+        const Picture* p = pictures.find(m.model);
         win->set_prop_picture(p && p->ok ? p->image : slint::Image());
-        if (!p) missed.push_back(m.file_id);
+        if (!p) missed.push_back(m.model);
     }
 
     void mark(int item) {
@@ -282,22 +283,15 @@ struct MapPropsList::Impl {
         rows_changed();
     }
 
-    int item_of_file(uint32_t file_id) const {
-        const auto& all = tree.models();
-        for (size_t i = 0; i < all.size(); ++i)
-            if (all[i].file_id == file_id) return static_cast<int>(i);
-        return -1;
-    }
-
     void make_pictures() {
         if (!maker) return missed.clear();
         for (const cm::MapPropPicture& p : maker->take()) {
             Picture kept;
             kept.ok = p.size > 0 && p.rgba.size() == static_cast<size_t>(p.size) * static_cast<size_t>(p.size) * 4;
             if (kept.ok) kept.image = image_of(p);
-            pictures.put(p.file_id, kept);
-            wanted.erase(std::remove(wanted.begin(), wanted.end(), p.file_id), wanted.end());
-            const int item = item_of_file(p.file_id);
+            pictures.put(p.model, kept);
+            wanted.erase(std::remove(wanted.begin(), wanted.end(), p.model), wanted.end());
+            const int item = tree.item_of_model(p.model);
             rows->row_changed(tree.row_of(item));
             if (item >= 0 && model == tree.models()[static_cast<size_t>(item)].model) show_choice();
         }
@@ -314,7 +308,7 @@ struct MapPropsList::Impl {
         wanted = std::move(next);
         std::vector<cm::MapPropWant> list;
         for (const uint32_t id : wanted)
-            if (const int item = item_of_file(id); item >= 0)
+            if (const int item = tree.item_of_model(id); item >= 0)
                 list.push_back(cm::map_prop_want(tree.models()[static_cast<size_t>(item)]));
         maker->want(list);
     }

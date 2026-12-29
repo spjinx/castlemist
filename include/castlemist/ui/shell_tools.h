@@ -41,6 +41,12 @@ struct ToolOpeners {
     std::function<void(HWND owner)> npc;                                        ///< Tools > NPC catalogue
     /// Tools > Armor sets (castlemist/ui/shell_armor.h). It has no classic dialog.
     std::function<void(HWND owner)> armor;
+    /// Tools > What's new (castlemist/ui/shell_whats_new.h). It has no classic dialog.
+    std::function<void(HWND owner)> whats_new;
+    /// The archive, its index or the index's history is another one now: its open window reads again.
+    std::function<void()> whats_new_again;
+    /// Tools > Manifests (castlemist/ui/shell_manifests.h). It has no classic dialog.
+    std::function<void(HWND owner)> manifests;
     std::function<void(HWND owner, std::function<void()> on_changed)> keys;     ///< Manage keys
     /// Tools > Character Creation: the editor (castlemist/ui/char_editor.h) over the
     /// open archive, with a 3D pane of its own (castlemist/ui/char_creator.h). It

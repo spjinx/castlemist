@@ -39,6 +39,8 @@
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ui/preview_controls.h"
+#include "castlemist/ui/shell_photo.h"
+#include "castlemist/ui/shell_dress.h"
 
 namespace castlemist::ui {
 class ModelSurface;
@@ -151,6 +153,8 @@ public:
     };
     struct SliderRow {
         std::string name;
+        std::string group;     ///< the game's heading ("Eyes") and its name for it there
+        std::string label;
         int percent = 50;
         std::string note;      ///< why it does nothing on the character on show ("" when it works)
     };
@@ -202,10 +206,10 @@ public:
     /// An outfit put on by hand over the armor (the account does not say which one is worn): the
     /// preview and the exports wear it. outfits(): (id, name), by name; empty without a content map.
     std::vector<std::pair<uint32_t, std::string>> outfits() const;
-    uint32_t outfit() const { return outfit_; }
+    uint32_t outfit() const { return dress_->outfit(); }
     std::string outfit_name() const;
     void set_outfit(uint32_t id);   ///< 0 takes it off
-    bool outfit_helm_shown() const { return outfit_helm_; }
+    bool outfit_helm_shown() const { return dress_->outfit_helm(); }
     void show_outfit_helm(bool on);
     const preview::Light& light() const { return light_; }
     void set_light(const preview::Light& light);
@@ -227,7 +231,9 @@ public:
     void pause_on_frame(int frame);
     int frame_count() const;
     int frame() const;
-    /// What the exports write: the character's manifest, in the outfit picked.
+    /// The "Dress up" page. The preview and every export wear what it puts on.
+    DressTool& dress() { return *dress_; }
+    /// What the exports write: the character's manifest in the look of the Dress up page.
     castlemist::character::CharacterManifest dressed_manifest() const;
     /// The manifest the preview is composed from: the same, less the armor taken off.
     castlemist::character::CharacterManifest preview_manifest() const;
@@ -239,6 +245,8 @@ public:
                        const castlemist::character::WornOutfit& outfit)>
         on_open_game11;
     void open_game11();
+    /// Photo mode's subject: the preview, and the same character with every move of the race.
+    PhotoSource photo();
 
     // ---- look
     const castlemist::character::CharacterLook& look() const { return look_; }
@@ -256,6 +264,7 @@ public:
     /// The palette being picked from (-1: closed) and its cells (cell 0 = default).
     int palette_target() const { return palette_target_; }
     std::vector<PaletteCell> palette() const;
+    /// The game's face sliders for the character on show; empty until its preview is made.
     std::vector<SliderRow> face_sliders() const;
     /// How many times the preview's face took new slider values without being composed again.
     unsigned faces_posed() const { return faces_posed_; }
@@ -307,6 +316,8 @@ public:
     void set_physique(int index);
     /// @p final false: a step of a drag. The preview's face follows every step.
     void set_face_slider(int index, int percent, bool final = true);
+    /// Every face slider back to the middle.
+    void reset_face();
     void save_look();
 
     /// The options every export of this tool passes to castlemist::ripper, and the
@@ -331,11 +342,13 @@ private:
     void request_preview(bool at_once);
     void load_preview();
     void pose_face();
+    void match_face_sliders();
     castlemist::ripper::AssemblyOptions preview_options() const;
     void fill_parts();
 
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<ModelSurface> surface_;
+    std::unique_ptr<DressTool> dress_;
     std::vector<std::string> key_names_, tab_names_;
     std::vector<PieceRow> pieces_;
     std::vector<PartRow> parts_;
@@ -344,9 +357,6 @@ private:
     bool busy_ = false, combine_ = false, hide_covered_ = false, preview_weapons_ = true, preview_busy_ = false;
     unsigned previews_done_ = 0, faces_posed_ = 0;
     preview::ArmorToggles armor_;
-    uint32_t outfit_ = 0;
-    bool outfit_helm_ = true;
-    std::vector<castlemist::character::ManifestPiece> outfit_pieces_;   // for the character's race
     preview::Light light_;
     preview::Pose pose_;
     std::vector<ClipRow> clips_;

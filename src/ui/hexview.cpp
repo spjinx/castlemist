@@ -2,6 +2,7 @@
 
 #include "castlemist/ui/theme.h"
 #include "detail/thin_scroll.h"
+#include "detail/wheel_steps.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +19,7 @@ struct State {
     const uint8_t* data = nullptr;
     size_t size = 0;
     int scroll_pos = 0; // in rows
+    int wheel = 0;      // wheel travel not yet turned into a step
     HFONT font = nullptr;
     int line_height = 16;
     int char_width = 8;
@@ -193,11 +195,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        scroll_by(hwnd, *state, -notches * 3);
+    case WM_MOUSEWHEEL:
+        scroll_by(hwnd, *state, -castlemist::ui::take_wheel_steps(state->wheel, wparam) * 3);
         return 0;
-    }
     case WM_SETFOCUS:
         SetFocus(hwnd);
         return 0;
@@ -249,6 +249,7 @@ void set_data(HWND hwnd, const uint8_t* data, size_t size) {
     state->data = data;
     state->size = size;
     state->scroll_pos = 0;
+    state->wheel = 0;
     update_scrollbar(hwnd, *state);
     InvalidateRect(hwnd, nullptr, TRUE);
 }

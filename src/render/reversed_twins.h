@@ -28,7 +28,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_set>
 #include <vector>
 
 namespace castlemist::render {
@@ -42,6 +41,47 @@ using CornerInfluence = std::array<uint32_t, 4>;
 struct NoInfluence {
     CornerInfluence operator()(uint32_t) const { return {0, 0, 0, 0}; }
 };
+
+namespace detail {
+/// Numbers distinct keys of N words from 0, in the order they come. A flat table: a model's
+/// triangles are looked up here in every load.
+template <size_t N>
+class Numbers {
+public:
+    using Key = std::array<uint32_t, N>;
+    void reserve(size_t n) {
+        keys_.reserve(n);
+        if (slots_.size() < n * 2) grow(std::bit_ceil(n * 2));
+    }
+    uint32_t add(const Key& k) {
+        if (slots_.size() < (keys_.size() + 1) * 2) grow(slots_.empty() ? 64 : slots_.size() * 2);
+        uint32_t& s = slots_[find(k)];
+        if (!s) {
+            keys_.push_back(k);
+            s = static_cast<uint32_t>(keys_.size());
+        }
+        return s - 1;
+    }
+    bool has(const Key& k) const { return !slots_.empty() && slots_[find(k)] != 0; }
+
+private:
+    size_t find(const Key& k) const {   // its slot, or the empty one it would take
+        uint64_t h = 1469598103934665603ull;
+        for (const uint32_t v : k) h = (h ^ v) * 1099511628211ull;
+        h ^= h >> 32;
+        for (size_t i = static_cast<size_t>(h);; ++i) {
+            const uint32_t s = slots_[i & (slots_.size() - 1)];
+            if (!s || keys_[s - 1] == k) return i & (slots_.size() - 1);
+        }
+    }
+    void grow(size_t slots) {
+        slots_.assign(slots, 0);
+        for (size_t i = 0; i < keys_.size(); ++i) slots_[find(keys_[i])] = static_cast<uint32_t>(i + 1);
+    }
+    std::vector<Key> keys_;
+    std::vector<uint32_t> slots_;   ///< key number + 1; 0 = empty. A power of two, at most half full.
+};
+}  // namespace detail
 
 /// Reorders the whole triangles of `indices` so every triangle with a reversed twin
 /// comes first, and returns how many indices that paired range holds (a multiple
@@ -59,62 +99,63 @@ struct NoInfluence {
 template <class Index, class PositionFn, class InfluenceFn = NoInfluence>
 size_t partitionReversedTwins(std::vector<Index>& indices, PositionFn&& position,
                               InfluenceFn&& influence = InfluenceFn{}) {
-    using Key = std::array<uint32_t, 7>;   // x, y, z bits, then the influence
-    using Tri = std::array<Key, 3>;
-    const size_t triCount = indices.size() / 3;
-
-    bool finite = true;
-    auto bitsOf = [&](float f) {
-        if (!std::isfinite(f)) finite = false;
-        return std::bit_cast<uint32_t>(f == 0.0f ? 0.0f : f);   // -0 == +0
-    };
-    auto keyOf = [&](Index i) {
+    // Corners and triangles are compared by number: every distinct corner (and point) gets one,
+    // once per vertex, so a triangle is three numbers.
+    detail::Numbers<7> corners;   // x, y, z bits, then the influence
+    detail::Numbers<3> points;    // x, y, z bits: the same point whatever the skinning
+    constexpr uint32_t kUnread = ~0u, kNotFinite = ~0u - 1;
+    struct Corner { uint32_t id = kUnread, point = 0; };
+    auto read = [&](Index i) {
         const auto p = position(i);
-        const CornerInfluence w = influence(i);
-        return Key{bitsOf(static_cast<float>(p[0])), bitsOf(static_cast<float>(p[1])),
-                   bitsOf(static_cast<float>(p[2])), w[0], w[1], w[2], w[3]};
-    };
-    // Rotate so the smallest corner leads: the three rotations of one winding then
-    // compare equal, and the reverse winding of (a,b,c) is exactly (a,c,b).
-    auto canonical = [](Tri t) {
-        const size_t lead = static_cast<size_t>(std::min_element(t.begin(), t.end()) - t.begin());
-        std::rotate(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(lead), t.end());
-        return t;
-    };
-    // Corners are the same point when their positions match, whatever the skinning.
-    auto samePoint = [](const Key& a, const Key& b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]; };
-
-    std::vector<Tri> canon(triCount);
-    std::vector<bool> unpairable(triCount, false);
-    struct TriHash {
-        size_t operator()(const Tri& t) const {
-            uint64_t h = 1469598103934665603ull;
-            for (const Key& k : t)
-                for (const uint32_t v : k) h = (h ^ v) * 1099511628211ull;
-            return static_cast<size_t>(h ^ (h >> 32));
+        std::array<uint32_t, 3> at{};
+        for (size_t k = 0; k < 3; ++k) {
+            const float f = static_cast<float>(p[k]);
+            if (!std::isfinite(f)) return Corner{kNotFinite, 0};
+            at[k] = std::bit_cast<uint32_t>(f == 0.0f ? 0.0f : f);   // -0 == +0
         }
+        const CornerInfluence w = influence(i);
+        return Corner{corners.add({at[0], at[1], at[2], w[0], w[1], w[2], w[3]}), points.add(at)};
     };
-    std::unordered_set<Tri, TriHash> seen;
+    const size_t triCount = indices.size() / 3;
+    size_t low = 0, span = 0;   // the vertices named: [low, low + span)
+    if (triCount) {
+        const auto [a, b] = std::minmax_element(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(triCount * 3));
+        low = *a;
+        span = static_cast<size_t>(*b) - low + 1;
+    }
+    std::vector<Corner> known(std::min(span, indices.size() * 4));   // a stray far index is read each time
+    auto cornerOf = [&](Index i) {
+        const size_t at = static_cast<size_t>(i) - low;
+        if (at >= known.size()) return read(i);
+        if (known[at].id == kUnread) known[at] = read(i);
+        return known[at];
+    };
+
+    using Tri = std::array<uint32_t, 3>;
+    std::vector<Tri> canon(triCount);   // the smallest corner first; all zero: it pairs with nothing
+    detail::Numbers<3> seen;
     seen.reserve(triCount);
     for (size_t t = 0; t < triCount; ++t) {
-        finite = true;
-        const Tri tri{keyOf(indices[t * 3]), keyOf(indices[t * 3 + 1]), keyOf(indices[t * 3 + 2])};
-        unpairable[t] = !finite || samePoint(tri[0], tri[1]) || samePoint(tri[1], tri[2]) ||
-                        samePoint(tri[0], tri[2]);
-        if (unpairable[t]) continue;
-        canon[t] = canonical(tri);
-        seen.insert(canon[t]);
+        const Corner a = cornerOf(indices[t * 3]), b = cornerOf(indices[t * 3 + 1]), c = cornerOf(indices[t * 3 + 2]);
+        if (a.id == kNotFinite || b.id == kNotFinite || c.id == kNotFinite || a.point == b.point ||
+            b.point == c.point || a.point == c.point) {
+            canon[t] = {0, 0, 0};
+            continue;
+        }
+        // Rotated so the smallest corner leads: the three rotations of one winding then
+        // compare equal, and the reverse winding of (a,b,c) is exactly (a,c,b).
+        Tri tri{a.id, b.id, c.id};
+        std::rotate(tri.begin(), std::min_element(tri.begin(), tri.end()), tri.end());
+        canon[t] = tri;
+        seen.add(tri);
     }
 
     std::vector<Index> paired, lone;
     paired.reserve(indices.size());
     lone.reserve(indices.size());
     for (size_t t = 0; t < triCount; ++t) {
-        bool hasTwin = false;
-        if (!unpairable[t]) {
-            const Tri& c = canon[t];
-            hasTwin = seen.count(Tri{c[0], c[2], c[1]}) != 0;
-        }
+        const Tri& c = canon[t];
+        const bool hasTwin = c[0] != c[1] && seen.has({c[0], c[2], c[1]});
         auto& out = hasTwin ? paired : lone;
         out.insert(out.end(), indices.begin() + static_cast<std::ptrdiff_t>(t * 3),
                    indices.begin() + static_cast<std::ptrdiff_t>(t * 3 + 3));

@@ -82,17 +82,16 @@ struct CellCollisionSplit {
 CellCollisionSplit split_cell_collision(const castlemist::world::WorldScene& s, const castlemist::world::Cell& c,
                                         const std::vector<uint32_t>& props);
 
-/// @brief WP13: one map decal (dcal) as a cell node: `node` ("Decal_<id>"), its material name and base-colour
-///        image URI (relative to the .glb, "" = untextured) and its cell-local mesh.
-struct CellDecal { std::string node, material, textureUri; CellMesh mesh; };
-
-/// @brief WP13: decal @p d's mesh, cell-local: the stored vertices / indices when it has them (map space,
-///        UNPROVEN), else a box of +-extents placed by client_world_matrix(position, rotation, 1) as props are
-///        (that decals use the prop rotation and half extents is UNPROVEN). uv 0: the box's local x / y over
-///        +-extents, times textureScaleUV0 plus textureOffsetUV0 (UNPROVEN). @p stored is set when the stored
-///        mesh was used. Empty when the numbers are not finite.
-CellMesh build_decal_mesh(const castlemist::model::Extractor::MapDecals::Decal& d, const castlemist::world::Cell& c,
-                          bool* stored = nullptr);
+/// @brief One map decal (dcal) as a cell node: `node` ("Decal_<id>"), its material name, its picture's URI
+///        (relative to the .glb) and its cell-local mesh (world_decals.h).
+struct CellDecal {
+    std::string node, material, textureUri;
+    CellMesh mesh;
+    bool clamp = false;      ///< the picture covers the box once: do not repeat it
+    bool cutout = false;     ///< alphaMode MASK, not BLEND
+    bool unlit = false;      ///< KHR_materials_unlit
+    bool additive = false;   ///< the game adds it; glTF can only blend it, so extras.blend says "additive"
+};
 
 /// @brief Image URIs, relative to the .glb. An empty albedoUri leaves Terrain untextured;
 ///        an empty waterUri (no env preset, so no baked water texture) makes Water the
@@ -103,8 +102,8 @@ struct CellImages { std::string albedoUri, waterUri; };
 ///        -> "Terrain", "Water", "Collider_k", "PropCollider_<prop>" (each only when its mesh
 ///        has vertices; @p propColliders: a prop's own collision, split_cell_collision).
 ///        Materials "Terrain" (baseColor albedo), "Water" (baseColor water or the flat colour, BLEND),
-///        "Collision" (no texture, double-sided: hull winding is UNPROVEN). WP13: each of @p decals as a
-///        node named CellDecal::node under "Cell" (material CellDecal::material, BLEND, double-sided). Indices
+///        "Collision" (no texture, double-sided: hull winding is UNPROVEN). Each of @p decals as a node named
+///        CellDecal::node under "Cell", in their order (material CellDecal::material, double-sided). Indices
 ///        are 16-bit when a mesh has at most 65535 vertices. Parent directories are created.
 bool write_cell_gltf(const std::string& glbPathUtf8, const castlemist::world::Cell& c, const CellMesh& terrain,
                      const CellMesh* water, const std::vector<CellMesh>& colliders, const CellImages& images,

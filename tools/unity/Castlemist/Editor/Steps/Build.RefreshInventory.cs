@@ -48,6 +48,8 @@ namespace Castlemist
             new KeyValuePair<string, RefreshScope>("waypoints", RefreshScope.MapWide),
             new KeyValuePair<string, RefreshScope>("underwater", RefreshScope.MapWide),
             new KeyValuePair<string, RefreshScope>("staticSkinned", RefreshScope.Assets),       // its prefabs; its placements part only on Apply
+            new KeyValuePair<string, RefreshScope>("propLooks", RefreshScope.CellContent),
+            new KeyValuePair<string, RefreshScope>("propParts", RefreshScope.CellContent),
             new KeyValuePair<string, RefreshScope>("propColours", RefreshScope.CellContent),
             new KeyValuePair<string, RefreshScope>("occlusion", RefreshScope.CellContent),      // resets the static flags under the map root
             new KeyValuePair<string, RefreshScope>("cellRecord", RefreshScope.Cells),
@@ -125,11 +127,11 @@ namespace Castlemist
                 plan.Add("lights", RefreshScope.CellContent, "effect light(s) under placed instances deleted and built again", lights.Count, lights.Select(PathOf));
                 var made = children.Where(t => t.name == GW2Sounds.GroupName || t.name.StartsWith(GW2Sounds.BonePrefix, StringComparison.Ordinal) || t.name == ProximityDoors.TriggerName || t.name == Demolishables.ClickName).ToList();
                 plan.Add("sounds, doors, demolish", RefreshScope.CellContent, "generated child object(s) under placed instances deleted and built again", made.Count, made.Select(PathOf));
-                plan.Add("instances, demolish, doors, sounds, lights, layers, propColours, occlusion, dayNight, realtimeLights", RefreshScope.CellContent,
-                         "placed instance(s) in the kept cells edited in place (controllers, particle timing, components, colours, static flags, on/off)",
+                plan.Add("instances, demolish, doors, sounds, lights, layers, propLooks, propColours, occlusion, dayNight, realtimeLights", RefreshScope.CellContent,
+                         "placed instance(s) in the kept cells edited in place (controllers, particle timing, components, materials, colours, static flags, on/off)",
                          placed.Count, props.Select(p => PathOf(p) + " (" + p.childCount + ")"));
                 // Placement changes: RefreshInstances turns and scales again an instance whose prefab root is turned or scaled.
-                var turned = new Dictionary<long, bool>();
+                var turned = new Dictionary<string, bool>();
                 var replaced = new List<string>();
                 var inst = new Dictionary<string, Transform>(StringComparer.Ordinal);
                 foreach (Transform p in placed) if (!inst.ContainsKey(PathOf(p))) inst[PathOf(p)] = p;
@@ -144,10 +146,10 @@ namespace Castlemist
                         if (Skip(e)) continue;
                         Transform t = pr.Find(e.FileId + "_" + i.Prop);
                         if (t == null) continue;
-                        if (!turned.TryGetValue(e.FileId, out bool tr))
+                        if (!turned.TryGetValue(e.AssetId, out bool tr))
                         {
-                            var asset = AssetDatabase.LoadAssetAtPath<GameObject>(root + "/Prefabs/" + e.FileId + ".prefab");
-                            turned[e.FileId] = tr = asset != null && (asset.transform.localRotation != Quaternion.identity || asset.transform.localScale != Vector3.one);
+                            var asset = AssetDatabase.LoadAssetAtPath<GameObject>(root + "/Prefabs/" + e.AssetId + ".prefab");
+                            turned[e.AssetId] = tr = asset != null && (asset.transform.localRotation != Quaternion.identity || asset.transform.localScale != Vector3.one);
                         }
                         if (tr) replaced.Add(PathOf(t));
                     }
@@ -175,7 +177,7 @@ namespace Castlemist
                 // materials: every model's .mat files are rebuilt in place; Materials/Shared files no material names go.
                 var mats = new List<string>();
                 foreach (WorldManifest.ModelEntry e in m.Models)
-                    if (e.Ok && e.Materials != null && !Skip(e)) mats.AddRange(Files(root + "/Materials/" + e.FileId, "*.mat"));
+                    if (e.Ok && e.Materials != null && !Skip(e)) mats.AddRange(Files(root + "/Materials/" + e.AssetId, "*.mat"));
                 var stems = SharedMaterialStems(root, m);
                 var keep = new HashSet<string>(stems.Values, StringComparer.Ordinal);
                 List<string> shared = Files(root + "/Materials/Shared", "*.mat");
@@ -186,7 +188,7 @@ namespace Castlemist
                 plan.Add("materials", RefreshScope.Assets, "Materials/Shared material(s) no material names any more deleted (cannot be kept: nothing builds them)", stale.Count, stale.Select(Rel));
                 // prefabs: saved over the existing asset, so its GUID and the placed instances' links stay.
                 var prefabPaths = m.Models.Where(e => e.Ok && !Skip(e) && e.Fbx != null && File.Exists(P(e.Fbx)))
-                    .Select(e => root + "/Prefabs/" + e.FileId + ".prefab").Where(File.Exists).ToList();
+                    .Select(e => root + "/Prefabs/" + e.AssetId + ".prefab").Where(File.Exists).ToList();
                 plan.Add("prefabs", RefreshScope.Assets, "prefab(s) overwritten (GUID kept; edits made to the prefab assets are lost; placed instances follow)",
                          prefabPaths.Count, prefabPaths.Select(Rel));
                 // controllers and their clips: rebuilt inside the existing asset (GUID kept).
@@ -197,11 +199,11 @@ namespace Castlemist
                     int model = int.Parse(key.Substring(0, key.IndexOf('\n')));
                     string clipName = key.Substring(key.IndexOf('\n') + 1);
                     WorldManifest.ModelEntry e = m.Models[model];
-                    string path = root + "/Controllers/" + e.FileId + "_" + Safe(clipName) + ".controller";
+                    string path = root + "/Controllers/" + e.AssetId + "_" + Safe(clipName) + ".controller";
                     if (File.Exists(path)) ctl.Add(path);
                     foreach (string part in clipName.Split('+'))
                     {
-                        string anim = root + "/Controllers/" + e.FileId + "_" + Safe(part) + ".anim";
+                        string anim = root + "/Controllers/" + e.AssetId + "_" + Safe(part) + ".anim";
                         if (File.Exists(anim) && !clips.Contains(anim)) clips.Add(anim);
                     }
                 }
@@ -228,7 +230,7 @@ namespace Castlemist
             {
                 GameObject env = ImmersiveLighting.EnvRoot();
                 var both = new List<Transform>();
-                foreach (string n in new[] { GW2Clouds.GroupName, GW2SkyCards.GroupName, Waypoints.GroupName })
+                foreach (string n in new[] { GW2Clouds.GroupName, GW2SkyCards.GroupName, GW2Stars.GroupName, Waypoints.GroupName })
                 {
                     Transform t = mapRoot.transform.Find(n);
                     if (t != null) both.Add(t);

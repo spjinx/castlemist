@@ -24,7 +24,7 @@
     X(g_postPS) X(g_postCB) X(g_post_ready) X(g_post_exp) X(g_post_amb) X(g_post_gamma)           \
     X(g_post_exp_env) X(g_nrmTex) X(g_nrmRTV) X(g_nrmSRV) X(g_lightTex) X(g_lightRTV)             \
     X(g_lightSRV) X(g_nrmVs) X(g_nrmPs) X(g_lightVs) X(g_lightPs) X(g_lightCB)                    \
-    X(g_lightprepass_on) X(g_vs) X(g_ps) X(g_il) X(g_hiVs) X(g_hiPs) X(g_highlight_submesh)       \
+    X(g_lightprepass_on) X(g_vs) X(g_ps) X(g_il) X(g_ilUv) X(g_hiVs) X(g_hiPs) X(g_highlight_submesh) \
     X(g_cbyVs) X(g_cbyPs) X(g_cby_tried) X(g_color_by) X(g_color_by_serial) X(g_island_ranges)    \
     X(g_island_lookup) X(g_islands_tried) X(g_island_srv) X(g_nvVs) X(g_nvMapPs) X(g_nvWorldPs)   \
     X(g_nv_tried) X(g_nvDepth) X(g_nvDepthSRV) X(g_cutCB) X(g_alpha_cutoff)                       \
@@ -36,7 +36,6 @@
     X(g_vb_skinned) X(g_qpc_start) X(g_time_pin) X(g_cloth) X(g_cloth_enabled) X(g_cloth_rest)    \
     X(g_cloth_lod0) X(g_cloth_work) X(g_vb_cloth) X(g_cloth_wind) X(g_cloth_pieces)               \
     X(g_cloth_file_active)                                                                        \
-    X(g_vb_clothproxy) X(g_ib_clothproxy) X(g_cloth_hide_mat) X(g_render_verts_per_mat)           \
     X(g_mats) X(g_subs) X(g_has_model) X(g_model_generation) X(g_lod_levels) X(g_lod_level) X(g_lod_side_by_side)       \
     X(g_lod_stats) X(g_copy_offset_x) X(g_lod_cells) X(g_lod_saved) X(g_parts) X(g_playback_speed) X(g_game_mats)                \
     X(g_game_vals) X(g_game_scrolls) X(g_scene_game_scrolls) X(g_game_any_ok)                     \
@@ -53,11 +52,12 @@
     X(g_scene_shown) X(g_scene_center) X(g_scene_radius) X(g_scene_lo) X(g_scene_hi)              \
     X(g_layer_visible) X(g_focus_model) X(g_show_focus) X(g_w) X(g_h) X(g_center) X(g_radius)     \
     X(g_half_extent) X(g_rot) X(g_dist) X(g_mode) X(g_fxClouds) X(g_fxEmitters) X(g_fxLights)     \
-    X(g_home_dist)                                                                                \
+    X(g_home_dist) X(g_home_rot) X(g_home_fitted)                                                 \
     X(g_fxSim) X(g_show_effects) X(g_fxIntensity) X(g_fxWindDir) X(g_fxWindGust)                  \
     X(g_fx_qpc_last) X(g_fx_qpc_init) X(g_fxGeneration) X(g_fxSeed) X(g_fxSpeed) X(g_fxPaused)    \
     X(g_fxSolo) X(g_fxBones) X(g_fxPosed) X(g_partVs) X(g_partPs) X(g_partPsStraight) X(g_partIl) X(g_partVb) X(g_partCb) X(g_partVbCap)        \
-    X(g_blendAdd) X(g_softDisc)
+    X(g_blendAdd) X(g_softDisc)                                                                   \
+    X(g_backdrop) X(g_backPS) X(g_backCB) X(g_focus) X(g_jitter)
 // clang-format on
 
 namespace castlemist::render {

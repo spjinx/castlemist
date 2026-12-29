@@ -10,8 +10,10 @@
 
 #include "castlemist/world/collision.h"
 #include "castlemist/world/dat_read.h"
+#include "castlemist/world/decal_mesh.h"
 #include "castlemist/world/props.h"
 #include "castlemist/world/terrain.h"
+#include "castlemist/world/zone_tint.h"
 #include "castlemist/world/zones.h"
 #include "castlemist/world/zone_scatter.h"
 
@@ -343,6 +345,7 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
     }
     section("zones", [&] {
         build_zones(ex->parseZon2(), havok, props, w);
+        read_zone_layer_materials(dat, tpl, w.zones);
         // Phase 2 (world foliage spec D5): the placements without a collider, by the rule in force.
         scatter_instances(w, zone_scatter_rule_in_force());
     });
@@ -380,11 +383,25 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
         D = ex->parseMapDecals();
         if (has("dcal") && !D.present) w.warnings.push_back("decals: dcal chunk present but not read");
         if (D.present) {
-            size_t meshes = 0;
-            for (const auto& d : D.decals) meshes += (!d.positions.empty() && d.indices.size() >= 3) ? 1 : 0;
-            w.warnings.push_back("decals: " + std::to_string(D.decals.size()) + " decals read as stored (dcal v" +
-                                 std::to_string(D.version) + "), " + std::to_string(meshes) +
-                                 " with stored vertices and indices; projection modes, flag bits and the UV rule are UNPROVEN");
+            w.extras.decalLooks = read_decal_looks(dat, tpl, D.decals);
+            w.extras.decalProps = decal_props(w);
+            size_t drawn = 0, noSurface = 0, hidden = 0, bad = 0;
+            std::map<std::string, size_t> unknown;
+            for (size_t k = 0; k < D.decals.size(); ++k) switch (decal_skip(D.decals[k])) {
+                case DecalSkip::None:
+                    if (w.extras.decalLooks[k].ok) ++drawn;
+                    else ++unknown["AMAT " + std::to_string(D.decals[k].material) + ": " + w.extras.decalLooks[k].why];
+                    break;
+                case DecalSkip::NoSurface: ++noSurface; break;
+                case DecalSkip::Hidden: ++hidden; break;
+                default: ++bad; break;
+                }
+            w.warnings.push_back("decals: " + std::to_string(drawn) + " of " + std::to_string(D.decals.size()) + " drawn (dcal v" +
+                                 std::to_string(D.version) + "); " + std::to_string(noSurface) +
+                                 " are set to print on neither ground nor props, " + std::to_string(hidden) + " start hidden, " +
+                                 std::to_string(bad) + " have numbers or a projection that cannot be used");
+            for (const auto& [why, n] : unknown)
+                w.warnings.push_back("decals: " + std::to_string(n) + " not drawn: " + why);
         }
     });
     section("interest points", [&] {

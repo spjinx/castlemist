@@ -13,6 +13,11 @@ bool initialize(HWND target_window);
 
 void shutdown();
 
+/// The graphics device was taken away (driver update, sleep, reset): nothing is drawn until
+/// recover_device(), which starts over on a new one with no picture. False: there is none.
+bool device_lost();
+bool recover_device(HWND window);
+
 /// Call from the host window's WM_SIZE (or equivalent) handler. Resizes the swap
 /// chain's buffers only when the size changed: true when it did (the caller then
 /// renders, or the old frame shows stretched), false for a same-size call, a

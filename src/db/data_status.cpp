@@ -145,6 +145,15 @@ Verdict judge_stamped(const std::optional<Stamp>& stamp, const DatFingerprint& n
     return {Freshness::Stale, "Built from an older Gw2.dat: the game has patched since."};
 }
 
+Verdict judge_content_map(bool other_layout, const std::optional<Stamp>& stamp, const DatFingerprint& now) {
+    if (other_layout)
+        return {Freshness::Stale, "Made by another version of castlemist. It must be built again. Names, skins and "
+                                  "dyes are missing until then."};
+    Verdict v = judge_stamped(stamp, now);
+    if (v.state == Freshness::Stale) v.detail += " Skins, dyes and palettes may resolve to the wrong files.";
+    return v;
+}
+
 Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFingerprint& now, size_t now_entries,
                     const std::string& now_dat_path, const std::string& now_revision) {
     auto get = [&](const char* k) -> std::string {
@@ -226,8 +235,11 @@ Verdict judge_index_clues(const std::map<std::string, std::string>& meta) {
         return {Freshness::Stale, "Rebuild the index to sort the category tree and refresh name guesses."};
     if (*built < static_cast<uint32_t>(kModelAnimationClueRevision))
         return {Freshness::Stale, "Rebuild the index to update model animation and text categories and refresh name guesses."};
-    if (*built < *current)
+    if (*built < static_cast<uint32_t>(kModelMaterialClueRevision))
         return {Freshness::Stale, "Rebuild the index to see which models use each material."};
+    if (*built < 7)   // before the artist's own words for a model
+        return {Freshness::Stale, "Update the index to find models by the labels inside them, and similar models."};
+    if (*built < *current) return {Freshness::Stale, "Update the index to see similar models."};
     return {Freshness::Ok, "Name-guess clues are up to date."};
 }
 

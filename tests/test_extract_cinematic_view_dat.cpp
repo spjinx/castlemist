@@ -131,8 +131,8 @@ CM_TEST(cinematic_view_dat, standalone_movie_uses_its_sequence_visibility) {
     CHECK(cues.empty());
 }
 
-// Base 68534. Only the key frames are known. Neither midpoint is a client capture.
-CM_TEST(cinematic_view_dat, directid_tangent_units) {
+// Base 68534: an auto-made ease. Its two slopes add up with the client's reading only.
+CM_TEST(cinematic_view_dat, directid_curve) {
     auto& dat = shared_dat();
     const auto v = ex::read_cinematic(gw2::row_bytes(dat, FIXTURE_ROW(dat, 47718, "CINP")));
     CHECK(v.ok);
@@ -146,14 +146,10 @@ CM_TEST(cinematic_view_dat, directid_tangent_units) {
         CHECK_NEAR(k.at(1).time, 34.021378, 1e-5);
         CHECK_NEAR(k.at(0).outTangent, 92, 1e-4);
         CHECK_EQ(k.at(1).inTangent, 0.f);
-        using enum ex::CinematicTangents;
-        for (auto units : {Normalized, PerSecond}) {
-            CHECK_EQ(ex::cinematic_curve_at(k, k[0].time, units), 163.0);
-            CHECK_EQ(ex::cinematic_curve_at(k, k[1].time, units), 255.0);
-        }
+        CHECK_EQ(ex::cinematic_curve_at(k, k[0].time), 163.0);
+        CHECK_EQ(ex::cinematic_curve_at(k, k[1].time), 255.0);
         const double mid = (double(k[0].time) + k[1].time) / 2;
-        CHECK_NEAR(ex::cinematic_curve_at(k, mid, Normalized), 220.50, 0.001);
-        CHECK_NEAR(ex::cinematic_curve_at(k, mid, PerSecond), 591.59835, 0.001);
+        CHECK_NEAR(ex::cinematic_curve_at(k, mid), 163 + 92 * 0.5 + (92 - k[0].inTangent) / 8, 0.001);
         return;
     }
     CHECK(false);

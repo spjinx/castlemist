@@ -26,6 +26,7 @@
 
 struct Gw2Dat;         // castlemist/native/gw2dat.h
 struct ModelPreview;   // castlemist/extract/model_types.h
+namespace castlemist::world { struct HomesteadPlan; }   // castlemist/world/homestead_lookup.h
 
 namespace castlemist::ui {
 
@@ -124,6 +125,9 @@ struct MapWinHeadless {
     /// GW2_MAPWIN_FOLIAGE_SCALE: WorldView::set_foliage_distance_scale (the
     /// `foliageDistanceScale` view setting); <= 0 = unset (1).
     float foliageScale = 0;
+    /// GW2_MAPWIN_EFFECTS=on|off: the props' particles (off when unset: a headless run
+    /// neither reads nor writes the saved preference).
+    bool effects = false;
 };
 
 /// @brief GW2_MAPWIN_FOLIAGE's value (any case): "off" -> 0, "colliders" -> 1,
@@ -138,6 +142,13 @@ int mapwin_fog_from_text(const std::string& text);
 ///        MapWindowFog preference (HKCU, ui_prefs.cpp): on when unset, off
 ///        only for a stored 0.
 bool mapwin_fog_from_pref(std::optional<DWORD> stored);
+
+/// @brief The Effects toggle a new Map window starts with from the saved MapWindowEffects
+///        preference: on when unset, off only for a stored 0.
+bool mapwin_effects_from_pref(std::optional<DWORD> stored);
+
+/// @brief The Effects button's tooltip; @p none: every model is in and none has particles.
+std::wstring mapwin_effects_tip(bool none);
 
 /// @brief Status-line text: L"fol %d/%d" (foliageVisible / foliagePlaced).
 std::wstring mapwin_foliage_status(const castlemist::render::WorldViewStats& st);
@@ -224,7 +235,8 @@ struct MapWinParts {
     HWND wnd = nullptr, surface = nullptr, status = nullptr, warnEdit = nullptr, help = nullptr;
     HWND walk = nullptr, fly = nullptr, terrain = nullptr, props = nullptr, collision = nullptr, water = nullptr,
          foliage = nullptr, materials = nullptr, shader = nullptr, inGame = nullptr, fog = nullptr, motion = nullptr,
-         sky = nullptr, skyApprox = nullptr, reset = nullptr, warnings = nullptr;
+         sky = nullptr, skyApprox = nullptr, reset = nullptr, warnings = nullptr, sounds = nullptr, effects = nullptr,
+         homestead = nullptr, homesteadOpen = nullptr, homesteadFrame = nullptr, homesteadOff = nullptr, homesteadText = nullptr;
     bool bare = false;
     uint32_t mapFileId = 0;
     bool walking = false;
@@ -232,11 +244,23 @@ struct MapWinParts {
     bool foliageAllAllowed = false;   ///< the Foliage menu's All is not greyed
     std::wstring stage;               ///< the status line's first part
     bool failed = false;              ///< the world did not load
+    std::wstring soundsTip;           ///< the Sounds button's tooltip: what it does, or why it is greyed
+    std::wstring effectsTip;          ///< the same for the Effects button
     bool worldLoaded = false, modelsFinished = false, collisionDone = false;
     size_t modelsDone = 0, modelsTotal = 0;   ///< loaded or failed, of the scene's models
 };
 /// @brief False when no Map window is open.
 bool mapwin_parts(MapWinParts& out);
+
+/// The homestead layout the open Map window shows, or null (detail/homestead_open.h).
+std::shared_ptr<const castlemist::world::HomesteadPlan> mapwin_homestead();
+bool mapwin_is_open();
+/// Shows @p text where the open Map window says what a layout came to, for @p seconds (0: until
+/// something else is said). False without a window.
+bool mapwin_say_homestead(const std::wstring& text, int seconds);
+/// The window that opens next starts with the open one's switches, and with its camera when
+/// @p camera (it is the same map again).
+void mapwin_keep_look(bool camera);
 
 /// Frames the open Map window on its props, as GW2_MAPWIN_FOCUS=props frames the
 /// headless capture (WorldView::focus_props from the whole-map camera). False

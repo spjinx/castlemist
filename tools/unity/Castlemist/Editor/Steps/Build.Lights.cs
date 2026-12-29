@@ -35,7 +35,7 @@ namespace Castlemist
                         if (e.Materials == null) continue;
                         Transform inst = props.Find(e.FileId + "_" + i.Prop);
                         if (inst == null) continue;
-                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
+                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.AssetId);
                         sum.modelLights += GW2Lights.ModelLights(inst.gameObject, sidecar);
                     }
                 }
@@ -144,6 +144,9 @@ namespace Castlemist
                 foreach (Transform t in lightsRoot.GetComponentsInChildren<Transform>(true)) if (!byName.ContainsKey(t.name)) byName[t.name] = t;
                 var gos = new List<GameObject>(); var bi = new List<float>(); var no = new List<float>(); var gu = new List<float>();
                 var fr = new List<float>(); var am = new List<float>(); var se = new List<float>();
+                // 2026-12-29: with strengths the game's own curve (GW2LightMath); an older export keeps the made-up one.
+                bool real = m.HasLightStrength;
+                var cu = new List<int>(); var st = new List<float>(); var me = new List<float>(); var ph = new List<float>(); var of = new List<float>();
                 FieldInfo inten = pt.GetField("Intensity");
                 foreach (KeyValuePair<int, string> kv in GW2Lights.Names(m))
                 {
@@ -155,6 +158,9 @@ namespace Castlemist
                     bi.Add((float)inten.GetValue(p));
                     no.Add((float)l.CurveNoise); gu.Add((float)l.CurveGust); fr.Add((float)l.CurveGustFreq); am.Add((float)l.CurveAmplitude);
                     se.Add(Mathf.Repeat(t.position.x * 0.137f + t.position.z * 0.311f, 97f));
+                    if (!real) continue;
+                    cu.Add(GW2LightMath.Wanders(l.CurveType) ? -1 : GW2LightMath.CurveIndex(l.CurveType));
+                    st.Add((float)l.Intensity); me.Add((float)l.Strength); ph.Add((float)l.CurvePhase); of.Add((float)l.CurveOffset);
                 }
                 if (gos.Count == 0) return "flicker: no placed light flickers";
                 var go = new GameObject(FlickerName);
@@ -164,12 +170,17 @@ namespace Castlemist
                 SceneSetup.SetField(c, "baseIntensity", bi.ToArray()); SceneSetup.SetField(c, "noise", no.ToArray());
                 SceneSetup.SetField(c, "gust", gu.ToArray()); SceneSetup.SetField(c, "freq", fr.ToArray());
                 SceneSetup.SetField(c, "amplitude", am.ToArray()); SceneSetup.SetField(c, "seed", se.ToArray());
+                if (real)
+                {
+                    SceneSetup.SetField(c, "curve", cu.ToArray()); SceneSetup.SetField(c, "stored", st.ToArray()); SceneSetup.SetField(c, "mean", me.ToArray());
+                    SceneSetup.SetField(c, "phase", ph.ToArray()); SceneSetup.SetField(c, "offset", of.ToArray()); SceneSetup.SetField(c, "table", GW2LightMath.Table());
+                }
                 SceneSetup.CopyProxyToUdon(c);
-                return "flicker: " + gos.Count + " light(s) driven by " + FlickerName + " (curve mapping UNPROVEN; at most 24 per 30 Hz tick, within 80 m)";
+                return "flicker: " + gos.Count + " light(s) driven by " + FlickerName + (real ? " (the game's curves" : " (curve mapping UNPROVEN") + "; at most 24 per 30 Hz tick, within 80 m)";
             }
 
             /// WP10 (2026-11-20): what the map's lght holds against what was placed: twins, subtractive and zero lights,
-            /// flickering curves (steady Unity lights for now), the portal / volume records nobody places, layered lights,
+            /// flickering curves, the portal / volume records nobody places, layered lights,
             /// and lights outside the map's cells (counted only: no light is dropped on this test).
             void LightReport()
             {
@@ -182,9 +193,12 @@ namespace Castlemist
                 int layered = names.Keys.Count(i => GW2Lights.RealLayers(m.MapLights[i].Layers).Length > 0);
                 double[] bounds = GW2Lights.MapBounds(m);
                 int outside = names.Keys.Count(i => GW2Lights.OutOfBounds(m.MapLights[i], bounds));
-                lines.Add("map lights: " + m.MapLights.Count + " stored, " + names.Count + " named (" + twins + " twin(s), " + subtractive +
-                          " subtractive, " + zero + " zero), " + layered + " on layers, " + sum.modelLights + " prop effect light(s)");
-                if (flicker > 0) lines.Add("flicker: " + flicker + " placed light(s) have a flickering curve; drawn steady (GW2LightFlicker: WP10, UNPROVEN mapping)");
+                string held = m.HasLightStrength
+                    ? m.MapLights.Count(l => l.State == 0) + " in the map (" + m.MapLights.Count + " records, two states of a light), " + names.Count + " shine by " +
+                      (DayNight.NightByDefault.Contains(m.MapFileId) ? "night" : "day")
+                    : m.MapLights.Count + " stored, " + names.Count + " named (" + twins + " twin(s), " + subtractive + " subtractive, " + zero + " zero)";
+                lines.Add("map lights: " + held + ", " + layered + " on layers, " + sum.modelLights + " prop effect light(s)");
+                if (flicker > 0) lines.Add("flicker: " + flicker + " placed light(s) have a flickering curve; steady unless GW2LightFlicker drives them (the realtime lights step below)");
                 if (m.PortalLights + m.VolumeLights > 0)
                 {
                     lines.Add("not placed: " + m.PortalLights + " portal light(s), " + m.VolumeLights + " volume light(s) (no Unity counterpart yet)");

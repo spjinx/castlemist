@@ -17,13 +17,13 @@ ToolOpeners g_openers;
 
 // ---- NPC catalogue (npc_dialog.cpp) -> NpcWindow --------------------------------------
 constexpr ControlMap kNpc[] = {
-    {"ID_NPC_FILTER", "Filter (id, codename, race, model, skill name)", "filter-edited", ""},
+    {"ID_NPC_FILTER", "Filter (id, codename, race, model, skill name)", "filter-edited", "one search box: also names, file numbers and words an NPC says"},
     {"ID_NPC_CREATURES", "Creatures list (Body, NPCs)", "group-picked", ""},
     {"ID_NPC_LIST", "NPCs list (Id, Name, Codename, Race, Weapons, Skills)", "npc-picked",
-     "selecting an NPC also loads its preview"},
+     "selecting an NPC also loads its preview; the code name stands in the What it uses tab"},
     {"ID_NPC_CLIPS", "Clips list", "clip-picked", "a click plays the clip in the preview"},
     {"ID_NPC_SHOW_CLIPS", "Show clips", "clips-toggled",
-     "the clips fill with the preview; the button shows or hides their list"},
+     "Show details: the clips, what the NPC uses and its voice lines, in tabs"},
     {"ID_NPC_OPEN_MODEL", "Open model", "open-model", ""},
     {"ID_NPC_EXPORT", "Export...", "export-npc", "runs on the worker, not the UI thread"},
     {"ID_NPC_UNITY", "Export to Unity...", "export-unity", ""},

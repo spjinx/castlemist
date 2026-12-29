@@ -3,6 +3,8 @@
 
 #include "castlemist/ui/shell_bone_play.h"
 
+#include "castlemist/ripper/bone_rule.h"
+
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -20,7 +22,6 @@ namespace cm = castlemist::model;
 namespace ex = castlemist::extract;
 
 constexpr float kMaxTurn = 180.0f;     // degrees
-constexpr float kLeastFactor = 0.01f;  // a scale of 0 has no inverse for the child bones
 
 std::string token_name(uint64_t tok) {
     std::string s = cm::labelName64(tok);
@@ -33,7 +34,7 @@ float finite(float v) { return std::isfinite(v) ? v : 0.0f; }
 /// A region's share for a bone. Bounds that do not hold (min > max, not a number) count as none.
 float share(const BoneTweak& b, float region) {
     region = finite(region);
-    return b.min <= b.max ? std::clamp(region, b.min, b.max) : region;
+    return b.min <= b.max ? static_cast<float>(ripper::bone_amount(region, b.min, b.max)) : region;
 }
 
 // ---- affine maths: column vectors, v' = m * v + t --
@@ -58,18 +59,6 @@ Xform scaling(const double s[3]) {
     return o;
 }
 
-/// Turns about x, then y, then z, as ripper::apply_physique (there in row vectors).
-Xform turn(double ax, double ay, double az) {
-    const double k = 3.14159265358979323846 / 180.0;
-    const double ca = std::cos(ax * k), sa = std::sin(ax * k), cb = std::cos(ay * k), sb = std::sin(ay * k),
-                 cc = std::cos(az * k), sc = std::sin(az * k);
-    Xform x, y, z;
-    x.m[4] = ca, x.m[5] = -sa, x.m[7] = sa, x.m[8] = ca;
-    y.m[0] = cb, y.m[2] = sb, y.m[6] = -sb, y.m[8] = cb;
-    z.m[0] = cc, z.m[1] = -sc, z.m[3] = sc, z.m[4] = cc;
-    return z * y * x;
-}
-
 /// A joint's bind transform in its parent, as granny::composePose builds it.
 Xform bind_local(const ModelJoint& j) {
     float rot[9], lin[9];
@@ -80,20 +69,6 @@ Xform bind_local(const ModelJoint& j) {
     for (int i = 0; i < 3; ++i) o.t[i] = j.localPos[i];
     return o;
 }
-
-/// "bone:ClavicleL" <-> "bone:ClavicleR"; "" when the name has no side.
-std::string twin(const std::string& name) {
-    if (name.empty()) return {};
-    const char c = name.back();
-    const char other = c == 'L' ? 'R' : c == 'R' ? 'L' : '\0';
-    return other ? name.substr(0, name.size() - 1) + other : std::string();
-}
-
-struct Delta {
-    double rotate[3] = {0, 0, 0}, scale[3] = {0, 0, 0}, move[3] = {0, 0, 0};
-    double carried[3] = {0, 0, 0};  ///< the part of the scale that reaches the child bones
-    bool any = false;
-};
 
 castlemist::granny::Curve constant(int dim, std::vector<float> values) {
     castlemist::granny::Curve c;
@@ -151,15 +126,18 @@ void BoneScaleEdit::set_region(size_t region, float value) {
 }
 
 void BoneScaleEdit::set_amount(size_t bone, float amount) {
-    if (bone < bones_.size() && std::isfinite(amount)) bones_[bone].amount = share(bones_[bone], amount);
+    if (bone < bones_.size() && std::isfinite(amount)) {
+        BoneTweak& b = bones_[bone];
+        if (b.min <= b.max) amount = std::clamp(amount, std::min(-std::fabs(b.min), b.file_amount), std::max(std::max(b.max, 0.0f), b.file_amount));
+        b.amount = amount;
+    }
 }
 
 std::pair<float, float> BoneScaleEdit::value_limit(size_t bone, int which) const {
     if (bone >= bones_.size() || which < 0 || which > 8) return {0.0f, 0.0f};
     const float v = std::fabs(bones_[bone].file_values[static_cast<size_t>(which)]);
     if (which < 3) return {-std::max(kMaxTurn, v), std::max(kMaxTurn, v)};
-    if (which < 6) return {-std::max(1.0f, v), std::max(2.0f, v)};
-    return {-std::max(5.0f, 2 * v), std::max(5.0f, 2 * v)};
+    return {-std::max(1.0f, v), std::max(2.0f, v)};
 }
 
 void BoneScaleEdit::set_value(size_t bone, int which, float value) {
@@ -221,64 +199,35 @@ BonePose bone_scale_pose(const ModelPreview& body, const BoneScaleEdit& edit) {
     out.carrier->joints = body.joints;
     const size_t n = body.joints.size();
 
-    std::unordered_map<uint64_t, size_t> by_token;
-    std::unordered_map<std::string, size_t> by_name;
-    for (size_t j = n; j-- > 0;) {  // the first of two joints with one name wins
-        by_token[cm::tokenizeBoneName(body.joints[j].name)] = j;
-        by_name[body.joints[j].name] = j;
-    }
-    std::vector<Delta> deltas(n);
-    const auto add = [&](size_t j, const BoneTweak& b) {
-        Delta& d = deltas[j];
-        for (size_t k = 0; k < 3; ++k) {
-            d.rotate[k] += double(b.amount) * b.values[k];
-            d.scale[k] += double(b.amount) * b.values[3 + k];
-            d.move[k] += double(b.amount) * b.values[6 + k];
-            if (!(b.flags & kBoneScaleOwnOnly)) d.carried[k] += double(b.amount) * b.values[3 + k];
-        }
-        d.any = true;
-    };
-    for (const BoneTweak& b : edit.bones()) {
-        if (b.amount == 0) continue;
-        const auto at = by_token.find(b.token);
-        if (at == by_token.end()) continue;
-        add(at->second, b);
-        if (!(b.flags & kBoneScaleBothSides)) continue;
-        const auto other = by_name.find(twin(body.joints[at->second].name));
-        if (other != by_name.end()) add(other->second, b);
-    }
+    std::vector<ripper::BoneRecord> records;
+    for (const BoneTweak& b : edit.bones()) records.push_back({b.token, b.flags, b.amount, b.values});
+    const std::vector<ripper::BoneChange> changes = ripper::bone_changes(body.joints, records);
 
-    // Per joint: `chain` is what its child bones hang on, `own` the part of its scale that
-    // is its own. A child's track undoes its parent's `own`, so it does not see it.
-    std::vector<std::array<double, 3>> own(n, {1.0, 1.0, 1.0});
+    // A joint's track holds its place, turn and size. A size its parent keeps to itself is
+    // undone in it, so it does not see that one.
     castlemist::granny::Anim clip;
     clip.name = "bone scales";
     clip.duration = 1.0f;
     for (size_t j = 0; j < n; ++j) {
-        const Delta& d = deltas[j];
+        const ripper::BoneChange& c = changes[j];
         const int p = body.joints[j].parent;
-        const bool child = p >= 0 && static_cast<size_t>(p) < j;
-        bool undo = false;
-        if (child)
-            for (double v : own[static_cast<size_t>(p)]) undo = undo || v != 1.0;
-        if (!d.any && !undo) continue;  // it keeps its bind transform
-        out.moved += d.any ? 1 : 0;
+        const bool undo = p >= 0 && static_cast<size_t>(p) < j && changes[static_cast<size_t>(p)].kept &&
+                          changes[static_cast<size_t>(p)].size != std::array<double, 3>{1, 1, 1};
+        if (!c.any && !undo) continue;  // it keeps its bind transform
+        out.moved += c.any ? 1 : 0;
 
         Xform local = bind_local(body.joints[j]);
+        for (size_t k = 0; k < 3; ++k) local.t[k] *= c.place[k];
         if (undo) {
-            const auto& o = own[static_cast<size_t>(p)];
+            const std::array<double, 3>& o = changes[static_cast<size_t>(p)].size;
             const double inverse[3] = {1 / o[0], 1 / o[1], 1 / o[2]};
             local = scaling(inverse) * local;
         }
-        if (d.any) {
-            Xform move = turn(d.rotate[0], d.rotate[1], d.rotate[2]);
-            double all[3];
-            for (size_t k = 0; k < 3; ++k) {
-                move.t[k] = d.move[k];
-                all[k] = std::max<double>(kLeastFactor, 1 + d.scale[k]);
-                own[j][k] = all[k] / std::max<double>(kLeastFactor, 1 + d.carried[k]);
-            }
-            local = local * move * scaling(all);
+        if (c.any) {
+            Xform turn;
+            const std::array<double, 9> m = ripper::turn_matrix(c.turn);
+            std::copy(m.begin(), m.end(), turn.m);
+            local = local * turn * scaling(c.size.data());
         }
         castlemist::granny::Track track;
         track.name = body.joints[j].name;

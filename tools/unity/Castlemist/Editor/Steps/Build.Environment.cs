@@ -99,7 +99,9 @@ namespace Castlemist
                         e.TryGetValue("particleFields", out fields) && fields is List<object> list && list.Count > 0)
                         sum.particleFields = ParticleFields.Build(mapRoot, list,
                             f => f.TryGetValue("texture", out object t) && t is string s ? P(s) : null,
-                            root + "/Materials/ParticleFields", unityScale, sum.warnings);
+                            root + "/Materials/ParticleFields", unityScale, sum.warnings,
+                            e.TryGetValue("particleFieldCutouts", out object cuts) ? cuts as List<object> : null,
+                            m.Water != null && m.Water.Plane ? (float)m.Water.Z : 1e9f);
                 }
                 catch (Exception ex) { sum.warnings.Add("particle fields: " + ex.Message); }
                 Clouds(mapRoot, unityScale);
@@ -118,6 +120,7 @@ namespace Castlemist
                         sum.clouds = GW2Clouds.Build(mapRoot, e, P, root + "/Materials/Clouds", unityScale,
                                                      m.SpawnUnity != null ? m.SpawnUnity[1] : 0, sum.warnings);
                         sum.skyCards = GW2SkyCards.Build(mapRoot, e, P, root + "/Materials/SkyCards", unityScale, sum.warnings);
+                        sum.stars = GW2Stars.Build(mapRoot, doc, P, root + "/Materials/Stars", unityScale, sum.warnings);
                     }
                 }
                 catch (Exception ex) { sum.warnings.Add("clouds / sky cards: " + ex.Message); }

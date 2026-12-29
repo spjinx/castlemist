@@ -34,6 +34,7 @@
 #include "castlemist/format/content_map.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/character_export.h"
+#include "castlemist/ripper/infusion.h"
 #include "castlemist/ripper/look.h"
 #include "castlemist/ripper/piece_export.h"
 #include "castlemist/ripper/vrchat.h"
@@ -292,7 +293,7 @@ void start_character_fetch(std::optional<int> tab) {
     set_status(L"Fetching " + utf8_to_wide(name) + L"...");
     // Hold the shared map for the whole fetch so a rebuild can't clear it under us.
     if (had_map) acquire_content_map_reader();
-    std::thread([key = std::move(key), name, tab, req, had_map]() mutable {
+    std::thread([key = std::move(key), name, tab, req, had_map, dat = g_app->data_gw2.file_info.file_path]() mutable {
         auto* r = new FetchDone{req, std::nullopt, {}, had_map};
         try {
             ch::WinHttpClient http;
@@ -301,6 +302,7 @@ void start_character_fetch(std::optional<int> tab) {
             NoMapLookup no_map;
             const ch::AssetLookup& assets = had_map ? static_cast<const ch::AssetLookup&>(cmap_assets) : no_map;
             r->result = ch::fetch_character(api, name, tab, assets);
+            castlemist::ripper::show_worn_infusion(r->result->manifest, r->result->infusions, dat);
         } catch (const std::exception& e) {
             r->error = e.what();
         }

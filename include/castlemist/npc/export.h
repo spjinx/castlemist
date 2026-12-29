@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -72,6 +73,8 @@ struct ExportOptions {
     size_t look = 0;  ///< Which of the record's looks dresses a race-body NPC.
     /// A race-body NPC: leave out the body parts its armor covers in game (AssemblyOptions::hide_covered_body).
     bool hide_covered_body = false;
+    /// Set: when it becomes true the export stops between two files (ok false, the note "export cancelled").
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 /// Writes body.glb, weapon_<slot>.glb and manifest.json for one NPC into out_dir/export_folder_name(r). Never throws.

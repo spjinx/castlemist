@@ -282,6 +282,7 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
             const std::string role = castlemist::model::detokenizeName64(m.textures[b.textureIndex].token);
             s.role = role.substr(0, role.find('_'));
             if (fid == 0) s.atlas = role == "diffuse" ? 1 : role == "normal" ? 2 : 0;
+            s.fileId = fid;
             s.gameTex = fid ? get_tex(fid) : -1;
             if (s.gameTex < 0) s.global = 1; // texture failed to decode -> grey, not white
         } else {
@@ -317,6 +318,7 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
                         set.shaders[size_t(set.psIndex)].hasTextureDiscard;
     out.colourTimesTwo = set.psIndex >= 0 && size_t(set.psIndex) < set.shaders.size() &&
                          castlemist::extract::shader_doubles_texture_times_colour(set.shaders[size_t(set.psIndex)].dxbc);
+    out.modelColorAll = castlemist::extract::placement_colours_all(set, set.vsIndex, set.psIndex);
     // Facts from the drawn shaders (shader_recipe.h). Additive: nothing above reads it,
     // and it can never fail the material (build_shader_recipe does not throw).
     try {

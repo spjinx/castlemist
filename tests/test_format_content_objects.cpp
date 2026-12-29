@@ -165,7 +165,7 @@ CM_TEST(content_objects, a_malformed_table_is_refused_whole) {
 CM_TEST(content_objects, the_shipped_table_parses) {
     const ContentObjectNames names;
     CHECK_FALSE(names.refused());
-    CHECK(names.size() > 1000);
+    CHECK(names.size() > 41000);
     CHECK(names.find(u"gFof3", "dO9Px") == "Halloween");
 }
 

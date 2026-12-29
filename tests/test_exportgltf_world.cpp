@@ -10,20 +10,25 @@
 #include "castlemist/exportgltf/world_export.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/exportgltf/world_probe.h"
+#include "castlemist/exportgltf/world_decals.h"
 #include "castlemist/exportgltf/world_folder.h"
 #include "castlemist/exportgltf/world_foliage.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
 #include "castlemist/core/write_atomic.h"
 #include "world_export_synthetic.h"
+#include "internal.h"
 #include "long_path.h"
 #include "sha1.h"
+#include "castlemist/world/decal_mesh.h"
 #include "castlemist/world/frame.h"
 #include "castlemist/world/props.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
 #include "castlemist/world/walk.h"
+#include "castlemist/world/zone_tint.h"
 #include "castlemist/world/zones.h"
+#include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/granny_anim.hpp"
@@ -43,6 +48,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -445,6 +451,25 @@ const json* node_named(const json& g, const std::string& name) {
 }
 
 } // namespace
+
+// A map or a cell past the 4 GB of a .glb: a message with the file's name, no file, no exception.
+CM_TEST(world_cell, a_file_past_the_glb_limit_is_an_error) {
+    struct Limit {
+        uint64_t was = std::exchange(glb_max_bytes(), 1000);
+        ~Limit() { glb_max_bytes() = was; }
+    } limit;
+    const fs::path dir = fresh_dir("glb_limit");
+    const cw::WorldScene s = cell_grid(4, 4);
+    const cw::Cell c = cell_by_id(s, "c0_0_4x4");
+    std::string error;
+    CHECK_FALSE(write_cell_gltf((dir / "cell.glb").string(), c, build_cell_terrain(s.terrain, c), nullptr, {}, {}, &error,
+                                nullptr, nullptr));
+    CHECK(error.find("cell.glb") != std::string::npos && error.find("too big") != std::string::npos);
+    const WorldExportReport r = export_world_gltf(s, {}, (dir / "map.glb").string(), {});
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("map.glb") != std::string::npos && r.error.find("too big") != std::string::npos);
+    CHECK(fs::is_empty(dir));
+}
 
 CM_TEST(world_cell, terrain_welded_vertex_count) {
     const cw::WorldScene s = cell_grid(4, 4);
@@ -1755,6 +1780,325 @@ CM_TEST(world_folder, missing_texture_swap_names_the_material) {
     CHECK(report_json(r)["missingTextures"] == doc["missingTextures"]);
 }
 
+// Placements with other textures or shader values draw materials of their own: one per look, whatever the number of
+// placements, named by models[].looks and instances[].look; the model's own numbers stay.
+CM_TEST(world_folder, placement_looks_are_shared_materials) {
+    struct LookSource : tw::SyntheticModelSource {
+        std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) override {
+            auto model = tw::SyntheticModelSource::load(index, fileId);
+            if (fileId == 101 && model) {
+                ModelMaterialCPU& mat = model->materials[0];
+                mat.materialName = "Rock";
+                mat.blitSlots.push_back({42, "propmata"});
+                mat.namedConstantVectors = {{"glow", {1, 0, 0, 0}}};
+                mat.namedConstants = {{"glow", 1.0f}};
+                ModelColorLayerCPU base, top;   // its texture once more over itself, where it faces up
+                base.tex.texIndex = mat.diffuseTex;
+                base.tex.fileId = 42;
+                base.times.push_back({base.tex, 1.0f});
+                top.tex = base.tex;
+                top.weight.push_back({base.tex, 3, castlemist::extract::LayerCurve::Twice});
+                top.facing = true;
+                top.fall[0] = 0.25f;
+                mat.colorLayers = {base, top};
+                model->meshes[0].sourceIndex = 0;
+                model->meshes.push_back(model->meshes[0]);   // a second mesh of the same material
+                model->meshes[1].sourceIndex = 1;
+            }
+            return model;
+        }
+        std::shared_ptr<const CappedTexture> texture(uint32_t id, int cap) override {
+            auto t = tw::SyntheticModelSource::texture(id, cap);
+            if (id != 500 || !t) return t;
+            auto other = std::make_shared<CappedTexture>(*t);
+            for (auto& mip : other->mips) std::fill(mip.begin(), mip.end(), uint8_t(200));
+            return other;
+        }
+    } src;
+    cw::WorldScene s = tw::synthetic_world();
+    const auto constant = [](uint32_t mesh, float v) {
+        cw::PropConstant c;
+        c.name = "glow";
+        c.value[0] = v;
+        c.mesh = mesh;
+        return c;
+    };
+    s.props[0].blit[0] = s.props[1].blit[0] = 500;   // two placements, one look
+    s.props[0].blitCount = s.props[1].blitCount = 1;
+    s.props[1].blit[1] = 501;                        // no texture has this name: the same look still
+    s.props[1].blitCount = 2;
+    s.props[2].constants = {constant(1, 3.0f), constant(1, 0.5f)};   // one mesh of the two
+    s.props[2].constants[1].name = "prkfall";
+    s.props[2].constants[1].value[1] = 0.75f;
+    const fs::path dir = fresh_dir("folder_looks"), plain = fresh_dir("folder_looks_plain");
+    WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json man = read_json(dir / "manifest.json");
+    check_valid(man, "looks");
+    CHECK(man["propLooks"] == json({{"looks", 2}, {"instances", 3}}));
+
+    const json& model = man["models"][0];
+    CHECK_EQ(model["materialKeys"].size(), size_t(3));   // the rock, with the other texture, with the other value
+    CHECK(std::set<std::string>(model["materialKeys"].begin(), model["materialKeys"].end()).size() == 3);
+    CHECK(model["looks"][0] == json({{"materials", {{0, 1}}}, {"meshes", json::array()}}));
+    CHECK(model["looks"][1]["materials"] == json::array());
+    CHECK_EQ(model["looks"][1]["meshes"].size(), size_t(1));
+    CHECK(model["looks"][1]["meshes"][0]["material"] == json(2));
+
+    std::map<int, json> look;
+    for (const json& c : man["cells"])
+        for (const json& i : c["instances"]) look[i["prop"].get<int>()] = i.value("look", json());
+    CHECK(look[0] == json(0));
+    CHECK(look[1] == json(0));
+    CHECK(look[2] == json(1));
+    CHECK(look[3].is_null());
+
+    const json mats = read_json(dir / "models" / "101" / "materials.json")["materials"];
+    CHECK_FALSE(mats[0].contains("look"));
+    CHECK(mats[1]["look"] == json({{"of", 0}}));
+    CHECK(mats[1]["name"] == json("Rock_look1"));
+    CHECK(mats[1]["usedByMeshes"] == mats[0]["usedByMeshes"]);
+    CHECK(mats[1]["maps"]["baseColor"]["fileId"] == json(500));
+    CHECK(mats[0]["maps"]["baseColor"]["fileId"] == json(42));
+    CHECK(mats[2]["maps"]["baseColor"]["fileId"] == json(42));
+    // Their other colour textures and the falloff change with them.
+    CHECK_EQ(model["colorLayers"].size(), size_t(3));
+    if (model["colorLayers"].size() == 3) {
+        const auto layers = [&](size_t k) { return model["colorLayers"][k]["layers"]; };
+        for (size_t k = 0; k < 3; ++k) {
+            const json file = k == 1 ? 500 : 42;
+            CHECK(model["colorLayers"][k]["key"] == model["materialKeys"][k]);
+            CHECK(layers(k)[0]["texture"] == file);
+            CHECK(layers(k)[0]["multiply"][0]["texture"] == file);
+            CHECK(layers(k)[1]["texture"] == file);
+            CHECK(layers(k)[1]["weight"][0]["texture"] == file);
+            CHECK(layers(k)[1]["upFall"] == (k == 2 ? json({0.5, 0.75}) : json({0.25, 1.0})));
+        }
+    }
+    // The mesh the look names is one of the glb's nodes.
+    const std::string node = model["looks"][1]["meshes"][0]["node"];
+    const std::vector<uint8_t> glb = file_bytes(dir / "models" / "101" / "101.glb");
+    CHECK(std::string(glb.begin(), glb.end()).find("\"" + node + "\"") != std::string::npos);
+
+    // Without the placements' changes: no look, and the same model numbers.
+    for (cw::PropInstance& p : s.props) { p.blitCount = 0; std::fill(std::begin(p.blit), std::end(p.blit), 0u); p.constants.clear(); }
+    r = export_world_folder(s, src, nullptr, plain.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json without = read_json(plain / "manifest.json");
+    CHECK(without["propLooks"] == json({{"looks", 0}, {"instances", 0}}));
+    CHECK_FALSE(without["models"][0].contains("looks"));
+    CHECK(without["models"][0]["materialKeys"][0] == model["materialKeys"][0]);
+    CHECK(without["cells"][0]["budget"] == man["cells"][0]["budget"]);
+}
+
+// What a placement sets for itself reaches the manifest: its colour, its shader values, and another
+// set of the model's materials as an entry of its own.
+CM_TEST(world_folder, placements_keep_their_own_look) {
+    struct SetSource : tw::SyntheticModelSource {
+        std::shared_ptr<ModelPreview> load_permutation(uint32_t index, uint32_t fileId, uint64_t permutation) override {
+            auto model = tw::SyntheticModelSource::load(index, fileId);
+            if (model && permutation) {
+                model->materials[0].materialName = "Winter";
+                model->materials[0].modelColor = model->materials[0].modelColorAll = true;
+                // Its own texture once more over itself, on UV set 1, where the surface faces up.
+                ModelMaterialCPU& mat = model->materials[0];
+                ModelColorLayerCPU base, top;
+                base.tex.texIndex = mat.diffuseTex;
+                base.tex.fileId = model->textures.at(static_cast<size_t>(mat.diffuseTex)).fileId;
+                base.modelColor = true;
+                top.tex = base.tex;
+                top.tex.uv = 1;
+                top.weight.push_back({top.tex, 3, castlemist::extract::LayerCurve::Twice});
+                top.facing = true;
+                top.fall[0] = 0.25f; top.fall[1] = 1;
+                base.times.push_back({top.tex, 0.5f});
+                mat.colorLayers = {base, top};
+            }
+            return model;
+        }
+    } src;
+    cw::WorldScene s = tw::synthetic_world();
+    const uint64_t winter = 23 | (9ull << 5) | (14ull << 10) | (20ull << 15) | (5ull << 20) | (18ull << 25);
+    s.models.push_back(cw::PropModel{101, winter});
+    s.props[0].model = static_cast<uint32_t>(s.models.size() - 1);
+    s.props[0].color[2] = 0xFF;
+    s.props[0].constants = {{"prkfall", {0.9f, 1, 0, 0}, 1}};
+    const fs::path dir = fresh_dir("folder_own_look");
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json man = read_json(dir / "manifest.json");
+    check_valid(man, "own look");
+    const json* set = nullptr;
+    for (const json& m : man["models"])
+        if (m.contains("permutation")) set = &m;
+    CHECK(set != nullptr);
+    if (!set) return;
+    CHECK((*set)["permutation"] == json("winter"));
+    CHECK((*set)["fileId"] == json(101));
+    CHECK((*set)["glb"] == json("models/101_winter/101_winter.glb"));
+    CHECK((*set)["colorMaterials"] == json({"Winter"}));
+    CHECK((*set)["colorLayers"].size() == 1);
+    if ((*set)["colorLayers"].size() == 1) {
+        const json& e = (*set)["colorLayers"][0];
+        CHECK(e["material"] == json("Winter"));
+        CHECK(e["key"] == (*set)["materialKeys"][0]);
+        CHECK(e["layers"].size() == 2);
+        CHECK(e["layers"][0]["placementColor"] == json(true));
+        CHECK(e["layers"][0]["multiply"][0]["fade"] == json(0.5));
+        CHECK(e["layers"][1]["uv"] == json(1));
+        CHECK(e["layers"][1]["weight"][0]["curve"] == json("2x"));
+        CHECK(e["layers"][1]["weight"][0]["channel"] == json("a"));
+        CHECK(e["layers"][1]["upFall"] == json({0.25, 1.0}));
+        CHECK(fs::exists(dir / "textures" / (std::to_string(e["layers"][1]["texture"].get<int>()) + ".png")));
+    }
+    for (const json& m : man["models"]) CHECK(&m == set || !m.contains("colorLayers"));
+    CHECK(fs::exists(dir / "models" / "101_winter" / "101_winter.glb"));
+    CHECK(fs::exists(dir / "models" / "101" / "101.glb"));
+    int found = 0;
+    for (const json& c : man["cells"])
+        for (const json& i : c["instances"]) {
+            if (i["prop"] != json(0)) { CHECK_FALSE(i.contains("constants")); continue; }
+            ++found;
+            CHECK(man["models"][i["model"].get<size_t>()] == *set);
+            CHECK(i["color"] == json({0, 0, 255, 0}));
+            CHECK(i["constants"][0]["name"] == json("prkfall"));
+            CHECK(i["constants"][0]["mesh"] == json(1));
+            CHECK(i["constants"][0]["value"].size() == 4);
+        }
+    CHECK_EQ(found, 1);
+}
+
+// A model placed with two material sets: the same texture swap gives each set a look of its own.
+CM_TEST(world_folder, looks_of_two_material_sets) {
+    struct SetSource : tw::SyntheticModelSource {
+        std::shared_ptr<ModelPreview> set(uint32_t index, uint32_t fileId, bool winter) {
+            auto model = tw::SyntheticModelSource::load(index, fileId);
+            if (fileId != 101 || !model) return model;
+            ModelMaterialCPU& mat = model->materials[0];
+            mat.materialName = winter ? "Winter" : "Rock";
+            mat.modelColor = mat.modelColorAll = winter;
+            mat.blitSlots.push_back({42, "propmata"});
+            return model;
+        }
+        std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) override { return set(index, fileId, false); }
+        std::shared_ptr<ModelPreview> load_permutation(uint32_t index, uint32_t fileId, uint64_t) override { return set(index, fileId, true); }
+    } src;
+    cw::WorldScene s = tw::synthetic_world();
+    const uint64_t winter = 23 | (9ull << 5) | (14ull << 10) | (20ull << 15) | (5ull << 20) | (18ull << 25);
+    s.models.push_back(cw::PropModel{101, winter});
+    s.props[0].model = static_cast<uint32_t>(s.models.size() - 1);
+    s.props[0].color[2] = 0xFF;
+    s.props[0].blit[0] = s.props[1].blit[0] = 500;
+    s.props[0].blitCount = s.props[1].blitCount = 1;
+    const fs::path dir = fresh_dir("folder_look_sets");
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json man = read_json(dir / "manifest.json");
+    check_valid(man, "look sets");
+    CHECK(man["propLooks"] == json({{"looks", 2}, {"instances", 2}}));
+    std::map<int, json> of;   // prop -> its models[] entry
+    for (const json& c : man["cells"])
+        for (const json& i : c["instances"])
+            if (i.contains("look")) of[i["prop"].get<int>()] = man["models"][i["model"].get<size_t>()];
+    CHECK_EQ(of.size(), size_t(2));
+    CHECK(of[0]["colorMaterials"] == json({"Winter", "Winter_look1"}));
+    CHECK_FALSE(of[1].contains("colorMaterials"));
+    CHECK(of[0]["looks"] == of[1]["looks"]);
+    for (const auto& [id, name] : {std::pair{"101_winter", "Winter_look1"}, std::pair{"101", "Rock_look1"}}) {
+        const json mats = read_json(dir / "models" / id / "materials.json")["materials"];
+        CHECK_EQ(mats.size(), size_t(2));
+        CHECK(mats[1]["name"] == json(name));
+        CHECK(mats[1]["maps"]["baseColor"]["fileId"] == json(500));
+    }
+
+    // The materials alone, for that export: each set is told apart, with its own keys and looks.
+    const fs::path side = fresh_dir("folder_look_sets_materials");
+    const WorldFolderReport mr = export_world_materials(s, src, side.string(), synthetic_opts(), dir.string());
+    CHECK(mr.ok);
+    if (!mr.ok) return;
+    const json sideMan = read_json(side / "materials_manifest.json");
+    int sets = 0;
+    for (const json& m : sideMan["models"]) {
+        if (m["fileId"] != json(101)) continue;
+        ++sets;
+        const json& live = of[m.contains("permutation") ? 0 : 1];
+        CHECK(m.value("permutation", json()) == live.value("permutation", json()));
+        CHECK(m["materials"] == live["materials"]);
+        CHECK(m["materialKeys"] == live["materialKeys"]);
+        CHECK(m["looks"] == live["looks"]);
+    }
+    CHECK_EQ(sets, 2);
+}
+
+// A far stand-in lies off the real surface: a decal prints on it only when the model is nothing else.
+CM_TEST(world_folder, decals_print_on_no_far_stand_in) {
+    ModelPreview m;
+    for (int k = 0; k < 3; ++k) {   // the real slab, and a stand-in of each kind 4 units over it
+        ModelMeshCPU mesh;
+        for (int v = 0; v < 4; ++v) {
+            GVertex g{};
+            g.px = v & 1 ? 20.0f : -20.0f;
+            g.py = v & 2 ? 20.0f : -20.0f;
+            g.pz = k ? -4.0f : 0.0f;
+            g.nz = -1;
+            mesh.vertices.push_back(g);
+        }
+        mesh.indices = {0, 1, 2, 1, 3, 2};
+        mesh.meshFlags = k == 1 ? kMeshFlagLodProxy : k == 2 ? kMeshFlagLodProxy2 : 0;
+        m.meshes.push_back(std::move(mesh));
+    }
+    const float world[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    cw::MapDecal d;
+    for (float& e : d.extents) e = 10;
+    const auto print = [&](ModelPreview p) {
+        keep_placed_parts(p, {0});
+        std::vector<float> tris;
+        cw::decal_model_triangles(p, world, d, tris);
+        cw::DecalMesh out;
+        cw::project_decal(d, tris, out);
+        return out;
+    };
+    const cw::DecalMesh real = print(m);
+    CHECK(!real.idx.empty());
+    for (size_t v = 0; v < real.vertices(); ++v) CHECK_NEAR(real.pos[v * 3 + 2], -1.0f, 1e-4f);
+    m.meshes.erase(m.meshes.begin());
+    CHECK(!print(m).idx.empty());
+}
+
+// A decal is a projected node with its baked picture, and the manifest that lists it is valid.
+CM_TEST(world_folder, decals_are_projected) {
+    tw::SyntheticModelSource src;
+    cw::WorldScene s = tw::synthetic_world();
+    const cw::TerrainChunk& c = s.terrain.chunks.at(0);
+    cw::MapDecal d;
+    for (int k = 0; k < 2; ++k) d.position[k] = (c.rect[k] + c.rect[k + 2]) / 2;
+    d.extents[0] = d.extents[1] = (c.rect[2] - c.rect[0]) / 8;
+    d.extents[2] = 1e5f;
+    d.material = 77;
+    d.textures = {600};
+    d.id = 5;
+    s.extras.decals.present = true;
+    s.extras.decals.version = 10;
+    s.extras.decals.decals = {d, d};
+    s.extras.decals.decals[1].id = 6;
+    s.extras.decals.decals[1].flags = cw::kDecalStartsHidden;
+    cw::DecalLook l;
+    l.ok = true;
+    l.colour = 600;
+    s.extras.decalLooks = {l, l};
+    const fs::path dir = fresh_dir("folder_decals");
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json man = read_json(dir / "manifest.json");
+    check_valid(man, "decals");
+    CHECK_EQ(man["decals"]["written"].get<int>(), 1);
+    CHECK_EQ(man["decals"]["startHidden"].get<int>(), 1);
+    const json& one = man["cells"][0]["decals"][0];
+    CHECK(one["node"] == json("Decal_5"));
+    CHECK(one["mesh"] == json("projected"));
+    CHECK(fs::exists(dir / one["picture"].get<std::string>()));
+}
+
 CM_TEST(world_folder, failed_model_counted_and_skipped) {
     const cw::WorldScene s = tw::synthetic_world();
     tw::SyntheticModelSource src;
@@ -2336,6 +2680,45 @@ CM_TEST(world_foliage, manifest_blocks) {
     CHECK(man["settings"]["zoneScatter"]["value"] == json("colliders"));
 }
 
+// The zone layer's colours: 4 bytes per record beside the records, and the materials they are on.
+CM_TEST(world_foliage, plant_colours) {
+    cw::WorldScene s = tw::synthetic_world();
+    cw::ZoneLayer& L = s.zones.layers[1];
+    L.layerFlags |= cw::kZoneLayerTinted;
+    L.hslRanges[0][0] = L.hslRanges[0][1] = 0;        // 204, 102, 102
+    L.hslRanges[1][0] = L.hslRanges[1][1] = 0.5f;
+    L.hslRanges[2][0] = L.hslRanges[2][1] = 0.8f;
+    const json man = export_synthetic(s, "foliage_colours", synthetic_opts());
+    check_valid(man, "foliage colours");
+    const json& c = man["cells"][0]["foliage"];
+    CHECK(c["colors"] == json("foliage/c0_0_2x2.colors.bin"));
+    const std::vector<uint8_t> b = file_bytes(out_dir("foliage_colours") / "foliage" / "c0_0_2x2.colors.bin");
+    const std::vector<uint8_t> r = file_bytes(out_dir("foliage_colours") / "foliage" / "c0_0_2x2.bin");
+    CHECK_EQ(b.size(), size_t(16));
+    CHECK_EQ(r.size(), 4 * kFoliageRecordBytes);
+    if (b.size() != 16 || r.size() != 4 * kFoliageRecordBytes) return;
+    int coloured = 0;
+    for (size_t k = 0; k < 4; ++k) {
+        const bool own = decode_foliage_record(&r[k * kFoliageRecordBytes]).layer == 1;
+        coloured += own;
+        const std::vector<uint8_t> want = own ? std::vector<uint8_t>{204, 102, 102, 1} : std::vector<uint8_t>{128, 128, 128, 0};
+        CHECK(std::vector<uint8_t>(b.begin() + k * 4, b.begin() + k * 4 + 4) == want);
+    }
+    CHECK_EQ(coloured, 2);
+
+    ModelPreview p;
+    p.materials.resize(3);
+    for (uint32_t k = 0; k < 3; ++k) p.materials[k].index = k;
+    p.materials[0].modelColor = true;   // read, but not on the whole texture
+    p.materials[1].modelColor = p.materials[1].modelColorAll = true;
+    CHECK_EQ(model_tint_materials(p).size(), size_t(1));
+    ManifestModel m;
+    m.index = 2; m.fileId = 103; m.ok = true;
+    m.tintMaterials = {"Material_1"};
+    const json f = foliage_manifest_json(s, {m}, {1});
+    CHECK(f["models"][0]["tintMaterials"] == json({"Material_1"}));
+}
+
 // Final review M7: a model a layer draws only as its subModel takes that
 // layer's type and fadeFar, as a slot model does.
 CM_TEST(world_foliage, submodel_only_model_has_layer_info) {
@@ -2901,6 +3284,63 @@ CM_TEST(world_lods, stand_in_meshes) {
     CHECK(model_lods_json(m, "77")["farMeshes"] == json({"lod_1"}));
 }
 
+// What a placement draws up close: no far stand-in over the real mesh, no part its clip hides.
+CM_TEST(world_lods, placed_parts_leave_out_stand_ins_and_hidden_parts) {
+    const ModelMeshCPU one = tw::static_cube().meshes[0];
+    ModelPreview m;
+    for (int i = 0; i < 4; ++i) {
+        m.meshes.push_back(one);
+        m.meshes.back().sourceIndex = i;
+    }
+    m.meshes[1].visBone = 11;   // "good"
+    m.meshes[2].visBone = 12;   // "demolish"
+    m.meshes[3].meshFlags = kMeshFlagLodProxy;
+    m.animClips.resize(3);
+    m.animClips[0].name = "zeropose";
+    m.animClips[1].name = "broken";
+    m.animClips[2].name = "breaks";
+    for (auto& c : m.animClips) c.duration = 2;
+    m.animClipTokens = {100, 101, 102};
+    m.animClipVis = {{{12, {0.0f}}}, {{11, {0.0f}}}, {{11, {1.0f}}, {12, {0.0f, 1.0f}}}};
+    CHECK(placed_hidden_parts(m, 0) == std::vector<int>({2}));
+    CHECK(placed_hidden_parts(m, 999) == std::vector<int>({2}));   // no such clip: at rest
+    CHECK(placed_hidden_parts(m, 101) == std::vector<int>({1}));
+    CHECK(placed_hidden_parts(m, 102).empty());                    // both are seen at some time
+    auto kept = [&](const std::vector<uint64_t>& sequences) {
+        ModelPreview p = m;
+        keep_placed_parts(p, sequences);
+        std::vector<int> out;
+        for (const ModelMeshCPU& x : p.meshes) out.push_back(x.sourceIndex);
+        return out;
+    };
+    CHECK(kept({0}) == std::vector<int>({0, 1}));
+    CHECK(kept({101}) == std::vector<int>({0, 2}));
+    CHECK(kept({0, 101}) == std::vector<int>({0, 1, 2}));   // each hides another one
+    // Nothing but a stand-in: it is the model.
+    const ModelPreview all = m;
+    m.meshes.erase(m.meshes.begin(), m.meshes.begin() + 3);
+    CHECK(kept({0}) == std::vector<int>({3}));
+    // An empty mesh is nothing for it to stand in for.
+    m.meshes.insert(m.meshes.begin(), ModelMeshCPU{});
+    CHECK(kept({0}) == std::vector<int>({3}));
+    // Cloth is a real mesh: it stays, and the stand-ins beside it go.
+    m.meshes = {all.meshes[0], all.meshes[3]};
+    ClothPieceCPU cloth;
+    cloth.vertices.resize(3);
+    cloth.indices = {0, 1, 2};
+    m.clothPieces.push_back(cloth);
+    append_cloth_meshes(m);
+    keep_placed_parts(m, {0});
+    CHECK(m.meshes.size() == 2 && m.meshes[0].sourceIndex == 0 && m.meshes[1].meshName == "cloth");
+    // Hidden whole is told from having no body at all.
+    m.meshes = {all.meshes[1]};
+    keep_placed_parts(m, {101});
+    CHECK(m.meshes.empty() && m.placedHidden);
+    m.meshes = {ModelMeshCPU{}};
+    keep_placed_parts(m, {0});
+    CHECK(m.meshes.empty() && !m.placedHidden);
+}
+
 // R13-3: a model of stand-ins only (no ordinary mesh) draws them in Unity as LOD0 (LodGroups.EffectiveFar
 // empty, ModelLods.Assign without a far level), so LOD0 counts them; a hidden flag-1 stand-in beside a flag-4
 // one is never drawn and never counted. A model with an ordinary mesh still leaves its stand-ins out.
@@ -2994,6 +3434,49 @@ CM_TEST(world_lods, cloth_pieces_as_meshes) {
     CHECK_EQ(m.meshes[0].vertices[0].tx, 1.0f);
     CHECK_EQ(m.meshes[0].vertices[0].by, 1.0f);
     CHECK_FALSE(m.meshes[0].hasColor);   // no pins: no wave mask
+}
+
+// A model loaded with its cloth among its meshes (ModelLoadOptions::clothMeshes) gets the wave mask on
+// those, not the cloth once more.
+CM_TEST(world_lods, cloth_that_is_there_already_only_gets_its_wave_mask) {
+    ModelPreview m;
+    ClothPieceCPU cp;
+    cp.vertices.resize(3);
+    cp.vertices[1].px = cp.vertices[2].py = 1.0f;
+    cp.indices = {0, 1, 2};
+    cp.lockCount = 1;
+    cp.hasWeights = true;
+    m.clothPieces = {cp, cp};
+    CHECK_EQ(castlemist::extract::append_rest_cloth(m), 2);
+    m.meshes.pop_back();   // as if only the first were there
+    CHECK_EQ(append_cloth_meshes(m), 1);
+    CHECK_EQ(m.meshes.size(), size_t(2));
+    CHECK(m.meshes[0].hasSkin && m.meshes[0].hasColor);     // it keeps its bones
+    CHECK(!m.meshes[1].hasSkin && m.meshes[1].hasColor);    // a world's hangs on its prop
+    CHECK_EQ(append_cloth_meshes(m), 0);
+    CHECK_EQ(m.meshes.size(), size_t(2));
+}
+
+// Two looks of one net, each on its own visibility bone: a placement shows the one its clip shows,
+// as it does with meshes.
+CM_TEST(world_lods, cloth_no_placement_shows_is_left_out) {
+    ModelPreview m;
+    ClothPieceCPU cp;
+    cp.vertices.resize(3);
+    cp.indices = {0, 1, 2};
+    m.clothPieces = {cp, cp};
+    m.clothPieces[0].visBone = 11;
+    m.clothPieces[1].visBone = 12;
+    append_cloth_meshes(m);
+    m.animClips.resize(1);
+    m.animClips[0].name = "zeropose";
+    m.animClips[0].duration = 1;
+    m.animClipTokens = {100};
+    m.animClipVis = {{{12, {0.0f}}}};
+    CHECK(placed_hidden_parts(m, 0) == std::vector<int>({castlemist::extract::kClothPart + 1}));
+    keep_placed_parts(m, {0});
+    CHECK_EQ(m.meshes.size(), size_t(1));
+    CHECK(!m.meshes.empty() && m.meshes[0].sourceIndex == castlemist::extract::kClothPart);
 }
 
 // The cloth wave mask: R = 1 at the pinned prefix, falling with the distance across the cloth.

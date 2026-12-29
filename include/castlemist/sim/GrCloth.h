@@ -46,7 +46,7 @@ namespace cloth_consts {
     // Verlet velocity damping: drag = 0.99999899 - windResistance*0.7
     constexpr float kDragBase     = 0.99999899f;
     constexpr float kDragWindMul  = 0.69999897f;
-    // Gravity magnitude in GW2 world units (inch-ish). Applied along -Z (Z-up).
+    // Gravity magnitude in GW2 world units (inch-ish). Applied along +Z (up is -Z).
     constexpr float kGravity      = 384.0f;
     // Wind smoothing / obstacle push factor used in the verlet accumulate.
     constexpr float kForceScale   = 0.0011111113f;
@@ -58,8 +58,8 @@ namespace cloth_consts {
 // Edge/distance constraint. In the file these are packed as four u16 words
 // (8 bytes): [idxA, idxB, flags, restLenHalf]. See sub_140A90F30.
 struct ClothConstraint {
-    uint16_t a;            // particle index A
-    uint16_t b;            // particle index B
+    uint32_t a;            // particle index A
+    uint32_t b;            // particle index B
     uint16_t flags;        // bit0 (v4[2]): 0 = asymmetric (A locked side), 1 = symmetric
     float    restLength;   // decoded from the half-float word v4[3]
 };
@@ -67,8 +67,8 @@ struct ClothConstraint {
 // A "weld" pairing: particle `dst` is snapped to `src` every relax pass.
 // GR_CLOTH_CONSTRAINT_RELATIONSHIP_WELD. Packed after the edge list.
 struct ClothWeld {
-    uint16_t src;
-    uint16_t dst;
+    uint32_t src;   // the file's vertIndexB: held by the cloth
+    uint32_t dst;   // vertIndexA: its double along a seam, without a link of its own
 };
 
 // Collision proxy bound to a skeleton bone. sub_140A922A0 / sub_140A91950.

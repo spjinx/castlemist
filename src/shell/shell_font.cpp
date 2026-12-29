@@ -12,9 +12,11 @@
 #include "castlemist/ui/shell_tools.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <string_view>
 
 namespace castlemist::shell {
@@ -28,6 +30,7 @@ using std::chrono::milliseconds;
 const char kSep[] = "  \xC2\xB7  ";
 const float kSizes[] = {14, 20, 28, 40, 64};
 const char kSample[] = "The quick brown fox jumps over the lazy dog 0123456789";
+const char kBitmapSample[] = "The quick brown fox\njumps over the lazy dog\n0123456789";
 
 slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
@@ -64,6 +67,9 @@ struct FontViewer::Doc {
     // The font table; for a glyph file, the archive's table when it has one.
     fontfmt::AfntTable table;
     uint32_t table_base = 0;
+    /// The ranges read for the font on show, by entry. Only the worker touches it.
+    using Ranges = std::map<uint32_t, std::shared_ptr<const cm::BitmapRange>>;
+    std::shared_ptr<Ranges> ranges = std::make_shared<Ranges>();
     // A glyph file.
     std::shared_ptr<const fontfmt::GlyphFile> glyphs;
     cm::GlyphPaging paging;
@@ -71,7 +77,7 @@ struct FontViewer::Doc {
     bool all_zero = false;
 };
 
-FontViewer::FontViewer(App& app) : app_(app), sample_(kSample) {
+FontViewer::FontViewer(App& app) : app_(app), sample_(kSample), text_(kBitmapSample) {
     if (app_.pane_viewers) image_slot_ = app_.pane_viewers->images().add();
     worker_ = std::thread([this] { run(); });
     wire();
@@ -108,6 +114,11 @@ void FontViewer::wire() {
     v.on_grid_step([this](int step) { grid_step(step); });
     v.on_font_clicked([this](int i) { pick_font(i); });
     v.on_slot_open([this](int i) { open_slot(i); });
+    v.set_text(ss(text_));
+    v.on_text_edited([this](slint::SharedString t) { set_text(str(t)); });
+    v.on_show_text([this] { show_text(); });
+    v.on_show_letters([this](int i) { show_letters(i); });
+    v.on_save_picture([this] { save_picture(); });
     v.on_page_step([this](int step) { page_step(step); });
     v.on_save_page([this] { save_page(); });
     v.on_save_all([this] { save_all(); });
@@ -175,6 +186,10 @@ void FontViewer::close() {
     grid_page_ = 0;
     font_ = -1;
     page_ = 0;
+    letters_ = false;
+    slot_ = -1;
+    range_pages_ = 0;
+    shown_ = {};
     rest_.stop();
     samples_->clear();
     fonts_->clear();
@@ -200,6 +215,10 @@ void FontViewer::close() {
     v.set_font_title("");
     v.set_font_facts("");
     v.set_font_key("");
+    v.set_letters(false);
+    v.set_current_slot(-1);
+    v.set_has_picture(false);
+    v.set_text_note("");
     v.set_used_by("");
     v.set_page_label("");
     v.set_page(0);
@@ -282,7 +301,7 @@ void FontViewer::land_doc(uint64_t gen, std::shared_ptr<Doc> doc) {
             v.set_title("Bitmap font table");
             v.set_tag("AFNT");
             v.set_summary(ss(cm::font_table_summary(doc_->table)));
-            v.set_detail("Each font has up to 13 character ranges. Each range is one glyph file. The table does not name its fonts.");
+            v.set_detail("The table does not name its fonts. Pick one to see your text in it.");
             std::vector<FontTableItem> items;
             items.reserve(doc_->table.fonts.size());
             for (size_t i = 0; i < doc_->table.fonts.size(); ++i) {
@@ -460,6 +479,147 @@ void FontViewer::pick_font(int index) {
         slot_bases_.push_back(base);
     }
     slots_->set_vector(std::move(items));
+    // The letters of the same range stay on show when this font has them too.
+    if (letters_ && (slot_ < 0 || slot_bases_[static_cast<size_t>(slot_)] == 0)) letters_ = false;
+    page_ = 0;
+    draw_bitmap();
+}
+
+void FontViewer::set_text(const std::string& text) {
+    if (text == text_ && !letters_) return;
+    text_ = text;
+    show_text();
+}
+
+void FontViewer::show_text() {
+    letters_ = false;
+    draw_bitmap();
+}
+
+void FontViewer::show_letters(int slot) {
+    const auto has = [this](int s) { return s >= 0 && static_cast<size_t>(s) < slot_bases_.size() && slot_bases_[static_cast<size_t>(s)] != 0; };
+    if (slot < 0) slot = slot_;
+    for (int s = 0; !has(slot) && s < fontfmt::kAfntSlots; ++s) slot = s;
+    if (!has(slot)) return;
+    letters_ = true;
+    slot_ = slot;
+    page_ = 0;
+    draw_bitmap();
+}
+
+// Draws the text, or a page of the range picked, with the font picked. The glyph files
+// are read on the worker, only those the picture needs, and kept while the font stays.
+void FontViewer::draw_bitmap() {
+    if (!doc_ || doc_->kind != cm::FontDoc::Table || font_ < 0 || slot_bases_.size() != static_cast<size_t>(fontfmt::kAfntSlots)) return;
+    const uint64_t gen = ++page_gen_, asked = doc_gen_;
+    want_page_.store(gen);
+    ++busy_;
+    const auto& v = app_.ui->global<FontView>();
+    v.set_letters(letters_);
+    v.set_current_slot(letters_ ? slot_ : -1);
+    v.set_page(static_cast<int>(page_));
+    v.set_save_note("");
+
+    struct Made {
+        cm::ImagePixels pixels;
+        std::string note, why;
+        size_t pages = 0;
+    };
+    const std::u32string text = cm::font_text_chars(text_, cm::kBitmapTextMax + 1, true);
+    std::array<std::function<std::vector<uint8_t>()>, fontfmt::kAfntSlots> readers;
+    for (int s : letters_ ? std::vector<int>{slot_} : cm::bitmap_text_slots(text))
+        if (const uint32_t base = slot_bases_[static_cast<size_t>(s)]) readers[static_cast<size_t>(s)] = cm::font_entry_reader(base);
+    wchar_t name[64];
+    if (letters_)
+        std::swprintf(name, 64, L"font-%d-U%04X-page-%03u.png", font_, static_cast<unsigned>(fontfmt::afnt_range(slot_).first),
+                      static_cast<unsigned>(page_ + 1));
+    else std::swprintf(name, 64, L"font-%d-text.png", font_);
+
+    const std::weak_ptr<bool> alive = alive_;
+    std::shared_ptr<const Doc> doc = doc_;
+    const int height = doc->table.fonts[static_cast<size_t>(font_)].height;
+    post([this, alive, gen, asked, doc, text, readers = std::move(readers), bases = slot_bases_, height, letters = letters_, slot = slot_,
+          page = page_, name = std::wstring(name)] {
+        auto made = std::make_shared<Made>();
+        // Only the newest request counts: fast typing does not draw every letter's picture.
+        if (gen == want_page_.load()) {
+            Doc::Ranges& kept = *doc->ranges;
+            for (auto it = kept.begin(); it != kept.end();)
+                it = std::find(bases.begin(), bases.end(), it->first) == bases.end() ? kept.erase(it) : std::next(it);
+            cm::BitmapFont font;
+            font.height = height;
+            for (size_t s = 0; s < readers.size(); ++s) {
+                if (!readers[s]) continue;
+                auto& range = kept[bases[s]];
+                if (!range) range = cm::bitmap_range(readers[s]());
+                font.ranges[s] = range;
+            }
+            if (letters) {
+                const auto& range = font.ranges[static_cast<size_t>(slot)];
+                if (!range || !range->glyphs.ok) {
+                    made->why = range ? range->glyphs.error : "This range did not read.";
+                } else {
+                    const cm::GlyphPaging paging = cm::glyph_paging(range->glyphs, 14, 10);   // large enough to read here
+                    cm::GlyphPlace place;
+                    place.slot = range->glyphs.glyphs.size() == fontfmt::afnt_range_size(slot) ? slot : -1;
+                    made->pages = paging.pages;
+                    made->note = cm::glyph_page_label(place, paging, range->glyphs.glyphs.size(), page);
+                    if (!cm::glyph_page_image(range->bytes.data(), range->bytes.size(), range->glyphs, paging, page, made->pixels))
+                        made->why = "This page did not draw.";
+                }
+            } else {
+                cm::BitmapText t;
+                const bool drew = cm::bitmap_text_draw(font, text.substr(0, cm::kBitmapTextMax), t);
+                t.cut |= text.size() > cm::kBitmapTextMax;
+                if (drew) made->note = cm::bitmap_text_note(t);
+                else made->why = "Type some text above.";
+                made->pixels = std::move(t.image);
+            }
+        }
+        slint::invoke_from_event_loop([this, alive, gen, asked, made, name] {
+            if (alive.expired()) return;
+            if (asked == doc_gen_) --busy_;   // close() starts the count again
+            if (gen != page_gen_ || !app_.pane_viewers) return;
+            shown_ = made->pixels;
+            shown_name_ = name;
+            range_pages_ = made->pages;
+            const auto& v = app_.ui->global<FontView>();
+            v.set_pages(static_cast<int>(made->pages));
+            v.set_text_note(ss(made->note));
+            v.set_has_picture(shown_.valid());
+            if (shown_.valid()) app_.pane_viewers->images().set_pixels(image_slot_, std::move(made->pixels));
+            else app_.pane_viewers->images().clear(image_slot_, made->why);
+            image_used_ = true;
+        });
+    }, [this, asked] {
+        if (asked == doc_gen_) --busy_;
+    });
+}
+
+void FontViewer::save_picture() {
+    if (!doc_ || doc_->kind != cm::FontDoc::Table || saving_ || !shown_.valid()) return;
+    // The page may change while the dialog is open: this picture is saved.
+    const cm::ImagePixels picture = shown_;
+    const uint64_t gen = doc_gen_;
+    const auto path = cm::pick_save_file(app_.top, L"Save the picture", L"PNG image (*.png)\0*.png\0All files\0*.*\0", L"png",
+                                         std::wstring(shown_name_));
+    if (!path || saving_) return;
+    saving_ = true;
+    app_.ui->global<FontView>().set_saving(true);
+    const std::weak_ptr<bool> alive = alive_;
+    auto done = [this, gen](const std::string& why) {
+        saving_ = false;
+        app_.ui->global<FontView>().set_saving(false);
+        if (gen != doc_gen_) return;
+        app_.ui->global<FontView>().set_save_note(ss(why.empty() ? std::string("Saved the picture.") : "The picture was not saved: " + why + "."));
+    };
+    post([alive, picture, path = *path, done] {
+        std::string why;
+        if (!cm::font_save_png(picture, path, why) && why.empty()) why = "the file could not be written";
+        slint::invoke_from_event_loop([alive, done, why] {
+            if (!alive.expired()) done(why);
+        });
+    }, [done] { done("the writer stopped"); });
 }
 
 void FontViewer::open_slot(int slot) {
@@ -542,12 +702,16 @@ void FontViewer::place_glyphs() {
 }
 
 void FontViewer::page_step(int step) {
-    if (!doc_ || doc_->kind != cm::FontDoc::Glyphs || doc_->paging.pages == 0) return;
-    const size_t last = doc_->paging.pages - 1;
+    const bool table = doc_ && doc_->kind == cm::FontDoc::Table && letters_;
+    if (!doc_ || (!table && doc_->kind != cm::FontDoc::Glyphs)) return;
+    const size_t pages = table ? range_pages_ : doc_->paging.pages;
+    if (pages == 0) return;
+    const size_t last = pages - 1;
     const size_t next = step <= -2 ? 0 : step >= 2 ? last : step < 0 ? (page_ > 0 ? page_ - 1 : 0) : std::min(last, page_ + 1);
     if (next == page_) return;
     page_ = next;
-    show_page();
+    if (table) draw_bitmap();
+    else show_page();
 }
 
 void FontViewer::show_page() {

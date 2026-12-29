@@ -248,14 +248,32 @@ struct PackBrowser::Data {
 PackBrowser::PackBrowser() : data_(std::make_unique<Data>()) {}
 PackBrowser::~PackBrowser() = default;
 
+void PackBrowser::open_voice_table(const std::string& dat_path, const PackCancel& cancel) {
+    Data d;
+    try {
+        load_dat_file(d.dat, dat_path);
+    } catch (const std::exception&) {
+        throw std::runtime_error("The game archive could not be opened.");
+    }
+    const std::vector<uint8_t> bytes = d.read_file(kVoiceTableFile);
+    if (cancel()) return;
+    open(bytes, dat_path, cancel, &d.dat);
+}
+
 void PackBrowser::open(const std::vector<uint8_t>& bytes, const std::string& dat_path, const PackCancel& cancel) {
+    open(bytes, dat_path, cancel, nullptr);
+}
+
+void PackBrowser::open(const std::vector<uint8_t>& bytes, const std::string& dat_path, const PackCancel& cancel, Gw2Dat* opened) {
     data_ = std::make_unique<Data>();
     Data& d = *data_;
     d.manifest = core::is_packfile(bytes, "txtm");
     d.variants = core::is_packfile(bytes, "txtV");
     if (!d.manifest && !d.variants && !core::is_packfile(bytes, "txtv"))
         throw std::runtime_error("This is not a text pack file.");
-    if (!dat_path.empty()) {
+    if (opened) {
+        d.dat = std::move(*opened);
+    } else if (!dat_path.empty()) {
         try {
             load_dat_file(d.dat, dat_path);
         } catch (const std::exception&) {
@@ -366,6 +384,55 @@ void PackBrowser::load_speakers(const PackCancel& cancel) {
     d.matches.clear();
 }
 
+std::vector<std::wstring> PackBrowser::languages() const {
+    std::vector<std::wstring> out;
+    for (auto lang : data_->languages) {
+        const wchar_t* name = core::language_name(lang);
+        out.push_back(name && *name ? name : L"Language " + std::to_wstring(lang));
+    }
+    return out;
+}
+
+bool PackBrowser::set_language(int pick) {
+    Data& d = *data_;
+    if (pick < 0 || size_t(pick) >= d.languages.size()) return false;
+    const uint32_t language = d.languages[static_cast<size_t>(pick)];
+    if (d.language == language) return true;
+    d.language = language;
+    d.filter.clear();
+    d.filter_known = false;
+    d.matches.clear();
+    d.cache.clear();
+    d.names.clear();   // names are text of the language
+    d.names_warm = false;
+    d.last_bank = 0;   // the bank follows the language
+    return true;
+}
+
+uint32_t PackBrowser::language_number() const { return data_->language; }
+
+std::vector<PackName> PackBrowser::texts(const std::vector<uint32_t>& ids, const PackCancel& cancel) {
+    Data& d = *data_;
+    std::vector<PackName> out(ids.size());
+    std::vector<uint32_t> order(ids.size());
+    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return ids[a] < ids[b]; });
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (i % 64 == 0 && cancel()) break;
+        const auto* r = ids[order[i]] ? d.record(ids[order[i]]) : nullptr;
+        if (!r) continue;
+        PackName& n = out[order[i]];
+        n.found = true;
+        n.locked = r->locked;
+        if (!r->locked) n.text = r->text;
+    }
+    return out;
+}
+
+uint32_t PackBrowser::text_file(uint32_t id) const { return data_->blocks.file(data_->language, id); }
+
+std::vector<uint8_t> PackBrowser::read_file(uint32_t file_id) { return data_->read_file(file_id); }
+
 PackVoice PackBrowser::voice_state(uint32_t voice) { return data_->voice_state(voice); }
 
 bool PackBrowser::decode(uint32_t voice, snd::Pcm& pcm) {
@@ -433,25 +500,10 @@ PackPage PackBrowser::page(const PackRequest& request, const PackCancel& cancel)
     PackPage out;
     out.manifest = d.manifest;
     out.variants = d.variants;
-    std::vector<std::wstring> languages;
-    for (auto lang : d.languages) {
-        const wchar_t* name = core::language_name(lang);
-        languages.push_back(name && *name ? name : L"Language " + std::to_wstring(lang));
-    }
+    std::vector<std::wstring> languages = this->languages();
     if (d.languages.empty()) return out;
     const int pick = request.language >= 0 && size_t(request.language) < d.languages.size() ? request.language : 0;
-    if (d.language != d.languages[static_cast<size_t>(pick)] || d.cache.empty()) {
-        if (d.language != d.languages[static_cast<size_t>(pick)]) {
-            d.filter.clear();
-            d.filter_known = false;
-            d.matches.clear();
-            d.cache.clear();
-            d.names.clear();   // names are text of the language
-            d.names_warm = false;
-            d.last_bank = 0;   // the bank follows the language
-        }
-        d.language = d.languages[static_cast<size_t>(pick)];
-    }
+    set_language(pick);
     out.language = pick;
     out.all = d.count();
 

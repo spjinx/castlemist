@@ -171,6 +171,7 @@ struct ModelCollisionSession::Impl : std::enable_shared_from_this<ModelCollision
         opts.wantGame = false;         // drawn in plain grey: no shaders,
         opts.decodeTextures = false;   // no textures,
         opts.resolveAnimImports = false;   // and at rest
+        opts.clothMeshes = true;
         return load_model_by_fileid(*dat, job.file_id, opts);
     }
 
@@ -396,6 +397,15 @@ void model_collision_leave() {
     g_saved_game11 = false;
 }
 
+/// The shape model_collision_reset_view() fits the home view to.
+static float home_aspect() {
+    RECT rc{};
+    float aspect = 1.0f;
+    if (g_app->hwnd_model && GetClientRect(g_app->hwnd_model, &rc) && rc.bottom > 0)
+        aspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
+    return std::min(aspect, 1.0f);
+}
+
 void model_collision_show(std::shared_ptr<ModelPreview> model, bool wireframe) {
     if (!model || !model_collision_doc_kind()) return;
     namespace r = castlemist::render;
@@ -406,7 +416,9 @@ void model_collision_show(std::shared_ptr<ModelPreview> model, bool wireframe) {
     r::set_mode(wireframe ? r::RenderMode::Wireframe : r::RenderMode::Full);
     r::set_show_skeleton(false);
     // The same turn and zoom as before: the zoom is in units of the frame, and the
-    // frame is the whole file's whatever is shown.
+    // frame is the whole file's whatever is shown. The home view first: a camera still there
+    // goes on following the window.
+    r::home_view(home_aspect());
     r::set_camera(camera);
     castlemist::texpanel::set_model(g_app->hwnd_tex_info, model.get());
     populate_lod_controls();
@@ -416,11 +428,7 @@ void model_collision_show(std::shared_ptr<ModelPreview> model, bool wireframe) {
 
 void model_collision_reset_view() {
     if (!model_collision_doc_kind()) return;
-    RECT rc{};
-    float aspect = 1.0f;
-    if (g_app->hwnd_model && GetClientRect(g_app->hwnd_model, &rc) && rc.bottom > 0)
-        aspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
-    castlemist::render::home_view(std::min(aspect, 1.0f));
+    castlemist::render::home_view(home_aspect());
     if (g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
 }
 

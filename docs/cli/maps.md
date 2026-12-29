@@ -30,6 +30,7 @@ Keep the folder path short. Useful options:
 | `--foliage off`, `colliders` or `all` | which foliage to write (default `all`) |
 | `--no-unity-terrain` | leave out the Unity Terrain tiles |
 | `--no-sky` | leave out the sky |
+| `--stars-3d` | stars as a live 3D dome in Unity, not in the sky picture ([more](../unity/worlds.md#3d-stars)) |
 | `--sky-approx` | also bake the approximate sky (a guess) |
 | `--no-collision` | leave out collision meshes |
 | `--no-sounds` | leave out sounds |
@@ -37,6 +38,9 @@ Keep the folder path short. Useful options:
 | `--no-fbx` | skip the Blender step |
 | `--max-texture N` | largest texture side, 64 to 4096 (default 512) |
 | `--out <file.glb>` | the whole map as one `.glb` instead of a folder |
+| `--homestead <layout.xml>` | also place a homestead layout the game saved. Works with both kinds of export. |
+| `--homestead-only` | write only the layout's decorations, for a map you exported before |
+| `--homestead-name <name>` | the layout's name in `homestead.json` (only with a folder) |
 
 Then: [Unity worlds](../unity/worlds.md) or [Blender maps](../blender/import.md#maps).
 
@@ -55,7 +59,8 @@ If an export had no Blender, make the `.fbx` files later:
 ```
 
 Writes the folder `skies\map_187611`. Options: `--name`, `--size <face px>`,
-`--ground black`, `white`, `skirt` or `mirror`, `--ground-fade <degrees>`.
+`--ground black`, `white`, `skirt` or `mirror`, `--ground-fade <degrees>`,
+`--no-stars` (leaves the stars out of the pictures).
 
 ## Look inside a map
 
@@ -63,7 +68,7 @@ Writes the folder `skies\map_187611`. Options: `--name`, `--size <face px>`,
 | --- | --- |
 | `map` | a map's props, terrain, collision and zones |
 | `world --out summary.json` | the whole scene, with a warning for each part nothing reads yet |
-| `star-field --file-id 187544` | a sky's stars |
+| `star-field --file-id 187544` | a sky's stars. Add `--out stars.glb` to save them as a 3D model. |
 | `collision-manifest` | the game's collision list, with original file paths |
 
 ## Terrain painting

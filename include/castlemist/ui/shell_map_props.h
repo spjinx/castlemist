@@ -30,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+#include "castlemist/world/prop_swaps.h"
+
 struct Gw2Dat;         // castlemist/native/gw2dat.h
 struct ModelPreview;   // castlemist/extract/model_types.h
 
@@ -131,7 +133,7 @@ std::string map_prop_textures_text(const std::vector<uint32_t>& files);
 
 // --------------------------------------------------------------- pictures --
 
-/// The last @p max values used, by file id: a value looked up or put is the newest,
+/// The last @p max values used, by scene model: a value looked up or put is the newest,
 /// and one too many drops the one used longest ago.
 template <class V>
 class MapPropCache {
@@ -172,19 +174,28 @@ private:
 
 /// One finished picture: RGBA8, rows top-down, clear where the model is not.
 struct MapPropPicture {
-    uint32_t file_id = 0;
+    uint32_t model = 0;           ///< MapPropWant::model
     int size = 0;                 ///< a side in pixels; 0: there is nothing to show
     std::vector<uint8_t> rgba;
 };
 
 /// A picture to make. `preview` (may be null) saves reading the model again.
 struct MapPropWant {
+    uint32_t model = 0;                      ///< index into WorldScene::models: one file can be there with other materials
     uint32_t file_id = 0;
     std::shared_ptr<const ModelPreview> preview;
+    uint64_t permutation = 0;                ///< world::PropModel::permutation
+    castlemist::world::PropSwap look{};      ///< textures and colour to show it in (map_prop_look)
 };
+
+/// The textures and colour most of the placements @p props have (the first of equals), so the
+/// list shows a model as this map does.
+castlemist::world::PropSwap map_prop_look(const castlemist::world::WorldScene& scene, const std::vector<uint32_t>& props);
 
 /// True when the model has loaded and has no body, only an effect: nothing can turn green.
 bool map_prop_effect_only(uint32_t model);
+/// True when the model has loaded and every one of its placements hides all of its parts.
+bool map_prop_hidden(uint32_t model);
 
 /// Makes pictures one at a time on a worker thread. Destroying it never waits: the
 /// thread keeps what it needs, finishes the picture in hand, throws it away and ends.

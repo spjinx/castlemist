@@ -22,7 +22,20 @@ enum class RenderMode {
 };
 
 bool initialize(HWND target_window);
+/// Starts compiling the shaders of this view and the picture view on other threads, so that
+/// initialize() on the window's thread finds them ready. Optional; call it as early as possible.
+void prepare_shaders();
 void shutdown();
+
+/// The graphics device was taken away (driver update, sleep, reset): nothing is drawn until
+/// recover_device().
+bool device_lost();
+/// The device is Windows' software one, not the graphics card's.
+bool drawn_in_software();
+/// Starts over on a new device: @p on_show (null: no model) is put up again with the clip, camera
+/// and every setting as they were. A map scene (set_scene) is not. False when there is no new
+/// device; the view then draws nothing, and this may be called again later.
+bool recover_device(HWND window, const ModelPreview* on_show);
 /// Resizes the swap chain and its targets only when the size changed: true when it
 /// did (the caller then renders), false for a same-size call, a zero size or no
 /// swap chain, which leave the buffers and the frame alone.
@@ -124,6 +137,7 @@ const char* submesh_label(int i);   // e.g. "mesh 0 (mat1, 2080 tris, 3 LODs)"
 /// "rig  shield01"); "" when the file names no mesh there. The UI decodes it into a label.
 const char* submesh_mesh_name(int i);
 int submesh_lod_count(int i);       // number of LODs available for submesh i (>=1)
+int submesh_vertices(int i, int lod);   // vertices submesh i draws at `lod`; 0 for a LOD it does not have
 int max_lod_count();                // max LOD count across all submeshes
 void set_submesh_lod(int sub, int lod);
 int submesh_lod(int i);
@@ -163,9 +177,8 @@ int highlight_submesh();
 /// buffer); the other modes need nothing extra. Map scenes and the "Game 1:1" surface
 /// are not covered.
 /// What it draws is the rest mesh skinned to the current pose by the bone palette, as
-/// the reconstruction shader skins it, and nothing of the cloth: no live cloth
-/// deformation, no simulated cloth proxy, and the static pieces file-driven cloth hides
-/// are drawn. Around cloth, seams can sit apart from where the shaded view has them. If its shaders do not compile, or the UV islands cannot be built, the model
+/// the reconstruction shader skins it, with the cloth at rest also while it moves in the
+/// shaded view. If its shaders do not compile, or the UV islands cannot be built, the model
 /// keeps its ordinary shading and the legend says the colouring is unavailable.
 ///
 /// NormalMap and WorldNormal show normals instead. NormalMap: each material's normal map as its
@@ -372,13 +385,12 @@ void set_effect_speed(float factor);               // playback rate, clamped 0.0
 void set_effects_paused(bool paused);
 
 /// --- live cloth simulation (single-model reconstruction path) ---------------
-/// Runs the reverse-engineered GW2 cloth solver on the current mesh: the top band
-/// (GW2 Z-up) is pinned and the rest drapes under gravity + optional wind, with
-/// constraint relaxation + real index-buffer normals. Draws into a dynamic vertex
-/// buffer each frame, so the host should keep pumping render() while it's on.
-/// (The MODL struct template doesn't expose the real ModelClothData chunk yet, so
-/// this simulates the whole mesh with an auto-pinned edge rather than the game's
-/// authored cloth pieces.) No effect in GameShader/map modes.
+/// Moves the model's own cloth (ModelPreview::clothPieces, already among its meshes at
+/// rest: extract/cloth_mesh.h) with the reverse-engineered GW2 cloth solver: pinned as
+/// the file says, under gravity + optional wind. Only those meshes move, each still a part
+/// of its own; off puts them back at rest. A model with no cloth gets a demo: its whole
+/// mesh hangs from its top band. Draws into a dynamic vertex buffer each frame, so the host
+/// should keep pumping render() while it's on. No effect in GameShader/map modes: at rest there.
 void set_cloth_enabled(bool on);
 bool cloth_enabled();
 bool has_cloth();                       // true when the current model can be simulated
@@ -408,7 +420,10 @@ int  animation_count();               // number of decoded clips on the current 
 const char* animation_name(int i);    // clip name (e.g. "zeropose"); "" if out of range
 float animation_duration(int i);      // clip duration in seconds
 bool animation_has_motion(int i);     // true if clip i has real keyframed motion (not a static zeropose)
-int  first_motion_animation();        // first clip index with real motion, or -1 if none
+/// The clip Play starts with: the first with real motion, -1 when none has. Of the first
+/// @p own clips (the model's own; the ones borrowed from shared banks follow them) one that
+/// moves bones goes before one that only fades or hides the model.
+int  first_motion_animation(int own = 0);
 void set_animation(int clip_index);   // -1 = bind pose
 int  current_animation();             // active clip index (-1 = bind)
 void set_anim_time(float seconds);    // scrub to an absolute time

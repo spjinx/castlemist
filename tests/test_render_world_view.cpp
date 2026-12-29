@@ -4,6 +4,7 @@
 #include "test_framework.h"
 #include "render_view_device.h"
 
+#include "castlemist/world/homestead.h"
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
 
@@ -403,6 +404,37 @@ castlemist::world::WorldScene props_scene() {
 }
 
 } // namespace
+
+CM_TEST(world_view, homestead_layer_switches_only_the_layout) {
+    HWND wnd = hidden_window(320, 240);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    CHECK(v.layer(WorldLayer::Homestead));
+
+    // Five cubes in a row, all one model; 1 and 2 belong to the layout, the others to the map.
+    castlemist::world::WorldScene s = props_scene();
+    s.water.hasPlane = false;
+    s.props[1].group = s.props[2].group = castlemist::world::kHomesteadGroup;
+    v.set_world(std::move(s));
+    v.add_models({{0u, std::make_shared<const ModelPreview>(cube_model())}});
+    const WorldCamera cam = v.frame_all(nullptr);
+    WorldCamera down;   // straight down onto cube 2
+    down.pos[0] = 600; down.pos[1] = 0; down.pos[2] = -2000;
+    down.fwd[0] = 0; down.fwd[1] = 0; down.fwd[2] = 1;
+    down.up[0] = 1; down.up[1] = 0; down.up[2] = 0;
+
+    struct { bool props, home; int visible, picked; } want[] = {
+        {true, true, 5, 2}, {true, false, 3, -1}, {false, true, 2, 2}, {false, false, 0, -1}, {true, true, 5, 2}};
+    for (const auto& w : want) {
+        v.set_layer(WorldLayer::Props, w.props);
+        v.set_layer(WorldLayer::Homestead, w.home);
+        v.render(cam);
+        CHECK_EQ(v.stats().visible, w.visible);
+        CHECK_EQ(v.pick(160, 120, down), w.picked);
+    }
+}
 
 CM_TEST(world_view, renders_streamed_props_collision_and_water) {
     HWND wnd = hidden_window(320, 240);

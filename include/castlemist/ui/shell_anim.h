@@ -50,10 +50,14 @@ struct AnimClipRow {
 ///        stance as the proposed blend tree reads the names (ripper::blend_tags), each
 ///        stance in file order under a heading of its own. A file whose clips are all of
 ///        one stance has no heading.
+/// @param own_first a model's own list (anim_model_clips): when it has animations of its own
+///        beside the rest clip, those come first and the ones borrowed from other files after
+///        them, under "Shared" headings that say so. Only the lines' order: AnimClipRow::clip
+///        stays the clip's index.
 /// @param blend its tree's clips, for the speeds of imported clips (their own banks store
 ///        them; AnimSession::build_blend reads those); null = only what @p view has.
 std::vector<AnimClipRow> anim_clip_rows(const castlemist::extract::AnimFileView& view, const std::string& filter,
-                                        const AnimBlend* blend = nullptr);
+                                        const AnimBlend* blend = nullptr, bool own_first = false);
 /// "2 of 5 clips": how many of @p total clips @p rows (a filtered list's) hold.
 std::string anim_filter_summary(const std::vector<AnimClipRow>& rows, size_t total);
 /// "5.3 m/s" for a clip's stored speed in game units (inches) per second; "" for none.

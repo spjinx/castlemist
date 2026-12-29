@@ -57,6 +57,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 namespace {
@@ -245,6 +246,43 @@ CM_TEST(dat, large_stored_entries_report_decoded_size) {
         if (++checked == sample_count) break;
     }
     CHECK_EQ(checked, sample_count);
+}
+
+// ModelLoadOptions::parallel only changes how fast a model is read: same textures in the same
+// order, same clips, banks and curves. 3376226 has 33 textures and clips from imported banks.
+CM_TEST(dat, a_model_read_on_several_threads_is_the_same) {
+    auto& dat = shared_dat();
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    FIXTURE_ROW(dat, 3376226, "MODL");
+    ModelLoadOptions one, many;
+    many.parallel = true;
+    const auto a = load_model_by_fileid(dat, 3376226, one), b = load_model_by_fileid(dat, 3376226, many);
+    CHECK(a && b);
+    if (!a || !b) return;
+    CHECK(a->textures.size() > 10);
+    CHECK_EQ(a->textures.size(), b->textures.size());
+    for (size_t i = 0; i < a->textures.size() && i < b->textures.size(); ++i) {
+        CHECK_EQ(a->textures[i].fileId, b->textures[i].fileId);
+        CHECK(a->textures[i].rgba == b->textures[i].rgba);
+    }
+    CHECK_EQ(a->materials.size(), b->materials.size());
+    for (size_t i = 0; i < a->materials.size() && i < b->materials.size(); ++i) {
+        CHECK_EQ(a->materials[i].diffuseTex, b->materials[i].diffuseTex);
+        CHECK_EQ(a->materials[i].normalTex, b->materials[i].normalTex);
+    }
+    CHECK(!a->animClips.empty());
+    CHECK_EQ(a->animClips.size(), b->animClips.size());
+    for (size_t i = 0; i < a->animClips.size() && i < b->animClips.size(); ++i) {
+        const auto &x = a->animClips[i], &y = b->animClips[i];
+        CHECK_EQ(x.name, y.name);
+        CHECK_EQ(x.duration, y.duration);
+        CHECK_EQ(x.tracks.size(), y.tracks.size());
+        bool same = true;
+        for (size_t t = 0; t < x.tracks.size() && t < y.tracks.size(); ++t)
+            same = same && x.tracks[t].ori.controls == y.tracks[t].ori.controls &&
+                   x.tracks[t].pos.controls == y.tracks[t].pos.controls && x.tracks[t].ori.knots == y.tracks[t].ori.knots;
+        CHECK(same);
+    }
 }
 
 CM_TEST(dat, float_tangents_survive_model_load_and_glb_export) {
@@ -1462,7 +1500,11 @@ CM_TEST(dat, model_textures_carry_the_metadata_the_texture_panel_shows) {
     if (!e.model) SKIP("model did not build");
     if (e.model->textures.empty()) SKIP("model has no textures");
 
-    for (const ModelTextureCPU& t : e.model->textures) {
+    std::set<int> made;   // a see-through material's surface is no file of the game's
+    for (const ModelMaterialCPU& m : e.model->materials) made.insert(m.surfaceTex);
+    for (size_t i = 0; i < e.model->textures.size(); ++i) {
+        const ModelTextureCPU& t = e.model->textures[i];
+        if (made.count(static_cast<int>(i))) continue;
         CHECK(t.fileId > 0);
         CHECK(t.baseId > 0);
         CHECK(t.width > 0);
@@ -2069,6 +2111,19 @@ CM_TEST(mapstars, star_field_cli_187544) {
         CHECK_EQ(static_cast<float>(s["u0"].get<double>()), field.stars[i].u0);
         CHECK_EQ(static_cast<float>(s["v1"].get<double>()), field.stars[i].v1);
     }
+    // --out: the same stars as a 3D model, with their picture.
+    const std::filesystem::path glb =
+        std::filesystem::temp_directory_path() / ("cm_stars_" + std::to_string(_getpid()) + ".glb");
+    const nlohmann::json made = nlohmann::json::parse(
+        run_cli("star-field --dat " + quoted + " --file-id 187544 --out \"" + glb.string() + "\"", rc), nullptr, false);
+    CHECK_EQ(rc, 0);
+    CHECK(made.contains("model"));
+    if (made.contains("model")) {
+        CHECK_EQ(made["model"].value("stars", 0u), 1699u);
+        CHECK(made["model"].value("picture", false));
+    }
+    std::error_code ec;
+    CHECK(std::filesystem::remove(glb, ec));
     // The atlas is a DDS, not a STAR packfile.
     rc = -1;
     const nlohmann::json bad = nlohmann::json::parse(run_cli("star-field --dat " + quoted + " --file-id 187543", rc),
@@ -2924,5 +2979,50 @@ CM_TEST(dat, a_lone_constant_gives_the_material_its_tint) {
         }
         if (!found) std::printf("  %u: no material with %s alone\n", c.file, c.name);
         CHECK(found > 0);
+    }
+}
+
+// A static prop bound to the lone "Invalid" bone, stored with no transform at all: its joint must
+// have a real rotation and scale, or the exported mesh is drawn as a single point.
+CM_TEST(dat, a_static_prop_keeps_its_size_on_the_unset_bone) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    const auto model = fixture_model(1389911);
+    CHECK(model != nullptr);
+    if (!model) return;
+    CHECK_EQ(model->joints.size(), size_t(1));
+    if (model->joints.empty()) return;
+    const ModelJoint& j = model->joints[0];
+    CHECK_EQ(j.localQuat[3], 1.0f);
+    for (int k = 0; k < 3; ++k) {
+        CHECK_EQ(j.localScale[k * 4], 1.0f);
+        CHECK_EQ(j.localPos[k] + j.invWorld[12 + k], 0.0f);
+    }
+}
+
+// 3317433 is one float a pixel: it had no picture at all.
+CM_TEST(dat, a_float_dds_has_a_picture) {
+    const ExtractedEntry e = extract_fixture(3317433, "DDS");
+    CHECK(e.is_image);
+    CHECK_EQ(e.preview_width, 512u);
+    CHECK_EQ(e.preview_height, 512u);
+    CHECK_EQ(e.preview_pixels.size(), size_t(512 * 512 * 4));
+    CHECK_EQ(e.preview_format_label, std::string("DDS R32F"));
+}
+
+// 77450 stores "not a number" as the normal of four vertices of a LOD mesh, 92308 as a second UV.
+CM_TEST(dat, a_stored_nan_does_not_reach_the_mesh) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    for (uint32_t file : {77450u, 92308u}) {
+        const auto model = fixture_model(file);
+        CHECK(model != nullptr);
+        if (!model) continue;
+        size_t bad = 0;
+        for (const auto& mesh : model->meshes)
+            for (const auto& v : mesh.vertices) {
+                float sum = v.nx + v.ny + v.nz + v.u + v.v;
+                for (const auto& uv : v.uv1) sum += uv[0] + uv[1];
+                bad += !std::isfinite(sum);
+            }
+        CHECK_EQ(bad, size_t(0));
     }
 }

@@ -3,6 +3,8 @@
 ///        game ids to dat assets (chat-link decoder, Character Ripper).
 
 #include "detail/app_state.h"
+#include "detail/background_open.h"
+#include "detail/content_history.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +15,7 @@
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/content_text_names.h"
 
 namespace castlemist::ui {
 namespace {
@@ -22,6 +25,7 @@ std::atomic<bool> g_cmap_building{false};
 // (after notify_waiters and the refresh), so the exit wait covers all of it.
 std::atomic<bool> g_cmap_worker_alive{false};
 std::atomic<int> g_cmap_readers{0};
+std::atomic<uint64_t> g_names_epoch{0};
 std::mutex g_waiters_mutex;
 std::vector<HWND> g_waiters;  // windows to tell (WM_APP_CMAP_DONE) when the build finishes
 
@@ -57,6 +61,9 @@ std::optional<CmapEnsure> rebuild_precheck(bool building, int readers, bool dat_
     return std::nullopt;
 }
 
+uint64_t names_epoch() { return g_names_epoch; }
+void next_names_epoch() { ++g_names_epoch; }
+
 void acquire_content_map_reader() { ++g_cmap_readers; }
 void release_content_map_reader() { --g_cmap_readers; }
 int content_map_readers() { return g_cmap_readers; }
@@ -85,15 +92,19 @@ bool content_map_usable() {
     if (content_map_current()) return true;
     if (castlemist::cmap::built()) {
         if (g_cmap_readers > 0) return false;  // stale, but a fetch still reads it: retired on the next call
+        next_names_epoch();
         castlemist::cmap::clear();
     }
+    next_names_epoch();
     // The disk cache needs no dat; with an archive bound it must be that archive's.
     return castlemist::cmap::load(cmap_cache_path(), castlemist::db::bound_archive());
 }
 
 void retire_stale_content_map() {
     if (g_cmap_building || g_cmap_readers > 0) return;  // the build / the last reader retires it
-    if (castlemist::cmap::built() && !content_map_current()) castlemist::cmap::clear();
+    if (!castlemist::cmap::built() || content_map_current()) return;
+    next_names_epoch();
+    castlemist::cmap::clear();
 }
 
 // Ready when the map is in memory for the bound archive or its disk cache loads for it;
@@ -108,6 +119,10 @@ CmapEnsure ensure_content_map(HWND notify) {
     if (castlemist::cmap::built()) return CmapEnsure::InUse;  // another archive's map, still being read
     if (!g_app->dat_loaded) return CmapEnsure::NeedDat;
 
+    if (!g_app->index_loaded && index_opening()) {   // it starts the build, or releases the waiters
+        add_waiter(notify);
+        return CmapEnsure::Building;
+    }
     std::vector<uint32_t> base_ids;
     if (g_app->index_loaded) base_ids = castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000);
     if (base_ids.empty()) return CmapEnsure::NeedIndex;
@@ -130,20 +145,29 @@ CmapEnsure ensure_content_map(HWND notify) {
     std::wstring cache = cmap_cache_path();
     const castlemist::db::DatFingerprint fp = castlemist::db::fingerprint_of(g_app->data_gw2);
     const std::string rev = castlemist::db::bound_archive();
+    next_names_epoch();
     g_cmap_building = true;
     g_cmap_worker_alive = true;
     add_waiter(notify);
     request_data_status_refresh();
-    std::thread([dat_path, entries, file_ids, cache, fp, rev]() {
-        castlemist::cmap::build(dat_path, entries, file_ids, nullptr);
+    std::thread([dat_path, entries, file_ids, cache, fp, rev, history = open_index_history(),
+                 texts = castlemist::cmap::text_source_of(g_app->data_gw2)]() {
+        const std::wstring old = cache + L".old";   // rebuild_content_map's
+        note_old_content(history, GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES ? old : cache);
+        DeleteFileW(old.c_str());
+        castlemist::cmap::build(dat_path, entries, file_ids, nullptr, &texts);
         // Another Gw2.dat installed while this one was parsed: the map is of neither the
         // old binding nor the new one, so it is dropped rather than labelled or saved.
         if (castlemist::db::bound_archive() != rev) {
             castlemist::cmap::clear();
         } else {
             castlemist::cmap::set_revision(rev);
-            if (castlemist::cmap::save(cache)) stamp_data_file("content_map", fp);
+            if (castlemist::cmap::save(cache)) {
+                stamp_data_file("content_map", fp);
+                note_content(history);
+            }
         }
+        next_names_epoch();
         g_cmap_building = false;
         notify_waiters();
         request_data_status_refresh();
@@ -160,12 +184,86 @@ CmapEnsure rebuild_content_map(HWND notify) {
         if (*refuse == CmapEnsure::Building) add_waiter(notify);
         return *refuse;
     }
+    next_names_epoch();
     castlemist::cmap::clear();
-    DeleteFileW(cmap_cache_path().c_str());
+    // The build looks at it once more: What's new compares items and skins with it.
+    const std::wstring cache = cmap_cache_path();
+    if (!MoveFileExW(cache.c_str(), (cache + L".old").c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(cache.c_str());
     return ensure_content_map(notify);
 }
 
+bool renewal_due(bool dat_loaded, bool index_usable, const std::string& bound, const std::string& tried) {
+    return dat_loaded && index_usable && !bound.empty() && bound != tried;
+}
+
+const wchar_t* renewal_line(const std::wstring& map_file) {
+    if (GetFileAttributesW(map_file.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return L"Building the content map. Names show when it is done.";
+    if (castlemist::cmap::other_layout(map_file))
+        return L"Building the content map again for this version. Names show when it is done.";
+    return L"Building the content map again for the game's new files. Names show when it is done.";
+}
+
+namespace {
+std::string g_renewed_for;             // the archive a renewal was last started for (UI thread)
+std::string g_renewing_for;            // the archive of the one under way; empty: none (UI thread)
+const wchar_t* g_renewing_line = L"";  // what the status bar says meanwhile
+} // namespace
+
+bool renewing_content_map() { return !g_renewing_for.empty() && g_renewing_for == castlemist::db::bound_archive(); }
+
+void renew_content_map(HWND hwnd) {
+    if (!g_renewing_for.empty()) {   // under way: only its line again, unless it is another archive's
+        if (renewing_content_map()) SetWindowTextW(g_app->hwnd_status_label, g_renewing_line);
+        return;
+    }
+    const std::string bound = castlemist::db::bound_archive();
+    if (!renewal_due(g_app->dat_loaded, g_app->index_loaded && castlemist::db::status().matched, bound, g_renewed_for) ||
+        content_map_usable())
+        return;
+    const wchar_t* line = renewal_line(cmap_cache_path());
+    const CmapEnsure r = ensure_content_map(hwnd);
+    if (r != CmapEnsure::Started && r != CmapEnsure::Building) return;
+    if (r == CmapEnsure::Started) g_renewed_for = bound;
+    g_renewing_for = bound;
+    g_renewing_line = line;
+    SetWindowTextW(g_app->hwnd_status_label, line);
+}
+
+void on_content_map_renewed(HWND hwnd) {
+    if (g_renewing_for.empty()) return;
+    const bool same = renewing_content_map();
+    g_renewing_for.clear();
+    if (!same) {   // another archive was opened meanwhile, and that build dropped: now this one's
+        renew_content_map(hwnd);
+        return;
+    }
+    SetWindowTextW(g_app->hwnd_status_label, content_map_current()
+                                                 ? L"The content map is ready. Names show now."
+                                                 : L"The content map could not be built. Try again in Tools > Data status.");
+}
+
 bool content_map_building() { return g_cmap_building; }
+
+bool begin_content_map_load() {
+    if (g_cmap_building || g_cmap_readers > 0 || castlemist::cmap::built()) return false;
+    next_names_epoch();
+    g_cmap_building = true;
+    return true;
+}
+
+void end_content_map_load() {
+    const bool map = castlemist::cmap::built();
+    next_names_epoch();
+    g_cmap_building = false;
+    // Without one, whoever waits goes on waiting: the start builds it once the index is
+    // open (renew_content_map), or ends (release_content_map_waiters).
+    if (map) notify_waiters();
+}
+
+void release_content_map_waiters() {
+    if (!g_cmap_building) notify_waiters();
+}
 
 bool content_map_worker_running() { return g_cmap_worker_alive; }
 

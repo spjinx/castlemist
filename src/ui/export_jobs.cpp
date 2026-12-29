@@ -9,6 +9,7 @@
 
 #include <commctrl.h>
 
+#include <chrono>
 #include <mutex>
 #include <utility>
 
@@ -84,6 +85,15 @@ void cancel_export_job(int id) {
     for (const Entry& e : g_jobs)
         if (e.id == id && e.can_cancel)
             if (const auto job = e.job.lock()) job->cancel();
+}
+
+bool wait_export_jobs(int ms) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!export_job_views().empty()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        Sleep(10);
+    }
+    return true;
 }
 
 } // namespace castlemist::ui

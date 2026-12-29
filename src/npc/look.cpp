@@ -120,6 +120,7 @@ std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index,
     out.manifest.name = npc.name.empty() ? npc.codename : npc.name;
     ripper::AssemblyOptions& opt = out.options;
     opt.painted_skin = true;   // an NPC looks as it does in game
+    opt.face_as_made = true;   // the sliders' middle is for the player's own characters
     bool colours_applied = false;
 
     // A colour: an all-zero tuple is an unset slot and stays as authored.

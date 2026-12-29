@@ -754,6 +754,20 @@ CM_TEST(world, props_keep_anim_sequence_and_color) {
     CHECK_EQ(int(scene.props[0].color[3]), 0x80);
 }
 
+// The same file under another set of its materials (prp2 `permutation`) is a model of its own.
+CM_TEST(world, a_material_set_is_a_model_of_its_own) {
+    auto a = make_prop(5, "propArray"), b = a, c = make_prop(6, "propArray");
+    b.permutation = 77;
+    castlemist::world::WorldScene scene;
+    castlemist::world::build_props({b, a, c, b}, scene);
+    CHECK_EQ(scene.models.size(), size_t(3));
+    if (scene.models.size() != 3) return;
+    CHECK(scene.models[0].fileId == 5 && scene.models[0].permutation == 77);
+    CHECK(scene.models[1].fileId == 5 && scene.models[1].permutation == 0);
+    CHECK_EQ(scene.models[2].fileId, 6u);
+    CHECK_EQ(scene.props[3].model, 0u);
+}
+
 CM_TEST(world, terrain_materials_keep_positions_and_uvdata) {
     castlemist::model::Extractor::MapTerrain t;
     t.present = true;
@@ -795,6 +809,15 @@ CM_TEST(world, terrain_materials_keep_positions_and_uvdata) {
     bool noted = false;
     for (const auto& w : warnings) noted = noted || w.find("note §" "1.5") != std::string::npos;
     CHECK(noted);
+}
+
+// A blend page of one colour is stored B, G, R, A. PIMG 635307 has six pages stored
+// FF 00 00 01: all the weight on the page's blue channel, not on its red one.
+CM_TEST(world, a_solid_blend_page_is_stored_bgra) {
+    const uint8_t stored[4] = {255, 0, 7, 1};
+    uint8_t rgba[4] = {};
+    castlemist::world::solid_page_rgba(stored, rgba);
+    CHECK(rgba[0] == 7 && rgba[1] == 0 && rgba[2] == 255 && rgba[3] == 1);
 }
 
 CM_TEST(world, terrain_keeps_swap_distance) {
@@ -911,6 +934,28 @@ CM_TEST(world, prop_swaps_tell_shader_values_apart) {
     const cw::PropSwaps w = cw::prop_swaps(s);
     CHECK_EQ(w.sets.size(), 2u);
     CHECK(w.ofProp == (std::vector<int32_t>{-1, 0, 1, 0}));
+}
+
+// A colour that says something is a change of its own; 0x80 x 4 and 0 x 4 say nothing.
+CM_TEST(world, prop_swaps_tell_colours_and_clips_apart) {
+    namespace cw = castlemist::world;
+    cw::WorldScene s;
+    s.models = {{10}};
+    s.props.resize(6);
+    auto paint = [&](size_t i, std::array<uint8_t, 4> c) { std::copy(c.begin(), c.end(), s.props[i].color); };
+    paint(1, {0x80, 0x80, 0x80, 0x80});
+    paint(2, {0x13, 0x8D, 0xFF, 0x80});
+    paint(3, {0x13, 0x8D, 0xFF, 0x80});
+    s.props[4].animSequence = 463;
+    paint(5, {0x13, 0x8D, 0xFF, 0x80});
+    s.props[5].animSequence = 463;
+    CHECK(cw::prop_swaps(s).ofProp == (std::vector<int32_t>{-1, -1, 0, 0, 1, 2}));
+    // Stored B, G, R, A: this one is orange.
+    const std::array<float, 4> c = cw::model_color({0x13, 0x8D, 0xFF, 0x80});
+    CHECK_NEAR(c[0], 1.0f, 1e-6f);
+    CHECK_NEAR(c[1], 0x8D / 255.0f, 1e-6f);
+    CHECK_NEAR(c[2], 0x13 / 255.0f, 1e-6f);
+    CHECK_NEAR(cw::model_color({})[0], 0.5f, 0.0f);
 }
 
 CM_TEST(world, swapped_texture_follows_the_blit_names) {

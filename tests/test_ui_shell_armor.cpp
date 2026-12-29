@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -564,4 +565,59 @@ CM_TEST(shell_armor, the_menu_command_opens_the_shells_window) {
     castlemist::ui::open_armor_sets(GetDesktopWindow());
     shell::set_tool_openers({});
     CHECK(got == GetDesktopWindow());
+}
+
+CM_TEST(shell_armor, the_pieces_bring_their_icons) {
+    Fixture f(false);
+    std::mutex lock;
+    std::vector<uint32_t> read;   // the skins whose files a worker read, in order
+    Tool::Host h;
+    h.needs_view = false;
+    h.dat_path = [&f] { return f.dat; };
+    h.map_ready = [&f] { return f.map == Tool::Map::Ready; };
+    h.ensure_map = [&f](HWND) { return f.map; };
+    h.compose = [](const Tool::Work&) { return Tool::Composed{std::make_shared<ModelPreview>(), "", {}}; };
+    h.icon_files = [](uint32_t skin) { return std::vector<uint32_t>{skin}; };
+    h.read_icon = [&](Gw2Dat*, const std::vector<uint32_t>& files) {
+        std::lock_guard<std::mutex> l(lock);
+        read.push_back(files.at(0));
+        if (files[0] == 102) throw std::runtime_error("made-up trouble");
+        return Tool::Icon{1, 1, std::vector<uint8_t>(4, static_cast<uint8_t>(files[0]))};
+    };
+    Tool t(nullptr, h);
+    t.on_change = [&f](unsigned c) { f.changes |= c; };
+    t.set_catalogue(f.cat, f.comp);
+    CHECK(!t.piece_icon(0));   // no set yet
+    CHECK(read.empty());
+
+    const auto all_there = [&] {
+        for (int i = 0; i < Tool::kSlots; ++i)
+            if (t.pieces()[static_cast<size_t>(i)].skin && !t.piece_icon(i)) return false;
+        return true;
+    };
+    f.changes = 0;
+    t.select_set(t.find_row("Draconic", ar::Heavy), true);
+    CHECK(pump_until(all_there));
+    CHECK((f.changes & Tool::Icons) != 0);
+    CHECK(read == (std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 160}));   // each once, the aquatic helm too
+    CHECK(t.piece_icon(0) && t.piece_icon(0)->rgba == std::vector<uint8_t>(4, 100));
+    CHECK(t.piece_icon(2) && t.piece_icon(2)->width == 0);   // the one that did not read: there, without a picture
+
+    // Another helm: only its icon is read.
+    t.choose_piece(0, 1);
+    CHECK(pump_until(all_there));
+    CHECK_EQ(t.pieces()[0].skin, 150u);
+    CHECK(read.size() == 8 && read.back() == 150);
+    // A charr has neither helm: the row keeps the set's own piece and its icon.
+    t.set_race(1);
+    CHECK_EQ(t.pieces()[0].skin, 100u);
+    CHECK(t.piece_icon(0) && !t.pieces()[0].fits);
+    CHECK_EQ(read.size(), size_t{8});
+
+    // Another archive: its own icons.
+    f.dat = "other.dat";
+    t.set_catalogue(f.cat, f.comp);
+    CHECK(!t.piece_icon(0));
+    CHECK(pump_until(all_there));
+    CHECK(read.size() > 8);
 }

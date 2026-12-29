@@ -15,6 +15,7 @@
 #include "castlemist/world/world_scene.h"
 
 #include "detail/math.h"
+#include "world_layers.h"
 #include "world_materials.h"
 #include "world_props.h"
 
@@ -22,6 +23,8 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <array>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,6 +39,13 @@ namespace castlemist::render {
 struct PropMatGPU {
     PropMaterial m;
     uint32_t ownFileId = 0;       ///< a swapped diffuse: the model's own, drawn when the swap's texture failed; else 0
+    float tint[3] = {1, 1, 1};    ///< the placement's colour, linear (recolour)
+    float layerTint[3] = {1, 1, 1};   ///< the same for `layers`, which know which of them take it
+    /// word_blends: with no diffuse it is not drawn (the grey look made it a solid slab), and drawn
+    /// solid (its opacity is in another texture) it does not take the tint.
+    bool blends = false;
+    bool takesTint = false;       ///< a plant's colour (FoliageInstGPU::tint) multiplies it
+    std::shared_ptr<PropLayers> layers;   ///< the material's other colour textures; null: only the diffuse
     WorldAlpha alphaBy[8] = {};   ///< [hasCutout | looksLikeEffect << 1 | darkCoverage << 2]
 };
 
@@ -48,9 +58,11 @@ inline int prop_alpha_index(const TextureCache::Info& i) {
 struct MeshGPU {
     Microsoft::WRL::ComPtr<ID3D11Buffer> vb, ib;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vbSkin;   ///< SkinVtx stream; null unless prepared withSkin
+    Microsoft::WRL::ComPtr<ID3D11Buffer> vbUv23;   ///< UV sets 2 and 3; null unless a layer reads them
     UINT stride = sizeof(MapVtx);   ///< vb's stride: sizeof(MatVtx) for a prop model, sizeof(MapVtx) otherwise
     std::vector<std::pair<uint32_t, uint32_t>> lodRanges;   ///< (first index, count)
     std::vector<std::vector<SubRange>> subRanges;           ///< per LOD (prop models only)
+    bool partsHidden = false;                               ///< hide_parts emptied one: draw part by part
     std::vector<PropMatGPU> materials;                      ///< by SubRange::material (prop models only)
     float center[3] = {0, 0, 0};   ///< model-space sphere
     float radius = 0;
@@ -71,6 +83,12 @@ struct InstCPU {
     /// add_models when animSequence resolves and the model has a skin
     /// stream; -1 = static (drawn in bind pose).
     int clip = -1;
+    /// Props: how far off the game goes to LOD1 and LOD2 (game_lod), map units; the placement's own
+    /// or its model's.
+    float lodAt[2] = {0, 0};
+    bool ownLod = false;   ///< lodAt is the placement's own
+    bool homestead = false;   ///< a decoration of a homestead layout (world/homestead.h)
+    bool hide = false;     ///< its layer is off (WorldView::set_layer)
 };
 
 /// Places @p in's world sphere from its mesh: centre through the matrix,
@@ -89,6 +107,17 @@ bool upload_mesh(ID3D11Device* dev, const PreparedModel& p, MeshGPU& out);
 /// Gives @p mesh (a copy of its model's) the diffuse textures of a placement's swaps
 /// @p blit; @p preview is the model's (its materials' blitSlots).
 void swap_diffuses(MeshGPU& mesh, const ModelPreview& preview, const castlemist::world::PropBlit& blit);
+
+/// Gives @p mesh the colour of a placement (world::PropSwap::color) on the materials whose shader
+/// takes it (placement_tints).
+void recolour(MeshGPU& mesh, const ModelPreview& preview, const std::array<uint8_t, 4>& color);
+
+/// Gives the meshes of @p mesh that a placement sets "prkfall" for (world::PropSwap::constants) that
+/// falloff of their upward layer (snow, sand): a material of their own, as others may share it.
+void own_falloff(ID3D11Device* dev, MeshGPU& mesh, const std::vector<castlemist::world::PropConstant>& constants);
+
+/// Leaves the parts @p hidden (world::PropSwap::hidden) out of @p mesh.
+void hide_parts(MeshGPU& mesh, const std::vector<int>& hidden);
 
 /// The diffuse @p pm samples with @p textures: its own when a swap's texture failed.
 uint32_t prop_diffuse(const PropMatGPU& pm, const TextureCache& textures);
@@ -137,6 +166,10 @@ struct PropMatPipeline {
     /// Skinned batches only: SkinCB (b2, VS), written per bucket with its
     /// palette base; the skin stream binds to slot 2. Null for static batches.
     ID3D11Buffer* cbSkin = nullptr;
+    /// il, vs and ps with the materials' colour layers (layered_source); null: drawn without.
+    ID3D11InputLayout* ilLayers = nullptr;
+    ID3D11VertexShader* vsLayers = nullptr;
+    ID3D11PixelShader* psLayers = nullptr;
 };
 
 /// One frame's instanced draw: cull_into() for each layer (opaque first,
@@ -195,6 +228,7 @@ protected:
         float alpha;
         std::vector<const float*> worlds;  ///< each instance's row-vector world (16 floats, Mat4::m layout)
         std::vector<float> fade;           ///< FoliageBatch only: per instance, aligned with worlds
+        std::vector<uint32_t> plantTint;   ///< FoliageBatch only: per instance, FoliageGrid::tint
         float nearD2;   ///< squared distance of the nearest instance's centre
         int clip = -1;               ///< skinned buckets: the clip; -1 static
         uint32_t meshIndex = 0;
@@ -218,10 +252,11 @@ protected:
 };
 
 /// The foliage pass's instance stream entry (spec D6): the three world
-/// columns of the row-vector world matrix, then the fade (x; yzw unused).
+/// columns of the row-vector world matrix, then the fade (+ 2 when the tint is for every
+/// material, kZoneTintAll) and the plant's colour, linear (1 = as the textures are).
 struct FoliageInstGPU {
     float r0[4], r1[4], r2[4];
-    float fade, _pad[3];
+    float fade, tint[3];
 };
 static_assert(sizeof(FoliageInstGPU) == 64, "the foliage input layout hardcodes a 64-byte stride");
 

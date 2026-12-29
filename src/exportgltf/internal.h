@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -19,6 +20,7 @@
 
 #include "castlemist/exportgltf/blend_mode.h"
 #include "castlemist/exportgltf/gltf_export.h"
+#include "castlemist/exportgltf/png_cache.h"
 #include "castlemist/exportgltf/shader_profiles.h"
 
 namespace castlemist::exportgltf {
@@ -77,6 +79,14 @@ std::string sanitize_name(const std::string& name);
 // string-concatenation JSON-escaping bugs are simply not a risk here) plus
 // one flat binary buffer for the .glb's BIN chunk, then assembles both into
 // the final container on ::finish.
+
+/// A .glb holds its sizes in 32 bits. The reason a file with these (padded) chunk sizes cannot be one,
+/// or "" when it fits.
+std::string glb_size_error(uint64_t jsonBytes, uint64_t binBytes);
+
+/// The most bytes glb_size_error lets through: UINT32_MAX. Tests lower it to see a writer refuse.
+uint64_t& glb_max_bytes();
+
 class GltfWriter {
 public:
     GltfWriter();
@@ -151,7 +161,9 @@ public:
     int add_mesh(nlohmann::json mesh);            ///< Pushes to `meshes`, returns its index.
     int add_material(nlohmann::json material);    ///< Pushes to `materials`, returns its index.
     int add_skin(nlohmann::json skin);            ///< Pushes to `skins`, returns its index.
-    void add_animation(nlohmann::json animation); ///< Pushes to `animations`.
+    /// @brief Pushes to `animations`; @p channels and @p samplers are their JSON lists as text,
+    ///        items only, with a comma between them.
+    void add_animation(const std::string& name, const std::string& channels, const std::string& samplers);
     void add_scene_root(int nodeIndex);           ///< Adds `nodeIndex` to the (sole) scene's node list.
     /// @brief Lists @p name in `extensionsUsed` (once), for a material or
     ///        node that carries that extension (e.g. KHR_materials_unlit).
@@ -159,11 +171,16 @@ public:
 
     /// @brief Assembles the final .glb: the 12-byte header, the JSON chunk
     ///        (space-padded to 4 bytes) and the BIN chunk (zero-padded to 4 bytes).
+    ///        Throws std::length_error with glb_size_error's text when it cannot be a .glb.
     std::vector<uint8_t> finish();
 
 private:
     nlohmann::json doc_;
     std::vector<uint8_t> bin_;
+    // A character's clips make millions of these small items: kept as text from the start
+    // (keys in order, as json writes them), one item after the other with a comma between.
+    std::string accessors_, bufferViews_, animations_;
+    int accessorCount_ = 0, bufferViewCount_ = 0;
     std::map<uint32_t, int> textureByFileId_; // fileId -> texture index, for dedup
     std::string imageDir_, imageUriPrefix_;   // set_image_output; empty = embed
     std::set<std::string> imageStems_;        // lower-case file stems written, for unique names
@@ -188,11 +205,14 @@ private:
 /// @param shared     Non-null: textures with a fileId go into this pool once and
 ///        are referenced as `sharedPrefix + SharedImagePool::file_name(fileId)`
 ///        (GltfExportOptions::sharedImages); a failed pool write is an image_error.
+/// @param pngs       Non-null: the textures' PNGs, already made (ExportPngs::textures).
 bool write_model_textures(GltfWriter& w, const std::vector<ModelTextureCPU>& textures,
                           std::vector<int>& texIndices, const std::string& imageDirUtf8 = {},
                           const std::string& uriPrefix = {}, SharedImagePool* shared = nullptr,
                           const std::string& sharedPrefix = {},
-                          std::vector<std::optional<extract::MissingTextureReason>>* failures = nullptr);
+                          std::vector<std::optional<extract::MissingTextureReason>>* failures = nullptr,
+                          const std::vector<PngBytes>* pngs = nullptr,
+                          const std::atomic<bool>* cancel = nullptr);
 
 /// @brief PNG bytes for an already-decoded texture; empty when it has no
 ///        pixels or encoding fails. Lets callers write files through a UTF-8
@@ -204,7 +224,26 @@ std::vector<uint8_t> encode_png(const ModelTextureCPU& tex);
 ///        The world export writes its RGB terrain albedo with it.
 std::vector<uint8_t> encode_png_pixels(int width, int height, int channels, const std::vector<uint8_t>& pixels);
 
-/// @brief Bakes and embeds an emissive texture for an "effect" (additive/glow)
+/// @brief One picture a material's maps give, to be encoded into @ref out.
+struct ImageJob {
+    int width = 0, height = 0;
+    std::vector<uint8_t> rgba;   ///< freed once encoded
+    PngBytes* out = nullptr;
+};
+
+/// @brief build(i, jobs) for the materials [first, last), then their pictures encoded. With a
+///        @p cache on all cores, as many materials at a time as fit in kParallelBytes
+///        (@p bytes: what one holds); without one (the world export, which already writes many
+///        models at once) one after the other on this thread. Once @p cancel is set the rest is
+///        left out: the caller stops too.
+void encode_built_images(PngCache* cache, size_t first, size_t last, const std::function<size_t(size_t)>& bytes,
+                         const std::function<void(size_t, std::vector<ImageJob>&)>& build,
+                         const std::atomic<bool>* cancel = nullptr);
+
+/// @brief About the bytes build_material_maps(@p mat) holds.
+size_t maps_bytes(const ModelPreview& model, const ModelMaterialCPU& mat);
+
+/// @brief Bakes an emissive texture for an "effect" (additive/glow)
 ///        material: the diffuse texture's own bright regions (luminance-
 ///        thresholded, matching castlemist's reconstruction shader's glow
 ///        split) become a real, portable glTF `emissiveTexture` -- a standard
@@ -212,8 +251,10 @@ std::vector<uint8_t> encode_png_pixels(int width, int height, int channels, cons
 ///        via the shared `_EmissionMap` property name Unity preserves when a
 ///        material's shader is swapped, so it shows up with no companion
 ///        script and no manual texture-dragging.
-/// @return The new texture's glTF index, or -1 if `diffuse` has no decoded pixels.
-int bake_effect_emissive_texture(GltfWriter& w, const ModelTextureCPU& diffuse);
+/// @return Its pixels (RGBA8, as large as @p diffuse), or none if `diffuse` has no decoded pixels.
+std::vector<uint8_t> effect_emissive_pixels(const ModelTextureCPU& diffuse);
+/// @brief Embeds that texture (@p png). @return Its glTF index, or -1 for no bytes.
+int add_effect_emissive_texture(GltfWriter& w, const ModelTextureCPU& diffuse, const std::vector<uint8_t>& png);
 
 /// @brief Whether a blend multiplies the picture behind it (Custom: its nearest preset does).
 bool multiplies(const BlendInfo& blend);
@@ -222,8 +263,15 @@ bool multiplies(const BlendInfo& blend);
 ///        alpha blending, where the texture's white ("no change") would be a white card. So
 ///        alpha = 1 - the smallest channel, and the rest is the colour: the same picture for a
 ///        grey texture, and near it for a coloured one. @p tint is the material's own, worked in.
-/// @return The new texture's glTF index, or -1 if @p colour has no decoded pixels.
-int bake_multiply_texture(GltfWriter& w, const ModelTextureCPU& colour, const BlendInfo& blend, const float tint[4]);
+/// @return Its pixels (RGBA8, as large as @p colour).
+std::vector<uint8_t> multiply_pixels(const ModelTextureCPU& colour, const BlendInfo& blend, const float tint[4]);
+/// @brief Embeds that texture (@p png). @return Its glTF index, or -1 for no bytes.
+int add_multiply_texture(GltfWriter& w, const ModelTextureCPU& colour, const BlendInfo& blend, const float tint[4],
+                         const std::vector<uint8_t>& png);
+
+/// @brief The Poiyomi packed map (R metal, G smooth) as glTF's metallicRoughness
+///        (B metal, G roughness = 1 - smooth).
+std::vector<uint8_t> metal_rough_pixels(const ModelTextureCPU& packed);
 
 // ==================================================================== materials ==
 
@@ -240,6 +288,15 @@ struct MaterialShading {
 };
 MaterialShading material_shading(const ModelMaterialCPU& mat);
 
+/// @brief True when the material's own pixel shader writes `saturate(2 diffuse.a)` as opacity on a
+///        SrcAlpha / InvSrcAlpha blend without depth (paint on wood and mats, AMAT 188773). Its alpha is
+///        how thick the paint is: read as holes only, thin paint becomes solid patches with ragged edges.
+///        Only for shaders the profile table knows: another may have more factors.
+bool diffuse_alpha_blends(const ModelPreview& model, const ModelMaterialCPU& mat, const BlendInfo& blend,
+                          const ShaderProfile& profile);
+/// @brief That opacity as one byte: saturate(2a).
+uint8_t doubled_alpha(uint8_t a);
+
 /// @brief The glTF and Poiyomi alpha cutoff: every clipping GW2 shader
 ///        discards on `saturate(2a) < 0.5`, i.e. a < 0.25.
 inline constexpr double kAlphaCutoff = 0.25;
@@ -250,10 +307,15 @@ inline constexpr double kAlphaCutoff = 0.25;
 ///        "emissive") -> the model map that fills it ("diffuse", "normal",
 ///        "emissive", "metalRough", "extra<i>", or "generated" for a texture
 ///        made here). Recording it changes nothing written.
+/// @param pngs When set: metal-rough maps already made (ExportPngs::metalRough) are used.
+/// @param cache When set: the generated maps are made on all cores, each picture once.
+/// @param cancel Set and true: stops early, the list is then too short.
 /// @return The glTF material index for each `ModelMaterialCPU`.
 std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model,
                                  const std::vector<int>& texIndices,
-                                 std::vector<std::map<std::string, std::string>>* slotSources = nullptr);
+                                 std::vector<std::map<std::string, std::string>>* slotSources = nullptr,
+                                 const ExportPngs* pngs = nullptr, PngCache* cache = nullptr,
+                                 const std::atomic<bool>* cancel = nullptr);
 
 // ======================================================================== mesh ==
 
@@ -318,9 +380,11 @@ int write_skin(GltfWriter& w, const ModelPreview& model, const std::vector<Joint
 ///        per-joint T/R/S keyframes (seconds, no tick conversion; quaternions
 ///        copied as-is, no Euler conversion).
 ///        A clip is written exactly when clip_emits_animation accepts it.
+/// @param cancel Set and true: stops before the next clips.
 /// @return The animations written, in glTF order (source clip index, name as written).
 std::vector<GltfEmittedAnimation> write_animations(GltfWriter& w, const ModelPreview& model,
-                                                   const std::vector<JointExportInfo>& joints, int fps);
+                                                   const std::vector<JointExportInfo>& joints, int fps, bool parallel = false,
+                                                   const std::atomic<bool>* cancel = nullptr);
 
 // =================================================================== particles ==
 

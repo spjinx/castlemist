@@ -48,7 +48,7 @@ FREQUENT_FOLDERS = 10
 SERIES_LIMIT = 0.02
 SERIES_GAP = 100    # a number further than this from every other member is as likely chance
 ABSENT = 0xFFFFFFFF
-TABLE_HEAD = """// Written by tools/object_names/recover.py: do not edit by hand.
+TABLE_HEAD = """// Written by tools/object_names/recover.py and grow.py: do not edit by hand.
 // Recovered content object names, grouped by folder (docs/research/gw2-content-objects.md).
 // "@code" starts the folder whose namespace row carries that code. A plain line is one name.
 // "base<TAB>width<TAB>ranges" is a numbered run: base, then each number padded to width.
@@ -58,11 +58,11 @@ TABLE_HEAD = """// Written by tools/object_names/recover.py: do not edit by hand
 namespace castlemist::cschema {
 
 std::string_view known_object_table() {
-    static constexpr std::string_view table = R"cmobj(
+    static constexpr char table[] = R"cmobj(
 """
 TABLE_TAIL = """
 )cmobj";
-    return table;
+    return {table, sizeof table - 1};
 }
 
 } // namespace castlemist::cschema

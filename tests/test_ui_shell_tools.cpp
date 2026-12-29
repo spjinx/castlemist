@@ -8,8 +8,10 @@
 ///
 /// No Slint, no archive, no network: the account is tests/data/character.
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/npc/browse.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/render/model_view.h"
 #include "castlemist/ui/model_surface.h"
@@ -23,10 +25,15 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -227,22 +234,183 @@ CM_TEST(shell_npc, lists_the_catalogue_by_body_and_selects_the_first) {
     t.on_change = [&](unsigned c) { seen |= c; };
     t.fetch_names();
     CHECK_EQ(t.status(), std::string("No catalogue loaded yet."));
-    t.set_catalogue(small_catalogue(), true);
+    t.set_catalogue(small_catalogue());
     CHECK((seen & shell::NpcTool::Groups) && (seen & shell::NpcTool::Npcs) && (seen & shell::NpcTool::Status));
-    CHECK_EQ(t.groups().size(), size_t(4));
-    CHECK_EQ(t.groups()[0].label, std::string("model 100"));   // the body most NPCs share
-    CHECK_EQ(t.groups()[0].npcs, 3);
+    CHECK_EQ(t.groups().size(), size_t(5));
+    CHECK_EQ(t.groups()[0].label, std::string("All bodies"));
+    CHECK_EQ(t.groups()[0].npcs, 7);
+    CHECK_EQ(t.groups()[1].label, std::string("model 100"));   // the body most NPCs share
+    CHECK_EQ(t.groups()[1].npcs, 3);
     CHECK_EQ(t.group(), 0);
     CHECK_EQ(t.npc(), 0);
-    CHECK_EQ(t.npcs().size(), size_t(3));
+    CHECK_EQ(t.npc_count(), size_t(7));
     CHECK(t.current() && t.current()->id == 1);
     CHECK(t.status().find("7 NPCs") == 0);
-    CHECK(t.status().find("(cached)") != std::string::npos);
     CHECK(!t.busy());
     CHECK(t.whole_body());   // exports keep the body under armor unless told not to
     seen = 0;
     t.set_whole_body(false);
     CHECK(!t.whole_body() && (seen & shell::NpcTool::Status));
+}
+
+namespace {
+
+double ms_of(const std::function<void()>& f) {
+    const auto t0 = std::chrono::steady_clock::now();
+    f();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The real catalogue's names, search, uses and voices, and what a search costs the window.
+void real_names_uses_and_voices(shell::NpcTool& t) {
+    CHECK(pump_until([&] { return !t.reading(); }, 600000));
+    std::fprintf(stderr, "  %s\n", t.status().c_str());
+    CHECK(t.languages().size() >= 4);
+    const size_t all = t.npc_count();
+    CHECK(all > 20000);
+    for (const char* query : {"q", "qu", "que", "queen", "198298", "e", ""}) {
+        const double ms = ms_of([&] { t.set_filter(query); });
+        std::fprintf(stderr, "  search \"%s\": %zu NPCs in %.1f ms\n", query, t.npc_count(), ms);
+        CHECK(ms < 1000);
+    }
+    CHECK_EQ(t.npc_count(), all);
+    t.set_named_only(true);
+    const size_t named = t.npc_count();
+    std::fprintf(stderr, "  named only: %zu\n", named);
+    CHECK(named > 500 && named < all);
+    for (int i = 0; i < static_cast<int>(named); ++i) CHECK(t.npc_row(i).named);
+    const std::string first = t.npc_row(0).name;
+    t.set_language(1);
+    CHECK(pump_until([&] { return !t.reading(); }, 120000));
+    size_t other = 0;
+    for (int i = 0; i < static_cast<int>(t.npc_count()); ++i) other += t.npc_row(i).named;
+    CHECK(other > 500);
+    t.set_language(0);
+    CHECK(pump_until([&] { return !t.reading(); }, 120000));
+    CHECK_EQ(t.npc_row(0).name, first);
+    t.set_named_only(false);
+
+    // The first NPCs that speak: their lines are checked, and one that plays is decoded (into
+    // this test's own player: nothing sounds).
+    size_t heard = 0;
+    t.play_sound = [&](castlemist::snd::Pcm&& pcm) {
+        heard = pcm.samples.size();
+        return false;
+    };
+    int tried = 0;
+    for (int i = 0; i < static_cast<int>(all) && !heard && tried < 20; ++i) {
+        if (!t.npc_row(i).lines) continue;
+        ++tried;
+        t.select_npc(i, true);
+        CHECK(!t.uses().empty());
+        CHECK(!t.lines().empty());
+        CHECK(pump_until([&] { return t.lines().empty() || std::all_of(t.lines().begin(), t.lines().end(), [](const auto& l) { return l.checked; }); }, 60000));
+        for (int l = 0; l < static_cast<int>(t.lines().size()) && !heard; ++l) {
+            if (t.lines()[static_cast<size_t>(l)].state != shell::PackVoice::Play) continue;
+            t.play_line(l);
+            CHECK_EQ(t.line(), l);
+            CHECK(pump_until([&] { return t.line() < 0; }, 30000));
+            std::fprintf(stderr, "  NPC %u: %zu uses, %zu lines, one of %zu samples\n", t.preview_id(), t.uses().size(), t.lines().size(), heard);
+        }
+    }
+    CHECK(heard > 0);
+}
+
+} // namespace
+
+// The list as the window makes it from the real archive. Its table of file kinds once held the
+// bodies only, and then no NPC had a weapon model.
+CM_TEST(shell_npc, the_windows_own_list_has_the_weapon_models_dat) {
+    using namespace castlemist;
+    if (castlemist::test::gate_data_free()) SKIP_NO_DATA("needs Gw2.dat and an index of it");
+    const char* dat_path = std::getenv("GW2_TEST_DAT");
+    const char* index_path = std::getenv("GW2_TEST_INDEX_DB");
+    if (!dat_path || !std::filesystem::exists(dat_path)) SKIP_NO_DATA("set GW2_TEST_DAT");
+    if (!index_path || !std::filesystem::exists(index_path)) SKIP_NO_DATA("set GW2_TEST_INDEX_DB");
+
+    const std::filesystem::path map = ui::cmap_cache_path();
+    const std::filesystem::path list = std::filesystem::path(map).replace_filename(L"npc_catalogue.json");
+    const std::filesystem::path facts = std::filesystem::path(map).replace_filename(L"npc_facts.bin");
+    std::filesystem::remove(list);
+    std::filesystem::remove(facts);
+    auto app = std::make_unique<ui::AppState>();
+    ui::bind_app_state(app.get());
+    struct Restore {
+        std::filesystem::path map, list, facts;
+        ~Restore() {
+            std::error_code ec;
+            ui::bind_app_state(nullptr);
+            db::close();
+            cmap::clear();
+            std::filesystem::remove(map, ec);
+            std::filesystem::remove(list, ec);
+            std::filesystem::remove(facts, ec);
+        }
+    } restore{map, list, facts};
+    load_dat_file(app->data_gw2, dat_path);
+    std::string error;
+    if (!db::open(std::filesystem::path(index_path).wstring(), error)) SKIP_NO_DATA("GW2_TEST_INDEX_DB did not open: " + error);
+    db::bind_archive(db::archive_identity_of(app->data_gw2).to_string());
+    if (!db::usable_for_archive(nullptr)) SKIP_NO_DATA("GW2_TEST_INDEX_DB is not for this Gw2.dat");
+    app->dat_loaded = app->index_loaded = true;
+
+    {
+        shell::NpcTool t(nullptr);
+        t.start();
+        CHECK(pump_until([&] { return !t.busy() && !t.groups().empty(); }, 300000));
+        real_names_uses_and_voices(t);
+    }
+    {   // the second time everything comes from the caches
+        shell::NpcTool t(nullptr);
+        const DWORD start = GetTickCount();
+        DWORD listed = 0;
+        double held = ms_of([&] { t.start(); });   // the longest the window could not move
+        while (GetTickCount() - start < 180000 && (t.busy() || t.reading() || t.groups().empty())) {
+            if (!listed && !t.groups().empty()) listed = GetTickCount() - start;
+            held = std::max(held, ms_of([] {
+                                MSG m;
+                                if (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+                            }));
+            Sleep(1);
+        }
+        CHECK(!t.reading() && !t.groups().empty());
+        std::fprintf(stderr, "  opened from the caches: the list after %lu ms, names and lines after %lu ms; the window held for %.0f ms at most\n",
+                     listed, GetTickCount() - start, held);
+    }
+    while (ui::content_map_worker_running()) Sleep(5);
+
+    std::optional<npc::Catalogue> cat;
+    const double read_ms = ms_of([&] { cat = npc::load(list, db::bound_archive()); });
+    CHECK(cat.has_value());
+    if (!cat) return;
+    const auto skill = [](uint32_t id) { return ui::content_name_copy(64, id).value_or(std::string()); };
+    std::fprintf(stderr, "  the classic list: read in %.0f ms, listed in %.1f ms, searched for \"queen\" in %.1f ms\n", read_ms,
+                 ms_of([&] { npc::group_creatures(*cat, "", skill); }), ms_of([&] { npc::group_creatures(*cat, "queen", skill); }));
+    size_t skins = 0, models = 0, holders = 0;
+    std::set<uint32_t> without, files;   // skins; the files taken for models
+    for (const npc::NpcRecord& n : cat->npcs) {
+        bool any = false;
+        for (const npc::Weapon& w : n.weapons) {
+            if (!w.skin) continue;
+            ++skins;
+            if (w.model) ++models, any = true, files.insert(w.model);
+            else without.insert(w.skin);
+        }
+        holders += any;
+    }
+    std::fprintf(stderr, "  %zu weapons with a skin, %zu with a model, on %zu NPCs; %zu skins without one\n", skins, models,
+                 holders, without.size());
+    CHECK(models > 15000);
+    CHECK(!without.empty() && without.size() < 100);
+    CHECK(without.contains(3272) && without.contains(3308));   // only an icon
+    size_t not_models = 0;
+    for (uint32_t fid : files) not_models += db::lookup(get_by_base_id(app->data_gw2, fid)).container != "MODL";
+    CHECK_EQ(not_models, size_t(0));
+    for (uint32_t skin : without)   // every one of them holds files that are known, and none is a model
+        for (uint32_t fid : cmap::resolve_all(cmap::CONTENT_TYPE_SKIN, skin)) {
+            const uint32_t b = get_by_base_id(app->data_gw2, fid);
+            CHECK(b == 0 || db::lookup(b).container != "MODL");
+        }
 }
 
 // A new filter moves rows; the creature and the NPC selected stay selected at their new
@@ -256,7 +424,7 @@ CM_TEST(shell_npc, a_filter_keeps_the_selection_and_the_view_on_their_entries) {
         ++asked[l];
         return l == shell::NpcTool::Creatures ? creature_view : npc_view;
     };
-    t.set_catalogue(small_catalogue(), false);
+    t.set_catalogue(small_catalogue());
     const int wolf = group_row(t, "model 200");
     CHECK(wolf > 0);
     t.select_group(wolf);
@@ -268,22 +436,22 @@ CM_TEST(shell_npc, a_filter_keeps_the_selection_and_the_view_on_their_entries) {
     asked[0] = asked[1] = 0;
     t.set_filter("5");   // NPC 5 alone matches: its creature moves to the first row
     CHECK(asked[0] > 0 && asked[1] > 0);
-    CHECK_EQ(t.groups().size(), size_t(1));
-    CHECK_EQ(t.group(), 0);
-    CHECK_EQ(t.groups()[0].key, wolf_key);
+    CHECK_EQ(t.groups().size(), size_t(2));   // "All bodies" and it
+    CHECK_EQ(t.group(), 1);
+    CHECK_EQ(t.groups()[1].key, wolf_key);
     CHECK(t.current() && t.current()->id == 5);
     const anchor::Result want = anchor::reanchor(before, group_keys(t), wolf_key, creature_view);
-    CHECK_EQ(want.selected_row, 0);
+    CHECK_EQ(want.selected_row, 1);
     CHECK_EQ(t.scroll(shell::NpcTool::Creatures), want.scroll);
 
     t.set_filter("");    // everything back: the same creature and NPC, wherever they are now
-    CHECK_EQ(t.groups().size(), size_t(4));
+    CHECK_EQ(t.groups().size(), size_t(5));
     CHECK_EQ(t.group(), group_row(t, "model 200"));
     CHECK(t.current() && t.current()->id == 5);
     CHECK_EQ(t.npc(), 1);
 
     t.set_filter("norn");   // the selected creature is gone: the first one, from the top
-    CHECK_EQ(t.groups().size(), size_t(1));
+    CHECK_EQ(t.groups().size(), size_t(2));
     CHECK_EQ(t.group(), 0);
     CHECK_EQ(t.scroll(shell::NpcTool::Creatures), int64_t(0));
     CHECK_EQ(t.scroll(shell::NpcTool::Npcs_), int64_t(0));
@@ -298,7 +466,7 @@ CM_TEST(shell_npc, the_preview_waits_for_the_selection_to_rest) {
     t.on_change = [&](unsigned c) {
         if (c & shell::NpcTool::Preview) ++previews;
     };
-    t.set_catalogue(small_catalogue(), true);
+    t.set_catalogue(small_catalogue());
     CHECK_EQ(t.preview_id(), uint32_t(0));   // the first row was selected by the list, not opened yet
     t.select_npc(1, true);
     CHECK_EQ(t.preview_id(), uint32_t(2));
@@ -434,12 +602,9 @@ CM_TEST(shell_character, a_fixture_account_is_ripped_without_going_online) {
         CHECK_EQ(t.physiques().front(), std::string("Not set"));
         t.set_look_tab(shell::RipperTool::kFaceDetailsTab);
         CHECK_EQ(t.look_tab(), shell::RipperTool::kFaceDetailsTab);
-        CHECK(!t.face_sliders().empty());
-        t.set_face_slider(0, 80);
-        CHECK_EQ(t.face_sliders()[0].percent, 80);
-        CHECK_EQ(t.face_sliders()[0].note, std::string());   // nothing is said while no model is known
-        t.set_face_slider(1, 20, false);                     // a step of a drag counts too
-        CHECK_EQ(t.assembly_options(false).face_sliders.at("Jaw Width"), 0.2f);   // no content map needed
+        CHECK(t.face_sliders().empty());   // they are the game's: none without its data
+        t.set_face_slider(0, 80);          // and nothing to move
+        CHECK(t.assembly_options(false).face_sliders.empty());
         t.set_glow(40);
         CHECK_EQ(t.glow_percent(), 40);
         CHECK(!t.glow_note().empty());                       // no colours here: the slider says why

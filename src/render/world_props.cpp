@@ -2,6 +2,7 @@
 /// @brief CPU-side preparation of WorldView's prop models.
 
 #include "world_props.h"
+#include "world_layers.h"
 
 #include "castlemist/render/world_prep.h"
 
@@ -38,6 +39,8 @@ PreparedModel prepare_world_model(const ModelPreview& m, bool withSkin) {
     const bool skin = withSkin && m.joints.size() <= 256;
     p.matVerts.reserve(p.verts.size());
     if (skin) p.skinVerts.reserve(p.verts.size());
+    const bool moreUvs = layers_need_more_uvs(m);
+    if (moreUvs) p.uv23.reserve(p.verts.size());
     size_t vi = 0;
     for (const ModelMeshCPU& mesh : m.meshes) {
         for (const GVertex& g : mesh.vertices) {
@@ -48,6 +51,7 @@ PreparedModel prepare_world_model(const ModelPreview& m, bool withSkin) {
             o.u0 = g.u; o.v0 = g.v;
             o.u1 = g.uv1[0][0]; o.v1 = g.uv1[0][1];
             p.matVerts.push_back(o);
+            if (moreUvs) p.uv23.push_back({g.uv1[1][0], g.uv1[1][1], g.uv1[2][0], g.uv1[2][1]});
             if (skin) {
                 SkinVtx k{};
                 for (int j = 0; j < 4; ++j) {
@@ -135,7 +139,8 @@ float max_column_length(const float w[16]) {
     return best;
 }
 
-float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], const float d[3]) {
+float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], const float d[3],
+                    const std::vector<int>& hidden) {
     for (int k = 0; k < 16; ++k)
         if (!std::isfinite(w[k])) return -1;
     for (int k = 0; k < 3; ++k)
@@ -165,6 +170,7 @@ float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], 
     // Moller-Trumbore, two-sided, over every mesh's LOD0 triangles.
     double best = -1;
     for (const ModelMeshCPU& mesh : m.meshes) {
+        if (std::binary_search(hidden.begin(), hidden.end(), mesh.sourceIndex)) continue;
         const size_t nv = mesh.vertices.size();
         const std::vector<uint32_t>& ix = mesh.indices;
         for (size_t t = 0; t + 2 < ix.size(); t += 3) {
@@ -195,6 +201,7 @@ float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], 
 void PropSwapSlots::reset(const castlemist::world::WorldScene& s) {
     models_ = s.models.size();
     swaps_ = castlemist::world::prop_swaps(s);
+    atRest_.clear();
     slot_.resize(swaps_.sets.size());
     for (size_t k = 0; k < slot_.size(); ++k) slot_[k] = swaps_.sets[k].model;
 }
@@ -215,17 +222,27 @@ bool changes_constant(const ModelPreview& p, const castlemist::world::PropConsta
 
 } // namespace
 
-std::vector<uint32_t> PropSwapSlots::settle(uint32_t m, const ModelPreview& preview) {
+std::vector<uint32_t> PropSwapSlots::settle(uint32_t m, const ModelPreview& preview,
+                                            const std::map<uint64_t, std::vector<int>>& hidden) {
     std::vector<uint32_t> used;
-    if (m >= swaps_.ofModel.size() || swaps_.ofModel[m].empty()) return used;
+    if (m >= swaps_.ofModel.size()) return used;
+    // The model's own slot is a placement without a clip (and every plant).
+    castlemist::world::PropSwap own{m};
+    if (const auto h = hidden.find(0); h != hidden.end() && !h->second.empty()) atRest_[m] = own.hidden = h->second;
+    if (swaps_.ofModel[m].empty()) return used;
     castlemist::world::BlitSlots all;
     for (const ModelMaterialCPU& mat : preview.materials) all.insert(all.end(), mat.blitSlots.begin(), mat.blitSlots.end());
+    const bool takesColor = std::any_of(preview.materials.begin(), preview.materials.end(),
+                                        [](const ModelMaterialCPU& mat) { return mat.modelColor; });
     for (uint32_t k : swaps_.ofModel[m]) {
         castlemist::world::PropSwap& b = swaps_.sets[k];
+        if (!takesColor) b.color = {};
+        if (const auto h = hidden.find(b.clip); h != hidden.end()) b.hidden = h->second;
+        b.clip = 0;
         b.blit = castlemist::world::effective_blit(all, b.blit);
         std::erase_if(b.constants, [&](const castlemist::world::PropConstant& c) { return !changes_constant(preview, c); });
         slot_[k] = m;
-        if (b.constants.empty() && b.blit == castlemist::world::PropBlit{}) continue;
+        if (b == own) continue;
         const auto same = std::find_if(used.begin(), used.end(),
                                        [&](uint32_t s) { return swaps_.sets[s - models_] == b; });
         slot_[k] = same != used.end() ? *same : static_cast<uint32_t>(models_ + k);
@@ -237,6 +254,13 @@ std::vector<uint32_t> PropSwapSlots::settle(uint32_t m, const ModelPreview& prev
 uint32_t PropSwapSlots::slot_of(uint32_t prop, uint32_t model) const {
     const int32_t k = prop < swaps_.ofProp.size() ? swaps_.ofProp[prop] : -1;
     return k < 0 ? model : slot_[static_cast<size_t>(k)];
+}
+
+const std::vector<int>& PropSwapSlots::hidden(uint32_t slot) const {
+    static const std::vector<int> kNone;
+    if (slot >= models_) return changes(slot).hidden;
+    const auto it = atRest_.find(slot);
+    return it == atRest_.end() ? kNone : it->second;
 }
 
 const castlemist::world::PropSwap& PropSwapSlots::changes(uint32_t slot) const {

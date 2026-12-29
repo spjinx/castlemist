@@ -35,7 +35,7 @@ namespace Castlemist
                     if (e.Ok && e.Materials != null)
                     {
                         if (e.MaterialKeys.Count > 0) anyKeys = true;
-                        else EnsureFolder(root + "/Materials/" + e.FileId);
+                        else EnsureFolder(root + "/Materials/" + e.AssetId);
                     }
                 if (anyKeys) EnsureFolder(root + "/Materials/Shared");
                 var shared = new Dictionary<string, Material>(StringComparer.Ordinal);   // variant -> .mat (Task 15d)
@@ -69,7 +69,7 @@ namespace Castlemist
                         }
                         if (e.Materials == null || !Exists(e.Materials, "model " + e.FileId + " materials")) continue;
                         MaterialsFile f;
-                        try { f = MaterialsFile.Parse(File.ReadAllText(P(e.Materials)), P(e.Materials)); }
+                        try { f = MaterialsFile.Parse(File.ReadAllText(P(e.Materials)), P(e.Materials)).TakeLayers(e); }
                         catch (ManifestException ex) { sum.errors.Add(ex.Message); continue; }
                         if (f.Poiyomi != "10") sum.warnings.Add(P(e.Materials) + ": poiyomi '" + f.Poiyomi + "', expected '10'");
                         string folder = Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/');
@@ -85,7 +85,7 @@ namespace Castlemist
                             seen.TryGetValue(me.Name, out k);
                             seen[me.Name] = k + 1;
                             if (!me.UsedByMeshes) continue;  // particle-only materials (VRChat export §1)
-                            NoteWater(e.FileId, me);   // WP09: the water report counts per model, not per shared .mat
+                            NoteWater(e.Position, me);   // WP09: the water report counts per model, not per shared .mat
                             bool dark = m.DarkDecalRule && e.DarkDecalMaterials.Contains(me.Name);
                             WorldManifest.UvScroll sc = e.UvScroll.FirstOrDefault(u => u.Material == me.Name);
                             Material mat;
@@ -103,7 +103,10 @@ namespace Castlemist
                             }
                             else
                                 mat = PoiyomiMaterials.BuildModelMaterial(ctx, me, folder, dark, sc,
-                                    root + "/Materials/" + e.FileId + "/" + Safe(me.FileName) + ".mat");
+                                    root + "/Materials/" + e.AssetId + "/" + Safe(me.FileName) + ".mat");
+                            if (!entries.ContainsKey(mat)) entries[mat] = me;
+                            byIndex[byIndex.Count - 1] = mat;
+                            if (me.LookOf >= 0) continue;   // no mesh of the .fbx draws a placement's look (PropLooks)
                             // A name only a cut shares keeps the first material's claim (2026-10-25): two long
                             // names alike in their first 63 bytes cut to one key, and the later overwrote it.
                             string full = me.FileName ?? me.Name;
@@ -125,8 +128,6 @@ namespace Castlemist
                                     mats[BlenderName(me.Name)] = mat;
                                 }
                             }
-                            if (!entries.ContainsKey(mat)) entries[mat] = me;
-                            byIndex[byIndex.Count - 1] = mat;
                         }
                         modelMats[e.Position] = mats;
                         modelEntries[e.Position] = entries;
@@ -146,6 +147,9 @@ namespace Castlemist
                 }
                 finally { AssetDatabase.StopAssetEditing(); }
                 sum.materials = ctx.Built;
+                if (ctx.ColorLayers > 0 || ctx.LayersKept.Count > 0)
+                    Debug.Log("CASTLEMIST colour layers: " + ctx.ColorLayers + " material(s) drawn with all of the game's colour textures" +
+                              (ctx.LayersKept.Count > 0 ? "; kept as they are: " + string.Join(", ", ctx.LayersKept.Select(k => k.Value + " " + k.Key)) : ""));
             }
 
             /// The names the .fbx may give material `me`, the k-th (from 0) of

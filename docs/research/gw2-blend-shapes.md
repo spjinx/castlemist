@@ -61,7 +61,8 @@ that play: no clip moves any of them (below).
 A race's `Composite` presets name them. `faceBoneScales` and `bodyBoneScales` carry
 `MorphWeight {token, float}`, and all 18 names in the ten races' presets are names of shapes in
 the models (`lowjaw`, `cheeks`, `eyessize`, `browup`, `teethsize` ...). Only 7 of 566 face presets
-and 9 of 80 physiques have any. Castlemist does not put these weights on a character yet.
+and 9 of 80 physiques have any. The creator's face sliders move the
+same shapes: see [gw2-face-morphs.md](gw2-face-morphs.md).
 
 ## Clips
 

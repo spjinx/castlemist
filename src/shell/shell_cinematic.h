@@ -26,6 +26,7 @@ namespace castlemist::shell {
 
 namespace cm = castlemist::ui::shell;
 class App;
+class CinematicStage;
 class CineGroupModel;
 class CineTrackModel;
 
@@ -60,6 +61,7 @@ public:
     const cm::CinematicState* state() const;
     bool settled() const;
     int sequence() const { return sequence_; }
+    CinematicStage& stage() { return *stage_; }
     const std::vector<cm::CineGroupRow>& group_rows() const { return groups_; }
     const std::vector<cm::CineLineRow>& line_rows() const { return lines_; }
     const std::vector<cm::CineResourceRow>& resource_rows() const { return resources_; }
@@ -79,7 +81,11 @@ private:
     void open_sequence_menu(float x, float y);
 
     App& app_;
+    std::string voice_text(uint32_t voice) const;
+    std::string words_of(int text) const;
+
     std::unique_ptr<cm::CinematicSession> session_;
+    std::unique_ptr<CinematicStage> stage_;  ///< the "3D" tab
     std::string dat_path_;
     uint32_t bank_index_ = 0;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);

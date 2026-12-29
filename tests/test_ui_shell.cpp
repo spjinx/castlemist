@@ -502,6 +502,11 @@ CM_TEST(shell_catalog, filters_by_node_allowed_set_and_query) {
     CHECK(shell::filter_rows(*c, order, 0, "gw2", 0, names).empty());
     CHECK(shell::filter_rows(*c, order, 0, "mtx", 0, names).empty());
     CHECK_EQ(bases(*c, shell::filter_rows(*c, order, 0, "mtx", 0, names, {}, {6})), (std::vector<uint32_t>{6}));
+    // A guess comes after every real name, whatever the order, and never pushes one back.
+    names[c->row_of_base.at(2)] = {"dragon wing", true, ""};
+    names[c->row_of_base.at(9)] = {"Dragon Banner", false, ""};
+    CHECK_EQ(bases(*c, shell::filter_rows(*c, order, 0, "dragon", 0, names, {}, {8}, {1, 8})),
+             (std::vector<uint32_t>{8, 9, 1, 2}));
     CHECK(shell::is_id_query("12 34"));
     CHECK_FALSE(shell::is_id_query("12a"));
     CHECK_FALSE(shell::is_id_query(""));
@@ -676,6 +681,10 @@ CM_TEST(shell_viewers, actions_are_known_commands) {
     const auto& model = *shell::find_viewer("model.d3d11");
     CHECK(std::find(model.actions.begin(), model.actions.end(), "export.vrchat") != model.actions.end());
     CHECK(shell::find_viewer("no-such-viewer") == nullptr);
+    // A picture offers PNG first; one the CPU can't decode has only its bytes.
+    CHECK_EQ(shell::find_viewer("image.view")->actions.front(), std::string("export.png"));
+    CHECK_EQ(shell::find_viewer("image.atlas.view")->actions.front(), std::string("export.png"));
+    CHECK_EQ(shell::find_viewer("image")->actions.front(), std::string("export.decompressed"));
 }
 
 // -------------------------------------------------------- the list's seams --

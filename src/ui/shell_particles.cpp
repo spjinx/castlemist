@@ -170,6 +170,7 @@ private:
             }
             ModelLoadOptions opts;
             opts.wantGame = true;   // the materials' render states: the blend of each emitter
+            opts.bakeSurfaces = false;   // its meshes are not drawn
             const std::shared_ptr<ModelPreview> model = load_model_by_fileid(*dat_, job.file_id, opts);
             if (!model) {
                 r.error = "File " + std::to_string(job.file_id) + " is not a model, or it could not be read.";

@@ -9,19 +9,31 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "castlemist/render/world_decals.h"
 #include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/world_scene.h"
 
 struct ModelPreview;   // castlemist/extract/model_types.h
+struct ModelMaterialCPU;   // castlemist/extract/model_types.h
 struct GameMaterial;   // castlemist/extract/model_types.h
 
 namespace castlemist::render {
 
 struct PreparedModel;   // src/render/world_props.h (internal)
+
+/// @brief The texture (ModelPreview::textures) the Materials look draws @p mat with, and its UV set in
+///        @p uv: the diffuse, or the normal map of a material that only shades what is behind it
+///        (AMAT 157432). -1: none.
+int drawn_texture(const ModelMaterialCPU& mat, uint8_t& uv);
+
+/// @brief The textures the Materials look draws @p mat with besides its diffuse: those of its
+///        colour layers (file ids, no doubles). Empty when it has none.
+std::vector<uint32_t> layer_files(const ModelPreview& m, const ModelMaterialCPU& mat);
 
 /// @brief WorldView's material settings. Every UNPROVEN value is named in
 ///        WorldView::warnings() (Task 9).
@@ -35,6 +47,8 @@ struct WorldMaterialSettings {
     bool terrainNormalMaps = true;    ///< UNPROVEN sign: tangent +X east, bitangent = increasing t (south), note §1.2, §2
     float terrainSpecPower = 32;      ///< castlemist's choice: forward stand-in for the light buffer's L.a, note §1.4
     int maxTextureSize = 512;         ///< memory bound (spec)
+    int layerTextureSize = 128;       ///< the same for a material's other colour textures (its layers, masks and dirt maps)
+    int sharpTextureSize = 2048;      ///< the same for the textures near the camera (WorldView::sharpen)
     int waterBumpTextureIndex = 1;    ///< UNPROVEN beyond AMAT 187551 (ssBump0 = textureIndex 1), note §6
     float waterTileUnit = 1000;       ///< UNPROVEN: units of bumpTile/bumpSpeed/bumpAngle, note §6
     float waterSpecPower = 64;        ///< castlemist's choice
@@ -93,7 +107,37 @@ struct WorldModelLoad {
     uint32_t model = 0;                            ///< index into WorldScene::models
     std::shared_ptr<const ModelPreview> preview;   ///< picking, materials, joints, clips; null = failed
     std::shared_ptr<const PreparedModel> prep;     ///< null or !ok = failed
+    /// Per clip of a placement (PropInstance::animSequence): the parts it hides, of those the
+    /// preview still has (exportgltf::placed_hidden_parts). Clips that hide none are left out.
+    std::map<uint64_t, std::vector<int>> hidden;
+    std::vector<DecalPart> decals;                 ///< model_decal_parts: the map decals on its props
+    std::vector<uint8_t> tinted;                   ///< world::zone_model_materials: which materials take a plant's colour
 };
+
+/// @brief A model's particles, run in and ready for WorldView::add_effects (src/render/world_fx.h).
+struct PreparedEffects;
+
+/// @brief One model's particles for WorldView::add_effects.
+struct WorldEffectLoad {
+    uint32_t model = 0;                    ///< index into WorldScene::models
+    std::shared_ptr<PreparedEffects> fx;   ///< null: it has none that are ever drawn
+};
+
+/// @brief Readies @p m's particles and lightning for @p placements placements: runs its simulations in, so a fire is burning
+///        when it is first seen, and measures the space they fill. @p m must come from a load that kept its
+///        clips and traced its materials (ModelLoadOptions::wantGame): the rest clip hides some emitters, and
+///        without the trace smoke would glow and heat haze would be white. Null when nothing is ever drawn.
+///        No Direct3D; safe on any thread.
+/// @param sequences each placement's animSequence (PropInstance; missing ones: 0). For a clip that @p m has, its
+///        effects run with the clip's bones.
+std::shared_ptr<PreparedEffects> prepare_world_effects(const ModelPreview& m, size_t placements,
+                                                       const std::vector<uint64_t>& sequences = {});
+
+/// @brief The textures the map's rain and snow draw with (src/render/world_weather.h; none: it has neither).
+std::vector<uint32_t> world_weather_texture_ids(const castlemist::world::WorldScene& s);
+
+/// @brief The textures @p m's particles draw with (fileIds, each once).
+std::vector<uint32_t> world_effect_texture_ids(const ModelPreview& m);
 
 /// @brief The Map window's time of day for the sky: Day shows sky mode 0,
 ///        Night mode 1 (docs/research/gw2-sky.md §3; modes 2 and 3 are

@@ -60,6 +60,14 @@ struct CharacterManifest {
     int tab_id = 0;
     std::string tab_name;
     std::vector<ManifestPiece> pieces;
+    /// A dress-up look (armor/dress.h) is on: its name ("" when it was not saved), and the slots
+    /// that are not as the character has them. No slots: no look, and nothing in the JSON.
+    std::string look;
+    std::vector<std::string> look_slots;
+    /// The infusion that changes how the character looks (format/infusions.h), by one of its item
+    /// ids, and its name when it is known. 0: none, and nothing in the JSON.
+    uint32_t infusion = 0;
+    std::string infusion_name;
 };
 
 /// An outfit on a character: its id (0: none), and whether its headgear is on.

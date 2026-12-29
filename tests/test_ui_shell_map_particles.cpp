@@ -72,6 +72,13 @@ const std::vector<ClassicId>& map_window_ids() {
         {static_cast<unsigned>(ID_MW_SKY_APPROX), "Approx sky"},
         {static_cast<unsigned>(ID_MW_INGAME), "In-game"},
         {static_cast<unsigned>(ID_MW_FOG), "Fog"},
+        {static_cast<unsigned>(ID_MW_EFFECTS), "Effects"},
+        {static_cast<unsigned>(ID_MW_SOUNDS), "Sounds"},
+        {static_cast<unsigned>(ID_MW_HOMESTEAD), "Homestead"},
+        {static_cast<unsigned>(ID_MW_HOMESTEAD_OPEN), "Open layout"},
+        {static_cast<unsigned>(ID_MW_HOMESTEAD_FRAME), "Frame layout"},
+        {static_cast<unsigned>(ID_MW_HOMESTEAD_OFF), "Take layout away"},
+        {static_cast<unsigned>(ID_MW_HOMESTEAD_TEXT), "what a layout came to"},
         {0u, "keys line"},
     };
     return k;

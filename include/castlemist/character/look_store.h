@@ -29,8 +29,9 @@ struct CharacterLook {
     uint32_t glow_color = 0;    // sylvari: colour id in the glow palette; 0 = no glow
     float glow_intensity = 1;   // 0..1
     int physique = -1;          // index into the race's physiques (body types); -1 = not set
-    /// Face-detail sliders (ripper/face_morphs.h names, e.g. "Jaw Width") ->
-    /// 0..1, 0.5 = the middle tick; missing = 0.5.
+    /// The game's face sliders by name (format/face_sliders.h, e.g. "Jaw Width") ->
+    /// 0..1, 0.5 = the middle; missing = 0.5. A file of an older Castlemist has other
+    /// names: face::match_sliders.
     std::map<std::string, float> sliders;
     int beard = -1;             // index into the race's beards; -1 = none
 

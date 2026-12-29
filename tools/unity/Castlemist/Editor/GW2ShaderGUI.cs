@@ -167,6 +167,16 @@ namespace Castlemist
                 }
                 EndSection();
             }
+            if (On("_UseColorLayers") && Section("Colour layers", true))
+            {
+                Note("The game's own sum of this object's colour textures (trim, lit windows, moss, snow): " + Mathf.RoundToInt(mat.GetFloat("_UseColorLayers")) +
+                     " layer(s) from the export, in place of the interior, detail mod, screen and projector layers. Re-import the world to change them; " +
+                     "set the number to 0 to draw the first texture alone.");
+                Prop("_UseColorLayers", "Layers");
+                for (int k = 0, n = Mathf.RoundToInt(mat.GetFloat("_UseLayerTex")); k < n && k < CastlemistMaterials.LayerSlots.Length; ++k)
+                    Tex(CastlemistMaterials.LayerSlots[k], "Texture " + (k + 1), "UV set " + mat.GetVector(k < 4 ? "_LayerUVA" : "_LayerUVB")[k & 3]);
+                EndSection();
+            }
             bool interior = On("_UseInterior");
             if (Section("Interior layer", interior))
             {

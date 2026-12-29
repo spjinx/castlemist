@@ -343,21 +343,37 @@ std::optional<uint32_t> resolve_asset_ref(const ContentPack& pack, const Content
     return fid == 0 ? std::optional<uint32_t>() : std::optional<uint32_t>(fid);
 }
 
+namespace {
+
+/// Where a type keeps its icon and its main model, 0 = it has none that is known. Checked on the
+/// Gw2.dat of 2026-12-29: all 181,175 icons are textures, all 67,878 models are models.
+struct MainFiles {
+    uint32_t type, icon, model;
+};
+constexpr MainFiles kMainFiles[] = {
+    {0, 48, 0},     {1, 48, 0},     {10, 48, 0},   {14, 72, 0},    {23, 56, 0},   {27, 64, 264}, {30, 152, 64},
+    {35, 64, 0},    {38, 120, 0},   {42, 56, 64},  {44, 80, 0},    {48, 64, 0},   {51, 48, 0},   {54, 72, 0},
+    {55, 56, 0},    {56, 88, 0},    {64, 80, 0},   {66, 88, 48},   {67, 0, 240},  {77, 80, 0},   {81, 48, 0},
+    {146, 0, 40},   {183, 0, 120},  {199, 0, 120}, {256, 0, 48},   {302, 56, 64}, {386, 136, 0}, {410, 56, 0},
+};
+
+} // namespace
+
 const char* asset_ref_label(uint32_t content_type, uint32_t offset) {
+    for (const MainFiles& f : kMainFiles) {
+        if (f.type != content_type || !offset) continue;
+        if (offset == f.icon) return "icon";
+        if (offset == f.model) return "model";
+    }
     switch (content_type) {
     case CONTENT_TYPE_SKINS:
-        if (offset == 48) return "model";
-        if (offset == 88) return "icon";
-        if (offset >= 192 && (offset - 192) % 32 == 0) return "model variant";
+        if (offset >= kSkinVariantFileOffset && (offset - kSkinVariantFileOffset) % 32 == 0) return "model variant";
         break;
     case CONTENT_TYPE_MAPS:
         if (offset == 104) return "map data";
         if (offset == 96) return "portal";
         if (offset == 88 || offset == 120) return "image";
         if (offset == 56 || offset == 64 || offset == 72 || offset == 80) return "audio";
-        break;
-    case CONTENT_TYPE_ITEMS:
-        if (offset == 64) return "icon";
         break;
     default:
         break;

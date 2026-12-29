@@ -79,7 +79,9 @@ def _run(args: list[str]) -> dict[str, Any]:
         proc = subprocess.run(
             [str(CLI), *args],
             capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,  # not this server's stdin: that is the MCP connection
+            encoding="utf-8",
+            errors="replace",
             timeout=300,
         )
     except subprocess.TimeoutExpired:

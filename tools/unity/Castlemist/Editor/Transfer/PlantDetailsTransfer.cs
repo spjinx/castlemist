@@ -146,16 +146,21 @@ namespace Castlemist
             string manPath = ctx.ExportRoot + "/manifest.json";
             if (!File.Exists(manPath)) { plan.Error = "no manifest.json in " + ctx.ExportRoot; return plan; }
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
-            var modelOf = new Dictionary<long, WorldManifest.ModelEntry>();
-            foreach (WorldManifest.ModelEntry e in m.Models) modelOf[e.FileId] = e;
-            var isPlant = new Dictionary<long, bool>();
-            bool PlantModel(long fid)
+            // By placement: one fileId can be in the manifest once per material set.
+            var modelOf = new Dictionary<string, WorldManifest.ModelEntry>(StringComparer.Ordinal);
+            foreach (WorldManifest.CellEntry mc in m.Cells)
+                foreach (WorldManifest.InstanceEntry i in mc.Instances)
+                    if (i.Model >= 0 && i.Model < m.Models.Count) modelOf[m.Models[i.Model].FileId + "_" + i.Prop] = m.Models[i.Model];
+            var isPlant = new Dictionary<string, bool>(StringComparer.Ordinal);
+            bool PlantModel(string name, long fid)
             {
-                if (isPlant.TryGetValue(fid, out bool b)) return b;
+                if (!modelOf.TryGetValue(name, out WorldManifest.ModelEntry me)) me = m.Models.FirstOrDefault(x => x.FileId == fid);
+                string id = me != null ? me.AssetId : fid.ToString();
+                if (isPlant.TryGetValue(id, out bool b)) return b;
                 b = false;
                 if (s.ExcludeModels.Contains(fid)) b = false;
                 else if (s.PlantModels.Contains(fid)) b = true;
-                else if (modelOf.TryGetValue(fid, out WorldManifest.ModelEntry me) && me.Materials != null)
+                else if (me != null && me.Materials != null)
                 {
                     string f = ctx.ExportRoot + "/" + me.Materials.Replace('\\', '/');
                     MaterialsFile mf = null;
@@ -163,7 +168,7 @@ namespace Castlemist
                     var amats = mf == null ? new List<long>() : mf.Materials.Where(x => x.UsedByMeshes).Select(x => x.TwinOf != 0 ? x.TwinOf : x.Amat).ToList();
                     b = amats.Count > 0 && amats.All(a => s.PlantAmats.Contains(a) || CastlemistMaterials.IsVegetation(a));
                 }
-                isPlant[fid] = b;
+                isPlant[id] = b;
                 return b;
             }
 
@@ -177,7 +182,7 @@ namespace Castlemist
                 foreach (Transform unit in props)
                 {
                     int us = unit.name.IndexOf('_');
-                    if (us <= 0 || !long.TryParse(unit.name.Substring(0, us), out long fid) || !PlantModel(fid)) continue;
+                    if (us <= 0 || !long.TryParse(unit.name.Substring(0, us), out long fid) || !PlantModel(unit.name, fid)) continue;
                     var c = new Candidate { Cell = cell.name, Unit = unit.name, FileId = fid };
                     plan.PlantPlacements++;
                     c.Reason = Classify(ctx, s, ground, plan, unit, mapScale, c);

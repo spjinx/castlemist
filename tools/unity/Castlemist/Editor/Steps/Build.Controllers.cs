@@ -39,7 +39,7 @@ namespace Castlemist
                         clips.Add(WithConstants(model, e, c, part));
                     }
                     if (clips == null || clips.Count == 0) { sum.warnings.Add("model " + e.FileId + ": clip '" + clipName + "' not in its FBX: instances stay still"); continue; }
-                    string path = root + "/Controllers/" + e.FileId + "_" + Safe(clipName) + ".controller";
+                    string path = root + "/Controllers/" + e.AssetId + "_" + Safe(clipName) + ".controller";
                     // 2026-12-05 (R15-2): an existing controller is rebuilt inside its asset, so its GUID (and every
                     // reference to it, hand-authored objects' included) stays.
                     AnimatorController ac = AssetDatabase.LoadAssetAtPath<AnimatorController>(path);
@@ -213,7 +213,7 @@ namespace Castlemist
                     AnimationUtility.SetEditorCurve(clip, kv.Key, kv.Value);
                 AnimationUtility.SetAnimationClipSettings(clip, AnimationUtility.GetAnimationClipSettings(src));
                 if (soundEvents.Count > 0) AnimationUtility.SetAnimationEvents(clip, soundEvents.ToArray());
-                string path = root + "/Controllers/" + e.FileId + "_" + Safe(part) + ".anim";
+                string path = root + "/Controllers/" + e.AssetId + "_" + Safe(part) + ".anim";
                 // 2026-12-05 (R15-2): an existing clip asset takes the new content in place (GUID kept).
                 AnimationClip existing = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
                 sum.constantClips++;
@@ -241,7 +241,7 @@ namespace Castlemist
                 meshVis = new Dictionary<string, string>(StringComparer.Ordinal);
                 boneKeys = new Dictionary<string, List<float>>(StringComparer.Ordinal);
                 if (e.Materials == null) return false;
-                string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
+                string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.AssetId);
                 if (sidecar == null) return false;
                 var doc = MiniJson.Parse(File.ReadAllText(sidecar)) as Dictionary<string, object>;
                 object mv, cl;

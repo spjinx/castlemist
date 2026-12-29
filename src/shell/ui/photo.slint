@@ -1,0 +1,604 @@
+// Photo mode: the picture on the left, everything that changes it on the right
+// (castlemist/ui/shell_photo.h; src/shell/photo_window.cpp fills it in).
+//
+// The picture is a native child window (castlemist::ui::ModelSurface) laid over `host` in
+// the shape of the picture to save. Slint cannot draw over it, so nothing opens there.
+//
+// Every control can be reached with Tab and says its name to a screen reader. Esc leaves.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, ProgressBar } from "widgets.slint";
+import { VGlyph } from "viewer.slint";
+import { PField, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+export struct PhotoPoseRow {
+    label: string,
+    detail: string,    // the clip's name, and how long it is
+    emote: bool,
+}
+
+// The line around what the keyboard is on.
+component FocusRing inherits Rectangle {
+    in property <bool> on;
+    Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: Theme.radius + 2px;
+        border-width: root.on ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// A button; lit while `checked`.
+component KButton inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <string> tip;           // its name when the text is not enough
+    in property <bool> checked;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 28px;
+    min-width: max(28px, row.preferred-width);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.checked || root.primary ? Theme.accent.with-alpha(0.7) : Theme.hairline;
+    background: root.checked || root.primary ? (touch.pressed ? Theme.accent.with-alpha(0.4) : touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.selected)
+        : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : Theme.bg;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 7px : 10px;
+        padding-right: root.text == "" ? 7px : 10px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "" : Text { text: root.glyph; font-family: Theme.icons; font-size: 12px; color: root.checked ? Theme.accent : Theme.text; vertical-alignment: center; }
+        if root.text != "" : Text { text: root.text; font-size: Theme.small; color: root.checked || root.primary ? Theme.accent : Theme.text; vertical-alignment: center; }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+    FocusRing { on: keys.has-focus; }
+}
+
+// A slider the arrow keys move too. `value-text` is what it says beside its name.
+component KSlider inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value-text;
+    in property <int> value;
+    in property <int> max: 100;
+    in property <int> step: 1;
+    in property <bool> enabled: true;
+    callback moved(int);
+    function set(v: int) { root.moved(clamp(v, 0, root.max)); }
+    height: 26px;
+    spacing: 8px;
+    Text { width: 74px; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    Rectangle {
+        horizontal-stretch: 1;
+        min-width: 60px;
+        opacity: root.enabled ? 1 : 0.45;
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.value-text;
+        accessible-value-minimum: 0;
+        accessible-value-maximum: root.max;
+        accessible-value-step: root.step;
+        accessible-enabled: root.enabled;
+        accessible-action-increment => { if root.enabled { root.set(root.value + root.step); } }
+        accessible-action-decrement => { if root.enabled { root.set(root.value - root.step); } }
+        property <float> shown: root.max > 0 ? clamp(root.value / root.max, 0, 1) : 0;
+        keys := FocusScope {
+            enabled: root.enabled;
+            key-pressed(e) => {
+                if e.text == Key.LeftArrow || e.text == Key.DownArrow { root.set(root.value - root.step); return accept; }
+                if e.text == Key.RightArrow || e.text == Key.UpArrow { root.set(root.value + root.step); return accept; }
+                if e.text == Key.PageDown { root.set(root.value - root.step * 10); return accept; }
+                if e.text == Key.PageUp { root.set(root.value + root.step * 10); return accept; }
+                if e.text == Key.Home { root.set(0); return accept; }
+                if e.text == Key.End { root.set(root.max); return accept; }
+                reject
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                function follow() { root.set(round(clamp((self.mouse-x - 6px) / Math.max(1px, self.width - 12px), 0, 1) * root.max)); }
+                pointer-event(e) => { if e.kind == PointerEventKind.down { keys.focus(); self.follow(); } }
+                moved => { if self.pressed { self.follow(); } }
+            }
+        }
+        Rectangle {
+            y: (parent.height - 4px) / 2;
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.hairline;
+            Rectangle { x: 0; width: 6px + (parent.width - 12px) * shown; border-radius: 2px; background: Theme.accent; }
+        }
+        Rectangle {
+            x: (parent.width - 12px) * shown;
+            y: (parent.height - 12px) / 2;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            border-width: keys.has-focus ? 2px : 0px;
+            border-color: Theme.accent;
+            background: Theme.text;
+        }
+    }
+    Text { width: 58px; text: root.value-text; color: Theme.text; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+// A choice with its list under it; the arrow keys go through it without opening it.
+component KChoice inherits Rectangle {
+    in property <[string]> items;
+    in property <int> current: -1;
+    in property <string> other;         // shown when none of them is current
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback selected(int);
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: touch.has-hover ? Theme.raised : Theme.bg;
+    opacity: root.enabled ? 1 : 0.45;
+    property <string> shown: root.current >= 0 && root.current < root.items.length ? root.items[root.current] : root.other;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.shown;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { list.show(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.selected(max(0, root.current - 1)); return accept; }
+            if e.text == Key.DownArrow { root.selected(min(root.items.length - 1, root.current + 1)); return accept; }
+            if e.text == " " || e.text == Key.Return { list.show(); return accept; }
+            reject
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { keys.focus(); list.show(); }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text { horizontal-stretch: 1; text: root.shown; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Text { text: Glyph.chevron-down; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+    }
+    FocusRing { on: keys.has-focus; }
+    list := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: root.width;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.edge(30%);
+            VerticalLayout {
+                padding: 4px;
+                for item[i] in root.items : Rectangle {
+                    height: 26px;
+                    border-radius: 4px;
+                    background: it.has-hover ? Theme.selected : transparent;
+                    accessible-role: list-item;
+                    accessible-label: item;
+                    accessible-item-selected: i == root.current;
+                    accessible-action-default => { root.selected(i); list.close(); }
+                    Text { x: 8px; width: parent.width - 16px; text: item; color: i == root.current ? Theme.accent : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                    it := TouchArea { clicked => { root.selected(i); } }
+                }
+            }
+        }
+    }
+}
+
+// Ready colours, and any other as #RRGGBB.
+component ColourRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <color> value;
+    in-out property <string> hex;
+    in property <bool> enabled: true;
+    in property <[color]> ready: [#ffffff, #c9ced8, #7d8597, #5b6b86, #1b1f29, #000000, #3f6b52, #7a3f4b];
+    in property <[string]> names: ["White", "Light grey", "Grey", "Blue grey", "Dark", "Black", "Green", "Red"];
+    callback picked(color);
+    callback typed(string);
+    height: 28px;
+    spacing: 4px;
+    Text { width: 42px; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+    for c[i] in root.ready : VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            border-radius: 4px;
+            border-width: root.value == c ? 2px : 1px;
+            border-color: root.value == c ? Theme.accent : Theme.edge(40%);
+            background: c;
+            accessible-role: button;
+            accessible-label: root.label + ": " + root.names[i];
+            accessible-checked: root.value == c;
+            accessible-action-default => { root.picked(c); }
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == " " || e.text == Key.Return { root.picked(c); return accept; }
+                    reject
+                }
+                TouchArea { clicked => { root.picked(c); } }
+            }
+            FocusRing { on: keys.has-focus; }
+        }
+    }
+    PField {
+        horizontal-stretch: 1;
+        height: 28px;
+        text <=> root.hex;
+        label: root.label + ": colour as #RRGGBB";
+        accepted(t) => { root.typed(t); }
+        edited(t) => { root.typed(t); }
+    }
+}
+
+component Head inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    height: 20px;
+    vertical-alignment: bottom;
+    accessible-role: text;
+}
+
+export component PhotoWindow inherits Window {
+    title: root.subject == "" ? "Photo mode" : "Photo mode: " + root.subject;
+    preferred-width: 1280px;
+    preferred-height: 880px;
+    min-width: 860px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> subject;
+    // Pose
+    in property <[PhotoPoseRow]> poses;
+    in property <int> pose: -1;
+    in property <bool> poses-loading;
+    in property <string> pose-name;
+    in property <bool> has-clip;
+    in property <bool> playing;
+    in property <int> frame;
+    in property <int> frame-count: 1;
+    // Background
+    in property <int> background-kind;      // 0 colour, 1 gradient, 2 clear
+    in property <color> top-colour;
+    in property <color> bottom-colour;
+    in-out property <string> top-hex;
+    in-out property <string> bottom-hex;
+    // Light
+    in property <[string]> light-names;
+    in property <int> light-preset;
+    in property <int> light-turn;           // degrees + 180
+    in property <int> light-height;
+    in property <int> light-bright;
+    in property <int> light-ambient;
+    in property <bool> look-ok;
+    in property <bool> in-game-look;
+    // Picture
+    in property <[string]> size-names;
+    in property <int> size;
+    in-out property <string> photo-width <=> w-field.text;    // aliases: typing would end a binding
+    in-out property <string> photo-height <=> h-field.text;
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    callback close-window();
+    callback filter-edited(string);
+    callback pose-picked(int);
+    callback play-toggled();
+    callback frame-moved(int);
+    callback turned(float, float);          // degrees
+    callback zoomed(float);
+    callback view-moved(float, float);      // parts of the picture's height
+    callback view-reset();
+    callback background-picked(int);
+    callback colour-picked(int, color);
+    callback colour-typed(int, string);
+    callback light-picked(int);
+    callback light-moved(int, int);
+    callback look-toggled();
+    callback size-picked(int);
+    callback size-typed(string, string);
+    callback save();
+
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            if e.modifiers.control && e.text == "s" { root.save(); return accept; }
+            if e.text == Key.LeftArrow { if e.modifiers.shift { root.view-moved(-0.03, 0); } else { root.turned(-5, 0); } return accept; }
+            if e.text == Key.RightArrow { if e.modifiers.shift { root.view-moved(0.03, 0); } else { root.turned(5, 0); } return accept; }
+            if e.text == Key.UpArrow { if e.modifiers.shift { root.view-moved(0, 0.03); } else { root.turned(0, -5); } return accept; }
+            if e.text == Key.DownArrow { if e.modifiers.shift { root.view-moved(0, -0.03); } else { root.turned(0, 5); } return accept; }
+            if e.text == "+" || e.text == "=" { root.zoomed(0.9); return accept; }
+            if e.text == "-" { root.zoomed(1.111); return accept; }
+            if e.text == Key.Home { root.view-reset(); return accept; }
+            reject
+        }
+        HorizontalLayout {
+            VerticalLayout {
+                horizontal-stretch: 1;
+                host := Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg;
+                    accessible-role: image;
+                    accessible-label: "The picture: " + root.pose-name + ". Arrow keys turn it, Shift and arrow keys move it, plus and minus zoom.";
+                }
+                Rectangle {
+                    height: 30px;
+                    background: Theme.panel;
+                    Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        text: "Drag to turn \u{00B7} right-drag to move \u{00B7} wheel to zoom \u{00B7} double-click to start over \u{00B7} Esc to leave";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            Rectangle { width: 1px; background: Theme.hairline; }
+            Rectangle {
+                width: 344px;
+                background: Theme.panel;
+                VerticalLayout {
+                    PScroll {
+                        vertical-stretch: 1;
+                        content-height: max(self.height, panel.preferred-height);
+                        panel := VerticalLayout {
+                            width: 344px;
+                            height: max(parent.height, self.preferred-height);
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 4px;
+                            padding-bottom: 10px;
+                            spacing: 5px;
+
+                            Head { text: "POSE"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PField {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    placeholder: root.poses-loading ? "Loading the poses..." : "Find a pose or emote";
+                                    label: "Find a pose or emote";
+                                    edited(t) => { root.filter-edited(t); }
+                                }
+                            }
+                            Rectangle {
+                                vertical-stretch: 1;
+                                min-height: 132px;
+                                preferred-height: 132px;
+                                border-width: 1px;
+                                border-color: pose-keys.has-focus ? Theme.accent : Theme.hairline;
+                                border-radius: Theme.radius;
+                                background: Theme.bg;
+                                clip: true;
+                                pose-keys := FocusScope {
+                                    // The pose on show stays in sight, however it was picked.
+                                    in property <int> at: root.pose;
+                                    function follow() {
+                                        if self.at < 0 { return; }
+                                        if self.at * Theme.row-h < -pose-list.content-y {
+                                            pose-list.content-y = -self.at * Theme.row-h;
+                                        } else if (self.at + 1) * Theme.row-h > -pose-list.content-y + pose-list.visible-height {
+                                            pose-list.content-y = -((self.at + 1) * Theme.row-h - pose-list.visible-height);
+                                        }
+                                    }
+                                    changed at => { self.follow(); }
+                                    changed height => { self.follow(); }
+                                    function go(row: int) {
+                                        if root.poses.length == 0 { return; }
+                                        root.pose-picked(clamp(row, 0, root.poses.length - 1));
+                                    }
+                                    key-pressed(e) => {
+                                        if e.text == Key.UpArrow { self.go(root.pose - 1); return accept; }
+                                        if e.text == Key.DownArrow { self.go(root.pose + 1); return accept; }
+                                        if e.text == Key.PageUp { self.go(root.pose - 5); return accept; }
+                                        if e.text == Key.PageDown { self.go(root.pose + 5); return accept; }
+                                        if e.text == Key.Home { self.go(0); return accept; }
+                                        if e.text == Key.End { self.go(root.poses.length - 1); return accept; }
+                                        if e.text == " " { root.play-toggled(); return accept; }
+                                        reject
+                                    }
+                                    pose-list := ListView {
+                                        vertical-scrollbar-policy: always-off;
+                                        horizontal-scrollbar-policy: always-off;
+                                        accessible-label: "Poses";
+                                        for row[i] in root.poses : Rectangle {
+                                            height: Theme.row-h;
+                                            background: i == root.pose ? Theme.selected : pt.has-hover ? Theme.hover : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: (row.emote ? "Emote " : "") + row.label + " " + row.detail;
+                                            accessible-item-selected: i == root.pose;
+                                            accessible-item-index: i;
+                                            accessible-action-default => { root.pose-picked(i); }
+                                            pt := TouchArea { clicked => { pose-keys.focus(); root.pose-picked(i); } }
+                                            HorizontalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 14px;
+                                                spacing: 8px;
+                                                Text { horizontal-stretch: 1; text: row.label; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                                Text { text: row.detail; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                }
+                                ScrollThumb {
+                                    x: parent.width - self.width - 1px;
+                                    height: parent.height;
+                                    content-y <=> pose-list.content-y;
+                                    content-height: pose-list.content-height;
+                                    visible-height: pose-list.visible-height;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                KButton {
+                                    glyph: root.playing ? VGlyph.pause : VGlyph.play;
+                                    tip: root.playing ? "Stop at this moment" : "Play the pose";
+                                    enabled: root.has-clip && !root.busy;
+                                    clicked => { root.play-toggled(); }
+                                }
+                                KSlider {
+                                    horizontal-stretch: 1;
+                                    label: "Moment";
+                                    value-text: root.has-clip ? (root.frame + 1) + " / " + root.frame-count : "\u{2013}";
+                                    value: root.frame;
+                                    max: max(1, root.frame-count - 1);
+                                    enabled: root.has-clip && !root.busy;
+                                    moved(v) => { root.frame-moved(v); }
+                                }
+                            }
+
+                            Head { text: "CAMERA"; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Text { width: 42px; text: "Turn"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                KButton { glyph: "\u{E76B}"; tip: "Turn left"; clicked => { root.turned(-10, 0); } }
+                                KButton { glyph: "\u{E76C}"; tip: "Turn right"; clicked => { root.turned(10, 0); } }
+                                KButton { glyph: "\u{E70E}"; tip: "Tilt back"; clicked => { root.turned(0, -10); } }
+                                KButton { glyph: "\u{E70D}"; tip: "Tilt forward"; clicked => { root.turned(0, 10); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: "Zoom"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                KButton { glyph: "\u{E738}"; tip: "Zoom out"; clicked => { root.zoomed(1.111); } }
+                                KButton { glyph: "\u{E710}"; tip: "Zoom in"; clicked => { root.zoomed(0.9); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Text { width: 42px; text: "Move"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                KButton { glyph: "\u{E76B}"; tip: "Move left"; clicked => { root.view-moved(-0.05, 0); } }
+                                KButton { glyph: "\u{E76C}"; tip: "Move right"; clicked => { root.view-moved(0.05, 0); } }
+                                KButton { glyph: "\u{E70E}"; tip: "Move up"; clicked => { root.view-moved(0, 0.05); } }
+                                KButton { glyph: "\u{E70D}"; tip: "Move down"; clicked => { root.view-moved(0, -0.05); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                KButton { text: "Start over"; tip: "Start the camera over"; clicked => { root.view-reset(); } }
+                            }
+
+                            Head { text: "BACKGROUND"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                KButton { horizontal-stretch: 1; text: "Colour"; tip: "One colour behind it"; checked: root.background-kind == 0; clicked => { root.background-picked(0); } }
+                                KButton { horizontal-stretch: 1; text: "Gradient"; tip: "One colour running into another behind it"; checked: root.background-kind == 1; clicked => { root.background-picked(1); } }
+                                KButton { horizontal-stretch: 1; text: "Clear"; tip: "Clear: nothing behind it"; checked: root.background-kind == 2; clicked => { root.background-picked(2); } }
+                            }
+                            if root.background-kind != 2 : ColourRow {
+                                label: root.background-kind == 1 ? "Top" : "Colour";
+                                value: root.top-colour;
+                                hex <=> root.top-hex;
+                                picked(c) => { root.colour-picked(0, c); }
+                                typed(t) => { root.colour-typed(0, t); }
+                            }
+                            if root.background-kind == 1 : ColourRow {
+                                label: "Bottom";
+                                value: root.bottom-colour;
+                                hex <=> root.bottom-hex;
+                                picked(c) => { root.colour-picked(1, c); }
+                                typed(t) => { root.colour-typed(1, t); }
+                            }
+                            if root.background-kind == 2 : Text {
+                                height: 28px;
+                                text: "The squares are not in the picture.";
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                            }
+
+                            Head { text: "LIGHT"; }
+                            KChoice {
+                                items: root.light-names;
+                                current: root.light-preset;
+                                other: "Your own";
+                                label: "Ready-made light";
+                                selected(i) => { root.light-picked(i); }
+                            }
+                            KSlider { label: "Side"; value: root.light-turn; max: 360; step: 5; value-text: (root.light-turn - 180) + "\u{00B0}"; moved(v) => { root.light-moved(0, v); } }
+                            KSlider { label: "Height"; value: root.light-height; value-text: root.light-height + "%"; moved(v) => { root.light-moved(1, v); } }
+                            KSlider { label: "Strength"; value: root.light-bright; max: 400; step: 5; value-text: root.light-bright + "%"; moved(v) => { root.light-moved(2, v); } }
+                            KSlider { label: "All around"; value: root.light-ambient; max: 300; step: 5; value-text: root.light-ambient + "%"; moved(v) => { root.light-moved(3, v); } }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { width: 74px; text: "Drawn with"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                KButton { horizontal-stretch: 1; text: "Our shading"; checked: !root.in-game-look; clicked => { if root.in-game-look { root.look-toggled(); } } }
+                                KButton { horizontal-stretch: 1; text: "Game materials"; enabled: root.look-ok; checked: root.in-game-look; clicked => { if !root.in-game-look { root.look-toggled(); } } }
+                            }
+
+                            Head { text: "PICTURE SIZE"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                KChoice {
+                                    horizontal-stretch: 1;
+                                    items: root.size-names;
+                                    current: root.size;
+                                    other: "Your own size";
+                                    label: "Picture size";
+                                    selected(i) => { root.size-picked(i); }
+                                }
+                                w-field := PField { width: 56px; height: 28px; numeric: true; label: "Width in pixels, up to 3840"; accepted => { root.size-typed(w-field.text, h-field.text); } }
+                                Text { text: "x"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                h-field := PField { width: 56px; height: 28px; numeric: true; label: "Height in pixels, up to 3840"; accepted => { root.size-typed(w-field.text, h-field.text); } }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KButton { horizontal-stretch: 1; height: 32px; text: "Save picture..."; primary: true; enabled: !root.busy; clicked => { root.size-typed(w-field.text, h-field.text); root.save(); } }
+                            KButton { height: 32px; text: "Close"; clicked => { root.close-window(); } }
+                        }
+                        ProgressBar { visible: root.busy; progress: root.progress; }
+                        Text {
+                            height: 32px;
+                            text: root.status;
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            accessible-role: text;
+                            accessible-label: root.status;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

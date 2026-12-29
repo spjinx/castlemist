@@ -64,7 +64,11 @@ struct PagedImage {
     int rows = 0;    ///< Pages down.
     int grid_x0 = 0; ///< The PIMG grid coordinate of cell (0, 0).
     int grid_y0 = 0;
-    std::string format;  ///< "DXT1"
+    std::string format;  ///< "DXT1"; "DXT5 + DXT1, layers side by side"
+    /// The pages hold values, not a picture (a PIMG with several layers): the layers
+    /// stand side by side, a page is copied rather than blended, and each channel is
+    /// averaged on its own.
+    bool data = false;
     struct Page {
         uint32_t file_id = 0;  ///< The page's texture; 0: one solid colour.
         uint8_t rgba[4] = {0, 0, 0, 0};
@@ -183,7 +187,8 @@ public:
     /// stored mip that is still at least that size, where a texture has mips) and
     /// scaled down by averaging, each texel's colour weighed by its alpha. False when
     /// the page was not found in the archive or does not decode.
-    bool decode(const PagedImage::Page& page, int w, int h, uint8_t* rgba) const;
+    /// With @p data every channel is averaged on its own (PagedImage::data).
+    bool decode(const PagedImage::Page& page, int w, int h, uint8_t* rgba, bool data = false) const;
     struct CellCount {
         int textured = 0;  ///< textured pages in the cell
         int missing = 0;   ///< of those, could not be read

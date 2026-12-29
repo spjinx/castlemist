@@ -10,7 +10,8 @@
 // property of the Unity material made from a file of that fileId (by the map entries' file names) takes the
 // placement's file, textures/<fileId>.png. One shared variant material per (material, swaps) under
 // Materials/Blit/ (GPU instancing kept: no property blocks). The baked Packed map (shine from the old diffuse
-// alpha) is not rebuilt. Setting, not multiplying: safe to run again.
+// alpha) is not rebuilt. 2026-12-22: only for an export without models[].looks, whose looks are materials of their own
+// (PropLooks, which calls this for the others). Setting, not multiplying: safe to run again.
 
 using System.Collections.Generic;
 using System.IO;
@@ -25,9 +26,6 @@ namespace Castlemist
     {
         static readonly string[] SlotNames = { "propmata", "propmatb", "propmatc", "propmatd", "proplod", "propmate", "propmatf" };
 
-        [MenuItem("Castlemist/Apply Prop Texture Swaps (GW2 blitTextures)")]
-        public static void Menu() { Debug.Log("CASTLEMIST " + Apply()); }
-
         sealed class Entry
         {
             public string Key, FileName;
@@ -35,22 +33,18 @@ namespace Castlemist
             public Dictionary<long, HashSet<string>> FilesOf = new Dictionary<long, HashSet<string>>();   // fileId -> file names
         }
 
-        public static string Apply()
+        /// The swaps of @p m's placements (an export in the asset folder @p root) on the props under @p mapRoot. The
+        /// placement colours have to be applied after: a swap replaces a colour's variant with an untinted one.
+        public static string ApplyTo(GameObject mapRoot, WorldManifest m, string root)
         {
-            var scene = EditorSceneManager.GetActiveScene();
-            string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
-            string manPath = root + "/manifest.json";
-            if (!File.Exists(manPath)) return "prop blits: the open scene is not in a castlemist world export folder";
-            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
-            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
-            if (mapRoot == null) return "prop blits: no GW2_" + m.MapFileId + " root";
+            shaOf.Clear();
 
-            var entriesOf = new Dictionary<long, List<Entry>>();   // model fileId -> its materials.json entries
+            var entriesOf = new Dictionary<int, List<Entry>>();   // ModelEntry.Position -> its materials.json entries (one fileId can have several sets)
             List<Entry> Entries(WorldManifest.ModelEntry e)
             {
-                if (entriesOf.TryGetValue(e.FileId, out var l)) return l;
+                if (entriesOf.TryGetValue(e.Position, out var l)) return l;
                 l = new List<Entry>();
-                entriesOf[e.FileId] = l;
+                entriesOf[e.Position] = l;
                 if (e.Materials == null) return l;
                 string path = root + "/" + e.Materials;
                 if (!File.Exists(path)) return l;
@@ -70,7 +64,7 @@ namespace Castlemist
                 return l;
             }
 
-            // A Unity material's materials.json entry key: its name is <model fileId>_<entry fileName>.
+            // A Unity material's materials.json entry key: its name is <ModelEntry.AssetId>_<entry fileName>.
             var keyOfMat = new Dictionary<Material, string>();
             string KeyOf(Material mat)
             {
@@ -80,8 +74,12 @@ namespace Castlemist
                 int us = n.IndexOf('_');
                 if (us > 0 && long.TryParse(n.Substring(0, us), out long mid))
                 {
-                    WorldManifest.ModelEntry me = m.Models.FirstOrDefault(x => x.FileId == mid);
-                    if (me != null) k = Entries(me).FirstOrDefault(x => x.FileName == n.Substring(us + 1))?.Key;
+                    foreach (WorldManifest.ModelEntry me in m.Models.Where(x => x.FileId == mid && n.StartsWith(x.AssetId + "_", System.StringComparison.Ordinal))
+                                                                    .OrderByDescending(x => x.AssetId.Length))
+                    {
+                        k = Entries(me).FirstOrDefault(x => x.FileName == n.Substring(me.AssetId.Length + 1))?.Key;
+                        if (k != null) break;
+                    }
                 }
                 keyOfMat[mat] = k;
                 return k;
@@ -132,11 +130,9 @@ namespace Castlemist
                 }
             }
             AssetDatabase.SaveAssets();
-            EditorSceneManager.MarkSceneDirty(scene);
-            // 2026-11-20: a swap replaces a placement-colour variant with an untinted one: the colours go back on top of the swaps
-            string colours = PropColors.Apply();
+            EditorSceneManager.MarkSceneDirty(mapRoot.scene);
             return "prop blits: " + props + " placement(s) given their own textures, " + made + " variant material(s)" +
-                   (missing > 0 ? ", " + missing + " swap file(s) missing (re-export with castlemist from 2026-11-10 on)" : "") + "; " + colours;
+                   (missing > 0 ? ", " + missing + " swap file(s) missing (re-export with castlemist from 2026-11-10 on)" : "");
         }
 
         /// A variant's base material (its own asset when the renderer already has a variant).
@@ -163,7 +159,7 @@ namespace Castlemist
             Material v = AssetDatabase.LoadAssetAtPath<Material>(path);
             bool fresh = v == null;
             if (fresh) v = new Material(baseMat);
-            else v.CopyPropertiesFromMaterial(baseMat);
+            else { v.shader = baseMat.shader; v.CopyPropertiesFromMaterial(baseMat); }
             v.name = Path.GetFileNameWithoutExtension(path);
             bool changedAny = false;
             Shader sh = baseMat.shader;

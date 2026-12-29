@@ -103,8 +103,8 @@ struct CineStrip {
 /// triggers as diamonds, over a hairline; the sequence's own length shaded.
 CineStrip cine_paint_group(const castlemist::extract::CinematicGroupView& group, float from, float to, float length,
                            int width, int height, const CinePalette& palette);
-/// One track's curve: the curve keys joined as a Hermite curve by their tangents
-/// (UNPROVEN: the engine's interpolation was not read), the flag keys as a step line,
+/// One track's curve: the curve keys joined as the client joins them
+/// (extract::cinematic_curve_at), the flag keys as a step line,
 /// the triggers as diamonds along the bottom, all across [@p from, @p to].
 CineStrip cine_paint_track(const castlemist::extract::CinematicTrackView& track, float from, float to, int width,
                            int height, const CinePalette& palette);

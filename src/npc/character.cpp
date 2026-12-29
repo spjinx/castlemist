@@ -3,15 +3,29 @@
 #include "castlemist/npc/tokens.h"
 
 #include <algorithm>
-#include <regex>
+#include <string_view>
 
 namespace castlemist::npc::detail {
 
 namespace {
 
 bool is_race(const std::string& t) {
-    static const std::regex kRace("^(human|charr|norn|sylvari|asura)(male|femal[a-z]*)$|^creature[a-z]{2,3}$");
-    return !t.empty() && std::regex_match(t, kRace);
+    // (human|charr|norn|sylvari|asura)(male|femal[a-z]*) or creature[a-z]{2,3}. Asked of every
+    // 8 bytes of every character, so by hand.
+    const auto letters = [](std::string_view s) {
+        return std::all_of(s.begin(), s.end(), [](char c) { return c >= 'a' && c <= 'z'; });
+    };
+    std::string_view s = t;
+    if (s.starts_with("creature")) {
+        s.remove_prefix(8);
+        return (s.size() == 2 || s.size() == 3) && letters(s);
+    }
+    for (std::string_view race : {"human", "charr", "norn", "sylvari", "asura"}) {
+        if (!s.starts_with(race)) continue;
+        s.remove_prefix(race.size());
+        return s == "male" || (s.starts_with("femal") && letters(s.substr(5)));
+    }
+    return false;
 }
 
 }  // namespace

@@ -15,7 +15,6 @@
 #include <memory>
 #include <optional>
 #include <thread>
-#include <unordered_map>
 
 #include "castlemist/character/gw2_api.h"
 #include "castlemist/character/http.h"
@@ -139,8 +138,8 @@ void start_build(bool use_cache) {
     HWND hwnd = g_wnd;
     if (use_cache && std::filesystem::exists(cache)) {
         set_status(L"Loading the NPC catalogue cache...");
-        std::thread([hwnd, gen, cache]() {
-            auto* r = new BuildResult{gen, true, npc::load(cache)};
+        std::thread([hwnd, gen, cache, rev = castlemist::db::bound_archive()]() {
+            auto* r = new BuildResult{gen, true, npc::load(cache, rev)};
             post_result(hwnd, r);
         }).detach();
         return;
@@ -155,29 +154,21 @@ void start_build(bool use_cache) {
         std::vector<uint32_t> f = get_by_file_id(g_app->data_gw2, b);
         file_ids.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
     }
-    // container_of for exactly the assets of the type-67 (character) objects, resolved here because the
-    // Gw2Dat and the index DB belong to the UI thread.
-    auto containers = std::make_shared<std::unordered_map<uint32_t, std::string>>();
-    for (const castlemist::cmap::ContentRef& ref : castlemist::cmap::objects()) {
-        if (ref.type != 67) continue;
-        for (uint32_t fid : castlemist::cmap::resolve_all(67, ref.id)) {
-            if (containers->count(fid)) continue;
-            uint32_t b = get_by_base_id(g_app->data_gw2, fid);
-            (*containers)[fid] = b ? castlemist::db::lookup(b).container : std::string();
-        }
-    }
+    // Looked up here because the Gw2Dat and the index DB belong to the UI thread.
+    const npc::ContainerOf container_of = npc::catalogue_containers(
+        [by_base = castlemist::db::load_containers()](uint32_t fid) -> std::optional<std::string> {
+            const uint32_t b = get_by_base_id(g_app->data_gw2, fid);
+            return b ? by_base.find(b) : std::string();
+        });
     const std::string dat_path = g_app->data_gw2.file_info.file_path;
     set_status(L"Building the NPC catalogue from the dat... (one-time)");
     // Hold the shared map for the whole build so a rebuild can't clear it under the worker.
     acquire_content_map_reader();
-    std::thread([hwnd, gen, cache, dat_path, entries, file_ids, containers]() {
-        auto container_of = [&](uint32_t fid) {
-            auto it = containers->find(fid);
-            return it == containers->end() ? std::string() : it->second;
-        };
+    std::thread([hwnd, gen, cache, dat_path, entries, file_ids, container_of]() {
         npc::Catalogue cat;
         try {
             cat = npc::build_catalogue(dat_path, entries, file_ids, container_of, nullptr);
+            npc::keep_names(cat, cache);
             if (!cat.npcs.empty()) npc::save(cat, cache);  // never cache an empty (failed) build
         } catch (const std::exception& e) {
             cat = {};
@@ -290,10 +281,7 @@ void open_model() {
         set_status(L"The race body could not be built: " + why);
         return;
     }
-    ExtractedEntry e;
-    e.kind = PreviewKind::Model;
-    e.model = std::move(m.model);
-    apply_extracted_entry(UINT32_MAX, std::move(e));
+    show_made_model(std::move(m.model), npc::title_of(*n), npc::made_note(*n));
     if (g_app->hwnd_main) SetForegroundWindow(g_app->hwnd_main);
     set_status(L"Showing " + utf8_to_wide(n->race) + L" look 1 of " + std::to_wstring(n->looks.size()) +
                L" in the viewer (" + std::to_wstring(m.notes.size()) + L" notes)");
@@ -385,15 +373,12 @@ LRESULT CALLBACK NpcWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
 
 bool open_npc_body(uint32_t npcId) {
     if (!g_app->dat_loaded) return false;
-    std::optional<npc::Catalogue> cat = npc::load(cache_file());
+    std::optional<npc::Catalogue> cat = npc::load(cache_file(), castlemist::db::bound_archive());
     const npc::NpcRecord* n = cat ? cat->find(npcId) : nullptr;
     if (!n) return false;
     npc::NpcModel m = npc::npc_model(g_app->data_gw2, *n);
     if (!m.model) return false;
-    ExtractedEntry e;
-    e.kind = PreviewKind::Model;
-    e.model = std::move(m.model);
-    apply_extracted_entry(UINT32_MAX, std::move(e));
+    show_made_model(std::move(m.model), npc::title_of(*n), npc::made_note(*n));
     return true;
 }
 

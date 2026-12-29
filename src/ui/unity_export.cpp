@@ -9,6 +9,7 @@
 #include "detail/tool_worker.h"
 
 #include "castlemist/ui/export_jobs.h"
+#include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/unity_folder.h"
 #include "castlemist/ripper/vrchat.h"
@@ -169,7 +170,8 @@ void do_export_unity(HWND hwnd) {
     if (const std::vector<uint32_t> ids = get_by_file_id(g_app->data_gw2, g_app->current_mft_index + 1); !ids.empty())
         fileId = ids.front();
     // A copy, so the live preview is never touched by the worker.
-    auto model = std::make_shared<ModelPreview>(*g_app->current_entry().model);
+    auto model = copy_shown_model();
+    eg::append_cloth_meshes(*model);   // its wave mask, as in a world
     const std::string name = fileId ? "model_" + std::to_string(fileId) : std::string("model");
     const std::string source = "model " + std::to_string(fileId);
     // A model with many clips: all of them, or only the basic ones? Few: all, no question.

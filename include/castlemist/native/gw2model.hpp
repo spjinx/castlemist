@@ -15,6 +15,7 @@
 #ifndef GW2MODEL_HPP
 #define GW2MODEL_HPP
 
+#include <functional>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -323,6 +324,16 @@ struct Bone {
     float invWorld[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // InverseWorld4x4 (bind, model->bone), row-major
     float worldPos[3] = {0, 0, 0};                        // bind-pose joint origin in model space
 };
+// Nearly half of the models have one root bone, "Invalid", whose LocalTransform is all zero while
+// its InverseWorld is a plain shift. Used as it is, a zero scale folds the whole mesh into one
+// point. Such a transform is "not set": the bone rests where InverseWorld puts it (worldPos).
+inline void fillUnsetTransform(Bone& b) {
+    for (float v : b.localQuat) if (v != 0) return;
+    for (float v : b.scaleShear) if (v != 0) return;
+    b.localQuat[3] = 1;
+    b.scaleShear[0] = b.scaleShear[4] = b.scaleShear[8] = 1;
+    if (b.parent < 0) for (int k = 0; k < 3; ++k) b.localPos[k] = b.worldPos[k];
+}
 struct Skeleton {
     bool present = false;
     int fileVersion = -1;             // ModelFileSkeletonV0/V1 chunk version (0 or 1)
@@ -548,7 +559,9 @@ struct LightningNode {
     std::vector<uint16_t> children;     // -> indices into CloudSystem.lightningNodes
     uint32_t flags = 0;
     uint8_t shape = 0;
-    float radius[2] = {0, 0};
+    float radius[2] = {0, 0};           // {min, max}
+    float probability = 100;            // percent
+    float updatePos = 0;                // 1: the point goes with its bone, 0: it stays where it struck
 };
 struct LightningBolt {
     uint64_t bone = 0;
@@ -560,6 +573,11 @@ struct LightningBolt {
     float thicknessRange[2] = {0, 0}, variance = 0, noise = 0;
     uint16_t numSegments = 0;
     uint8_t type = 0;
+    float colorPeriod = 0, colorFalloff[2] = {0, 0};
+    float fps = 0, frequency = 0, probability = 0;   // new shapes a second, strikes a second, percent
+    uint32_t groupMin = 0, groupMax = 0;             // bolts a strike
+    uint8_t opacityPreset = 0, thicknessPreset = 0, variancePreset = 0;
+    ParticleFlipbook flipbook;
 };
 struct LightningSystem {
     uint64_t bone = 0;
@@ -613,11 +631,17 @@ struct ClothPiece {
     uint32_t groupCount = 0, maxInfluences = 0, offSumVerts = 0, unweightedVerts = 0;
     uint32_t groupBindingCount = 0;        // ModelClothData.groupBindings (V60+), not used for skinning
     uint32_t weightedVerts = 0;            // verts[0 .. weightedVerts) have a group; the rest copy the nearest of those
+    uint32_t fvf = 0;                      // its vertex format, as Mesh::fvf
+    bool hasColor = false;                 // Mesh::hasColor
+    uint64_t visBone = 0;                  // as Mesh::visBone: the bone whose clip keys show and hide the piece
+    uint32_t barycentricCoordCount = 0, barycentricCount = 0, lod1VertexCount = 0;   // barycentricCoords, barycentricIndices
 };
 
 struct Model {
     std::vector<Mesh> meshes;
     std::vector<Material> materials;
+    std::vector<uint64_t> permutations;    // MODL permutations[].token, stored order: each one a set of materials
+    uint64_t permutation = 0;              // the one `materials` is of, when one was asked for by name; else 0 (the first)
     Skeleton skeleton;
     AnimInfo anim;
     CloudSystem effects;
@@ -1519,9 +1543,9 @@ inline bool classifyShaderIR(AmatShader& sh) {
 /// @brief A light's colour bytes as stored (B, G, R) -> R, G, B 0..1. The one place that
 ///        decides the byte order of light colours: the env lights (read in the client's
 ///        lighting import, 0x140c8f60e: byte 2 is red), the env backlight, and the map's
-///        `lght` point and spot lights. For `lght` and the backlight the order is likely,
-///        not read in the client (82% of the lights at torches and fires are red-first
-///        this way, 57% elsewhere; docs/research/gw2-proofs.md §2.8).
+///        `lght` point and spot lights and a model's own lights (both read in the client too:
+///        docs/research/gw2-map-lighting.md, "The light maths"). For the backlight the
+///        order is likely, not read in the client.
 inline void lightColorFromStored(const uint8_t bgr[3], float rgb[3]) {
     rgb[0] = bgr[2] / 255.f;
     rgb[1] = bgr[1] / 255.f;
@@ -1543,10 +1567,12 @@ public:
         container_ = c;
     }
 
-    Model extract() {
+    /// @param permutation token64 of the permutation (set of materials) to read; the first one
+    ///        when the model has none of that name.
+    Model extract(uint64_t permutation = 0) {
         Model m;
         size_t geom = findChunk("GEOM"), modl = findChunk("MODL");
-        if (modl) parseMaterials(modl, m);
+        if (modl) parseMaterials(modl, m, permutation);
         if (geom) parseGeometry(geom, m);
         try { if (modl) parseCloth(modl, m); } catch (const std::exception&) { /* cloth is optional */ }
         try { parseSkeleton(m); } catch (const std::exception&) { /* skeleton is optional */ }
@@ -2500,7 +2526,7 @@ public:
                     L.curve = cs.n ? firstCurve : -1;
                     size_t o;
                     if (fieldOffset(ls.type, "position", o, fj)) f3(e + o, L.position);
-                    if (fieldOffset(ls.type, "color", o, fj)) for (int k = 0; k < 3; ++k) L.color[k] = d_[e + o + k];
+                    if (fieldOffset(ls.type, "color", o, fj)) for (int k = 0; k < 3; ++k) L.color[k] = rd8(e + o + k);
                     L.intensity = rdFloat1(ls.type, "intensity", e);
                     L.nearDistance = rdFloat1(ls.type, "nearDistance", e);
                     L.farDistance = rdFloat1(ls.type, "farDistance", e);
@@ -2531,7 +2557,7 @@ public:
                                 d.flags = rdWordOrDword(lt, "flags", le);
                                 d.lightFlags = rdWordOrDword(lt, "lightFlags", le);
                                 size_t co; json cf;
-                                if (fieldOffset(lt, "color", co, cf)) for (int c = 0; c < 3; ++c) d.color[c] = d_[le + co + c];
+                                if (fieldOffset(lt, "color", co, cf)) for (int c = 0; c < 3; ++c) d.color[c] = rd8(le + co + c);
                                 d.intensity = rdFloat1(lt, "intensity", le);
                                 d.nearDist = rdFloat1(lt, "nearDist", le);
                                 d.farDist = rdFloat1(lt, "farDist", le);
@@ -4160,6 +4186,9 @@ public:
         struct Constant { uint32_t token = 0; float value[4] = {0, 0, 0, 0}; uint32_t submodel = 0; };
         std::vector<Constant> constants;
         uint64_t permutation = 0;
+        // As stored, no known use: `sortLayer`, `byte`; propMetaArray's `layerMask` and `glomType`.
+        uint8_t sortLayer = 0, byteValue = 0, glomType = 0;
+        uint32_t layerMask = 0;
         // The prp2 array this placement came from: "propArray", "propAnimArray",
         // "propMetaArray" or "propInstanceArray" (a base placement or one of its transforms).
         std::string group;
@@ -4354,7 +4383,7 @@ public:
                 size_t o; json fj;
                 if (fieldOffset(ct, "tiling", o, fj)) {
                     c.tilingCount = fj.value("kind", std::string()) == "array" ? std::min(3, fj.value("count", 0)) : 1;
-                    for (int k = 0; k < c.tilingCount; ++k) c.tiling[k] = d_[e + o + k];
+                    for (int k = 0; k < c.tilingCount; ++k) c.tiling[k] = rd8(e + o + k);
                 }
                 if (fieldOffset(ct, "uvData", o, fj)) {
                     // ptr -> PackMapTerrainChunkUVDataV*, read by field name.
@@ -4429,7 +4458,7 @@ public:
                 if (fieldOffset(pt, "coord", o, fj)) { pg.coord[0] = rd32(e + o); pg.coord[1] = rd32(e + o + 4); }
                 if (fieldOffset(pt, "filename", o, fj)) pg.fileId = decodeFilenameAt(e + o);
                 if (fieldOffset(pt, "flags", o, fj)) pg.flags = rd32(e + o);
-                if (fieldOffset(pt, "solidColor", o, fj)) for (int k = 0; k < 4; ++k) pg.solidColor[k] = d_[e + o + k];
+                if (fieldOffset(pt, "solidColor", o, fj)) for (int k = 0; k < 4; ++k) pg.solidColor[k] = rd8(e + o + k);
                 out.strippedPages.push_back(pg);
             }
         }
@@ -5060,6 +5089,13 @@ public:
         return out;
     }
 
+    /// @brief The materials alone (no geometry): the permutation named @p permutation, else the first.
+    Model extractMaterials(uint64_t permutation = 0) {
+        Model m;
+        if (const size_t modl = findChunk("MODL")) parseMaterials(modl, m, permutation);
+        return m;
+    }
+
     // Parse the `prp2` chunk of an `area` packfile -> the list of placed props
     // (model + world transform). This is what turns a map into a coordinated set
     // of 3D models. Handles the three flat placement lists (propArray,
@@ -5093,6 +5129,10 @@ public:
                 for (uint32_t k = 0; k < p.blitCount; ++k) p.blit[k] = decodeFilenameAt(b + (size_t)k * ptr_);
             }
             if (fieldOffset(objType, "permutation", o, f) && f.value("kind", std::string()) == "qword") p.permutation = rd64(e+o);
+            if (fieldOffset(objType, "sortLayer", o, f)) p.sortLayer = rd8(e+o);
+            if (fieldOffset(objType, "byte", o, f)) p.byteValue = rd8(e+o);
+            if (fieldOffset(objType, "glomType", o, f)) p.glomType = rd8(e+o);
+            if (fieldOffset(objType, "layerMask", o, f)) p.layerMask = rd32(e+o);
             if (fieldOffset(objType, "constants", o, f) && f.contains("element") && f["element"].is_object()) {
                 const std::string ct = f["element"].value("struct", std::string());
                 const int cs = typeSize(ct);
@@ -5160,6 +5200,7 @@ public:
                         q.blitCount = p.blitCount;
                         q.constants = p.constants;
                         q.permutation = p.permutation;
+                        std::copy(std::begin(p.color), std::end(p.color), std::begin(q.color));
                         size_t o; json f;
                         if (fieldOffset(trType, "position", o, f)) for (int k=0;k<3;++k) q.pos[k] = rdf(te+o+4*k);
                         if (fieldOffset(trType, "rotation", o, f)) for (int k=0;k<3;++k) q.rot[k] = rdf(te+o+4*k);
@@ -6021,7 +6062,7 @@ public:
                         char buf[32]; std::snprintf(buf, sizeof buf, "0x%016llX", (unsigned long long)nm);
                         d.name_hex = buf;
                     }
-                    if (fieldOffset(fdType, "type", fo, ff)) d.type = (int)d_[fe + fo];
+                    if (fieldOffset(fdType, "type", fo, ff)) d.type = (int)rd8(fe + fo);
                     if (fieldOffset(fdType, "meshBase", fo, ff)) d.meshBase = rd32(fe + fo);
                     r.files.push_back(d);
                 }
@@ -6224,7 +6265,8 @@ private:
         if (k == "struct") return typeSize(f.value("type", std::string()));
         if (k == "array") {
             int cnt = f.value("count", 0);
-            const json& el = f.contains("element") ? f["element"] : json("dword");
+            static const json dword("dword");
+            const json& el = f.contains("element") ? f["element"] : dword;
             int es = el.is_string() ? scalarSize(el.get<std::string>())
                                     : (el.is_object() && el.contains("struct") ? typeSize(el["struct"]) : 4);
             return cnt * (es < 0 ? 4 : es);
@@ -6301,7 +6343,8 @@ private:
         FieldArray a;
         size_t o = 0; json f;
         if (!fieldOffset(typeName, name, o, f) || f.value("kind", std::string()) != "array_ptr") return a;
-        const json& el = f.contains("element") ? f["element"] : json();
+        static const json none;
+        const json& el = f.contains("element") ? f["element"] : none;
         if (el.is_object()) { a.type = el.value("struct", std::string()); a.stride = typeSize(a.type); }
         else if (el.is_string()) a.stride = scalarSize(el.get<std::string>());
         a.base = arrayAt(at + o, a.n);
@@ -6473,10 +6516,13 @@ private:
     // resolve the concrete versioned type key for a chunk fourcc
     std::string chunkType(const std::string& fourcc, uint16_t version) const {
         std::string vs = std::to_string(version);
-        const json& ft = tpl_.contains("fileTypes") ? tpl_["fileTypes"] : json::object();
+        // A named empty object, so both arms are references: with a temporary in the other
+        // arm, each call copied the template's whole table.
+        static const json none = json::object();
+        const json& ft = tpl_.contains("fileTypes") ? tpl_["fileTypes"] : none;
         if (ft.contains(container_) && ft[container_].contains(fourcc) && ft[container_][fourcc].contains(vs))
             return ft[container_][fourcc][vs].get<std::string>();
-        const json& ch = tpl_.contains("chunks") ? tpl_["chunks"] : json::object();
+        const json& ch = tpl_.contains("chunks") ? tpl_["chunks"] : none;
         if (ch.contains(fourcc) && ch[fourcc].contains(vs)) return ch[fourcc][vs].get<std::string>();
 
         // `strucTabs` is the template's OTHER chunk registry -- one entry per
@@ -6494,7 +6540,7 @@ private:
         // Disambiguate on the chunks THIS file actually carries rather than on
         // tab order, which is arbitrary: a MODL model carries a ROOT chunk, a
         // PHYS scene carries a PHYS chunk. Tab order is only the last resort.
-        const json& stabs = tpl_.contains("strucTabs") ? tpl_["strucTabs"] : json::object();
+        const json& stabs = tpl_.contains("strucTabs") ? tpl_["strucTabs"] : none;
         if (stabs.contains(fourcc) && stabs[fourcc].is_array()) {
             const std::vector<std::string> present = chunkFourccs();
             const json* fallback = nullptr;
@@ -6778,8 +6824,12 @@ private:
             if (fieldOffset(ct, "wind", o, ff))            cp.wind = rdf(e + o);
             if (fieldOffset(ct, "weight", o, ff))          cp.weight = rdf(e + o);
             if (fieldOffset(ct, "translateWeight", o, ff)) cp.translateWeight = rdf(e + o);
-            if (fieldOffset(ct, "rigidness", o, ff))       cp.rigidness = (float)d_[e + o]; // byte
+            if (fieldOffset(ct, "rigidness", o, ff))       cp.rigidness = (float)rd8(e + o); // byte
             if (fieldOffset(ct, "lockCount", o, ff))       cp.lockCount = rd16(e + o);
+            if (fieldOffset(ct, "visBone", o, ff) && ff.value("kind", std::string()) == "token64") cp.visBone = rd64(e + o);
+            if (fieldOffset(ct, "barycentricIndices", o, ff)) cp.barycentricCount = rd32(e + o);
+            if (fieldOffset(ct, "barycentricCoords", o, ff)) cp.barycentricCoordCount = rd32(e + o);
+            if (fieldOffset(ct, "lod1VertexCount", o, ff)) cp.lod1VertexCount = rd16(e + o);
 
             Mesh tmp;
             tmp.materialIndex = cp.materialIndex;
@@ -6804,6 +6854,8 @@ private:
             // 2026-12-21; the client's cloth step makes one). Left at zero, a normal-mapped shader draws the
             // cloth black: normalize(0) is NaN. The rest shape gets the frame of its own UVs.
             if (!tmp.hasTangents) repairTangentFrames(tmp, std::vector<bool>(tmp.vertices.size(), true));
+            cp.fvf = tmp.fvf;
+            cp.hasColor = tmp.hasColor;
             cp.verts = std::move(tmp.vertices);
             cp.indices = std::move(tmp.indices);
             // A bad weight table costs the piece its weights, never the piece.
@@ -7081,6 +7133,8 @@ private:
                     out.nx = rdf(v + nrmOff);
                     out.ny = rdf(v + nrmOff + 4);
                     out.nz = rdf(v + nrmOff + 8);
+                    // A few files store "not a number" on a handful of vertices (77450, 76833).
+                    if (!std::isfinite(out.nx + out.ny + out.nz)) out.nx = out.ny = 0, out.nz = 1;
                 } else out.nz = 1.0f;
                 if (tanOff >= 0 || bitanOff >= 0) {
                     bool tangent = readDirection(v, tanOff, out.tx, out.ty, out.tz);
@@ -7098,6 +7152,7 @@ private:
                 if (uvOffN[c] >= 0) {
                     if (uvHalfN[c]) { uvs[c][0] = half2float(rd16(v + uvOffN[c])); uvs[c][1] = half2float(rd16(v + uvOffN[c] + 2)); }
                     else { uvs[c][0] = rdf(v + uvOffN[c]); uvs[c][1] = rdf(v + uvOffN[c] + 4); }
+                    for (float& x : uvs[c]) if (!std::isfinite(x)) x = 0;   // stored so in 92308
                 } else { uvs[c][0] = 1e30f; uvs[c][1] = 1e30f; } // sentinel: fall back below
             }
             if (uvOffN[0] < 0) { uvs[0][0] = uvs[0][1] = 0; }
@@ -7124,7 +7179,9 @@ private:
     }
 
     // ---- materials / textures ----
-    void parseMaterials(size_t modlStart, Model& out) {
+    // The materials of the permutation named @p permutation; of the first one when no
+    // permutation has that name (0 = none asked for).
+    void parseMaterials(size_t modlStart, Model& out, uint64_t permutation = 0) {
         std::string root; (void)findChunk("MODL", &root);
         if (root.empty()) return;
         size_t off; json fj;
@@ -7133,10 +7190,16 @@ private:
         size_t pbase = arrayAt(modlStart + off, pcount);
         if (!pbase || !pcount) return;
         std::string permType = fj["element"].value("struct", std::string());
-        // use permutation 0
         size_t perm = pbase; // array_ptr<struct>: elements are inline structs back-to-back
-        int permSize = typeSize(permType);
-        (void)permSize;
+        const int permSize = typeSize(permType);
+        size_t toff; json tfj;
+        const bool named = permSize > 0 && fieldOffset(permType, "token", toff, tfj);
+        for (uint32_t i = 0; named && i < pcount && i < 256; ++i) {
+            const size_t e = pbase + (size_t)i * permSize;
+            const uint64_t token = rd64(e + toff);
+            out.permutations.push_back(token);
+            if (permutation && token == permutation) { perm = e; permutation = 0; out.permutation = token; }
+        }
         size_t moff; json mfj;
         if (!fieldOffset(permType, "materials", moff, mfj)) return;
         uint32_t mcount = 0;
@@ -7173,8 +7236,8 @@ private:
                     // 0x0060B401_67531924, of which rdPtr returned only 0x67531924).
                     if (fieldOffset(texType, "token", so, sfj)) mt.token = rd64(texElem + so);
                     if (fieldOffset(texType, "textureFlags", so, sfj)) mt.flags = rd32(texElem + so);
-                    if (fieldOffset(texType, "uvPSInputIndex", so, sfj)) mt.uvIndex = (uint8_t)d_[texElem + so];
-                    if (fieldOffset(texType, "uvAnimId", so, sfj)) mt.uvAnimId = d_[texElem + so];
+                    if (fieldOffset(texType, "uvPSInputIndex", so, sfj)) mt.uvIndex = (uint8_t)rd8(texElem + so);
+                    if (fieldOffset(texType, "uvAnimId", so, sfj)) mt.uvAnimId = rd8(texElem + so);
                     if (fieldOffset(texType, "blitId", so, sfj)) mt.blitId = rd64(texElem + so);
                     mat.textures.push_back(mt);
                 }
@@ -7373,6 +7436,18 @@ private:
             b.noise = rdFloat1(st, "noise", e);
             if (fOff(st, "numSegments", e, o, f2) && o + 2 <= n_) b.numSegments = static_cast<uint16_t>(d_[o] | (d_[o + 1] << 8));
             if (fOff(st, "type", e, o, f2) && o < n_) b.type = d_[o];
+            b.colorPeriod = rdFloat1(st, "colorPeriod", e);
+            rdFloat2(st, "colorFalloff", e, b.colorFalloff);
+            b.fps = rdFloat1(st, "fps", e);
+            b.frequency = rdFloat1(st, "frequency", e);
+            b.probability = rdFloat1(st, "probability", e, 100.0f);
+            b.groupMin = rdDword(st, "groupMin", e);
+            b.groupMax = rdDword(st, "groupMax", e);
+            const auto byte = [&](const char* name) { return fOff(st, name, e, o, f2) && o < n_ ? d_[o] : uint8_t(0); };
+            b.opacityPreset = byte("opacityPreset");
+            b.thicknessPreset = byte("thicknessPreset");
+            b.variancePreset = byte("variancePreset");
+            b.flipbook = readFlipbook(st, e);
             fx.lightningBolts.push_back(std::move(b));
         });
         eachElement(t, "nodes", ld, 1024, [&](const std::string& st, size_t e) {
@@ -7383,6 +7458,8 @@ private:
             size_t o; json f2;
             if (fOff(st, "shape", e, o, f2) && o < n_) nd.shape = d_[o];
             rdFloat2(st, "radius", e, nd.radius);
+            nd.probability = rdFloat1(st, "probability", e, 100.0f);
+            nd.updatePos = rdFloat1(st, "updatePos", e);
             fx.lightningNodes.push_back(std::move(nd));
         });
     }
@@ -7448,7 +7525,7 @@ private:
         em.flags = rdDword(t, "flags", e);
         em.drag = rdFloat1(t, "drag", e);
         size_t o; json fj;
-        if (fOff(t, "spawnShape", e, o, fj)) em.spawnShape = d_[o];
+        if (fOff(t, "spawnShape", e, o, fj)) em.spawnShape = rd8(o);
         if (fOff(t, "bone", e, o, fj)) em.bone = rd64(o);
         // velocity/acceleration: inline array[4] of float2
         if (fOff(t, "velocity", e, o, fj))
@@ -7474,7 +7551,7 @@ private:
         // wind (both layouts have these directly on the emitter)
         rdFloat2(t, "spawnWindEmit", e, em.spawnWindEmit);
         rdFloat2(t, "spawnWindSpeed", e, em.spawnWindSpeed);
-        if (fOff(t, "windInfluence", e, o, fj)) em.windInfluence = d_[o];
+        if (fOff(t, "windInfluence", e, o, fj)) em.windInfluence = rd8(o);
         // transform (ptr -> ModelMatrix43, 3 rows of float4)
         if (fOff(t, "transform", e, o, fj)) {
             size_t m = follow(o);
@@ -7619,7 +7696,7 @@ private:
     void parsePlane(const std::string& t, size_t p, ParticleEmitter& em) {
         em.hasPlane = true;
         size_t o; json fj;
-        if (fOff(t, "alignmentType", p, o, fj)) em.alignmentType = d_[o];
+        if (fOff(t, "alignmentType", p, o, fj)) em.alignmentType = rd8(o);
         if (fOff(t, "alignmentDir", p, o, fj)) { em.alignmentDir[0]=rdf(o); em.alignmentDir[1]=rdf(o+4); em.alignmentDir[2]=rdf(o+8); }
         rdFloat2(t, "rotationInitial", p, em.rotationInitial);
         rdFloat2(t, "rotationChange", p, em.rotationChange);
@@ -7629,20 +7706,25 @@ private:
         if (fOff(t, "scaleChange", p, o, fj))
             for (int r = 0; r < 2; ++r) { em.scaleChange[r][0]=rdf(o+8*r); em.scaleChange[r][1]=rdf(o+8*r+4); }
         if (fOff(t, "texCoordRect", p, o, fj)) for (int k = 0; k < 4; ++k) em.texCoordRect[k] = rdf(o + 4*k);
-        // flipbook
-        if (fOff(t, "flipbook", p, o, fj)) {
-            size_t fb = follow(o);
-            std::string ft = ptrTargetStruct(fj);
-            if (fb && !ft.empty()) {
-                size_t a2; json f2;
-                em.flipbook.present = true;
-                if (fOff(ft, "columns", fb, a2, f2)) em.flipbook.columns = d_[a2];
-                if (fOff(ft, "count", fb, a2, f2)) em.flipbook.count = d_[a2];
-                if (fOff(ft, "rows", fb, a2, f2)) em.flipbook.rows = d_[a2];
-                if (fOff(ft, "start", fb, a2, f2)) em.flipbook.start = d_[a2];
-                em.flipbook.fps = rdFloat1(ft, "fps", fb);
-            }
-        }
+        if (const ParticleFlipbook fb = readFlipbook(t, p); fb.present) em.flipbook = fb;
+    }
+
+    // the flipbook pointer of struct @p t at @p p; not present when it is null
+    ParticleFlipbook readFlipbook(const std::string& t, size_t p) const {
+        ParticleFlipbook out;
+        size_t o; json fj;
+        if (!fOff(t, "flipbook", p, o, fj)) return out;
+        const size_t fb = follow(o);
+        const std::string ft = ptrTargetStruct(fj);
+        if (!fb || ft.empty()) return out;
+        size_t a2; json f2;
+        out.present = true;
+        if (fOff(ft, "columns", fb, a2, f2)) out.columns = rd8(a2);
+        if (fOff(ft, "count", fb, a2, f2)) out.count = rd8(a2);
+        if (fOff(ft, "rows", fb, a2, f2)) out.rows = rd8(a2);
+        if (fOff(ft, "start", fb, a2, f2)) out.start = rd8(a2);
+        out.fps = rdFloat1(ft, "fps", fb);
+        return out;
     }
 
     void parseLightData(const std::string& root, size_t modl, Model& out) {
@@ -7662,7 +7744,10 @@ private:
             EffectLight L;
             size_t o; json f2;
             if (fOff(lt, "bone", e, o, f2)) L.bone = rd64(o);
-            if (fOff(lt, "color", e, o, f2)) { L.color[0]=d_[o]/255.0f; L.color[1]=d_[o+1]/255.0f; L.color[2]=d_[o+2]/255.0f; }
+            if (fOff(lt, "color", e, o, f2)) {   // B, G, R, as the client reads it (docs/research/gw2-map-lighting.md)
+                const uint8_t stored[3] = {rd8(o), rd8(o + 1), rd8(o + 2)};
+                lightColorFromStored(stored, L.color);
+            }
             L.intensity = rdFloat1(lt, "intensity", e, 1.0f);
             L.nearDistance = rdFloat1(lt, "nearDistance", e);
             L.farDistance = rdFloat1(lt, "farDistance", e, 1.0f);
@@ -7746,6 +7831,7 @@ private:
             out.skeleton.bones.push_back(std::move(bone));
         }
         computeBonePositions(out.skeleton);
+        for (Bone& bone : out.skeleton.bones) fillUnsetTransform(bone);
         out.skeleton.present = !out.skeleton.bones.empty();
     }
 
@@ -8429,27 +8515,67 @@ inline std::vector<std::string> describeFvf(uint32_t fvf, int* strideOut = nullp
 //   * a clip whose animation is streamed (AnimClip::lodFileId, and no inline
 //     blob or only the reduced one) gets the full clip from that file. Imported
 //     banks store every clip this way; a player race's banks name ~1900.
+//
+// `each(n, fn)`, when given, calls fn(0..n-1) on several threads: the files are then read
+// ahead with it (`loadById` must allow that) and merged after, with the same result.
+using EachIndex = std::function<void(size_t, const std::function<void(size_t)>&)>;
 template <class LoadModlById>
 inline int resolveAnimImports(Model& model, const json& tpl, LoadModlById&& loadById,
-                              size_t maxFiles = 256) {
+                              size_t maxFiles = 256, const EachIndex& each = {}) {
+    struct Bank { bool read = false, ok = false; Model model; };   // read: the file has bytes
+    auto readBank = [&](uint32_t fileId) {
+        Bank b;
+        std::vector<uint8_t> bytes;
+        try { bytes = loadById(fileId); } catch (const std::exception&) { return b; }
+        b.read = !bytes.empty();
+        if (!b.read) return b;
+        try { b.model = Extractor(bytes, tpl).extract(); b.ok = true; } catch (const std::exception&) {}
+        return b;
+    };
+    const std::vector<AnimImport>& imports = model.anim.imports;
+    std::vector<Bank> banks(each ? std::min(imports.size(), maxFiles) : 0);
+    if (each)
+        each(banks.size(), [&](size_t i) { if (imports[i].fileId) banks[i] = readBank(imports[i].fileId); });
+
+    // The streamed clips the merge below asks for: every one no earlier clip shadows.
+    std::unordered_map<uint32_t, AnimClip> ahead;
+    if (each) {
+        std::unordered_map<uint64_t, char> have;
+        std::vector<std::pair<uint32_t, AnimClip*>> want;
+        auto look = [&](const std::vector<AnimClip>& clips, bool local) {
+            for (const AnimClip& c : clips) {
+                if (!local && c.token && have.count(c.token)) continue;
+                if (c.token && (local || !c.rawGranny.empty())) have.emplace(c.token, 1);
+                if (c.lodFileId && (c.rawGranny.empty() || c.lodOnly))
+                    if (const auto [it, fresh] = ahead.try_emplace(c.lodFileId); fresh)
+                        want.emplace_back(c.lodFileId, &it->second);
+            }
+        };
+        look(model.anim.clips, true);
+        for (const Bank& b : banks) look(b.model.anim.clips, false);
+        each(want.size(), [&](size_t i) {
+            Bank full = readBank(want[i].first);
+            for (AnimClip& f : full.model.anim.clips)
+                if (!f.rawGranny.empty()) { *want[i].second = std::move(f); return; }
+        });
+    }
     // The streamed full clip: an animation-only file, one inline blob. The bank
     // entry keeps its token, moveSpeed and tracks; only the blob is replaced.
     auto loadFull = [&](AnimClip& c) {
         if (!c.lodFileId || (!c.rawGranny.empty() && !c.lodOnly)) return;
-        std::vector<uint8_t> bytes;
-        try { bytes = loadById(c.lodFileId); } catch (const std::exception&) { return; }
-        if (bytes.empty()) return;
-        Model full;
-        try { full = Extractor(bytes, tpl).extract(); } catch (const std::exception&) { return; }
-        for (AnimClip& f : full.anim.clips) {
-            if (f.rawGranny.empty()) continue;
-            c.rawGranny = std::move(f.rawGranny);
-            c.fixups = std::move(f.fixups);
+        auto take = [&](const AnimClip& f) {
+            if (f.rawGranny.empty()) return false;
+            c.rawGranny = f.rawGranny;
+            c.fixups = f.fixups;
             c.grannyFileOffset = f.grannyFileOffset;
             c.ptrSize = f.ptrSize;
             c.lodOnly = false;
-            return;
-        }
+            return true;
+        };
+        if (const auto it = ahead.find(c.lodFileId); it != ahead.end()) { take(it->second); return; }
+        const Bank full = readBank(c.lodFileId);
+        for (const AnimClip& f : full.model.anim.clips)
+            if (take(f)) return;
     };
     for (AnimClip& c : model.anim.clips) loadFull(c);
     if (model.anim.imports.empty()) return 0;
@@ -8464,15 +8590,14 @@ inline int resolveAnimImports(Model& model, const json& tpl, LoadModlById&& load
 
     int merged = 0;
     size_t opened = 0;
-    for (const AnimImport& imp : model.anim.imports) {
+    for (size_t i = 0; i < imports.size(); ++i) {
+        const AnimImport& imp = imports[i];
         if (!imp.fileId || opened >= maxFiles) continue;
-        std::vector<uint8_t> bytes;
-        try { bytes = loadById(imp.fileId); } catch (const std::exception&) { continue; }
-        if (bytes.empty()) continue;
+        Bank bank = i < banks.size() ? std::move(banks[i]) : readBank(imp.fileId);
+        if (!bank.read) continue;
         ++opened;
-        Model bank;
-        try { bank = Extractor(bytes, tpl).extract(); } catch (const std::exception&) { continue; }
-        for (AnimClip& c : bank.anim.clips) {
+        if (!bank.ok) continue;
+        for (AnimClip& c : bank.model.anim.clips) {
             if (c.token && seen.count(c.token)) continue;   // shadowed by an earlier bank
             loadFull(c);
             if (c.rawGranny.empty()) continue;

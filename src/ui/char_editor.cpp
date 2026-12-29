@@ -19,7 +19,6 @@
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/composite.h"
 #include "castlemist/format/content_map.h"
-#include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/render/character_rig.h"
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/ripper/armor_preview.h"
@@ -28,6 +27,7 @@
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/dye.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/ripper/shader_dye.h"
 #include "castlemist/ui/model_surface.h"
@@ -55,6 +55,9 @@ int overlap_of(int slot) { return slot >= kOutfit ? kOutfitOverlap + slot - kOut
 int piece_slot(int slot) {
     return slot >= kOutfitOverlap ? kOutfit + slot - kOutfitOverlap : slot >= kOverlap && slot < kOutfit ? slot - kOverlap : slot;
 }
+
+/// Weapons and back items stay as they are.
+bool takes_infusion(int slot) { return slot >= ch::kSlotCount || !ch::is_socket_slot((Slot)slot); }
 
 /// The editor's slot a surface slot stands for: an outfit's pieces are all the Outfit slot's.
 int editor_slot(int slot) { return slot >= kOutfit ? (int)Slot::Outfit : piece_slot(slot); }
@@ -190,6 +193,7 @@ struct Editor::Piece {
     std::vector<std::array<uint32_t, 4>> rects;
     std::optional<ModelTextureCPU> skin_layer;   // painted on the skin (ArmorPreviewTextures)
     std::vector<std::array<uint32_t, 4>> skin_rects, solid_rects;
+    bool by_slots = false;   // `rects` are its slots, not a guess by its UVs, which can reach another piece's
     bool over = false;   // painted over what is under it by its alpha (hair, undergarments)
     std::set<int> skin_materials;   // the file's materials of its bare skin (the scalp under the hair)
 };
@@ -235,6 +239,7 @@ struct Editor::Part {
     std::optional<ModelTextureCPU> skin_layer;
     std::vector<std::array<uint32_t, 4>> skin_rects, solid_rects;
     std::set<int> skin_materials;
+    bool by_slots = false;
 };
 
 struct Editor::Head {
@@ -260,7 +265,6 @@ struct Editor::Rest {
     std::shared_ptr<const Plan> plan;
     std::vector<std::pair<int, uint32_t>> race;   // the race's own parts: slot, model
     size_t next = 0;                              // in race, then in the plan's pieces
-    std::vector<bv::BoneShape> shape;
 };
 
 struct Editor::Plan {
@@ -280,7 +284,9 @@ struct Editor::Groundwork {
     std::shared_ptr<bv::CharacterRig> rig;
     std::optional<Bare> bare;
     std::shared_ptr<Stock> parts;
-    std::vector<bv::BoneShape> shape;   // the body type and the face settings
+    std::shared_ptr<ModelPreview> joints;   // the race's rig, its joints alone
+    std::optional<castlemist::face::SliderSet> sliders;
+    std::shared_ptr<const castlemist::infusion::Effects> infusion;
     std::string error;
 };
 
@@ -305,8 +311,22 @@ void Editor::compose(const Parts& parts, std::optional<ModelTextureCPU>& diffuse
                      std::optional<ModelTextureCPU>& normal) const {
     using castlemist::ripper::BlitMode;
     std::vector<std::pair<int, int>> order;  // rank, slot
+    const std::vector<int> on = worn(parts);
+    // A piece whose hideFlags take a place of another's (a coat's cuffs, the gloves') paints it after them: the
+    // Ripper leaves that place to it. The coat goes last, as it can take the others' too.
+    const auto taker = [&](int slot) {
+        if (slot >= kOutfit || std::find(on.begin(), on.end(), slot) == on.end()) return 0;
+        const uint32_t takes = hides(*parts.at(slot));
+        for (const int by : on) {
+            if (by == slot) continue;
+            for (const size_t place : own_places(*parts.at(by)))
+                if (takes >> place & 1u) return slot == (int)Slot::Chest ? 30 : 20;
+        }
+        return 0;
+    };
     for (const auto& [slot, piece] : parts)
-        if (piece && piece->diffuse && !piece->rects.empty() && shows(parts, slot)) order.emplace_back(paint_rank(slot), slot);
+        if (piece && piece->diffuse && !piece->rects.empty() && shows(parts, slot))
+            order.emplace_back(paint_rank(slot) + (piece->by_slots ? taker(piece_slot(slot)) : 0), slot);
     std::sort(order.begin(), order.end());
     diffuse.reset();
     normal.reset();
@@ -443,6 +463,14 @@ const castlemist::composite::CompositeFileData* Editor::file_data(int race, uint
     return fd && fd->mesh_base == model ? fd : nullptr;
 }
 
+// The places of the shared atlas a piece has as its own.
+std::vector<size_t> Editor::own_places(const Piece& piece) const {
+    const auto* fd = file_data(race_, piece.token, piece.model);
+    const auto type = types_.find(piece.model);
+    return castlemist::ripper::armor_slots(fd ? fd->type : type == types_.end() ? uint8_t{0} : type->second,
+                                           !fd || fd->mesh_overlap != 0);   // as the export
+}
+
 // What a worn piece hides (its hideFlags).
 uint32_t Editor::hides(const Piece& piece) const {
     if (const auto* fd = file_data(race_, piece.token, piece.model)) return fd->hide_flags;
@@ -485,17 +513,24 @@ std::vector<uint32_t> Editor::wardrobe(Slot slot) {
     return out;
 }
 
-WardrobePieces Editor::pieces() const {
+WardrobePieces wardrobe_pieces(const castlemist::composite::Composite& comp, const castlemist::composite::CompositeRace& race) {
     WardrobePieces out;
-    for (const castlemist::composite::CompositeRace* race : piece_sources(race_))
-        for (const castlemist::composite::CompositeFileData& fd : race->file_data_entries)
+    out.race = race.name;
+    for (const castlemist::composite::CompositeRace* from : {&race, comp.shared_race(race)}) {
+        if (!from) continue;
+        for (const castlemist::composite::CompositeFileData& fd : from->file_data_entries)
             if (fd.mesh_base || fd.mesh_overlap) out.pieces.emplace(fd.token, (int)ch::slot_for_composite_type(fd.type));
-    if (comp_)
-        for (const castlemist::composite::CompositeRace& race : comp_->races)
-            if (is_playable_race(race.name))
-                for (const castlemist::composite::CompositeFileData& fd : race.file_data_entries)
-                    if (fd.mesh_base || fd.mesh_overlap) out.any_tokens.insert(fd.token);
+    }
+    for (const castlemist::composite::CompositeRace& any : comp.races)
+        if (is_playable_race(any.name))
+            for (const castlemist::composite::CompositeFileData& fd : any.file_data_entries)
+                if (fd.mesh_base || fd.mesh_overlap) out.any_tokens.insert(fd.token);
     return out;
+}
+
+WardrobePieces Editor::pieces() const {
+    const auto from = piece_sources(race_);
+    return from.empty() ? WardrobePieces{} : wardrobe_pieces(*comp_, *from.front());
 }
 
 bool is_model_file(Gw2Dat& dat, uint32_t file) {
@@ -503,8 +538,7 @@ bool is_model_file(Gw2Dat& dat, uint32_t file) {
     if (!base || base - 1 >= dat.mft_data_list.size()) return false;
     try {
         const MftData& e = dat.mft_data_list[base - 1];
-        std::vector<uint8_t> head =
-            castlemist::cmp::decode_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag != 0, 16);
+        const std::vector<uint8_t> head = read_entry(dat.file_info.file_path, e, 16);
         return head.size() >= 12 && std::equal(head.begin() + 8, head.begin() + 12, "MODL");
     } catch (const std::exception&) {
         return false;
@@ -513,7 +547,14 @@ bool is_model_file(Gw2Dat& dat, uint32_t file) {
 
 Lookups Editor::lookups(int race) const {
     Lookups lk;
-    lk.assets = [](uint32_t type, uint32_t id) { return castlemist::cmap::resolve_all(type, id); };
+    lk.assets = [key = race >= 0 && race < (int)races_.size() ? races_[(size_t)race] : std::string()](uint32_t type, uint32_t id) {
+        std::vector<uint32_t> files = castlemist::cmap::resolve_all(type, id);
+        // A back item has a model for each race and sex: this one's first, as in the Ripper (piece_model_file).
+        if (type == castlemist::cmap::CONTENT_TYPE_SKIN)
+            if (const uint32_t own = castlemist::cmap::back_model(id, key))
+                std::stable_partition(files.begin(), files.end(), [&](uint32_t f) { return f == own; });
+        return files;
+    };
     lk.item_appearances = [](uint32_t item) {
         std::vector<std::pair<uint32_t, uint32_t>> out;
         for (const castlemist::cmap::ContentLink& l : castlemist::cmap::item_links(item)) out.emplace_back(l.type, l.id);
@@ -615,12 +656,13 @@ std::shared_ptr<Editor::Groundwork> Editor::prepare(Gw2Dat& dat, const Plan& pla
             ground->bare = paint_bare(plan.dat_path, plan.manifest, plan.look);
             ground->parts = read(dat, plan.parts);
             const castlemist::composite::CompositeRace& r = plan.comp->races[(size_t)plan.comp_race];
-            const bool typed = plan.look.physique >= 0 && (size_t)plan.look.physique < r.body_bone_scales.size();
-            if (!plan.by_hand && (typed || !plan.look.face_sliders.empty()))
-                if (const std::shared_ptr<ModelPreview> rig = ::load_model_by_fileid(dat, r.skeleton_file, false))
-                    for (castlemist::ripper::JointShape& j : castlemist::ripper::body_shape(
-                             *rig, typed ? &r.body_bone_scales[(size_t)plan.look.physique] : nullptr, plan.look.face_sliders))
-                        ground->shape.push_back({std::move(j.joint), j.local, j.skin});
+            if (const std::shared_ptr<ModelPreview> rig = ::load_model_by_fileid(dat, r.skeleton_file, false)) {
+                ground->joints = std::make_shared<ModelPreview>();
+                ground->joints->joints = std::move(rig->joints);
+            }
+            for (const castlemist::face::SliderSet& s : *castlemist::ripper::face_slider_sets(dat))
+                if (s.race == r.name) ground->sliders = s;
+            if (plan.manifest.infusion) ground->infusion = read_infusion(dat, plan.manifest.infusion, r.name);
         }
     } catch (const std::exception& e) {
         ground->rig.reset();
@@ -765,10 +807,7 @@ bool Editor::shows(const Parts& parts, int slot) const {
     if (undergarments_.count(at->second->model))
         return std::none_of(on.begin(), on.end(), [&](int by) { return covers(by, *parts.at(by), slot == (int)Slot::Legs ? 3 : 0); });
     if (std::find(on.begin(), on.end(), slot) == on.end()) return false;
-    const auto* fd = file_data(race_, at->second->token, at->second->model);
-    const auto type = types_.find(at->second->model);
-    const std::vector<size_t> own = castlemist::ripper::armor_slots(
-        fd ? fd->type : type == types_.end() ? uint8_t{0} : type->second, !fd || fd->mesh_overlap != 0);   // as the export
+    const std::vector<size_t> own = own_places(*at->second);
     return own.empty() || !std::all_of(own.begin(), own.end(), [&](size_t place) {
         return std::any_of(on.begin(), on.end(), [&](int by) {
             return by != slot && (hides(*parts.at(by)) >> place & 1u);
@@ -845,6 +884,7 @@ void Editor::composed(castlemist::character::CharacterManifest& manifest, castle
     if (race_ < 0) return;
     manifest.name = race_label(races_[(size_t)race_]);
     std::tie(manifest.race, manifest.gender) = race_and_gender(races_[(size_t)race_]);
+    manifest.infusion = infusion_;
     // The face and the hair the slots hold, by their place in the race's lists.
     const castlemist::composite::CompositeRace& r = comp_->races[(size_t)race_index_[(size_t)race_]];
     const auto index_of = [&](const std::vector<uint64_t>& list, Slot slot, int& into) {
@@ -853,6 +893,8 @@ void Editor::composed(castlemist::character::CharacterManifest& manifest, castle
         if (it != list.end()) into = (int)(it - list.begin());
     };
     index_of(r.faces, Slot::Face, look.face);
+    look.face_sliders = slider_values_;
+    if (!slider_values_.empty()) look.face_as_made = false;
     index_of(r.hair_styles, Slot::Hair, look.hair);
     static const std::pair<Slot, const char*> kSlots[] = {
         {Slot::MainHand, "WeaponA1"}, {Slot::OffHand, "WeaponA2"}, {Slot::Shield, "WeaponA2"}, {Slot::Back, "Backpack"},
@@ -886,6 +928,96 @@ void Editor::composed(castlemist::character::CharacterManifest& manifest, castle
     }
     if (outfit && outfit_id_)
         c::wear_outfit(manifest, c::outfit_pieces(outfit_id_, *comp_, races_[(size_t)race_], c::CmapAssetLookup{}), outfit_helm_);
+}
+
+std::shared_ptr<const castlemist::infusion::Effects> Editor::read_infusion(Gw2Dat& dat, uint32_t id, const std::string& race) {
+    namespace in = castlemist::infusion;
+    const std::shared_ptr<const in::Table> table = id ? in::table_of(dat) : nullptr;
+    const in::Infusion* i = table ? table->find(id) : nullptr;
+    const auto [who, gender] = race_and_gender(race);
+    return i ? std::make_shared<const in::Effects>(i->effects(in::race_index(who), gender == "Male")) : nullptr;
+}
+
+void Editor::set_infusion(uint32_t id, std::shared_ptr<const castlemist::infusion::Effects> effects) {
+    infusion_ = effects ? id : 0;
+    effects_ = std::move(effects);
+    to_infuse_.clear();
+    for (const auto& [slot, piece] : pieces_)
+        if (takes_infusion(slot)) to_infuse_.push_back(slot);
+}
+
+bool Editor::infuse_next(std::string& error) {
+    CM_EDITOR_VIEW;
+    if (!live()) to_infuse_.clear();
+    while (!to_infuse_.empty()) {
+        const int slot = to_infuse_.back();
+        to_infuse_.pop_back();
+        std::string why;
+        const bool drawn = bv::infuse(dat_, slot, effects_, why);
+        if (!why.empty()) error = why;
+        if (!drawn) continue;   // the same as before: the next one, now
+        refresh_hidden();
+        return true;
+    }
+    return false;
+}
+
+int Editor::face_index() const {
+    const std::vector<uint64_t>& faces = comp_->races[(size_t)race_index_[(size_t)race_]].faces;
+    const uint64_t token = token_of(equipped(Slot::Face), (int)Slot::Face);
+    const auto it = token ? std::find(faces.begin(), faces.end(), token) : faces.end();
+    return it != faces.end() ? (int)(it - faces.begin()) : look_ ? look_->face : 0;
+}
+
+// The body type and the face sliders on the view: bones for the bone regions, the face's, the
+// ears' and the horns' own shapes for the rest.
+void Editor::shape_body() {
+    if (!live() || race_ < 0) return;
+    const castlemist::composite::CompositeRace& r = comp_->races[(size_t)race_index_[(size_t)race_]];
+    const int type = look_options_ ? look_options_->physique : -1;
+    const bool typed = type >= 0 && (size_t)type < r.body_bone_scales.size();
+    std::optional<castlemist::ripper::FaceRig> face;
+    // An NPC's face is as its model is until a slider is moved.
+    if (sliders_ && !(look_options_ && look_options_->face_as_made && slider_values_.empty()))
+        face = castlemist::ripper::make_face_rig(*sliders_, r, face_index());
+    std::vector<bv::BoneShape> shape;
+    if (joints_)
+        for (castlemist::ripper::JointShape& j : castlemist::ripper::body_shape(
+                 *joints_, typed ? &r.body_bone_scales[(size_t)type] : nullptr, face ? &*face : nullptr, slider_values_))
+            shape.push_back({std::move(j.joint), j.local, j.skin, j.place});
+    bv::set_character_shape(shape);
+    bv::set_character_morphs(face ? castlemist::ripper::face_shape_weights(*face, slider_values_)
+                                  : std::vector<std::pair<uint64_t, float>>{});
+}
+
+float Editor::face_slider(const std::string& name) const {
+    const auto it = slider_values_.find(name);
+    return it == slider_values_.end() ? 0.5f : it->second;
+}
+
+void Editor::set_face_slider(const std::string& name, float position) {
+    CM_EDITOR_VIEW;
+    if (!sliders_ || !sliders_->find(name)) return;
+    if (position == 0.5f) slider_values_.erase(name);
+    else slider_values_[name] = std::clamp(position, 0.0f, 1.0f);
+    shape_body();
+}
+
+bool Editor::face_slider_works(const castlemist::face::Slider& slider) const {
+    CM_EDITOR_VIEW;
+    if (!live() || race_ < 0 || rebuilding_) return true;   // not known yet
+    if (!slider.region) return bv::character_has_morph(slider.negative) || bv::character_has_morph(slider.positive);
+    const auto& faces = comp_->races[(size_t)race_index_[(size_t)race_]].face_bone_scales;
+    const int face = face_index();
+    if (face < 0 || (size_t)face >= faces.size()) return false;
+    const auto& groups = faces[(size_t)face].groups;
+    return std::any_of(groups.begin(), groups.end(), [&](const auto& g) { return g.token == slider.region && !g.subs.empty(); });
+}
+
+void Editor::reset_face() {
+    CM_EDITOR_VIEW;
+    slider_values_.clear();
+    shape_body();
 }
 
 std::string Editor::clip_label(int clip) const {
@@ -1157,6 +1289,7 @@ std::shared_ptr<Editor::Part> Editor::read_part(Gw2Dat& dat, const Want& w) {
                 part->solid_rects = std::move(atlas->solid_rects);
             }
             part->rects = std::move(atlas->rects);
+            part->by_slots = atlas->by_slots;
             part->diffuse = std::move(atlas->diffuse);
             if (atlas->normal) part->normal = std::move(*atlas->normal);
         }
@@ -1181,6 +1314,7 @@ bool Editor::equip_model(int slot, uint32_t model, std::string& error, uint64_t 
     piece->over = slot == (int)Slot::Hair || undergarments_.count(model) != 0;
     piece->skin_materials = std::move(part->skin_materials);
     piece->rects = std::move(part->rects);
+    piece->by_slots = part->by_slots;
     piece->diffuse = std::move(part->diffuse);
     piece->normal = std::move(part->normal);
     piece->skin_layer = std::move(part->skin_layer);
@@ -1219,6 +1353,7 @@ bool Editor::equip_model(int slot, uint32_t model, std::string& error, uint64_t 
     }
     item.slot = slot;
     item.fileId = model;
+    if (takes_infusion(slot)) item.infusion = effects_;
     if (auto rq = requests_.find(slot); rq != requests_.end()) {
         item.wield = rq->second.wield;
         item.socket = rq->second.socket;
@@ -1236,6 +1371,7 @@ bool Editor::equip_model(int slot, uint32_t model, std::string& error, uint64_t 
     }
     const bool shared_before = pieces_.count(slot) && !pieces_[slot]->rects.empty();
     pieces_[slot] = std::move(piece);
+    if (slot == (int)Slot::Face && !rebuilding_) shape_body();   // the bone regions are the face's own
     if (atlas_later_) return true;
     // Every part's atlas gained (or lost) this part's rects.
     if (shares) share_atlas(&*tinted, tinted_normal ? &*tinted_normal : nullptr);
@@ -1279,9 +1415,21 @@ bool Editor::begin(std::shared_ptr<const Plan> plan, Groundwork& ground, std::ve
     dyed_back_ = 0;
     undergarments_ = underwear_of(race_);
     bare_ = std::move(ground.bare);
+    to_infuse_.clear();
+    effects_ = std::move(ground.infusion);
+    infusion_ = effects_ ? plan->manifest.infusion : 0;
+    if (plan->manifest.infusion && !infusion_) notes.push_back("the infusion");
     look_ = look_of(look);
     look_options_ = std::make_shared<const castlemist::ripper::AssemblyOptions>(look);
     stock_ = std::move(ground.parts);
+    joints_ = std::move(ground.joints);
+    sliders_ = std::move(ground.sliders);
+    slider_values_.clear();
+    if (sliders_) {
+        std::vector<std::string> unknown;
+        slider_values_ = castlemist::face::match_sliders(*sliders_, look.face_sliders, &unknown);
+        for (const std::string& name : unknown) notes.push_back("the face setting " + name);
+    }
     if (!plan->by_hand && !bare_ && (look.beard >= 0 || look.pattern >= 0 || look.eye_tint))
         notes.push_back("the beard, the skin pattern and the eye colour");
     rest_ = std::make_unique<Rest>();
@@ -1291,7 +1439,6 @@ bool Editor::begin(std::shared_ptr<const Plan> plan, Groundwork& ground, std::ve
             rest_->race.emplace_back(slot, it->second.mesh_base);
             notes_[slot] = "default: " + token_name(token);
         }
-    rest_->shape = std::move(ground.shape);
     rest_->plan = std::move(plan);
     atlas_later_ = rebuilding_ = true;
     return true;
@@ -1314,7 +1461,7 @@ bool Editor::put_next(std::vector<std::string>& notes) {
             bv::set_character_bounds(bare_->centre.data(), bare_->radius);
         }
         refresh_hidden();
-        if (!rest_->shape.empty()) bv::set_character_shape(rest_->shape);
+        shape_body();
         return true;
     }
     if (const size_t at = rest_->next - rest_->race.size(); live() && at < pieces.size()) {
@@ -1373,6 +1520,7 @@ std::optional<Editor::Bare> Editor::paint_bare(const std::string& dat_path, cons
                                                const castlemist::ripper::AssemblyOptions& look) {
     castlemist::character::CharacterManifest nothing_on = manifest;
     nothing_on.pieces.clear();
+    nothing_on.infusion = 0;   // the game's shaders lay it on
     castlemist::ripper::AssemblyOptions opt = look;
     opt.weapons = castlemist::ripper::WeaponPlacement::None;
     opt.physique = -1;

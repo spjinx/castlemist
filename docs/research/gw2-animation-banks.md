@@ -136,7 +136,7 @@ Two consequences that cost time here:
   attaches that were never going to index a palette.
 
 The D3D preview path reached the same conclusion earlier from the other
-direction — see the rigid-attach entry in [[castlemist-app]], which fixes it by
+direction — see "Rigid pieces" in [[gw2-skeleton]], which fixes it by
 writing `bidx[0]=rigidBone, bwt[0]=1`. The bgfx 1:1 surface cannot do that,
 because it uploads the archive's vertex bytes verbatim; it folds the matrix into
 the draw instead. Same rule, two implementations, and both surfaces now agree on

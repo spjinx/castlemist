@@ -929,6 +929,39 @@ bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob) {
     return false;
 }
 
+bool placement_colours_all(const castlemist::model::AmatSet& set, int vsIdx, int psIdx) {
+    try {
+        auto reads = [&](int i, Stage& s) {
+            return i >= 0 && size_t(i) < set.shaders.size() && load_stage(s, set.shaders[size_t(i)]) &&
+                   std::any_of(s.blob.uniforms.begin(), s.blob.uniforms.end(), [](const dxbc::BgfxUniform& u) { return u.name == "ModelColor"; });
+        };
+        Stage ps, vs;
+        if (!reads(psIdx, ps)) return reads(vsIdx, vs);
+        dxbc::Slice& sl = *ps.slice;
+        const auto out = sl.outputs.find(target_reg(ps.prog) * 4);
+        if (out == sl.outputs.end()) return false;
+        bool coloured = false;
+        for (const dxbc::Term& t : sl.expand(out->second, 4096)) {
+            bool texture = false, colour = false;
+            for (int f : t.factors)
+                for (int lf : sl.leaves(f)) {
+                    const dxbc::Node& n = sl.nodes[size_t(lf)];
+                    if (n.kind == NodeKind::CB) {
+                        const dxbc::BgfxUniform* u = ps.uniform_at(n.b);
+                        colour = colour || (u && u->name == "ModelColor");
+                    } else if (n.kind == NodeKind::Tex && n.b == 0) {   // red of a texture of the material's own
+                        const auto b = ps.binds.find(n.a);
+                        texture = texture || (b != ps.binds.end() && b->second.textureIndex >= 0 && b->second.textureIndex < 33);
+                    }
+                }
+            if (texture && !colour) return false;
+            coloured = coloured || (texture && colour);
+        }
+        return coloured;
+    } catch (...) {}
+    return false;
+}
+
 bool samples_scene(const ShaderRecipe& r) {
     // Volumes and ground decals read the same texture for a stencil id they discard by, and
     // 3790448's sword stripe for its opacity: they are not see-through because of it.

@@ -6,10 +6,12 @@
 
 #include "internal.h"
 #include "ripper_real_data.h"
+#include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_project.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/content_schema.h"
+#include "castlemist/native/granny_pose.hpp"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/atlas.h"
@@ -22,6 +24,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +38,7 @@
 #include <set>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define STB_IMAGE_STATIC
@@ -886,6 +891,79 @@ CM_TEST(assemble, armor_preview_lays_a_piece_out_by_its_slots) {
     }
 }
 
+// Gauze, crystals and glass: the piece and the character wearing it have their surface with its own opacity, and
+// the .glb blends it. A solid piece keeps its materials as they are.
+CM_TEST(assemble, see_through_armor_keeps_its_opacity) {
+    const char* path = castlemist::test_ripper::real_dat();
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    const auto comp = load_composite(dat, nullptr);
+    CHECK(comp.has_value());
+    const auto surfaces = [](const ModelPreview& m) {
+        std::set<uint32_t> drawn;
+        for (const auto& mesh : m.meshes) drawn.insert(mesh.materialIndex);
+        int n = 0;
+        for (uint32_t i : drawn) {
+            const auto& mat = m.materials.at(i);
+            if (mat.surfaceTex < 0) continue;
+            ++n;
+            size_t between = 0;
+            const auto& px = m.textures.at(static_cast<size_t>(mat.surfaceTex)).rgba;
+            for (size_t k = 3; k < px.size(); k += 4) between += px[k] > 25 && px[k] < 230;
+            CHECK(between > 500);
+        }
+        return n;
+    };
+    const auto blended = [](const fs::path& glb) {
+        std::ifstream f(glb, std::ios::binary);
+        const std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(b.size() > 28);
+        uint32_t size = 0;
+        std::memcpy(&size, b.data() + 12, sizeof size);
+        int n = 0;
+        const json doc = json::parse(b.begin() + 20, b.begin() + 20 + size);
+        for (const json& m : doc.at("materials")) n += m.value("alphaMode", "") == "BLEND";
+        return n;
+    };
+    const fs::path dir = fs::temp_directory_path() / "cm_test_see_through";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    struct Want { uint32_t mesh; int surfaces; };
+    for (const Want& w : {Want{3785484, 1}, Want{3287882, 3}, Want{2331864, 1}, Want{573768, 0}}) {
+        const auto model = load_model_by_fileid(dat, w.mesh);
+        CHECK(model != nullptr);
+        const auto tex = build_armor_preview(dat, get_by_base_id(dat, w.mesh) - 1, *model, default_preview_dyes());
+        CHECK(tex.has_value());
+        apply_armor_preview(*model, *tex);
+        std::printf("  %u: %d see-through surfaces\n", w.mesh, surfaces(*model));
+        CHECK_EQ(surfaces(*model), w.surfaces);
+        const fs::path glb = dir / (std::to_string(w.mesh) + ".glb");
+        CHECK(castlemist::exportgltf::export_model_gltf(*model, glb.string()).ok);
+        CHECK_EQ(blended(glb), w.surfaces);
+    }
+    ch::CharacterManifest m;
+    m.name = "Test Character";
+    m.race = "Asura";
+    m.gender = "Male";
+    ch::ManifestPiece p;
+    for (const auto& race : comp->races)
+        if (race.name == "AsuraMale")
+            for (const auto& [token, fd] : race.file_data)
+                if (fd.mesh_base == 3785484) p.skin_token = token;
+    CHECK(p.skin_token != 0);
+    p.skin_id = 1;
+    p.skin_type = "Armor";
+    p.slot = "Coat";
+    p.status = ch::PieceStatus::Ok;
+    m.pieces.push_back(p);
+    ModelPreview whole;
+    AssemblyOptions opt;
+    opt.hide_covered_body = true;
+    CHECK(assemble_character_model(m, path, whole, opt).ok);
+    CHECK_EQ(surfaces(whole), 1);
+    fs::remove_all(dir);
+}
+
 CM_TEST(assemble, helm_keeps_the_scalp_and_metres_option_scales) {
     const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
@@ -975,6 +1053,56 @@ CM_TEST(assemble, separate_mode_writes_a_body_and_pieces_on_one_skeleton) {
     CHECK(body.size() >= 153);
     CHECK(joint_names(glb_json(dir / "01_Coat_Angler_Vest.glb")) == body);
     CHECK(joint_names(glb_json(dir / "03_WeaponA1_Holographic_Dawn.glb")) == body);
+}
+
+CM_TEST(assemble, a_cancelled_export_stops_and_saves_no_character) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.name = "Test Character";
+    m.race = "Sylvari";
+    m.gender = "Female";
+    m.pieces.push_back(armor("Coat", "Angler Vest", 0x0000694226933823ull));
+    const std::atomic<bool> stop{true};
+    AssemblyOptions opt;
+    opt.cancel = &stop;
+    const fs::path dir = fs::temp_directory_path() / "cm_test_assemble_cancel";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto text = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    std::ofstream(dir / "one.glb", std::ios::binary) << "saved before";
+    const AssemblyReport one = assemble_character(m, dat, (dir / "one.glb").string(), opt);
+    CHECK_EQ(text(dir / "one.glb"), std::string("saved before"));
+    fs::remove(dir / "one.glb");
+    CHECK_FALSE(one.ok);
+    CHECK_EQ(one.error, std::string("export cancelled"));
+    const AssemblyReport separate = assemble_character_separate(m, dat, dir.string(), opt);
+    CHECK_FALSE(separate.ok);
+    CHECK_EQ(separate.error, std::string("export cancelled"));
+    CHECK(fs::is_empty(dir));
+
+    // Cancelled once a file is there: after the body the rest is left out and the body stays; after the last
+    // file the export is whole.
+    const auto files = [&] { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); };
+    for (const int after : {1, 2}) {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        std::atomic<bool> click{false}, over{false};
+        std::thread user([&] {
+            while (!over && files() < after) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            click = true;
+        });
+        opt.cancel = &click;
+        const AssemblyReport r = assemble_character_separate(m, dat, dir.string(), opt);
+        over = true;
+        user.join();
+        CHECK_EQ(r.ok, after == 2);
+        CHECK_EQ(files(), after);
+        CHECK(fs::file_size(dir / "body.glb") > 100000);
+    }
+    fs::remove_all(dir);
 }
 
 CM_TEST(assemble, holsters_spread_the_whole_kit) {
@@ -1823,9 +1951,32 @@ struct BackFit {
     uint32_t file = 0;       // the model the assembly took
     float top_gap = 0;       // its top minus the chest's top, model units (up is -Z: negative = above)
     float width = 0;         // its extent along x
+    float rest_off = 0;      // how far its skeleton at rest, as an export has it, takes a vertex from there
     float centre = 0;        // the middle of that extent (0 = on the spine)
+    std::array<float, 3> lo{}, hi{};  // its corners, against the back holster's place
+    bool on_holster = false;
     size_t warnings = 0;
 };
+
+// How far the joints' locals put a vertex from where it is (its heaviest bone; the bind pose is 0).
+float off_at_rest(const ModelPreview& m, const GVertex& v) {
+    int k = 0;
+    for (int i = 1; i < 4; ++i)
+        if (v.bwt[i] > v.bwt[k]) k = i;
+    const float* t = m.joints[v.bidx[k]].invWorld;
+    double p[3];
+    for (int c = 0; c < 3; ++c) p[c] = v.px * t[c] + v.py * t[4 + c] + v.pz * t[8 + c] + t[12 + c];
+    for (int j = static_cast<int>(v.bidx[k]); j >= 0; j = m.joints[static_cast<size_t>(j)].parent) {
+        const ModelJoint& b = m.joints[static_cast<size_t>(j)];
+        const double s[3] = {p[0] * b.localScale[0], p[1] * b.localScale[4], p[2] * b.localScale[8]};
+        const double x = b.localQuat[0], y = b.localQuat[1], z = b.localQuat[2], w = b.localQuat[3];
+        const double c[3] = {2 * (y * s[2] - z * s[1]), 2 * (z * s[0] - x * s[2]), 2 * (x * s[1] - y * s[0])};
+        p[0] = s[0] + w * c[0] + y * c[2] - z * c[1] + b.localPos[0];
+        p[1] = s[1] + w * c[1] + z * c[0] - x * c[2] + b.localPos[1];
+        p[2] = s[2] + w * c[2] + x * c[1] - y * c[0] + b.localPos[2];
+    }
+    return static_cast<float>(std::sqrt((p[0] - v.px) * (p[0] - v.px) + (p[1] - v.py) * (p[1] - v.py) + (p[2] - v.pz) * (p[2] - v.pz)));
+}
 
 // `skin` 0: a piece that knows only `files` (no tags to go by).
 BackFit wear_back(const char* race, const char* gender, uint32_t skin, std::vector<uint32_t> files = {}) {
@@ -1844,6 +1995,9 @@ BackFit wear_back(const char* race, const char* gender, uint32_t skin, std::vect
     const AssemblyPart* back = part(rep, "Backpack");
     CHECK(back && back->status == "used");
     if (back) out.file = back->mesh;
+    out.on_holster = back && back->reason.find("actionpoint:CHolsterBack") != std::string::npos;
+    out.lo = {1e9f, 1e9f, 1e9f};
+    out.hi = {-1e9f, -1e9f, -1e9f};
     out.warnings = warnings_naming(rep, "cloth piece");
     float top = 1e9f, chest = 1e9f, lo = 1e9f, hi = -1e9f;
     bool seen_chest = false;
@@ -1857,8 +2011,20 @@ BackFit wear_back(const char* race, const char* gender, uint32_t skin, std::vect
             if (!is_back) continue;
             lo = std::min(lo, v.px);
             hi = std::max(hi, v.px);
+            out.rest_off = std::max(out.rest_off, off_at_rest(model, v));
+            const float p[3] = {v.px, v.py, v.pz};
+            for (size_t k = 0; k < 3; ++k) {
+                out.lo[k] = std::min(out.lo[k], p[k]);
+                out.hi[k] = std::max(out.hi[k], p[k]);
+            }
         }
     }
+    for (const ModelJoint& j : model.joints)
+        if (j.name == "actionpoint:CHolsterBack")
+            for (size_t k = 0; k < 3; ++k) {
+                out.lo[k] -= j.pos[k];
+                out.hi[k] -= j.pos[k];
+            }
     out.top_gap = top - chest;
     out.width = hi - lo;
     out.centre = (hi + lo) / 2;
@@ -1910,6 +2076,132 @@ CM_TEST(assemble, a_pack_or_pet_on_the_back_keeps_its_size_and_its_own_model) {
         const std::string key = std::string(race) + "Male";
         const uint32_t tagged = castlemist::cmap::back_model(7996, key);
         CHECK_EQ(wear_back(race, "Male", 7996).file, tagged ? tagged : griffon[0]);
+    }
+}
+
+CM_TEST(assemble, back_items_on_a_rig_of_another_size_are_exported_as_big_as_they_are) {
+    // Their own bones kept the size their file's spine has: the wings came out 2.78 times too big (89 off),
+    // the Springer Kit 7 times (117 off). 81.7 in the pose they are worn in, and her back holster is 0.9.
+    const BackFit wings = wear_back("Sylvari", "Female", 2351);
+    CHECK_NEAR(wings.width, 73.6f, 0.5f);
+    CHECK(wings.rest_off < 0.05f);
+    for (const char* race : {"Sylvari", "Asura"}) {
+        const BackFit kit = wear_back(race, "Female", 8319);
+        CHECK(kit.width > 5.0f && kit.width < 30.0f);
+        CHECK(kit.rest_off < 0.05f);
+    }
+}
+
+CM_TEST(assemble, packs_pets_and_wings_hang_on_the_back_not_at_the_feet) {
+    // Bones named like the body's (a pet's own spine) took these for a cape, and left them where their file
+    // has them: at the feet, the Jackal Pup as big as a pony. The boxes are worked out apart from the assembly
+    // (vertex in its stowed pose * inverse stow point * holster), against the holster: z is up when negative, y is backwards.
+    struct Want { const char* race; const char* gender; uint32_t skin; std::array<float, 3> lo, hi; };
+    const Want want[] = {
+        {"Sylvari", "Female", 7996, {-6.4f, -4.3f, -13.0f}, {6.5f, 12.3f, 22.3f}},      // Griffon Hatchling
+        {"Sylvari", "Female", 2350, {-19.8f, -3.9f, -27.0f}, {13.2f, 22.5f, 15.7f}},    // Zephyr Rucksack
+        {"Sylvari", "Female", 7755, {-5.5f, -3.4f, -11.2f}, {5.5f, 9.8f, 14.6f}},       // Jackal Pup
+        {"Sylvari", "Female", 8319, {-4.8f, -3.1f, -11.4f}, {5.5f, 7.8f, 8.3f}},        // Springer Kit
+        {"Sylvari", "Female", 2351, {-37.5f, -8.3f, -21.2f}, {36.1f, 18.7f, -0.7f}},    // Holographic Dragon Wings
+        {"Sylvari", "Female", 2375, {-7.0f, -3.9f, -11.7f}, {7.7f, 8.1f, 9.1f}},        // Toymaker's Bag: no stow point
+        {"Asura", "Male", 7755, {-4.6f, -2.8f, -9.4f}, {4.6f, 8.1f, 12.1f}},
+        {"Asura", "Male", 2350, {-16.5f, -3.2f, -22.5f}, {11.0f, 18.7f, 13.1f}},
+    };
+    for (const Want& w : want) {
+        const BackFit fit = wear_back(w.race, w.gender, w.skin);
+        CHECK(fit.on_holster);
+        for (size_t k = 0; k < 3; ++k) {
+            CHECK_NEAR(fit.lo[k], w.lo[k], 1.0f);
+            CHECK_NEAR(fit.hi[k], w.hi[k], 1.0f);
+        }
+        CHECK(fit.rest_off < 0.05f);
+    }
+    // A cape stays on the body's own bones.
+    const BackFit cape = wear_back("Norn", "Female", 10084);
+    CHECK(!cape.on_holster);
+    CHECK(std::fabs(cape.centre) < 3.0f);
+}
+
+CM_TEST(assemble, a_back_item_is_exported_in_the_pose_the_game_wears_it_in) {
+    // Each vertex against the pose worked out apart from the assembly: the start of the clip, by the file's own
+    // skin, then the file's stow point onto the holster, as the game view does it.
+    namespace granny = castlemist::granny;
+    struct Want { uint32_t skin; const char* clip; float moved; };
+    const Want want[] = {{7996, "StowedA", 10.0f},      // Griffon Hatchling: clings, was stretched out
+                         {13040, "stoweda08", 30.0f},   // Stellar Dragon Wings: folded, not the way in
+                         {2356, "stoweda08", 0.0f}};    // Toxic Spore: worn as it is in its file
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    for (const Want& w : want) {
+        ch::CharacterManifest man;
+        man.race = "Sylvari";
+        man.gender = "Female";
+        man.pieces.push_back(back_piece(w.skin));
+        AssemblyOptions opt;
+        opt.hide_covered_body = true;
+        opt.face_morphs = false;
+        opt.weapons = WeaponPlacement::None;
+        ModelPreview model;
+        CHECK(assemble_character_model(man, castlemist::test_ripper::real_dat(), model, opt).ok);
+        uint32_t file = 0;
+        const std::optional<ModelPreview> own = detail::load_piece_model(man.pieces[0], "SylvariFemale", file,
+                                                                         [&](uint32_t id) { return detail::load_model(dat, id); });
+        CHECK(own.has_value());
+        if (!own) return;
+        const granny::Anim* clip = nullptr;
+        for (const granny::Anim& a : own->animClips)
+            if (a.name == w.clip) clip = &a;
+        CHECK(clip != nullptr);
+        const ModelJoint *stow = nullptr, *holster = nullptr;
+        for (const ModelJoint& j : own->joints)
+            if (j.name == "actionpoint:CStowBack") stow = &j;
+        for (const ModelJoint& j : model.joints)
+            if (j.name == "actionpoint:CHolsterBack") holster = &j;
+        CHECK(stow && holster);
+        if (!clip || !stow || !holster) return;
+        std::vector<granny::PoseBone> bones;
+        for (const ModelJoint& j : own->joints) bones.push_back({j.name.c_str(), j.parent, j.localPos, j.localQuat, j.localScale, j.invWorld});
+        std::vector<granny::PoseXform> pose, rest;
+        granny::composePose(bones, clip, 0, pose);
+        granny::composePose(bones, nullptr, 0, rest);
+        // model -> bone, then compared there: the exported vertex measured from the holster.
+        const auto in = [](const ModelJoint& j, const std::array<double, 3>& p) {
+            std::array<double, 3> o{};
+            for (size_t c = 0; c < 3; ++c) o[c] = p[0] * j.invWorld[c] + p[1] * j.invWorld[4 + c] + p[2] * j.invWorld[8 + c] + j.invWorld[12 + c];
+            return o;
+        };
+        std::vector<GVertex> worn;
+        for (const ModelMeshCPU& mesh : model.meshes)
+            if (mesh.meshName == "Backpack") worn.insert(worn.end(), mesh.vertices.begin(), mesh.vertices.end());
+        size_t at = 0;
+        double worst = 0, moved = 0;
+        float off = 0;
+        for (const ModelMeshCPU& mesh : own->meshes)
+            for (const GVertex& v : mesh.vertices) {
+                if (at >= worn.size()) break;
+                std::array<double, 3> p{};
+                double total = 0;
+                for (int k = 0; k < 4; ++k) {
+                    if (v.bwt[k] <= 0) continue;
+                    float m[16];
+                    granny::skinMatrix(bones[v.bidx[k]], pose[v.bidx[k]], m);
+                    for (size_t c = 0; c < 3; ++c) p[c] += v.bwt[k] * (v.px * m[c] + v.py * m[4 + c] + v.pz * m[8 + c] + m[12 + c]);
+                    total += v.bwt[k];
+                }
+                for (double& c : p) c /= total;
+                const std::array<double, 3> game = in(*stow, p), was = in(*stow, {v.px, v.py, v.pz});
+                const GVertex& e = worn[at++];
+                const std::array<double, 3> got = in(*holster, {e.px, e.py, e.pz});
+                double d = 0, m = 0;
+                for (size_t c = 0; c < 3; ++c) d += (got[c] - game[c]) * (got[c] - game[c]), m += (got[c] - was[c]) * (got[c] - was[c]);
+                worst = std::max(worst, std::sqrt(d));
+                moved = std::max(moved, std::sqrt(m));
+                off = std::max(off, off_at_rest(model, e));
+            }
+        CHECK_EQ(at, worn.size());
+        CHECK(worst < 0.02);
+        CHECK(w.moved > 0 ? moved > w.moved : moved < 0.02);
+        CHECK(off < 0.05f);   // the exported bones stand where the geometry is
     }
 }
 
@@ -2259,7 +2551,9 @@ CM_TEST(assemble, a_helm_on_another_atlas_page_leaves_the_face_bare) {
                     face0.px.size(), painted, face_differ, helm_differ, helm0.px.size(), boots_differ, boots0.px.size());
         CHECK(face0.px.size() > 50000);
         CHECK_EQ(painted, size_t{0});
-        CHECK(on.materials == std::set<std::string>{"CharacterAtlas2"});  // moved off the first page
+        // Moved off the first page. The first helm's one plain mesh is see-through: a material of its own.
+        CHECK(on.materials == (helm == 0x1096D12D6D673ull ? std::set<std::string>{} : std::set<std::string>{"CharacterAtlas2"}));
+        CHECK(on.normals != face.normals);
         CHECK_EQ(on.normals.size(), size_t{1});                           // its lit copies too
         CHECK(face.materials == std::set<std::string>{"CharacterAtlas"});
         CHECK_EQ(face_differ, size_t{0});
@@ -2648,4 +2942,83 @@ CM_TEST(assemble, an_undressed_character_is_named_parts_on_one_atlas) {
         CHECK_EQ(mesh.meshName.rfind("Body_", 0), size_t{0});
     }
     CHECK(covered > 0);
+}
+
+// CharacterComposer: one piece changed after another gives what a fresh assembly gives, in less time.
+CM_TEST(assemble, the_composer_builds_the_same_character_as_a_fresh_assembly) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto comp = load_composite(archive);
+    CHECK(comp.has_value());
+    std::map<unsigned, std::vector<uint64_t>> kit;   // by composite type, dyeable ones
+    for (const auto& fd : comp->race("HumanFemale")->file_data_entries)
+        if (fd.mesh_base && fd.texture_base && fd.mask_dye[0] && fd.mask_dye[1]) kit[fd.type].push_back(fd.token);
+    CHECK(kit[8].size() > 3 && kit[9].size() > 3 && kit[11].size() > 3 && kit[12].size() > 3);
+    const auto dye = [](float hue) {
+        ch::ManifestDye d;
+        d.slot = 0, d.color_id = 5, d.shift = ch::DyeShift{10, 1.2f, hue, 0.6f, 1};
+        return d;
+    };
+    ch::CharacterManifest m;
+    m.race = "Human", m.gender = "Female";
+    m.pieces = {armor("Helm", "Helm", kit[11][1]), armor("Coat", "Coat", kit[9][1]), armor("Leggings", "Leggings", kit[12][1]),
+                armor("Boots", "Boots", kit[8][1])};
+    ch::ManifestPiece sword;
+    sword.slot = "WeaponA1", sword.skin_type = "Weapon", sword.file_ids = {2163020};
+    m.pieces.push_back(sword);
+    AssemblyOptions opt;
+    opt.hide_covered_body = opt.keep_covered_body = opt.game_materials = true;
+    opt.animations = true;
+    opt.clip_prefixes = {"ugmidle"};
+
+    CharacterComposer composer;
+    const auto step = [&](const char* what) {
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        ModelPreview fresh, kept;
+        const AssemblyReport a = assemble_character_model(m, dat, fresh, opt);
+        const auto t1 = clock::now();
+        const AssemblyReport b = composer.compose(m, dat, kept, opt);
+        const auto t2 = clock::now();
+        const auto ms = [](auto d) { return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()); };
+        std::printf("    %s: fresh %d ms, composer %d ms\n", what, ms(t1 - t0), ms(t2 - t1));
+        CHECK(a.ok && b.ok);
+        CHECK_EQ(a.parts.size(), b.parts.size());
+        for (size_t i = 0; i < std::min(a.parts.size(), b.parts.size()); ++i) {
+            CHECK_EQ(a.parts[i].name, b.parts[i].name);
+            CHECK_EQ(a.parts[i].status, b.parts[i].status);
+            CHECK_EQ(a.parts[i].mesh, b.parts[i].mesh);
+        }
+        CHECK(a.warnings == b.warnings);
+        CHECK_EQ(fresh.joints.size(), kept.joints.size());
+        CHECK_EQ(fresh.animClips.size(), kept.animClips.size());
+        CHECK_EQ(fresh.meshes.size(), kept.meshes.size());
+        for (size_t i = 0; i < std::min(fresh.meshes.size(), kept.meshes.size()); ++i) {
+            const auto &x = fresh.meshes[i], &y = kept.meshes[i];
+            CHECK_EQ(x.meshName, y.meshName);
+            CHECK(x.indices == y.indices);
+            CHECK_EQ(x.vertices.size(), y.vertices.size());
+            CHECK(std::equal(x.vertices.begin(), x.vertices.end(), y.vertices.begin(), y.vertices.end(), [](const GVertex& p, const GVertex& q) {
+                return p.px == q.px && p.py == q.py && p.pz == q.pz && p.u == q.u && p.v == q.v;
+            }));
+        }
+        CHECK_EQ(fresh.textures.size(), kept.textures.size());
+        for (size_t i = 0; i < std::min(fresh.textures.size(), kept.textures.size()); ++i) CHECK(fresh.textures[i].rgba == kept.textures[i].rgba);
+    };
+    step("first");
+    m.pieces[1] = armor("Coat", "Coat", kit[9][3]);
+    step("another coat");
+    m.pieces[1].dyes = {dye(120)};
+    step("a dye");
+    m.pieces.erase(m.pieces.begin());
+    step("no helm");
+    m.pieces.pop_back();
+    step("no sword");
+    opt.weapons = WeaponPlacement::Hands;
+    m.pieces.push_back(sword);
+    m.pieces[0] = armor("Coat", "Coat", kit[9][1]);
+    step("the first coat, a sword in hand");
+    composer.clear();
+    step("after clear");
 }

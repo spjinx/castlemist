@@ -16,6 +16,19 @@
 
 using namespace castlemist::render;
 
+// Nearer than the game's own switch distances a prop keeps the game's finer LOD, measured to its edge.
+CM_TEST(world_ingame, lod_keeps_the_games_distances) {
+    const float at[2] = {3500, 7500};
+    CHECK_EQ(game_lod(100, 1000.0f * 1000.0f, 4), 1);
+    CHECK_EQ(game_lod(100, 1000.0f * 1000.0f, 4, at), 0);
+    CHECK_EQ(game_lod(100, 5000.0f * 5000.0f, 4, at), 1);
+    CHECK_EQ(game_lod(100, 9000.0f * 9000.0f, 4, at), 2);
+    CHECK_EQ(game_lod(6000, 9000.0f * 9000.0f, 4, at), 0);     // a big one whose wall is 3000 off
+    CHECK_EQ(game_lod(10, 2000.0f * 2000.0f, 4, at), 3);       // a speck
+    const float now[2] = {0, 0};
+    CHECK_EQ(game_lod(10, 40.0f * 40.0f, 4, now), 0);          // never coarser than by its size
+}
+
 CM_TEST(world_ingame, lod_follows_screen_size) {
     // radius 10: 0.20 of the distance at 50, 0.06 at ~167, 0.02 at 500.
     CHECK_EQ(game_lod(10, 40.0f * 40.0f, 4), 0);

@@ -85,5 +85,6 @@ CM_TEST(extract_map_shadow, a_big_picture_says_its_scale) {
     const ExtractedEntry e = preview(ShadowBytes(8, 1, 5120, 4096, 1024, 1024, tiles).bytes);
     CHECK(e.kind == PreviewKind::Image);
     CHECK_EQ(e.preview_width, 2560u);
-    CHECK(e.preview_format_label.find("1/2 of 5120 x 4096") != std::string::npos);
+    CHECK(e.preview_format_label.find("1/2 size") != std::string::npos);
+    CHECK(says(e.preview_note, "5120 x 4096"));
 }

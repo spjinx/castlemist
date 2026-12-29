@@ -27,6 +27,7 @@
     <Compile Include="../Castlemist/Editor/RefreshPlan.cs" />
     <Compile Include="../Castlemist/Editor/PoiyomiShaders.cs" />
     <Compile Include="../Castlemist/Editor/GW2ParticleMath.cs" />
+    <Compile Include="../Castlemist/Editor/GW2LightMath.cs" />
     <Compile Include="../Castlemist/Editor/DefineRules.cs" />
     <Compile Include="../CastlemistSkillFx/Editor/SkillFxFiles.cs" />
     <Compile Include="../Castlemist/Editor/AvatarHumanoidMap.cs" />

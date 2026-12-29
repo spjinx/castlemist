@@ -23,26 +23,18 @@
 
 namespace castlemist::render {
 
-void TextureCache::add(ID3D11Device* dev, const CappedTexture& t) {
-    if (!dev || t.fileId == 0) return;
-    Entry& e = map_[t.fileId];
-    if (e.state != State::Unknown) return;   // once per fileId
-    auto fail = [&] {
-        e = Entry{};
-        e.state = State::Failed;
-        ++failed_;
-    };
+bool TextureCache::Tex::make(ID3D11Device* dev, const CappedTexture& t) {
     const size_t levels = t.mips.size();
-    if (levels == 0 || t.width <= 0 || t.height <= 0 || levels > D3D11_REQ_MIP_LEVELS) return fail();
+    if (levels == 0 || t.width <= 0 || t.height <= 0 || levels > D3D11_REQ_MIP_LEVELS) return false;
     std::vector<D3D11_SUBRESOURCE_DATA> init(levels);
-    size_t bytes = 0;
+    size_t sum = 0;
     for (size_t i = 0; i < levels; ++i) {
         const int w = std::max(1, t.width >> i), h = std::max(1, t.height >> i);
         const size_t want = static_cast<size_t>(w) * h * 4;
-        if (t.mips[i].size() != want) return fail();
+        if (t.mips[i].size() != want) return false;
         init[i].pSysMem = t.mips[i].data();
         init[i].SysMemPitch = static_cast<UINT>(w) * 4;
-        bytes += want;
+        sum += want;
     }
     D3D11_TEXTURE2D_DESC td{};
     td.Width = static_cast<UINT>(t.width);
@@ -53,27 +45,89 @@ void TextureCache::add(ID3D11Device* dev, const CappedTexture& t) {
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_IMMUTABLE;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev->CreateTexture2D(&td, init.data(), &e.tex))) return fail();
+    if (FAILED(dev->CreateTexture2D(&td, init.data(), &tex))) return false;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = static_cast<UINT>(levels);
     sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (FAILED(dev->CreateShaderResourceView(e.tex.Get(), &sd, &e.unorm))) return fail();
+    if (FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, &unorm))) return false;
     sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    if (FAILED(dev->CreateShaderResourceView(e.tex.Get(), &sd, &e.srgb))) return fail();
+    if (FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, &srgb))) return false;
+    bytes = sum;
+    return true;
+}
+
+void TextureCache::add(ID3D11Device* dev, const CappedTexture& t) {
+    if (!dev || t.fileId == 0) return;
+    Entry& e = map_[t.fileId];
+    if (e.state != State::Unknown) return;   // once per fileId
+    if (!e.base.make(dev, t)) {
+        e = Entry{};
+        e.state = State::Failed;
+        ++failed_;
+        return;
+    }
     e.state = State::Ready;
+    e.size = std::max(t.width, t.height);
     e.info.hasCutout = t.hasCutout;
     e.info.looksLikeEffect = t.looksLikeEffect;
     e.info.darkCoverage = dark_coverage(t.mips[0]);
     e.info.solidWhite = solid_white_mask(t.mips[0], t.width, t.height);
     ++ready_;
-    bytes_ += bytes;
+    bytes_ += e.base.bytes;
+}
+
+std::vector<uint32_t> TextureCache::plan_sharp(const std::vector<uint32_t>& want, size_t budget) {
+    std::vector<uint32_t> load;
+    std::unordered_set<uint32_t> keep;
+    size_t use = 0, coming = 0;
+    for (uint32_t id : want) {
+        const auto it = map_.find(id);
+        if (it == map_.end() || it->second.state != State::Ready || it->second.finest || keep.count(id)) continue;
+        const Entry& e = it->second;
+        const size_t need = e.sharpBytes ? e.sharpBytes : 4 * e.base.bytes;   // twice the size until it is seen
+        if (use + need > budget) break;
+        use += need;
+        keep.insert(id);
+        if (e.sharp.tex) continue;
+        load.push_back(id);
+        coming += need;
+    }
+    for (auto& [id, e] : map_) {
+        if (sharpBytes_ + coming <= budget) break;
+        if (!e.sharp.tex || keep.count(id)) continue;
+        sharpBytes_ -= e.sharp.bytes;
+        --sharp_;
+        e.sharp = Tex{};
+    }
+    return load;
+}
+
+void TextureCache::add_sharp(ID3D11Device* dev, const CappedTexture& t, size_t budget) {
+    const auto it = map_.find(t.fileId);
+    if (!dev || it == map_.end() || it->second.state != State::Ready || it->second.sharp.tex) return;
+    Entry& e = it->second;
+    Tex x;
+    const bool larger = std::max(t.width, t.height) > e.size;
+    if (larger && sharpBytes_ + t.bytes() > budget) {
+        e.sharpBytes = t.bytes();
+        return;
+    }
+    if (!larger || !x.make(dev, t)) {
+        e.finest = true;
+        return;
+    }
+    e.sharp = std::move(x);
+    e.sharpBytes = e.sharp.bytes;
+    sharpBytes_ += e.sharp.bytes;
+    ++sharp_;
 }
 
 ID3D11ShaderResourceView* TextureCache::srv(uint32_t fileId, bool srgb) const {
     const auto it = map_.find(fileId);
     if (it == map_.end() || it->second.state != State::Ready) return nullptr;
-    return srgb ? it->second.srgb.Get() : it->second.unorm.Get();
+    const Tex& t = it->second.sharp.tex ? it->second.sharp : it->second.base;
+    return srgb ? t.srgb.Get() : t.unorm.Get();
 }
 
 TextureCache::Info TextureCache::info(uint32_t fileId) const {
@@ -88,8 +142,8 @@ TextureCache::State TextureCache::state(uint32_t fileId) const {
 
 void TextureCache::clear() {
     map_.clear();
-    ready_ = failed_ = 0;
-    bytes_ = 0;
+    ready_ = failed_ = sharp_ = 0;
+    bytes_ = sharpBytes_ = 0;
 }
 
 std::vector<uint32_t> world_texture_ids(const castlemist::world::WorldScene& s, const WorldMaterialSettings& cfg) {
@@ -189,7 +243,6 @@ std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& 
          "blend (spec, not in the note)",
          s.srgbColourTextures ? on : off);
     out.emplace_back("all animated props start at t = 0 and loop: UNPROVEN (note \xc2\xa7" "5)");
-    out.emplace_back("pickerSolid byte order: UNPROVEN, solid pages use the stored bytes as RGBA (note \xc2\xa7" "1.6)");
     out.emplace_back("water preset k pairs with lighting preset k: UNPROVEN (note \xc2\xa7" "6)");
     out.emplace_back("dark decals: castlemist's choice, a Clip texture whose visible texels (alpha >= 64) are all black "
                      "(<= 16) blends on its alpha instead; castlemist's own rule, measured on AMAT 58246's decals in "
@@ -202,8 +255,29 @@ std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& 
 
 namespace eg = castlemist::exportgltf;
 
+namespace {
+/// Multiplies what is there by twice a normal map's light (profile fx-multiply-bump).
+bool is_relief(const ModelMaterialCPU& mat) {
+    const uint64_t state = mat.hasRenderState ? mat.renderState : mat.blendWord.value_or(0);
+    return (mat.hasRenderState || mat.blendWord) &&
+           eg::decode_blend(state, true, false, false).preset == eg::BlendPreset::Multiplicative2x &&
+           eg::profile_for(mat, state).diffuseUse == "normal-map";
+}
+constexpr uint32_t kReliefWithColour = 3718974;   // its light also takes a second texture and a fade: not drawn
+}  // namespace
+
+int drawn_texture(const ModelMaterialCPU& mat, uint8_t& uv) {
+    if (is_relief(mat)) {
+        if (mat.materialFile == kReliefWithColour) return -1;
+        if (mat.diffuseTex < 0) { uv = mat.normalUv; return mat.normalTex; }
+    }
+    uv = mat.diffuseUv;
+    return mat.diffuseTex;
+}
+
 WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, bool diffuseLooksLikeEffect,
                             bool diffuseDarkCoverage) {
+    if (is_relief(mat)) return WorldAlpha::Relief;
     const bool isEffect = mat.isEffect || (!mat.hasRenderState && diffuseLooksLikeEffect);
     const eg::BlendInfo b = eg::decode_blend(mat.renderState, mat.hasRenderState, isEffect,
                                              eg::alpha_tested(eg::profile_for(mat, mat.renderState)));
@@ -214,8 +288,17 @@ WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, 
         if (mat.blendWord) {
             const eg::BlendPreset p = eg::decode_blend(*mat.blendWord, true, false, false).preset;
             if (p == eg::BlendPreset::Additive || p == eg::BlendPreset::SoftAdditive) return WorldAlpha::Additive;
+            if (p == eg::BlendPreset::Multiplicative) return WorldAlpha::Multiply;   // DstColor / Zero
+            if (p == eg::BlendPreset::Multiplicative2x) return WorldAlpha::Multiply2x;
+            // SrcAlpha or One / InvSrcAlpha over a texture with holes: a fire or a decal with soft
+            // edges. Cut at 0.25 it was hard white shreds. The textures drawn with One hold their
+            // colour times their alpha already (AMAT 977200, 19116): once more made dark rims.
+            if (diffuseHasCutout && p == eg::BlendPreset::Fade) return WorldAlpha::Blend;
+            if (diffuseHasCutout && p == eg::BlendPreset::Transparent) return WorldAlpha::Premultiplied;
             solid = p == eg::BlendPreset::Opaque;
         }
+        // Holes in the alpha of a solid material whose shaders never cut: a mask, not holes.
+        if (solid && mat.neverCut) return WorldAlpha::Opaque;
         // A clip that keeps only black texels can only be a darkening decal
         // (ruling P7: Queensdale's AMAT 58246 decals, rgb 0 under soft alpha,
         // drew as solid black splats): blend it on its alpha instead.
@@ -239,6 +322,10 @@ WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, 
     }
 }
 
+bool word_blends(const ModelMaterialCPU& mat) {
+    return mat.blendWord && eg::decode_blend(*mat.blendWord, true, false, false).preset != eg::BlendPreset::Opaque;
+}
+
 void uv_scroll_offset(const ModelTexTransformCPU& t, double seconds, float unitSeconds, float out[2]) {
     out[0] = out[1] = 0;
     if (!(unitSeconds > 0)) return;
@@ -255,14 +342,15 @@ std::vector<PropMaterial> prop_materials(const ModelPreview& m, int* stillEntrie
         if (stillEntries)
             for (const ModelTexTransformCPU& t : mat.texTransforms)
                 if (!tex_transform_animates(t)) ++*stillEntries;
-        if (mat.diffuseTex < 0 || static_cast<size_t>(mat.diffuseTex) >= m.textures.size() || mat.diffuseUv > 1)
-            continue;
-        out[i].diffuseFileId = m.textures[static_cast<size_t>(mat.diffuseTex)].fileId;
-        out[i].uvSet = mat.diffuseUv;
+        uint8_t uv = 0;
+        const int tex = drawn_texture(mat, uv);
+        if (tex < 0 || static_cast<size_t>(tex) >= m.textures.size() || uv > 1) continue;
+        out[i].diffuseFileId = m.textures[static_cast<size_t>(tex)].fileId;
+        out[i].uvSet = uv;
         out[i].textured = true;
         for (size_t k = 0; k < mat.texTransforms.size(); ++k) {   // the diffuse's own UV set only
             const ModelTexTransformCPU& t = mat.texTransforms[k];
-            if (t.uvIndex != mat.diffuseUv || !tex_transform_animates(t)) continue;
+            if (t.uvIndex != uv || !tex_transform_animates(t)) continue;
             out[i].scroll = static_cast<int>(k);
             out[i].scrollRate[0] = t.scroll[0];
             out[i].scrollRate[1] = t.scroll[1];

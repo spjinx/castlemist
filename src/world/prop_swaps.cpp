@@ -39,6 +39,16 @@ PropBlit effective_blit(const BlitSlots& slots, const PropBlit& blit) {
     return out;
 }
 
+std::array<uint8_t, 4> placed_color(const uint8_t c[4]) {
+    const bool neutral = c[0] == 0x80 && c[1] == 0x80 && c[2] == 0x80 && c[3] == 0x80;
+    return neutral ? std::array<uint8_t, 4>{} : std::array<uint8_t, 4>{c[0], c[1], c[2], c[3]};
+}
+
+std::array<float, 4> model_color(const std::array<uint8_t, 4>& c) {
+    if (c == std::array<uint8_t, 4>{}) return {0.5f, 0.5f, 0.5f, 0.5f};
+    return {c[2] / 255.0f, c[1] / 255.0f, c[0] / 255.0f, c[3] / 255.0f};
+}
+
 PropSwaps prop_swaps(const WorldScene& s) {
     PropSwaps out;
     out.ofProp.assign(s.props.size(), -1);
@@ -47,9 +57,9 @@ PropSwaps prop_swaps(const WorldScene& s) {
     for (size_t i = 0; i < s.props.size(); ++i) {
         const PropInstance& p = s.props[i];
         if (p.model >= s.models.size()) continue;
-        PropSwap b{p.model, {}, p.constants};
+        PropSwap b{p.model, {}, p.constants, placed_color(p.color), p.animSequence, {}};
         std::copy(std::begin(p.blit), std::end(p.blit), b.blit.begin());
-        if (b.constants.empty() && b.blit == PropBlit{}) continue;
+        if (b == PropSwap{p.model}) continue;
         const auto [it, fresh] = seen.try_emplace(b, static_cast<int32_t>(out.sets.size()));
         if (fresh) {
             out.ofModel[p.model].push_back(static_cast<uint32_t>(out.sets.size()));

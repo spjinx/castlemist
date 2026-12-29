@@ -16,6 +16,15 @@ namespace castlemist::npc {
 
 namespace {
 
+/// How one model is loaded here: on all cores, for no other loads beside it.
+ModelLoadOptions one_model(const std::atomic<bool>* cancel = nullptr) {
+    ModelLoadOptions lo;
+    lo.parallel = true;
+    lo.clothMeshes = true;
+    if (cancel) lo.stop = [cancel] { return cancel->load(); };
+    return lo;
+}
+
 // A race-body NPC's look as Character Ripper inputs; nullopt with a "look N: why" note when unresolvable.
 std::optional<NpcAssembly> resolve_look(Gw2Dat& dat, const NpcRecord& r, size_t look, std::vector<std::string>& notes) {
     std::string why;
@@ -100,9 +109,10 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
     res.notes = base_notes(r);
     std::vector<ClipInfo> clips;
     std::vector<WrittenWeapon> weapons;
+    bool made = false;
     try {
         res.folder = out_dir / export_folder_name(r);
-        std::filesystem::create_directories(res.folder);
+        made = std::filesystem::create_directories(res.folder);
     } catch (const std::exception& e) {
         res.notes.push_back(std::string("folder: ") + e.what());
         return res;
@@ -111,7 +121,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
     // Loads one model and writes it; returns true when the glb was written. Fills `clips` when asked.
     auto write_model = [&](uint32_t model, const std::string& file, std::vector<ClipInfo>* out_clips) {
         try {
-            std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, model);
+            std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, model, one_model(options.cancel));
             if (!m) {
                 res.notes.push_back(file + ": model failed to load");
                 return false;
@@ -119,7 +129,10 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
             if (out_clips)
                 for (const auto& c : m->animClips) out_clips->push_back({c.name, c.duration});
             const auto path = (res.folder / file).u8string();
-            auto er = exportgltf::export_model_gltf(*m, std::string(path.begin(), path.end()));
+            exportgltf::GltfExportOptions gopts;
+            gopts.cancel = options.cancel;
+            gopts.unmirror = true;
+            auto er = exportgltf::export_model_gltf(*m, std::string(path.begin(), path.end()), gopts);
             res.missingTextures.insert(res.missingTextures.end(), er.missingTextures.begin(),
                                        er.missingTextures.end());
             if (!er.ok) {
@@ -144,6 +157,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
             if (as) {
                 as->options.hide_covered_body = options.hide_covered_body;
                 as->options.painted_skin = true;  // an NPC looks as it does in game
+                as->options.cancel = options.cancel;
                 // The ripper leaves aquatic pieces off the land body itself (assemble.cpp worn_slots), so none are dropped here.
                 ripper::AssemblyReport rep = ripper::assemble_character(
                     as->manifest, dat.file_info.file_path, (res.folder / "body.glb").string(), as->options);
@@ -168,10 +182,17 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
         }
     }
     for (const Weapon& w : r.weapons) {
+        if (options.cancel && options.cancel->load()) break;
         if (w.model == 0) continue;
         std::string file = "weapon_" + std::to_string(w.slot) + ".glb";
         bool written = write_model(w.model, file, nullptr);
         weapons.push_back({w, written ? file : std::string()});
+    }
+    if (options.cancel && options.cancel->load()) {
+        res.notes.push_back("export cancelled");
+        std::error_code ec;
+        if (made) std::filesystem::remove(res.folder, ec);   // only when nothing is in it
+        return res;
     }
 
     try {
@@ -205,7 +226,7 @@ NpcModel npc_model(Gw2Dat& dat, const NpcRecord& r, size_t look, bool whole_body
     NpcModel res;
     try {
         if (r.model != 0) {
-            res.model = load_model_by_fileid(dat, r.model);
+            res.model = load_model_by_fileid(dat, r.model, one_model());
             if (!res.model) res.notes.push_back("model " + std::to_string(r.model) + ": failed to load");
             return res;
         }

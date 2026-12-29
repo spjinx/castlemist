@@ -6,7 +6,7 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 
 | Command | Does |
 | --- | --- |
-| `audio-extract --dat $dat --file-ids 184774,184775 --out-dir audio` | saves sounds as files |
+| `audio-extract --dat $dat --file-ids 11571,11572 --out-dir audio` | saves sounds as files |
 | `voice-export --dat $dat --voice-id 123456 --out line` | saves one spoken line |
 | `music-list --dat $dat --template $tpl --contains boss` | lists music playlists |
 | `soundscan --dat $dat --template $tpl --contains waypoint` | finds sound scripts by name |
@@ -26,7 +26,7 @@ Reading encrypted text needs string keys. See
 ## Cinematics
 
 ```powershell
-.\gw2dat_cli.exe cinematic-tracks --dat $dat --file-id 184788
+.\gw2dat_cli.exe cinematic-tracks --dat $dat --file-id 47718
 ```
 
 The default JSON lists each sequence, group and track with its curve and flag keys.

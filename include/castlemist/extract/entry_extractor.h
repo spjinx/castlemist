@@ -68,6 +68,8 @@ struct ExtractedEntry {
     std::vector<uint8_t> compressed;
     /// @brief Fully decompressed file bytes ("after") -- exactly what "Export Decompressed" writes.
     std::vector<uint8_t> decompressed;
+    /// @brief Why the bytes cannot be trusted: a stored checksum does not match. Empty when all do.
+    std::string damage;
 
     PreviewKind kind = PreviewKind::None; ///< Which surface the preview tab should show.
     bool is_image = false;                ///< `kind == PreviewKind::Image`; kept for existing call sites.
@@ -323,12 +325,18 @@ std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id
 ///        trace picks), read once per (file, material token). Thread-safe; one per map load.
 class MaterialBlendWords {
 public:
-    /// Empty when the file does not resolve or has no colour effect.
-    std::optional<uint64_t> get(Gw2Dat& dat, uint32_t amatFile, uint64_t materialToken);
+    struct Word {
+        std::optional<uint64_t> state;   ///< empty when the file does not resolve or has no colour effect
+        bool modelColor = false;         ///< the effect's shaders read ModelColor
+        bool modelColorAll = false;      ///< ... and it colours the whole texture (placement_colours_all)
+        std::shared_ptr<const castlemist::extract::ColorLayerRules> layers;   ///< its colour layers; never null once read
+        bool neverCut = false;           ///< its shaders never discard by a texture (ModelMaterialCPU::neverCut)
+    };
+    Word get(Gw2Dat& dat, uint32_t amatFile, uint64_t materialToken);
 
 private:
     std::mutex mutex_;
-    std::map<std::pair<uint32_t, uint64_t>, std::optional<uint64_t>> words_;
+    std::map<std::pair<uint32_t, uint64_t>, Word> words_;
 };
 
 /// @brief How a model is loaded.
@@ -350,8 +358,26 @@ struct ModelLoadOptions {
     ///        view and the single-model exports. Off for maps, worlds and the character
     ///        ripper, whose meshes carry keys of their own.
     bool blendShapes = false;
-    /// @brief With wantGame false: fill ModelMaterialCPU::blendWord through this cache.
+    /// @brief true = the model's cloth is among its meshes, in the shape it rests in
+    ///        (extract/cloth_mesh.h): the model view and whatever shows or exports one model. Off for
+    ///        maps and worlds, which add it themselves (exportgltf::append_cloth_meshes), and for the
+    ///        character ripper. ModelPreview::clothPieces has the pieces either way.
+    bool clothMeshes = false;
+    /// @brief Fill ModelMaterialCPU::colorLayers through this cache, and with wantGame false also blendWord,
+    ///        modelColor and neverCut.
     MaterialBlendWords* blendWords = nullptr;
+    /// @brief The named set of materials to take (MODL permutations[], token64); 0, or a name
+    ///        the model does not have: its first set.
+    uint64_t permutation = 0;
+    /// @brief true = read this model's textures and animation files on several threads: for one
+    ///        file opened by itself. Off for loaders that already run many models at once.
+    bool parallel = false;
+    /// @brief false = no see-through surfaces (extract/see_through.h): for a load whose pictures
+    ///        nobody looks at (a skeleton, its particles). They cost up to seconds. Needs wantGame
+    ///        and decodeTextures.
+    bool bakeSurfaces = true;
+    /// @brief Asked while the surfaces are baked, from several threads: true = the model is not wanted any more.
+    std::function<bool()> stop;
 };
 
 /// @brief As the bool overload, with explicit options.

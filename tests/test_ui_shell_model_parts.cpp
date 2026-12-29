@@ -112,6 +112,10 @@ CM_TEST(shell_model_parts, lists_the_parts_and_takes_the_choices) {
     auto m = std::make_shared<ModelPreview>();
     m->meshes = {triangle(0, "oven"), triangle(3, ""), triangle(4, "")};
     m->meshes[2].visBone = 9;
+    m->meshes[0].vertices.resize(5);   // four corners in use, three at LOD 1
+    m->meshes[0].vertexCount = 5;
+    m->meshes[0].indices = {0, 1, 2, 1, 2, 3};
+    m->meshes[0].lodIndices = {{0, 1, 2}};
     castlemist::granny::Anim clip;
     clip.name = "open";
     clip.valid = true;
@@ -124,6 +128,13 @@ CM_TEST(shell_model_parts, lists_the_parts_and_takes_the_choices) {
     CHECK_EQ(shown(parts), std::string("111"));
     CHECK(!parts[0].name.empty() && parts[0].mesh == L"mesh 0");
     CHECK(parts[1].name == L"Mesh 1" && parts[1].mesh.empty());
+    CHECK_EQ(parts[0].vertices, 4);
+    CHECK_EQ(parts[1].vertices, 3);
+    r::set_lod_level(1);
+    CHECK_EQ(shell::model_parts()[0].vertices, 3);
+    r::set_lod_level(0);
+    CHECK_EQ(r::submesh_vertices(0, 2), 0);
+    CHECK_EQ(r::submesh_vertices(-1, 0), 0);
 
     r::set_animation(0);
     r::set_anim_time(1.5f);
@@ -145,6 +156,37 @@ CM_TEST(shell_model_parts, lists_the_parts_and_takes_the_choices) {
     other->meshes = {triangle(0, ""), triangle(1, "")};
     app.show(other);
     CHECK_EQ(shown(shell::model_parts()), std::string("11"));
+}
+
+// A winged mount (2245424) whose cloth was in neither view: a part like the others, in both.
+CM_TEST(shell_model_parts, cloth_is_a_part_in_both_views) {
+    Gw2Dat& dat = parts_dat();
+    if (!hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    PartsApp app;
+    const uint32_t row = FIXTURE_ROW(dat, 2245424, "MODL");
+    const std::shared_ptr<ModelPreview> cape = extract_entry(dat, row).model;
+    CHECK(cape != nullptr);
+    app.show(cape);
+    std::vector<shell::ModelPart> parts = shell::model_parts();
+    CHECK_EQ(parts.size(), cape->meshes.size());
+    CHECK_EQ(cape->clothPieces.size(), size_t(3));
+    const size_t big = parts.size() - 3;
+    CHECK(parts[big].name.find(L"cloth") != std::wstring::npos);
+    CHECK_EQ(parts[big].vertices, 13320);
+    CHECK(parts[big].shown);
+    const uint32_t slot = r::part_slot(static_cast<int>(big));
+
+    app.game = test_window();
+    CHECK(gv::initialize(app.game));
+    std::string error;
+    CHECK(gv::set_model(dat, row, error));
+    for (size_t i = big; i < parts.size(); ++i) CHECK_EQ(gv::part_state(r::part_slot(static_cast<int>(i))), 1);
+    app.state->bgfx_view_active = true;
+    shell::show_model_part(static_cast<int>(big), false);
+    CHECK_EQ(gv::part_state(slot), 0);
+    CHECK(!r::part_shown(static_cast<int>(big)));
+    shell::reset_model_parts();
+    CHECK_EQ(gv::part_state(slot), 1);
 }
 
 CM_TEST(shell_model_shapes, lists_the_files_shapes_and_moves_only_the_picture) {

@@ -10,6 +10,7 @@
 #include "castlemist/character/resolver.h"
 #include "castlemist/format/composite.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -404,6 +405,21 @@ CM_TEST(fetch, fetch_character_end_to_end) {
         if (p.status == PieceStatus::Ok) ++ok;
     }
     CHECK(ok > 0);
+    // Of the tab that is read: the active one has none that shows, the other has one in its helm.
+    CHECK(r.infusions == std::vector<uint32_t>({87218, 49433, 49428}));
+    CHECK_EQ(fetch_character(api, "Test Character", 2, a).infusions.front(), 101199u);
+}
+
+CM_TEST(fetch, worn_infusions_leaves_out_what_does_not_show) {
+    EquipmentTab t;
+    const auto put = [&](const char* slot, std::vector<uint32_t> ids) {
+        EquipmentEntry e;
+        e.slot = slot;
+        e.infusions = std::move(ids);
+        t.equipment.push_back(e);
+    };
+    put("HelmAquatic", {1}), put("Coat", {5, 6}), put("WeaponA1", {7}), put("WeaponB1", {2}), put("WeaponAquaticA", {3}), put("Ring1", {5, 8});
+    CHECK(worn_infusions(t) == std::vector<uint32_t>({5, 6, 7, 8}));
 }
 
 CM_TEST(fetch, fetch_missing_tab_throws) {

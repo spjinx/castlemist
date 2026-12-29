@@ -127,8 +127,8 @@ CM_TEST(world_audio, audi_ambient_regions_deps) {
     CHECK(!Extractor(make_packfile("watr", 1, {}), t).parseMapAudio().present);   // no audi chunk
 }
 
-// dcal v10: transform, material, texture filenames, propIds, projection, id; no stored mesh -> a +-extents box.
-CM_TEST(world_audio, dcal_decal_and_extents_box) {
+// dcal v10: transform, material, texture filenames, propIds, projection, id; no stored mesh (what is made of it: world_decals).
+CM_TEST(world_audio, dcal_decal) {
     json t;
     t["chunks"]["dcal"]["10"] = "TDecals";
     t["types"]["TDecals"]["fields"] = json::array({arrayOf("decals", "TDecal")});
@@ -168,34 +168,6 @@ CM_TEST(world_audio, dcal_decal_and_extents_box) {
     CHECK_EQ(dc.projection, uint8_t(1));
     CHECK_EQ(dc.id, uint64_t(0x0102030405060708ull));
     CHECK(dc.positions.empty());
-
-    castlemist::world::Cell c;
-    c.origin[0] = 50; c.origin[1] = 50; c.origin[2] = 0;
-    bool stored = true;
-    const eg::CellMesh m = eg::build_decal_mesh(dc, c, &stored);
-    CHECK(!stored);
-    CHECK_EQ(m.vertices(), size_t(24));
-    CHECK_EQ(m.idx.size(), size_t(36));
-    CHECK_EQ(m.uv.size(), size_t(48));
-    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
-    for (size_t i = 0; i < m.vertices(); ++i)
-        for (int k = 0; k < 3; ++k) { lo[k] = std::fmin(lo[k], m.pos[i * 3 + k]); hi[k] = std::fmax(hi[k], m.pos[i * 3 + k]); }
-    CHECK(std::fabs(lo[0] - 45.f) < 1e-4f && std::fabs(hi[0] - 55.f) < 1e-4f);    // 100 +- 5 - 50
-    CHECK(std::fabs(lo[1] - 144.f) < 1e-4f && std::fabs(hi[1] - 156.f) < 1e-4f);  // 200 +- 6 - 50
-    CHECK(std::fabs(lo[2] + 17.f) < 1e-4f && std::fabs(hi[2] - -3.f) < 1e-4f);    // -10 +- 7
-
-    // A stored mesh wins over the box (map space minus the cell origin).
-    auto withMesh = dc;
-    withMesh.positions = {50, 50, 0, 60, 50, 0, 50, 60, 0};
-    withMesh.indices = {0, 1, 2};
-    const eg::CellMesh s = eg::build_decal_mesh(withMesh, c, &stored);
-    CHECK(stored);
-    CHECK_EQ(s.vertices(), size_t(3));
-    CHECK_EQ(s.pos[3], 10.f);
-    // A non-finite number: no mesh.
-    auto bad = dc;
-    bad.extents[0] = NAN;
-    CHECK_EQ(eg::build_decal_mesh(bad, c).vertices(), size_t(0));
 }
 
 // msn interestPoint, area polygon / volume, surf attributes.

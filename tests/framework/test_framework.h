@@ -258,26 +258,29 @@ private:
     } while (0)
 
 /// @brief Assert `a == b`, printing both values on failure.
+///
+/// The two are arguments of a call, not references of a block: `f().list.at(0)` lives as long as
+/// f()'s result, and that ends with the statement that made it.
 #define CHECK_EQ(a, b)                                                              \
     do {                                                                            \
-        const auto& _a = (a);                                                       \
-        const auto& _b = (b);                                                       \
-        if (!(_a == _b))                                                            \
-            ::castlemist::test::fail(__FILE__, __LINE__,                            \
+        [](const auto& _a, const auto& _b) {                                        \
+            if (!(_a == _b))                                                        \
+                ::castlemist::test::fail(__FILE__, __LINE__,                        \
                             std::string(#a " == " #b "\n      left  = ") +          \
                                 ::castlemist::test::show(_a) + "\n      right = " + \
                                 ::castlemist::test::show(_b));                      \
+        }((a), (b));                                                                \
     } while (0)
 
 /// @brief Assert `a != b`.
-#define CHECK_NE(a, b)                                                   \
-    do {                                                                 \
-        const auto& _a = (a);                                            \
-        const auto& _b = (b);                                            \
-        if (_a == _b)                                                    \
-            ::castlemist::test::fail(__FILE__, __LINE__,                 \
-                            std::string(#a " != " #b " but both are ") + \
-                                ::castlemist::test::show(_a));           \
+#define CHECK_NE(a, b)                                                       \
+    do {                                                                     \
+        [](const auto& _a, const auto& _b) {                                 \
+            if (_a == _b)                                                    \
+                ::castlemist::test::fail(__FILE__, __LINE__,                 \
+                                std::string(#a " != " #b " but both are ") + \
+                                    ::castlemist::test::show(_a));           \
+        }((a), (b));                                                         \
     } while (0)
 
 /// @brief Assert `|a - b| <= tol` for floating-point values.

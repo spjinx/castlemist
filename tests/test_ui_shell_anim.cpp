@@ -955,6 +955,40 @@ CM_TEST(shell_anim, a_model_with_meshes_and_clips_has_a_list) {
     CHECK(run);
 }
 
+// A model's own clips first, then the ones borrowed from a shared bank, told apart.
+CM_TEST(shell_anim, a_models_own_clips_come_before_the_shared_ones) {
+    ModelPreview m;
+    m.meshes.resize(1);
+    const std::vector<std::pair<uint64_t, uint32_t>> clips = {
+        {shell::kAnimRestClipToken, 0}, {tok("ugmrun    f"), 77}, {tok("chaira"), 0}, {tok("chairb"), 77}, {tok("chairc"), 0}};
+    for (const auto& [token, bank] : clips) {
+        m.animClips.emplace_back().duration = 1.0f;
+        m.animClipTokens.push_back(token);
+        m.animClipBank.push_back(bank);
+    }
+    const auto told = [&](const std::string& filter) {
+        std::vector<std::pair<int, std::string>> out;
+        const auto v = shell::anim_model_clips(m);
+        if (v)
+            for (const auto& r : shell::anim_clip_rows(*v, filter, nullptr, true)) {
+                out.push_back({r.clip, r.clip < 0 ? r.name : std::string()});
+                CHECK_EQ(r.clip < 0 && r.tip.empty(), r.clip < 0 && r.name.rfind("Shared", 0) != 0);
+            }
+        return out;
+    };
+    using Rows = std::vector<std::pair<int, std::string>>;
+    // The lines move; each still names its clip by the index the exports use.
+    CHECK(told("") == Rows({{0, ""}, {2, ""}, {4, ""}, {-1, "Shared: Unarmed"}, {1, ""}, {-1, "Shared: Other"}, {3, ""}}));
+    CHECK(told("chairb") == Rows({{-1, "Shared: Other"}, {3, ""}}));
+    m.animClipTokens[1] = tok("chaird");   // one stance: no more than "Shared"
+    CHECK(told("") == Rows({{0, ""}, {2, ""}, {4, ""}, {-1, "Shared"}, {1, ""}, {3, ""}}));
+    // Only the rest clip is its own: nothing to tell apart.
+    m.animClipBank = {0, 77, 77, 77, 77};
+    CHECK(told("") == Rows({{0, ""}, {1, ""}, {2, ""}, {3, ""}, {4, ""}}));
+    m.animClipBank = {0, 0, 0, 0, 0};
+    CHECK(told("") == Rows({{0, ""}, {1, ""}, {2, ""}, {3, ""}, {4, ""}}));
+}
+
 CM_TEST(shell_anim, blend_rows_show_length_speed_and_what_a_filter_asks_for) {
     const shell::AnimBlend b = blend_of({{"ugmrun    f", 210}, {"ugmrun    l", 200}, {"ugmwalk   f", 80}, {"ugmidle", 0}, {"chaira", 0},
                                          {"wgmrun    f", 220}, {"ugaslash", 0}});

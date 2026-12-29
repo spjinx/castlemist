@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <tuple>
 
 namespace castlemist::ui::shell {
 namespace {
@@ -87,13 +88,19 @@ std::shared_ptr<const AnimBlend> anim_blend_of(const ex::AnimFileView& view) {
     return blend;
 }
 
-std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std::string& filter, const AnimBlend* blend) {
+std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std::string& filter, const AnimBlend* blend,
+                                        bool own_first) {
     std::vector<AnimClipRow> out;
     const std::string f = lower(filter);
     if (blend && blend->clips.size() != view.clips.size()) blend = nullptr;  // another file's
     const std::vector<castlemist::ripper::BlendTag> tags = castlemist::ripper::blend_tags(blend_clips(view));
-    std::map<std::pair<int, std::string>, std::vector<AnimClipRow>> stances;
-    for (const castlemist::ripper::BlendTag& t : tags) stances[{t.order, t.stance}];
+    // Nothing to tell apart when every clip is its own, or only the rest clip is.
+    const bool split = own_first && view.ownClips < view.clips.size() && anim_own_animations(view) > 0;
+    const auto shared = [&](size_t i) { return split && view.clips[i].ownIndex < 0; };
+    std::map<std::tuple<bool, int, std::string>, std::vector<AnimClipRow>> stances;   // the shared ones last
+    for (size_t i = 0; i < tags.size(); ++i) stances[{shared(i), tags[i].order, tags[i].stance}];
+    const size_t shared_stances = static_cast<size_t>(
+        std::count_if(stances.begin(), stances.end(), [](const auto& s) { return std::get<0>(s.first); }));
     for (size_t i = 0; i < view.clips.size(); ++i) {
         const ex::AnimClipInfo& c = view.clips[i];
         AnimClipRow r;
@@ -121,13 +128,18 @@ std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std:
         if (c.fullFileId) r.tip += ", full clip in file " + std::to_string(c.fullFileId);
         if (c.ownIndex < 0) r.tip += ", declared by bank " + std::to_string(c.bankFileId);
         if (c.malformed) r.tip += ". " + c.error;
-        stances[{tags[i].order, tags[i].stance}].push_back(std::move(r));
+        stances[{shared(i), tags[i].order, tags[i].stance}].push_back(std::move(r));
     }
     for (auto& [stance, rows] : stances) {
         if (rows.empty()) continue;
-        if (stances.size() > 1) {
+        const bool is_shared = std::get<0>(stance);
+        if (is_shared || stances.size() - shared_stances > 1) {
             AnimClipRow h;
-            h.name = stance.second;
+            h.name = std::get<2>(stance);
+            if (is_shared) {
+                h.name = shared_stances > 1 ? "Shared: " + h.name : "Shared";
+                h.tip = "These clips come from a file that many models use. They may look wrong on this model.";
+            }
             h.detail = count(rows.size(), "clip", "clips");
             out.push_back(std::move(h));
         }

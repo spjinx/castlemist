@@ -63,19 +63,18 @@ and the cube-map reflection (`envcr`/`envcp`/`envcol` RGB, strength `.w`), and
 in most shaders also picks the reflection mip (`4 * (1 - fade * shine)`): high
 shine = sharp reflection. So shine is **specular intensity and gloss together**.
 
-This contradicts the spec's default rule ("below 16 = hole, above = shine"):
+The spec's default rule ("below 16 = hole, above = shine") is wrong:
 
-- the cutoff is **0.25 (64)**, not 16. `gw2-frame-pass-order.md` already
-  measured 0.25 for the opaque path; this confirms it is in the shader, for
-  every alpha-tested family surveyed;
-- texels at 64-127 are **matte**, not shine. A lot of real content sits there:
-  Nevermore mat 9 (AMAT 14213) has 84% of its sampled texels in 64-127, Wings of
-  Ascension 30%, Eureka 46%, Bioluminescent sword 62%. Rescaling from 16 makes
-  all of them glossy;
-- `glTF alphaCutoff` must be **0.25**, not 0.5 (glTF default).
+- the cutoff is **0.25 (64)**, not 16, in the shader of every alpha-tested
+  family surveyed (`gw2-frame-pass-order.md` had measured 0.25 for the opaque
+  path). `glTF alphaCutoff` must be **0.25**, not the glTF default 0.5;
+- texels at 64-127 are **matte**, not shine, and a lot of real content sits
+  there: Nevermore mat 9 (AMAT 14213) has 84% of its sampled texels in 64-127,
+  Wings of Ascension 30%, Eureka 46%, Bioluminescent sword 62%. Rescaling from
+  16 makes all of them glossy.
 
-Map-building consequence: `Packed G/A (shine)` = `clamp((a - 128) * 2, 0, 255)`;
-holes = `a < 64`, and only for a profile whose shader actually clips.
+So `Packed G/A (shine)` = `clamp((a - 128) * 2, 0, 255)`; holes = `a < 64`, and
+only for a profile whose shader actually clips.
 
 ## 2. Which materials actually clip: the shader decides, not `prepassCutout`, not the histogram
 
@@ -103,11 +102,9 @@ Texture-alpha discard present (alpha-tested): 561567, 511755, 510615, 2348484,
 No texture discard (alpha = shine only, never holes): 13822, 13831, 54632,
 15999, 27353, 54592, 57634, 57715, 2472137.
 
-**Recommendation:** the alpha-test answer belongs in the profile table, keyed
-by AMAT. In code it can be computed exactly as above: "a PS of the AMAT
-discards on a value derived from a t0 sample." That is a small change in
-`extractAmat`'s discard scan, which today ORs stipple discards in. It is
-listed here, not done (read-only task).
+**Recommendation:** key the alpha-test answer by AMAT: "a PS of the AMAT
+discards on a value derived from a t0 sample." (Since done in `gw2model.hpp`:
+`hasTextureDiscard`, apart from the stipple discards.)
 
 ## 3. Blend words seen, and two the spec does not map
 
@@ -127,13 +124,11 @@ at bit 28, ALPHA_REF at bit 40):
 | 0x2222000 | One / One | 2 | 957604 |
 
 - **One/InvSrcColor is not in the spec's table** and is the most common
-  blended mode. It is a screen-style soft additive (`src + dst*(1-src)`), so
-  it should map to **Soft Additive** directly, not fall to Custom/"nearest by
-  dst".
-- **904523 is One/One with BLEND_EQUATION REVSUB** (`0x12` at bit 28): the
-  result is `dst - src`, a darkening effect, not additive. `decode_blend` must
-  read the equation field. A REVSUB material should be flagged Custom, never
-  Additive.
+  blended mode: a screen-style soft additive (`src + dst*(1-src)`), so
+  **Soft Additive**, not Custom/"nearest by dst".
+- **904523 is One/One with BLEND_EQUATION REVSUB** (`0x12` at bit 28):
+  `dst - src`, a darkening effect. `decode_blend` must read the equation field
+  and flag REVSUB as Custom, never Additive.
 - Every blended effect PS surveyed **premultiplies by its own alpha**:
   19092 `o.rgb = 2*rgb*vc.rgb * a * depthfade`; 23497/57224 `o.rgb = rgb * a *
   ramp(|N.V|) * diffade, o.a = same`; 904523 `o.rgb = 2*rgb*vc.rgb*a*vc.a`;
@@ -250,20 +245,15 @@ Sampled = stats over the texels the material's own UV0 triangles cover.
 
 ## 7. Changes to the spec this implies
 
-1. Default alpha rule: cutoff **64 (0.25)**, matte band 64-127, shine
-   `(a-128)*2`. glTF `alphaCutoff` 0.25.
-2. `alphaTest` must not come from `prepassCutout` (stipple discards set it) or
-   from `hasCutout` (shine maps trip it). It comes from the profile, or from a
-   texture-only discard scan of the AMAT.
-3. Add **One/InvSrcColor -> Soft Additive** to the blend table; read the
-   **equation bits** and treat REVSUB as Custom/subtractive.
-4. Blended presets: BaseColor alpha is an **intensity** that the game multiplies
-   into RGB. Premultiply, or tell Poiyomi.
-5. "Has a mask layer" must not select armor-mask on its own (sec. 5).
-6. Specular-map families: smoothness comes from **specular.A** (exponent/128 on
-   legacy, gloss on 2348484), specular tint from specular.RGB. The diffuse alpha
-   there is reflection strength.
-7. Skip 0-triangle materials for meshes; they are particle materials.
+Alpha cutoff 64 with a matte band 64-127, and `alphaTest` from the profile or a
+texture-only discard scan, never from `prepassCutout` or `hasCutout` (sec. 1-2);
+One/InvSrcColor = Soft Additive, read the equation bits, blended alpha is an
+intensity, skip 0-triangle materials for meshes (sec. 3); "has a mask layer"
+must not select armor-mask on its own (sec. 5). New here:
+
+- Specular-map families: smoothness comes from **specular.A** (exponent/128 on
+  legacy, gloss on 2348484), specular tint from specular.RGB. The diffuse alpha
+  there is reflection strength.
 
 Open: normal-map G orientation (needs the VS); 2507831 silk channel meanings;
 whether the stray 0x12 equation also appears with blend fields other than
@@ -276,15 +266,10 @@ See [[gw2-frame-pass-order]] (0.25 cutout, stencil-id alpha output),
 ## 8. Second survey: unmapped shaders (2026-10)
 
 Goal: find which AMATs fall to the `default` profile most often, read their
-colour-pass PS, and propose rows for `shader_profiles.cpp`. Same method as the
-top of this note (sec. 1-2): `gw2dat_cli amat` (selected colour PS +
-`transparent` PS when the AMAT has one) and `extract` (every FSH blob, for the
-discard scan), DXBC through `d3dcompiler_47!D3DDisassemble`, `cb0[n]` named from
-the bgfx uniform table (`reg` is a byte offset, `cb0[reg/16]`), blend words from
-`GW2_MATDBG=1`, alpha/channel statistics over the texels the material's own
-triangles cover (triangles rasterised in UV space from a `--glb` export, raw
-texture from `gw2dat_cli texture`). Scratch scripts and dumps in
-`%TEMP%\cm_matsurvey2` (not committed).
+colour-pass PS, and propose rows for `shader_profiles.cpp`. Method as at the
+top of this note, plus the `transparent` PS when the AMAT has one and every FSH
+blob for the discard scan; `cb0[n]` is named from the bgfx uniform table (`reg`
+is a byte offset, `cb0[reg/16]`).
 
 A "texture discard" below is a `discard` whose condition depends on a texture
 sample; `round_pi`/`StippleDensity` stipple fades and `fxclr.w < AlphaRef` fades
@@ -368,9 +353,8 @@ procedural effect shaders.
 ### 8.2 The nine known unmapped AMATs (from real exports)
 
 Slots are `tN` = the MODL material's `textures[N]`; roles are castlemist's
-(`materialRoles`), UVs are the MODL `uvIndex`. "Clip" = a `discard` on a value
-derived from a texture sample, scanned over **every** FSH in the AMAT
-(stipple `round_pi`/`fxclr` and `fxclr.w < AlphaRef` fades excluded).
+(`materialRoles`), UVs are the MODL `uvIndex`. "Clip" = a texture discard as
+defined above, over **every** FSH in the AMAT.
 
 **57131** (Sacred Crystal Rifle 3321621 mat 0; also 915773, 1451520). Opaque, rs 0.
 Slots t0 diffuse UV0, t1 normal, t2 `decal` UV1, t3 `decalperturb` UV2 (same file as the normal).
@@ -580,11 +564,13 @@ shine). Not bakeable as a UV map without the geometry.
 15206 (DstColor/Zero) and 157432 (DstColor/SrcColor, normal-map-driven shading, 5k tris) ->
 multiply decals, unsupported.
 
-**Character shaders** (31686, 41268, 40323 `sylglow`, 16128, 16081 `hseye*`, 16027):
-`CharLightCurve`/Backlight uniforms and **every texture fileId is 0** in the MODL:
-the textures are composited at runtime (body, face, eyes, hair). The model export
-cannot reach them; they belong to the character path. Note 31686 cuts at
-`min(4a,1) < 0.5`, i.e. **a < 32**, not 64.
+**Character shaders** (31686, 41268, 40323 `sylglow`, 16128, 16081 `hseye*`, 16027, 31576,
+1171222, 2242223, 573675 ...): `CharLightCurve`/Backlight uniforms and **every diffuse
+fileId is 0** in the MODL (every texture in the first six): the textures are composited at
+runtime (body, face, eyes, hair), so the model export has nothing to map. They belong to the
+character path and stay on `default`. 31686 cuts at `min(4a,1) < 0.5`, i.e. **a < 32**, not 64.
+1171222 has a real `mask` (G x speccp.w = exponent) and a `glow` x glowcm; 2242223 a day/night
+`glownt`/`glowday` x `pulse` glow; 573675 a glow scrolled by `gpscscr`.
 
 **prop-spec** (**1729747**, 438k triangles in the sample, rank 9; 2789316 mat 0):
 t0 diffuse, t1 normal, t2 `specular`. Clip `saturate(2a) < 0.5`, shine `saturate(2a-1)`;
@@ -611,14 +597,6 @@ vertex colour, premultiplied by alpha (0 tris). **3718974**: DstColor/SrcColor,
 `0.5 + dot(N, normalmap) * t1 * opacity` (a lighting-multiply decal), unsupported
 like 157432.
 
-**Creature/character shaders with an empty diffuse slot** (1171222, 2242223, 573675,
-31576, 40323, 16128, 31686, 41268, 16081, 16027 ...): Backlight/`CharLightCurve`
-uniforms and `textures[0].fileId == 0`. 1171222 has a real `mask` (G x speccp.w =
-exponent) and a `glow` x glowcm; 2242223 has a day/night `glownt`/`glowday` x `pulse` glow;
-573675 has a glow scrolled by `gpscscr`. Without the composited diffuse, the model
-export has nothing to map. These belong to the character pipeline and stay
-on `default`.
-
 **Read, no row proposed:** **46230** (43k tris; the `amat` selection finds no
 colour PS, so FSH 11 was used): no textures; colour = the `dcolor` constant, lit by
 the light buffer, with an `fxclr` fresnel rim. It would need a "constant base colour"
@@ -631,51 +609,53 @@ fresnel overlay over diffuse x normal. Its purpose is unclear. **882183** and th
 Values are `ShaderProfile` fields. Unlisted fields keep their defaults
 (`supported=true`, `clips=false`, all mask channels `None`, `specLayer=None`,
 `opacityTexture=-1`, the bools false). "(sig)" ids were assigned by an identical
-opcode stream or by uniform/role signature. They were not read line by line.
+opcode stream or by uniform/role signature, not read line by line. The evidence
+is in 8.2 / 8.3 where the last column says so. The rows are the proposal of
+2026-10; `src/exportgltf/shader_profiles.cpp` is today's table and has grown since.
 
-| AMATs | profile | fields | evidence | status |
-|---|---|---|---|---|
-| 20041, 62080 (same opcodes), 56795, 69668 (same), 57606, 75035 (same), 57714, 57752, 53237, 16104, 27303, 57685, 60319, 58654 (same); (sig) 44627, 44558, 50686, 72532, 44200 | **existing `prop-lit`** | HolesAndShine, clips | t0 `saturate(2a)<0.5` discard in the colour PS and the prepasses; 20041: 36.5% of used texels < 16 |
-| 14084, 23508, 73205, 73655, 84923 (same as 23508), 27305, 76858 (same), 23672, 54889, 231183 (same), 57701, 75778; (sig) 75623, 48835 | **existing `prop-lit-noclip`** | Shine | no texture discard in any pass; 14084 A 127-152; 27305 9.6% < 64 = matte |
-| 13361 | **existing `legacy-spec` clip row** (with 1891783) | ReflectionOnly, clips, ExponentInAlpha | spec A x128 exponent, shine x envcp.w only, t0 discard |
-| 3423592 | **existing `weapon-spec`** | HolesAndShine, clips, GlossInAlpha, glowOnUv2MaskOnUv0 | glow UV2 / glowmask UV0 / spec A = reflection mip |
+| AMATs | profile | fields | evidence, status |
+|---|---|---|---|
+| 20041, 62080 (same opcodes), 56795, 69668 (same), 57606, 75035 (same), 57714, 57752, 53237, 16104, 27303, 57685, 60319, 58654 (same); (sig) 44627, 44558, 50686, 72532, 44200 | **existing `prop-lit`** | HolesAndShine, clips | 8.3; the discard is in the colour PS and the prepasses |
+| 14084, 23508, 73205, 73655, 84923 (same as 23508), 27305, 76858 (same), 23672, 54889, 231183 (same), 57701, 75778; (sig) 75623, 48835 | **existing `prop-lit-noclip`** | Shine | 8.3; no texture discard in any pass |
+| 13361 | **existing `legacy-spec` clip row** (with 1891783) | ReflectionOnly, clips, ExponentInAlpha | 8.3 |
+| 3423592 | **existing `weapon-spec`** | HolesAndShine, clips, GlossInAlpha, glowOnUv2MaskOnUv0 | 8.3 |
 | 1203843, 2212806 | **existing `weapon-glow`** | HolesAndShine, clips | 561567 core; the 1203843 material cubemap and the 2212806 second glow go out as raw extras |
 | 87345, 1053007, 709501 | **existing `fx-soft-additive`** | Intensity, premultiplyRgbByAlpha | `o.rgb = ... * a` (87345 is One/One, not One/InvSrcColor) |
 | 48767, 1171330 | **existing `fx-premultiplied`** | Intensity | One/InvSrcA, rgba x vc / step erosion |
-| 977200, 1171331 | **existing `fx-fire`** (unsupported) | | scrolling noise x colorl/colorh |
-| 1729747 | **`prop-spec`** (new row) | HolesAndShine, clips, specLayer=GlossInAlpha | spec.A = mip, spec.RGB = spec/reflection colour |
-| 77876 | **`prop-unlit-holes`** (new row) | diffuseAlpha=Unused, clips | discard on a, no shine term (the builder already cuts holes from `clips`) |
-| 77598, 189570 (same) | **`prop-diffuse-only`** (new row) | diffuseAlpha=Unused | alpha never read (A = 255) |
-| 23507, 19255 | **`fx-alpha`** (new row) | diffuseAlpha=Opacity | SrcA/InvSrcA, `o.a = a*ramp*diffade`, RGB not premultiplied; only an AlphaRef fade |
-| 2329259 | **`armor-prism`** (new row) | Shine, animatedGlowLayers | no diffuse discard (only the diffademask dissolve); flakes/prism animated; mask G = layer weight, R = emission dye weight (not metal/gloss) |
-| 511663 | **`weapon-cutout-glow`** (new row, interim) | Shine | the clip is on the `cutout` layer, which never cuts at rest (R*A >= 0.5 on 100% of used texels); glow and perturb are already handled by role |
+| 977200, 1171331 | **existing `fx-fire`** (unsupported) | | 8.3 |
+| 1729747 | **`prop-spec`** (new row) | HolesAndShine, clips, specLayer=GlossInAlpha | 8.3 |
+| 77876 | **`prop-unlit-holes`** (new row) | diffuseAlpha=Unused, clips | 8.3 |
+| 77598, 189570 (same) | **`prop-diffuse-only`** (new row) | diffuseAlpha=Unused | 8.3 |
+| 23507, 19255 | **`fx-alpha`** (new row) | diffuseAlpha=Opacity | 8.2 / 8.3 |
+| 2329259 | **`armor-prism`** (new row) | Shine, animatedGlowLayers | 8.2 |
+| 511663 | **`weapon-cutout-glow`** (new row, interim) | Shine | 8.2; glow and perturb are already handled by role |
 | 157432, 3718974, 15206; (sig) 54485 | **`fx-multiply`** (new, unsupported) | supported=false | DstColor/SrcColor or DstColor/Zero blend |
-| 221571 | **`fx-cubemap`** (new, unsupported) | supported=false | colour = material cubemap by view direction |
-| 49659, 63923, 57026; (sig) 729279, 592660, 797215, 55669, 52624, 959502, 74113 | **`glass-refract`** (new, unsupported) | supported=false | samples the scene colour t14 offset by `distort`; decal alpha = coverage over the refraction |
-| 56533, 60027, 62212 (same), 44479, 60145 (same), 19910, 525886 (same), 69887, 69913, 79884, 60530, 69713, 2597095; (sig) 76643, 81309, 62170 | **`prop-decal`** | Shine + **new `decalMode=DecalOverDiffuse`** (+ `decalMask` role/channel: 19910 decalmask.R, 69887 mask.R, 60530 blend.G) | `lerp(diffuse, decal, saturate(2*decal.a)[*mask])`, shine lerped to `saturate(2*decal.a-1)`; no texture discard |
+| 221571 | **`fx-cubemap`** (new, unsupported) | supported=false | 8.2 |
+| 49659, 63923, 57026; (sig) 729279, 592660, 797215, 55669, 52624, 959502, 74113 | **`glass-refract`** (new, unsupported) | supported=false | 8.2 |
+| 56533, 60027, 62212 (same), 44479, 60145 (same), 19910, 525886 (same), 69887, 69913, 79884, 60530, 69713, 2597095; (sig) 76643, 81309, 62170 | **`prop-decal`** | Shine + **new `decalMode=DecalOverDiffuse`** (+ `decalMask` role/channel) | 8.3 |
 | 69623 (read 2026-10-23) | `prop-decal` with clips | HolesAndShine, clips, decalMode | ps 43: t0 discard below a 0.25, decal over diffuse by saturate(2 decal.a), mod x2 at uv1 (t3) |
-| 57806 | `prop-decal` + **new `decalGlow=AboveHalf`** | Shine, decalMode=DecalOverDiffuse | `+ decal.rgb * saturate(2*decal.a-1)` unlit |
-| 57131 | **`decal-glow`** | Shine + **`decalMode=DiffuseOverDecal`, `decalGlow=BelowHalf`** (x `glowcol` x2) | `lerp(decal, diffuse, decal.a)`; emission `decal*glowcol*2*(1-decal.a)`; decal A 61% < 16 |
-| 44709 | **`fx-alpha-glow`** | **new `AlphaUse::OpacityAndGlow`** | opacity `saturate(2a)*ramp*diffade`, unlit `rgb*saturate(2a-1)*2`; 69% of texels >= 128 | **implemented: `fx-alpha-glow`** |
-| 1465623 | **`weapon-rim-ramp`** | HolesAndShine, clips, maskGlowGate=R + **new `rimRampRole="ramp"`** | glow = `ramp(N.V, mask.R + voffset)`; the ramp is a lookup, not UV art | **implemented: `weapon-rim-ramp`** |
-| 511663, 53858 | (faithful version) | + **new `cutoutLayer`** {role "cutout", value R*A (511663) or R x `saturate(2a)` (53858), threshold 0.5, own UV} | `discard` on the t2 cutout; 53858's cutout is on UV2 | **implemented: `weapon-cutout-glow` (511663), `prop-cutout` (53858)** |
-| 842652 | **`fx-parallax-layer`** | Opacity + **new `baseColorRole="parallax"`, `opacityLayer`={role "mask", channel R}** | colour comes from t3 `parallax`; castlemist's "diffuse" t0 is a UV-offset map | **implemented: `fx-parallax-layer`** |
-| 77238, 835499 (same), 69856, 69792; (sig) 69634 | **`prop-projector`** | Shine + **new `projectorRole="projector"`** (weight `smoothstep(prjfall.x, prjfall.y, f(N))*saturate(2*proj.a)`) | world-normal overlay; not a UV bake | **implemented: `prop-projector`** |
-| 512093, 512112 (same) | `prop-projector` with clips | HolesAndShine, clips | t0 discard | **implemented: `prop-projector`** |
-| 3121953; 3576632, 3576633, 3121869 (uniforms/roles only) | **`prop-metalmask`** | HolesAndShine, clips, maskMetal=G + **new `maskRole="metalmask"`** | tint `lerp(envcr.x, 0.6*albedo+0.2, metalmask.G)`; the builder only reads role `mask` today | **implemented: `prop-metalmask` (3121953 only)** |
+| 57806 | `prop-decal` + **new `decalGlow=AboveHalf`** | Shine, decalMode=DecalOverDiffuse | 8.3 |
+| 57131 | **`decal-glow`** | Shine + **`decalMode=DiffuseOverDecal`, `decalGlow=BelowHalf`** (x `glowcol` x2) | 8.2 |
+| 44709 | **`fx-alpha-glow`** | **new `AlphaUse::OpacityAndGlow`** | 8.2; **implemented** |
+| 1465623 | **`weapon-rim-ramp`** | HolesAndShine, clips, maskGlowGate=R + **new `rimRampRole="ramp"`** | 8.2; **implemented** |
+| 511663, 53858 | (faithful version) | + **new `cutoutLayer`** {role "cutout", value R*A (511663) or R x `saturate(2a)` (53858), threshold 0.5, own UV} | 8.2 / 8.3; **implemented: `weapon-cutout-glow` (511663), `prop-cutout` (53858)** |
+| 842652 | **`fx-parallax-layer`** | Opacity + **new `baseColorRole="parallax"`, `opacityLayer`={role "mask", channel R}** | 8.2; **implemented** |
+| 77238, 835499 (same), 69856, 69792; (sig) 69634 | **`prop-projector`** | Shine + **new `projectorRole="projector"`** (weight as in 8.3) | 8.3; **implemented** |
+| 512093, 512112 (same) | `prop-projector` with clips | HolesAndShine, clips | 8.3; **implemented** |
+| 3121953; 3576632, 3576633, 3121869 (uniforms/roles only) | **`prop-metalmask`** | HolesAndShine, clips, maskMetal=G + **new `maskRole="metalmask"`** | 8.3; **implemented (3121953 only)** |
 
-**New fields, in order of payoff** (Stage B implemented: 2 `cutoutLayer` as `cutoutRole`/`alphaMask`, 3 `projectorRole`, 4 `maskRole`, 5 `OpacityAndGlow`, 6 `baseColorRole` + `opacityRole`, 7 `rimRampRole`; item 1 `decalMode` was an earlier stage):
+**New fields, in order of payoff.** `decalMode` came first; Stage B implemented
+the rest (`cutoutLayer` as `cutoutRole`/`alphaMask`, `opacityLayer` as `opacityRole`):
 
 1. `decalMode` {None, DiffuseOverDecal, DecalOverDiffuse} (+ optional
-   `decalMask` role/channel, `decalGlow` {None, BelowHalf, AboveHalf}). The
-   commonest map-prop family uses decal alpha the opposite way from 54632, but
-   today both get the same "lerp-by-decal-alpha" hint. About 15 AMATs, 3% of triangles.
-2. `cutoutLayer`: the clip of 511663 and 53858 is not on the diffuse alpha, and
-   the layer has its own UV. So `opacityTexture` (which samples at the diffuse
-   texel) cannot fold it into the BaseColor alpha. The target is Poiyomi's alpha
-   mask with its own UV.
-3. `projectorRole`: the weight depends on the world normal. Export the projector
-   raw with a warning, or bake it against the mesh normals.
+   `decalMask` role/channel, `decalGlow` {None, BelowHalf, AboveHalf}): the
+   commonest map-prop family uses decal alpha the opposite way from 54632.
+   About 15 AMATs, 3% of triangles.
+2. `cutoutLayer`: the layer has its own UV, so `opacityTexture` (sampled at the
+   diffuse texel) cannot fold it into the BaseColor alpha. The target is
+   Poiyomi's alpha mask with its own UV.
+3. `projectorRole`: export the projector raw with a warning, or bake it against
+   the mesh normals.
 4. `maskRole`: the mask-channel fields only look at role `mask`.
 5. `AlphaUse::OpacityAndGlow` (44709; same curve as 187842's opacity/shine).
 6. `baseColorRole` + `opacityLayer` (842652). `glass-refract` would also need these
@@ -684,9 +664,9 @@ opcode stream or by uniform/role signature. They were not read line by line.
 
 ### 8.5 Other findings
 
-- **Clip cutoffs differ:** 31686 (character) discards at `min(4a,1) < 0.5`, which
-  is **a < 32**. 57752 multiplies by `fadedif` before the 0.5 test. The 64
-  cutoff holds for every prop and weapon shader read here.
+- **Clip cutoffs differ:** 31686 (character) cuts at **a < 32**, and 57752
+  multiplies by `fadedif` before the 0.5 test. The 64 cutoff holds for every
+  prop and weapon shader read here.
 - **Wrong castlemist roles:** in 842652 the "diffuse" is a perturb map. In 49659
   the "normal" is the `distort` map, though it is also used as the normal there.
   23507/44709 leave the `ramp` (token 830674056242) unnamed. 87345 has all tokens 0.

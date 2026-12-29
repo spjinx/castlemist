@@ -125,7 +125,7 @@ listed pack, with a budget of 262,144 child hashes.
 
 ## The known-name table
 
-`src/format/content_namespace_table.cpp` holds 5,177 recovered full names, one per line.
+`src/format/content_namespace_table.cpp` holds 8,649 recovered full names, one per line.
 `verify_namespace_names()` tries them before the candidate words: a table name is used
 only for a row whose stored code is the hash of that name, under a parent that is already
 verified. A table that does not parse is refused whole (`known_table_refused`). The table
@@ -137,12 +137,22 @@ source by itself.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Before: CLI default, 12M | 1 | 2 | 65 | 463 | 504 | 47 | 0 | 0 | 0 | 1,082 |
 | Before: CLI, 32M | 1 | 2 | 65 | 463 | 504 | 308 | 94 | 40 | 1 | 1,478 |
-| After: the table alone, no words | 1 | 2 | 81 | 877 | 1,618 | 1,643 | 662 | 283 | 10 | 5,177 |
+| The table of 2026-12-22, no words | 1 | 2 | 81 | 877 | 1,618 | 1,643 | 662 | 283 | 10 | 5,177 |
+| The table now, no words | 1 | 2 | 87 | 1,092 | 2,355 | 2,925 | 1,650 | 520 | 17 | 8,649 |
 
-By branch: `Gw2.Common` went from 1,185 to 4,344 names and `Gw2.World` from 292 to 832
-(against the 32M run). 31,566 rows are still scrambled.
+By branch: `Gw2.Common` has 7,533 names (4,344 before) and `Gw2.World` 1,115 (832 before).
+28,094 rows are still scrambled. 342,460 of the 990,226 objects lie in a named folder.
 
-### How a name got into the table
+### Names from the word model
+
+The 3,472 names of 2026-12-29 come from `tools/object_names/grow.py folders`: the word model of
+[GW2 content object names](gw2-content-objects.md#word-model), asked for the children of every
+named folder. It learns from the children of the same folder, of folders with the same name and
+of the folders above. A name is taken at 999 to 1. Decoy codes put the wrong names at about 0.4
+for the whole search. A doubtful name is taken when its own children fit under it. The names
+of the `Living World.Season 05.Episode 01` kind opened more than 900 folders at once.
+
+### How the first names got into the table
 
 `tools/namespace_names/recover.py` hashes every word under every named parent
 (`search.cpp`, 1.58 billion hashes, about four minutes) and then accepts a matched row only
@@ -203,7 +213,7 @@ in one type-60 folder, and the credits' names in another. Hashing the same words
 `<namespace>.<word>` gave 4 hits against 1.9 expected. A single object match is weak
 (any word hits some object once in about 2,000 tries), so that run shipped no object names.
 [GW2 content object names](gw2-content-objects.md) proves the rule on API names matched by
-id and ships 29,614 object names in a table keyed by folder. It also found that these
+id and ships its object names in a table keyed by folder. It also found that these
 counts gave 99,928 names to the wrong object (the name slot can lie after a child object);
 by the type table's name field there are 611,363 names and 522,274 distinct codes.
 

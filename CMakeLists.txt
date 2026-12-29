@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(castlemist
-    VERSION     0.6.2
+    VERSION     0.6.3
     DESCRIPTION "Guild Wars 2 .dat explorer (Win32 + Direct3D 11)"
     LANGUAGES   C CXX
 )
@@ -232,7 +232,7 @@ endif()
 # so the exe still starts on a Windows without it.
 castlemist_add_layer(ui     DEPS castlemist::render castlemist::db castlemist::extract
                                  castlemist::exportgltf castlemist::character castlemist::ripper castlemist::npc castlemist::armor
-                                 castlemist::skillfx ext::imgui comctl32 comdlg32 shell32 user32 gdi32 advapi32 uxtheme)
+                                 castlemist::skillfx ext::imgui comctl32 comdlg32 shell32 ole32 user32 gdi32 advapi32 uxtheme)
 
 
 # -----------------------------------------------------------------------------
@@ -320,8 +320,10 @@ if (CASTLEMIST_SHELL_BUILT)
     # The tool windows, in a namespace of their own: both files export Theme.
     slint_target_sources(castlemist_shell src/shell/ui/tools.slint NAMESPACE cmtools EDITION 1.19)
     # The shell's tool windows (src/shell/shell_tools.h), each in a namespace of its own.
+    slint_target_sources(castlemist_shell src/shell/ui/photo.slint NAMESPACE cmphoto EDITION 1.19)
     slint_target_sources(castlemist_shell src/shell/ui/map_window_ui.slint NAMESPACE castlemist_map_ui EDITION 1.19)
     slint_target_sources(castlemist_shell src/shell/ui/particle_viewer_ui.slint NAMESPACE castlemist_fx_ui EDITION 1.19)
+    slint_target_sources(castlemist_shell src/shell/ui/manifests.slint NAMESPACE cmmanifests EDITION 1.19)
 
     # MinGW takes 45-65 minutes to compile the generated shell with -g, about 6
     # with -O1 -g0. Leave handwritten code at the normal Debug settings.

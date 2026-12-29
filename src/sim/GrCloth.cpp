@@ -98,8 +98,8 @@ void GrCloth::update(float dt,
         m_accumTime += kFixedDt;
 
         // --- external acceleration in the cloth's (model) frame ---
-        // gravity is applied down (-Z, GW2 is Z-up); wind and inertia added.
-        glm::vec3 gravity(0.0f, 0.0f, -kGravity * m_params.gravityScale);
+        // gravity is applied down: +Z, for a GW2 model's up is -Z. Wind and inertia added.
+        glm::vec3 gravity(0.0f, 0.0f, kGravity * m_params.gravityScale);
         glm::vec3 wind = windWorld * m_params.windCoefficient;
         glm::vec3 accel = (gravity + wind + m_inertialAccum) * kFixedDtSq;
 

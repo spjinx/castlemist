@@ -60,7 +60,9 @@ ShaderUniforms shader_dye_uniforms(const std::array<std::optional<ColorMatrix>, 
 /// copy of it. Returns the number of materials changed. A material whose diffuse was
 /// baked gets the constant `dyebaked` = 1 (glTF extra gw2_dyebaked): its dyemask is
 /// already used up, and no later tool should dye it again.
-int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const ShaderUniforms& uniforms);
+/// @p later: as apply_armor_preview()'s, for the surfaces the dyes change.
+int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const ShaderUniforms& uniforms,
+                    std::vector<uint32_t>* later = nullptr);
 
 /// The uniforms for a manifest piece's dyes (by slot 0-3; a dye with no shift, and a
 /// slot with no dye, leave the channel as authored).

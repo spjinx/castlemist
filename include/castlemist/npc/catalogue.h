@@ -51,13 +51,20 @@ struct Coverage {
 struct Catalogue {
     std::vector<NpcRecord> npcs;          ///< Sorted by id.
     std::vector<std::string> warnings;
+    std::string revision;                 ///< The archive it was built from (cmap::revision()); "" when unknown.
     Coverage coverage() const;
     const NpcRecord* find(uint32_t id) const;
     std::vector<const NpcRecord*> by_model(uint32_t model) const;
 };
 
-/// Index-DB container of a fileId ("MODL", "AMSP", ...); "" when unknown.
-using ContainerOf = std::function<std::string(uint32_t file_id)>;
+/// Index-DB container of a fileId ("MODL", "AMSP", ...); "" when the file has none, nullopt when it is not
+/// known. The two differ: a weapon's file that is known not to be a model is dropped, an unknown one is kept.
+using ContainerOf = std::function<std::optional<std::string>(uint32_t file_id)>;
+
+/// `container_of` for every file build_catalogue asks about (the bodies and the weapon skins of the content
+/// map), looked up now, so the build can run on a thread that may not touch the archive or the index.
+/// Every caller passes this one: a table of its own could miss files. The content map must be loaded.
+ContainerOf catalogue_containers(const ContainerOf& container_of);
 
 /// Builds the catalogue from already-decompressed cntc packs. The content map must be built or loaded
 /// (cmap::built()); otherwise the result is empty with the warning "content map not loaded".
@@ -69,16 +76,27 @@ Catalogue build_catalogue(const std::string& dat_path, const std::vector<MftData
                           const std::vector<uint32_t>& file_ids, const ContainerOf& container_of,
                           const std::function<void(size_t, size_t)>& progress);
 
+/// What to call an NPC: its name, else its codename, else "NPC <id>".
+std::string title_of(const NpcRecord&);
+/// What its dressed race body is: "NPC 1202, asuramale body, look 1 of 3".
+std::string made_note(const NpcRecord&);
+
 /// Sorted unique non-zero minipet dataIds of the catalogue.
 std::vector<uint32_t> minipet_ids(const Catalogue&);
 
 /// Sets `name` on every NPC whose `minipet` is a key of `minipet_names`; returns how many were set.
 size_t apply_names(Catalogue&, const std::map<uint32_t, std::string>& minipet_names);
 
-/// Writes the catalogue as JSON ("version": 3). False on I/O failure.
+/// Writes the catalogue as JSON ("version": 4), replacing the file whole. False on I/O failure.
 bool save(const Catalogue&, const std::filesystem::path&);
 
-/// Reads a catalogue; nullopt for a missing file, bad JSON or any "version" other than 3. Never throws.
-std::optional<Catalogue> load(const std::filesystem::path&);
+/// Reads a catalogue; nullopt for a missing file, bad JSON or any "version" other than 4. Never throws.
+/// A non-empty `expected_revision` also refuses a file built from another archive, or one that does not
+/// say (as cmap::load does): the game was updated since, so ids and models may have moved.
+std::optional<Catalogue> load(const std::filesystem::path&, const std::string& expected_revision = {});
+
+/// Copies the names of the catalogue saved at `old_file` (any revision, version 3 or 4) to the NPCs of `c` that have none.
+/// They came from the online API, so a rebuild must not lose them. Returns how many were set.
+size_t keep_names(Catalogue& c, const std::filesystem::path& old_file);
 
 }  // namespace castlemist::npc

@@ -13,11 +13,14 @@ same commands are in the **File** menu.
 | **Export World (Map)...** | a map folder: cells, models, terrain, sky | [Unity worlds](../unity/worlds.md), [Blender maps](../blender/import.md#maps) |
 | **Export Skybox (Map)...** | a map's sky as pictures | [Unity skybox](../unity/worlds.md#skybox) |
 | **Export to Unity Project...** | straight into your Unity project | see below |
-| **Export Compressed / Decompressed...** | the file's raw bytes | research |
+| **Export Picture as PNG...** | a texture as a `.png` | any picture program |
+| **Export Compressed / Decompressed...** | the file's raw bytes. A decompressed DDS picture is a normal `.dds` file. If the file is damaged in the game's archive, you get a message and **Decompressed** saves nothing. | research |
+
+The save window starts with the file's name, or its file ID when it has none.
+When the file is saved, the line at the bottom says where it is.
 
 While an export runs, a line at the bottom of the window shows the step, a bar
 and the time. Click **Cancel** to stop a long one. You can keep working.
-Only the texture bake of a **Baked UV Atlas** export makes the window wait.
 
 Characters export from the [Character Ripper](tools/character-ripper.md).
 NPCs export from the [NPC catalogue](tools/npc-catalogue.md).
@@ -74,6 +77,8 @@ second export of the same map gets a new name.
   This needs the index DB.
   In Unity, a map's background ambience (wind, birds) needs the VRChat SDK.
   Prop and weather sounds work without it.
+- **Want real 3D stars in Unity?** Tick **File > 3D Stars in Map Exports
+  (Unity)**. See [Unity: 3D stars](../unity/worlds.md#3d-stars).
 - **Missing textures?** The export says which ones, and why. See
   [Unity troubleshooting](../unity/troubleshooting.md#missing-textures).
 - **Closing Castlemist** during a map or sky export stops it, after asking.

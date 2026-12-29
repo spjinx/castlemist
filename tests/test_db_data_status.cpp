@@ -47,6 +47,13 @@ CM_TEST(data_status, stamped_file_is_ok_only_for_the_same_dat) {
     CHECK(judge_stamped(Stamp{kOld, 1}, DatFingerprint{}).state == Freshness::Unknown);
 }
 
+CM_TEST(data_status, a_content_map_of_another_version_is_never_current) {
+    CHECK(judge_content_map(false, Stamp{kOld, 1}, kOld).state == Freshness::Ok);
+    CHECK(judge_content_map(false, Stamp{kOld, 1}, kNew).state == Freshness::Stale);
+    CHECK(judge_content_map(true, Stamp{kOld, 1}, kOld).state == Freshness::Stale);
+    CHECK(judge_content_map(true, std::nullopt, kOld).detail.find("built again") != std::string::npos);
+}
+
 CM_TEST(data_status, observe_dat_records_when_the_dat_changed) {
     StampStore s;
     CHECK_FALSE(s.observe_dat(kOld, 100));  // first sighting: no "before"
@@ -157,6 +164,13 @@ CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
     meta[kMetaClueProvenance] = "r5:f3e1ee3657c417f2";
     CHECK(judge_index_clues(meta).state == Freshness::Stale);
     CHECK(judge_index_clues(meta).detail.find("material") != std::string::npos);
+    meta[kMetaClueProvenance] = "r6:f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Stale);
+    CHECK(judge_index_clues(meta).detail ==
+          "Update the index to find models by the labels inside them, and similar models.");
+    meta[kMetaClueProvenance] = "r7:f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Stale);
+    CHECK(judge_index_clues(meta).detail == "Update the index to see similar models.");
     meta[kMetaClueProvenance] = "r2:f3e1ee3657c417f2";
     CHECK(judge_index(meta, kOld, 5, path, rev).state == Freshness::Ok);
     CHECK(judge_index(meta, kOld, 5, path).state == Freshness::Ok);

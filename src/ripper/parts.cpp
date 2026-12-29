@@ -5,6 +5,7 @@
 #include <cmath>
 #include <exception>
 
+#include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/dye.h"
@@ -35,19 +36,14 @@ void add_cloth_meshes(ModelPreview& m) {
     for (const ModelMeshCPU& mesh : m.meshes)
         if (mesh.hasSkin)
             for (const GVertex& v : mesh.vertices) skinned.push_back(&v);
-    for (const ClothPieceCPU& cp : m.clothPieces) {
-        if (cp.vertices.empty() || cp.indices.size() < 3) continue;
-        ModelMeshCPU mesh;
-        mesh.vertices = cp.vertices;
-        mesh.indices = cp.indices;
-        mesh.materialIndex = cp.materialIndex;
-        mesh.vertexCount = static_cast<uint32_t>(cp.vertices.size());
-        mesh.meshName = "cloth";
-        mesh.hasSkin = cp.hasWeights || !skinned.empty();
-        if (!cp.hasWeights) mesh.meshLabel = kGuessedCloth;
-        mesh.hasTangents = true;  // parseCloth gives every vertex a frame
+    const size_t first = m.meshes.size();
+    castlemist::extract::append_rest_cloth(m);
+    for (size_t i = first; i < m.meshes.size(); ++i) {
+        ModelMeshCPU& mesh = m.meshes[i];
+        if (mesh.hasSkin) continue;  // its own bones: nothing to guess
+        mesh.meshLabel = kGuessedCloth;
+        mesh.hasSkin = !skinned.empty();
         for (GVertex& v : mesh.vertices) {
-            if (cp.hasWeights) break;  // its own bones: nothing to guess
             const GVertex* best = nullptr;
             float best_d = 0;
             for (const GVertex* s : skinned) {
@@ -61,33 +57,6 @@ void add_cloth_meshes(ModelPreview& m) {
                 v.bwt[k] = best->bwt[k];
             }
         }
-        // Cloth proxies often carry normals opposite to their winding. The winding
-        // is right (it faces out, as in game); flip the normals to match it so
-        // they light correctly, and engines that cull back faces (Unity) show them.
-        // The tangents stay: they follow +u and +v whichever way the surface faces.
-        long agree = 0;
-        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
-            const GVertex* t[3];
-            bool ok = true;
-            for (int k = 0; k < 3; ++k) {
-                if (mesh.indices[i + k] >= mesh.vertices.size()) { ok = false; break; }
-                t[k] = &mesh.vertices[mesh.indices[i + k]];
-            }
-            if (!ok) continue;
-            const float ax = t[1]->px - t[0]->px, ay = t[1]->py - t[0]->py, az = t[1]->pz - t[0]->pz;
-            const float bx = t[2]->px - t[0]->px, by = t[2]->py - t[0]->py, bz = t[2]->pz - t[0]->pz;
-            const float gx = ay * bz - az * by, gy = az * bx - ax * bz, gz = ax * by - ay * bx;
-            const float nx = t[0]->nx + t[1]->nx + t[2]->nx, ny = t[0]->ny + t[1]->ny + t[2]->ny,
-                        nz = t[0]->nz + t[1]->nz + t[2]->nz;
-            agree += (gx * nx + gy * ny + gz * nz) >= 0 ? 1 : -1;
-        }
-        if (agree < 0)
-            for (GVertex& v : mesh.vertices) {
-                v.nx = -v.nx; v.ny = -v.ny; v.nz = -v.nz;
-            }
-        m.totalVerts += static_cast<uint32_t>(mesh.vertices.size());
-        m.totalTris += static_cast<uint32_t>(mesh.indices.size() / 3);
-        m.meshes.push_back(std::move(mesh));
     }
 }
 
@@ -102,10 +71,15 @@ std::string guessed_cloth_warning(const std::string& part, size_t pieces) {
            " in the file; each point follows the nearest body point instead";
 }
 
-std::optional<ModelPreview> load_model(Gw2Dat& dat, uint32_t file_id) {
+std::optional<ModelPreview> load_model(Gw2Dat& dat, uint32_t file_id, bool surfaces, const std::function<bool()>& stop, bool shapes) {
     try {
         // Against the open dat: extract_entry() would reopen it for every model.
-        if (auto m = load_model_by_fileid(dat, file_id)) {
+        ModelLoadOptions lo;
+        lo.parallel = true;   // one at a time here
+        lo.bakeSurfaces = surfaces;
+        lo.stop = stop;
+        lo.blendShapes = shapes;
+        if (auto m = load_model_by_fileid(dat, file_id, lo)) {
             ModelPreview out = *m;
             add_cloth_meshes(out);
             return out;
@@ -317,57 +291,6 @@ void place_texture(AtlasRegion& region, const ImageRgba& tex, float scale, const
             region.ay = ay;
         }
     }
-}
-
-void mirror_x(ModelPreview& model) {
-    for (ModelMeshCPU& mesh : model.meshes) {
-        for (GVertex& v : mesh.vertices) {
-            v.px = -v.px;
-            v.nx = -v.nx;
-            v.tx = -v.tx;
-            v.bx = -v.bx;
-        }
-        auto flip = [](std::vector<uint32_t>& idx) {
-            for (size_t i = 0; i + 2 < idx.size(); i += 3) std::swap(idx[i + 1], idx[i + 2]);
-        };
-        flip(mesh.indices);
-        for (auto& lod : mesh.lodIndices) flip(lod);
-        for (MorphTargetCPU& t : mesh.morphs)
-            for (size_t i = 0; i < t.delta.size(); i += 3) t.delta[i] = -t.delta[i];
-    }
-    for (ModelJoint& j : model.joints) {
-        j.pos[0] = -j.pos[0];
-        j.localPos[0] = -j.localPos[0];
-        j.localQuat[1] = -j.localQuat[1];
-        j.localQuat[2] = -j.localQuat[2];
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                if ((r == 0) != (c == 0)) j.localScale[r * 3 + c] = -j.localScale[r * 3 + c];
-        for (int r = 0; r < 4; ++r)
-            for (int c = 0; c < 4; ++c)
-                if ((r == 0) != (c == 0)) j.invWorld[r * 4 + c] = -j.invWorld[r * 4 + c];
-    }
-    model.animClips.clear();
-    model.animClipBank.clear();
-    model.hasAnimation = false;
-}
-
-void mirror_x(std::vector<castlemist::granny::Anim>& clips) {
-    for (castlemist::granny::Anim& clip : clips)
-        for (castlemist::granny::Track& t : clip.tracks) {
-            if (t.pos.dim == 3)
-                for (size_t i = 0; i < t.pos.controls.size(); i += 3) t.pos.controls[i] = -t.pos.controls[i];
-            if (t.ori.dim == 4)
-                for (size_t i = 0; i + 2 < t.ori.controls.size(); i += 4) {
-                    t.ori.controls[i + 1] = -t.ori.controls[i + 1];
-                    t.ori.controls[i + 2] = -t.ori.controls[i + 2];
-                }
-            if (t.sca.dim == 9)
-                for (size_t i = 0; i + 8 < t.sca.controls.size(); i += 9)
-                    for (int r = 0; r < 3; ++r)
-                        for (int c = 0; c < 3; ++c)
-                            if ((r == 0) != (c == 0)) t.sca.controls[i + r * 3 + c] = -t.sca.controls[i + r * 3 + c];
-        }
 }
 
 bool is_skin_mesh(const ModelPreview& m, const ModelMeshCPU& mesh) {

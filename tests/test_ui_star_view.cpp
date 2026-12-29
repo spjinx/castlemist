@@ -7,11 +7,15 @@
 
 #include "detail/app_state.h"
 #include "detail/star_view.h"
+#include "detail/star_view_3d.h"
 
 #include <commctrl.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <vector>
@@ -468,6 +472,267 @@ CM_TEST(star_view, grid_gets_finer_and_stays_in_the_view) {
     CHECK_NEAR(g[0].front().y, g[0].back().y, 0.01f);
 }
 
+// ------------------------------------------------------------ the dome in 3D --
+
+namespace {
+
+DomeView dome_of(Look look, float bearing_deg, float pitch_deg, float zoom = 1, int w = 1000, int h = 600) {
+    DomeView v;
+    v.camera = {look, bearing_deg * kPi / 180, pitch_deg * kPi / 180, zoom};
+    v.width = w;
+    v.height = h;
+    return v;
+}
+
+uint64_t light_of(const std::vector<uint32_t>& px) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < px.size() / 2 + 20000; ++i) sum += red(px[i]);   // above the ground
+    return sum;
+}
+
+} // namespace
+
+CM_TEST(star_view, inside_the_dome_east_is_right_of_north) {
+    const DomeView v = dome_of(Look::Inside, 0, 0);
+    float x, y;
+    // Looking north and level: north in the middle, on the horizon.
+    CHECK(project_dome(v, compass_azimuth(Compass::N), 0, x, y));
+    CHECK_NEAR(x, 500.0f, 1e-2f);
+    CHECK_NEAR(y, 300.0f, 1e-2f);
+    // Zoom 1 is 90 degrees across: north-east on the right edge, north-west on the left.
+    CHECK(project_dome(v, -kPi / 4, 0, x, y));
+    CHECK_NEAR(x, 1000.0f, 0.05f);
+    CHECK(project_dome(v, -3 * kPi / 4, 0, x, y));
+    CHECK_NEAR(x, 0.0f, 0.05f);
+    // Higher is up, and 20 degrees is tan(20) of the focal length.
+    CHECK(project_dome(v, -kPi / 2, 20 * kPi / 180, x, y));
+    CHECK_NEAR(x, 500.0f, 1e-2f);
+    CHECK_NEAR(y, 300.0f - 500 * std::tan(20 * kPi / 180), 0.05f);
+    // South is behind, the ground is not shown.
+    CHECK_FALSE(project_dome(v, kPi / 2, 0.1f, x, y));
+    CHECK_FALSE(project_dome(v, -kPi / 2, -0.1f, x, y));
+    CHECK_FALSE(project_dome(v, std::numeric_limits<float>::quiet_NaN(), 0.1f, x, y));
+    // Turned to the east, east is in the middle. Straight up, the zenith is.
+    CHECK(project_dome(dome_of(Look::Inside, 90, 0), 0, 0, x, y));
+    CHECK_NEAR(x, 500.0f, 1e-2f);
+    CHECK(project_dome(dome_of(Look::Inside, 200, 90), 1.0f, kPi / 2, x, y));
+    CHECK_NEAR(x, 500.0f, 1e-2f);
+    CHECK_NEAR(y, 300.0f, 1e-2f);
+}
+
+CM_TEST(star_view, outside_the_dome_like_a_globe_with_north_at_the_back) {
+    const DomeView v = dome_of(Look::Outside, 0, 25);
+    float nx, ny, ex, ey, sx, sy, wx, wy, zx, zy;
+    CHECK(project_dome(v, compass_azimuth(Compass::N), 0, nx, ny));
+    CHECK(project_dome(v, compass_azimuth(Compass::E), 0, ex, ey));
+    CHECK(project_dome(v, compass_azimuth(Compass::S), 0, sx, sy));
+    CHECK(project_dome(v, compass_azimuth(Compass::W), 0, wx, wy));
+    CHECK(project_dome(v, 0, kPi / 2, zx, zy));
+    CHECK_NEAR(nx, 500.0f, 1e-2f);
+    CHECK_NEAR(sx, 500.0f, 1e-2f);
+    CHECK(ex > 600);
+    CHECK(wx < 400);
+    CHECK(ny < sy);          // the far side is higher on the screen
+    CHECK(zy < ny);          // and the top of the dome highest
+    for (float c : {nx, ex, sx, wx, zx}) CHECK(c > 0 && c < 1000);
+    for (float c : {ny, ey, sy, wy, zy}) CHECK(c > 0 && c < 600);
+}
+
+CM_TEST(star_view, dome_pixel_and_direction_there_and_back) {
+    int checked = 0;
+    for (Look look : {Look::Inside, Look::Outside})
+        for (float bearing : {0.0f, 90.0f, 179.9f, -179.9f, 250.0f})
+            for (float pitch : {0.0f, 25.0f, 70.0f, 89.0f})
+                for (float zoom : {0.5f, 1.0f, 2.0f}) {
+                    const DomeView v = dome_of(look, bearing, pitch, zoom);
+                    for (float px : {120.5f, 500.0f, 870.25f})
+                        for (float py : {90.0f, 300.0f, 510.0f}) {
+                            float e0, e1, x, y;
+                            if (!unproject_dome(v, px, py, e0, e1)) {
+                                CHECK(look == Look::Outside);   // beside the globe
+                                continue;
+                            }
+                            if (e1 < 0) continue;   // the ground
+                            CHECK(project_dome(v, e0, e1, x, y));
+                            CHECK_NEAR(x, px, 0.2f);
+                            CHECK_NEAR(y, py, 0.2f);
+                            ++checked;
+                        }
+                }
+    CHECK(checked > 200);
+}
+
+CM_TEST(star_view, dome_has_no_seam_where_the_azimuth_wraps) {
+    // e0 runs to 4.702 in 187544: -pi/2 and 3 pi/2 are both north, pi and -pi both west.
+    for (Look look : {Look::Inside, Look::Outside})
+        for (float a : {-kPi / 2, kPi}) {
+            const DomeView v = dome_of(look, a > 0 ? 270.0f : 0.0f, 20);
+            float x0, y0, x1, y1;
+            CHECK(project_dome(v, a, 0.3f, x0, y0));
+            CHECK(project_dome(v, a > 0 ? a - 2 * kPi : a + 2 * kPi, 0.3f, x1, y1));
+            CHECK_NEAR(x0, x1, 0.01f);
+            CHECK_NEAR(y0, y1, 0.01f);
+        }
+    // The ring is whole across north: one stroke covers the view's width.
+    const DomeView v = dome_of(Look::Inside, 0, 0);
+    float left = 1e9f, right = -1e9f;
+    for (const Stroke& s : dome_horizon(v))
+        for (size_t i = 0; i < s.points.size(); ++i) {
+            CHECK_NEAR(s.points[i].y, 300.0f, 0.01f);
+            CHECK_FALSE(s.far_side);
+            if (i) CHECK(std::fabs(s.points[i].x - s.points[i - 1].x) < 60);
+            left = std::min(left, s.points[i].x);
+            right = std::max(right, s.points[i].x);
+        }
+    CHECK(left < 0);
+    CHECK(right > 1000);
+}
+
+CM_TEST(star_view, dome_ring_and_grid) {
+    // From outside the back half of the ring is told apart from the front half.
+    const DomeView out = dome_of(Look::Outside, 0, 25);
+    bool front = false, back = false;
+    for (const Stroke& s : dome_horizon(out)) (s.far_side ? back : front) = true;
+    CHECK(front);
+    CHECK(back);
+    CHECK_EQ(dome_grid_step(out), 30);
+    CHECK_FALSE(dome_grid(out, 30).empty());
+    // From inside it gets finer with the zoom, and only what shows is drawn.
+    CHECK_EQ(dome_grid_step(dome_of(Look::Inside, 0, 35, 1, 400, 600)), 30);
+    const DomeView deep = dome_of(Look::Inside, 40, 35, 16);
+    CHECK_EQ(dome_grid_step(deep), 1);
+    size_t points = 0;
+    for (const Stroke& s : dome_grid(deep, 1)) points += s.points.size();
+    CHECK(points > 20);
+    CHECK(points < 5000);
+    float x, y;
+    CHECK(dome_compass_point(dome_of(Look::Inside, 0, 10), Compass::N, x, y));
+    CHECK_NEAR(x, 500.0f, 1e-2f);
+    CHECK_FALSE(dome_compass_point(dome_of(Look::Inside, 0, 10), Compass::S, x, y));
+    for (Compass c : {Compass::N, Compass::E, Compass::S, Compass::W}) CHECK(dome_compass_point(out, c, x, y));
+}
+
+CM_TEST(star_view, dome_drag_zoom_and_limits) {
+    // Inside, the sky goes with the pointer: a star in the middle stays under it.
+    DomeView v = dome_of(Look::Inside, 0, 0);
+    float x, y;
+    v.camera = drag_camera(v, 40, 30);
+    CHECK(project_dome(v, compass_azimuth(Compass::N), 0, x, y));
+    CHECK_NEAR(x, 540.0f, 1.0f);
+    CHECK_NEAR(y, 330.0f, 1.0f);
+    // Outside, the near side does.
+    DomeView g = dome_of(Look::Outside, 0, 25);
+    float x0, y0;
+    CHECK(project_dome(g, compass_azimuth(Compass::S), 0.2f, x0, y0));
+    g.camera = drag_camera(g, 40, 0);
+    CHECK(project_dome(g, compass_azimuth(Compass::S), 0.2f, x, y));
+    CHECK(x > x0 + 25 && x < x0 + 55);
+    // Never upside down, never lost.
+    CHECK_NEAR(drag_camera(v, 0, 1e6f).pitch, kPi / 2, 1e-5f);
+    CHECK(drag_camera(v, 0, -1e6f).pitch > -0.5f);
+    CHECK(std::fabs(drag_camera(v, 1e6f, 0).bearing) <= kPi + 1e-4f);
+    CHECK(drag_camera(dome_of(Look::Inside, 0, 0, 1, 0, 0), 5, 5) == dome_of(Look::Inside, 0, 0).camera);
+    // The wheel keeps the sky under the pointer, up to the limits.
+    DomeView z = dome_of(Look::Inside, 30, 35);
+    float e0, e1;
+    CHECK(unproject_dome(z, 700, 200, e0, e1));
+    for (int i = 0; i < 5; ++i) z.camera = zoom_camera(z, 1, 700, 200);
+    CHECK(z.camera.zoom > 4);
+    CHECK(project_dome(z, e0, e1, x, y));
+    CHECK_NEAR(x, 700.0f, 1.0f);
+    CHECK_NEAR(y, 200.0f, 1.0f);
+    for (Look look : {Look::Inside, Look::Outside}) {
+        DomeView l = dome_of(look, 0, 30);
+        for (int i = 0; i < 30; ++i) l.camera = zoom_camera(l, 1, 500, 300);
+        CHECK_EQ(l.camera.zoom, camera_zoom_max(look));
+        for (int i = 0; i < 30; ++i) l.camera = zoom_camera(l, -1, 500, 300);
+        CHECK_EQ(l.camera.zoom, camera_zoom_min(look));
+    }
+}
+
+CM_TEST(star_view, dome_star_has_the_games_size) {
+    // 0.25 of the atlas at S = 0.125: half-size 2500 x 0.125 x 0.25 = 78.1 of 18432.
+    const StarField f = field_of({{-kPi / 2, 0.5f, 0, 0.25f, 0, 0.25f}});
+    DomeView v = dome_of(Look::Inside, 0, 0.5f * 180 / kPi, 16);
+    const float half = 500 * 16 * 78.125f / 18432;
+    CHECK_NEAR(dome_star_reach(v, f.scale, f.stars[0]), half * std::sqrt(2.0f), 0.1f);
+    v.size = 2;
+    CHECK_NEAR(dome_star_reach(v, f.scale, f.stars[0]), 2 * half * std::sqrt(2.0f), 0.2f);
+    v.size = 1;
+    std::vector<uint32_t> px;
+    render_dome(v, f, nullptr, px);
+    CHECK_EQ(px.size(), size_t{1000 * 600});
+    CHECK(red(px[300 * 1000 + 500]) > 240);
+    CHECK_EQ(red(px[300 * 1000 + 500 + static_cast<int>(half) + 2]), 0);
+    // Upright: the u0 side on the left, v0 on top.
+    Image atlas{4, 4, std::vector<uint8_t>(64, 0)};
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) atlas.rgba[static_cast<size_t>(y * 4 + x) * 4 + (x < 2 ? 0 : 1)] = y < 2 ? 160 : 60;
+    StarField whole = field_of({{-kPi / 2, 0.5f, 0, 1, 0, 1}}, 0.03f);
+    render_dome(v, whole, &atlas, px);
+    const uint32_t ul = px[290 * 1000 + 490], ur = px[290 * 1000 + 510], ll = px[310 * 1000 + 490];
+    CHECK(red(ul) > 100);
+    CHECK_EQ((ul >> 8) & 0xFF, 0u);
+    CHECK_EQ(red(ur), 0);
+    CHECK(((ur >> 8) & 0xFF) > 100);
+    CHECK(red(ll) > 0 && red(ll) < red(ul));
+    // Below a pixel it keeps its light: twice as far away, a quarter of it.
+    const StarField tiny = field_of({{-kPi / 2, 0.5f, 0, 0.25f, 0, 0.25f}}, 0.04f);
+    DomeView a = dome_of(Look::Inside, 0, 0.5f * 180 / kPi, 2), b = a;
+    b.camera.zoom = 1;
+    render_dome(a, tiny, nullptr, px);
+    const double la = static_cast<double>(light_of(px));
+    render_dome(b, tiny, nullptr, px);
+    const double lb = static_cast<double>(light_of(px));
+    CHECK(lb > 0);
+    CHECK(la / lb > 2.5 && la / lb < 6);
+}
+
+CM_TEST(star_view, dome_hover_picks_the_nearest_star) {
+    const StarField f = field_of({{-kPi / 2, 0.5f, 0, 0.1f, 0, 0.1f},
+                                  {-kPi / 2 + 0.05f, 0.5f, 0, 0.1f, 0, 0.1f},
+                                  {kPi / 2, 0.5f, 0, 0.1f, 0, 0.1f},
+                                  {-kPi / 2, -0.2f, 0, 0.1f, 0, 0.1f}});
+    for (Look look : {Look::Inside, Look::Outside}) {
+        const DomeView v = dome_of(look, 0, 20);
+        for (int i : {0, 1}) {
+            float x, y;
+            CHECK(project_dome(v, f.stars[static_cast<size_t>(i)].e0, 0.5f, x, y));
+            CHECK_EQ(hit_test_dome(v, f, x + 1, y - 1), i);
+        }
+        CHECK_EQ(hit_test_dome(v, f, 30, 560), -1);
+    }
+    // The one behind the viewer and the one under the horizon are never picked.
+    const DomeView in = dome_of(Look::Inside, 0, 20);
+    for (int y = 0; y < 600; y += 10)
+        for (int x = 0; x < 1000; x += 10) CHECK(hit_test_dome(in, f, static_cast<float>(x), static_cast<float>(y)) < 2);
+}
+
+// Prints how long a whole sky takes, both ways to look; the bound is for a very busy PC.
+CM_TEST(star_view, dome_draws_a_whole_sky_quickly) {
+    StarField f = field_of({});
+    for (int i = 0; i < 1699; ++i) {
+        const float u = (i % 32) / 32.0f, v = (i / 32 % 32) / 32.0f;
+        f.stars.push_back({std::fmod(i * 2.399963f, 2 * kPi), std::asin(i / 1699.0f), u, u + 0.03f, v, v + 0.03f});
+    }
+    const Image atlas{256, 256, std::vector<uint8_t>(256 * 256 * 4, 180)};
+    std::vector<uint32_t> px;
+    for (Look look : {Look::Inside, Look::Outside})
+        for (float size : {1.0f, 8.0f}) {
+            DomeView v = dome_of(look, 0, 35, 1, 1400, 900);
+            v.size = size;
+            double best = 1e9;
+            for (int i = 0; i < 9; ++i) {
+                v.camera.bearing = i * 0.05f;
+                const auto t0 = std::chrono::steady_clock::now();
+                render_dome(v, f, &atlas, px);
+                best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            std::printf("    %s, size %g: %.2f ms\n", look == Look::Inside ? "inside" : "outside", static_cast<double>(size), best);
+            CHECK(best < 200);
+        }
+}
+
 // --------------------------------------------------------------- the window --
 
 namespace {
@@ -570,4 +835,80 @@ CM_TEST(star_view, window_zooms_pans_and_resets) {
     w.pump(30);
     w.wheel(4, 500, 300);
     UpdateWindow(w.view);
+}
+
+CM_TEST(star_view, window_switches_between_2d_and_3d) {
+    StarFieldPreview sky;
+    sky.field = field_of({{-kPi / 2, 35 * kPi / 180, 0, 0.1f, 0, 0.1f}, {2.0f, 0.3f, 0, 0.1f, 0, 0.1f}});
+    StarWindow w;
+    CHECK(w.view != nullptr);
+    if (!w.view) return;
+    castlemist::ui::star_view_set_entry(&sky);
+    w.pump(30);
+    auto visible = [&](const wchar_t* t) { return (GetWindowLongW(w.button(t), GWL_STYLE) & WS_VISIBLE) != 0; };
+    auto checked = [&](const wchar_t* t) { return SendMessageW(w.button(t), BM_GETCHECK, 0, 0) == BST_CHECKED; };
+    // It opens in 2D, as before.
+    CHECK(checked(L"2D"));
+    CHECK(visible(L"Dome") && visible(L"Panorama"));
+    CHECK_FALSE(visible(L"Inside") || visible(L"Outside"));
+    CHECK(w.text_of(1) == L"Size \u00D72.00");
+    w.wheel(1, 500, 300);
+    CHECK(w.zoom() == L"150 %");
+
+    SendMessageW(w.button(L"3D"), BM_CLICK, 0, 0);
+    CHECK(checked(L"3D"));
+    CHECK_FALSE(checked(L"2D"));
+    CHECK(visible(L"Inside") && visible(L"Outside"));
+    CHECK_FALSE(visible(L"Dome") || visible(L"Panorama"));
+    CHECK(checked(L"Inside"));
+    CHECK(w.zoom() == L"100 %");
+    CHECK(w.text_of(1) == L"Size \u00D74.00");   // of the game's size
+    UpdateWindow(w.view);
+    // A drag turns it at zoom 1 already, and Reset turns it back.
+    const HWND reset = w.button(L"Reset");
+    CHECK_FALSE(IsWindowEnabled(reset) != FALSE);
+    w.mouse(WM_LBUTTONDOWN, 500, 300);
+    CHECK(GetCapture() == w.view);
+    w.mouse(WM_MOUSEMOVE, 560, 330);
+    w.mouse(WM_LBUTTONUP, 560, 330);
+    CHECK(IsWindowEnabled(reset) != FALSE);
+    UpdateWindow(w.view);
+    SendMessageW(reset, BM_CLICK, 0, 0);
+    CHECK_FALSE(IsWindowEnabled(reset) != FALSE);
+    SendMessageW(w.button(L"Outside"), BM_CLICK, 0, 0);
+    CHECK(checked(L"Outside"));
+    w.wheel(1, 500, 300);
+    CHECK(w.zoom() == L"150 %");
+    UpdateWindow(w.view);
+    // 2D is where it was left.
+    SendMessageW(w.button(L"2D"), BM_CLICK, 0, 0);
+    CHECK(w.zoom() == L"150 %");
+    CHECK(visible(L"Dome"));
+    CHECK(w.text_of(1) == L"Size \u00D72.00");
+}
+
+CM_TEST(star_view, toolbar_fits_a_narrow_pane) {
+    StarWindow w;
+    CHECK(w.view != nullptr);
+    if (!w.view) return;
+    for (const wchar_t* mode : {L"3D", L"2D"}) {
+        SendMessageW(w.button(mode), BM_CLICK, 0, 0);
+        for (int width : {900, 420, 260}) {
+            MoveWindow(w.view, 0, 0, width, 500, FALSE);
+            std::vector<RECT> placed;
+            for (HWND c = GetWindow(w.view, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+                if (!(GetWindowLongW(c, GWL_STYLE) & WS_VISIBLE)) continue;
+                RECT rc{};
+                GetWindowRect(c, &rc);
+                MapWindowPoints(nullptr, w.view, reinterpret_cast<POINT*>(&rc), 2);
+                CHECK(rc.left >= 0 && rc.right <= width);
+                for (const RECT& o : placed) {
+                    RECT both{};
+                    CHECK_FALSE(IntersectRect(&both, &rc, &o) != FALSE);
+                }
+                placed.push_back(rc);
+            }
+            CHECK_EQ(placed.size(), size_t{14});
+        }
+    }
 }

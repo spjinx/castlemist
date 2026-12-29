@@ -1,4 +1,5 @@
 #include "castlemist/format/content_objects.h"
+#include "castlemist/format/content_text_names.h"
 
 #include <algorithm>
 #include <cstring>
@@ -283,12 +284,14 @@ const char* known_content_type_name(uint32_t type) {
     switch (type) {
     case 0: return "Achievement";
     case 1: return "Achievement Category";
+    case 10: return "Ranger pet";
     case 12: return "Crafting Recipe";
     case 27: return "Guild Upgrade";
     case 35: return "Item";
     case 45: return "Map";
     case 48: return "Minipet";
     case 51: return "Outfit";
+    case 55: return "Finisher";
     case 64: return "Skill";
     case 66: return "Skin";
     // In the 32 cntc packs checked, all 5 "Visibility Channel" and 141 "Gadget"
@@ -297,7 +300,7 @@ const char* known_content_type_name(uint32_t type) {
     case 143: return "Visibility Channel";
     case 199: return "Gadget";
     case 302: return "Mount skin";
-    default: return nullptr;
+    default: return cmap::named_kind(type);   // the types whose objects have a name in the game's text
     }
 }
 

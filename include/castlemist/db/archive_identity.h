@@ -136,7 +136,11 @@ inline constexpr const char* kMetaClueProvenance = "clue_provenance";
 /// add to the clue set (index_builder.h is_clue_entry()).
 /// 5 (2026-12-19): non-zeropose clips, model rig links and revised text kinds.
 /// 6 (2026-12-19): MODL material file references in permutation zero.
-inline constexpr const char* kIndexClueRevision = "6";
+/// 7 (2026-12-23): the artist's own words for a MODL, behind its parts (EntryClues::kind).
+/// 8 (2026-12-23): the models' fingerprints (model_shapes), for similar models.
+inline constexpr const char* kIndexClueRevision = "8";
+/// The first clue revision whose tables include model_shapes.
+inline constexpr int kModelShapeClueRevision = 8;
 inline constexpr int kModelMaterialClueRevision = 6;
 inline constexpr int kModelAnimationClueRevision = 5;
 /// The first clue revision whose tables include entry_facts and entry_links.

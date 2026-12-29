@@ -17,6 +17,7 @@
 /// real-data suite checks that on a sample of retail models.
 
 #include "castlemist/extract/name_guess.h"
+#include "castlemist/extract/model_similar.h"
 
 #include "castlemist/core/packfile.h"
 #include "castlemist/db/catalog_facts.h"
@@ -381,7 +382,81 @@ public:
         }
     }
 
+    // The meshes' vertices and triangles, where they lie in the data, and the bone names
+    // (model_similar.h). A mesh that points outside the data, or whose vertices do not
+    // start with three floats, is left out, and so is a far stand-in.
+    void read_print(ModelPrint& out) {
+        const Chunk* c = find("GEOM");
+        if (!c) throw Stop{GuessRead::NoMeshes};
+        const Field* meshes = field(root_type(*c), "meshes");
+        if (!meshes) throw Stop{GuessRead::Unsupported};
+        const std::string mesh_type = element_struct(*meshes->def);
+        const Field* flags = field(mesh_type, "flags");
+        const Field* geometry = field(mesh_type, "geometry");
+        const std::string geo_type = geometry ? target_struct(*geometry->def) : std::string();
+        const Field* verts = field(geo_type, "verts");
+        const Field* inds = field(geo_type, "indices");
+        if (!verts || !inds) throw Stop{GuessRead::Unsupported};
+        const std::string vert_type = verts->def->value("type", std::string());
+        const Field* count = field(vert_type, "vertexCount");
+        const Field* buffer = field(vert_type, "mesh");
+        const std::string buffer_type = buffer ? buffer->def->value("type", std::string()) : std::string();
+        const Field* fvf = field(buffer_type, "fvf");
+        const Field* bytes = field(buffer_type, "vertices");
+        const Field* list = field(inds->def->value("type", std::string()), "indices");
+        if (!count || !fvf || !bytes || !list) throw Stop{GuessRead::Unsupported};
+
+        const Span slots = span_at(root_field(*c, *meshes), static_cast<uint64_t>(ptr_), lim_.max_meshes);
+        std::vector<MeshBytes> found;
+        // Meshes may point at the same buffers: what they add up to is bounded by the file's
+        // size, or a small file could ask for hours of work.
+        uint64_t left = kPrintWork * n_;
+        for (uint32_t i = 0; i < slots.count; ++i) {
+            try {
+                const size_t s = follow(slots.base + static_cast<size_t>(i) * ptr_);
+                const size_t geo = s ? follow(s + geometry->offset) : 0;
+                if (!geo || (flags && (u32(s + flags->offset) & kStandIn))) continue;
+                MeshBytes m;
+                m.vertices = u32(geo + verts->offset + count->offset);
+                const size_t buf = geo + verts->offset + buffer->offset;
+                const uint32_t layout = u32(buf + fvf->offset);
+                // Bit 0: a position. Bit 28 makes it three half floats, which no shipped mesh has.
+                if (!m.vertices || !(layout & 1) || (layout & 0x10000000)) continue;
+                const Span vs = span_at(buf + bytes->offset, 1, UINT32_MAX);
+                const Span is = span_at(geo + inds->offset + list->offset, 2, UINT32_MAX);
+                if (vs.count % m.vertices || vs.count / m.vertices < 12) continue;
+                m.points = d_ + vs.base;
+                m.stride = vs.count / m.vertices;
+                m.indices = d_ + is.base;
+                m.triangles = is.count / 3;
+                if (!m.triangles) continue;
+                const uint64_t work = uint64_t(vs.count) + uint64_t(is.count) * 2;
+                if (work > left) throw Stop{GuessRead::OverBudget};
+                left -= work;
+                found.push_back(m);
+            } catch (const Stop& stop) {
+                if (stop.why != GuessRead::Malformed) throw;
+            }
+        }
+        if (found.empty()) throw Stop{GuessRead::NoMeshes};
+        // The skeleton is optional, as in read_clues(); one not read whole is none.
+        Skeleton s;
+        try {
+            read_skeleton(s, true, kWholeNameCap);
+            if (s.external_ref || !s.all_names) s.bone_names.clear();
+        } catch (const Stop& stop) {
+            if (stop.why != GuessRead::Malformed && stop.why != GuessRead::OverBudget) throw;
+            s.bone_names.clear();
+        }
+        out = make_model_print(found, s.bone_names);
+        if (out.meshes.empty()) throw Stop{GuessRead::NoMeshes};
+    }
+
 private:
+    /// ModelMeshData.flags of a copy drawn only from afar (gw2model.hpp bindingToken()).
+    static constexpr uint32_t kStandIn = 0x5;
+    /// How many times its own size a model's vertices and indices may add up to.
+    static constexpr uint64_t kPrintWork = 4;
     struct Chunk {
         char fourcc[5] = {0, 0, 0, 0, 0};
         uint16_t version = 0;
@@ -780,6 +855,18 @@ GuessRead read_guess_clues(std::span<const uint8_t> modl, const nlohmann::json& 
     return r;
 }
 
+GuessRead read_model_print(std::span<const uint8_t> modl, const nlohmann::json& tpl, ModelPrint& out,
+                           const GuessReadLimits& limits) {
+    ModelPrint s;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open();
+        rd.read_print(s);
+    });
+    out = r == GuessRead::Ok ? std::move(s) : ModelPrint{};
+    return r;
+}
+
 GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::string& trait,
                                const GuessReadLimits& limits) {
     std::string t;
@@ -1088,7 +1175,19 @@ void read_index_clues(const std::string& type, const std::string& container, con
             out.kind = parts.kind();
             if (parts.rig_file_id)
                 out.links.push_back({parts.rig_file_id, castlemist::db::kModelRigLinkTag});
+            // The label alone: what else a guess says needs other files, or says little.
+            NameClues clues;
+            if (read_guess_clues(bytes, tpl, clues, index_clue_limits()) == GuessRead::Ok) {
+                clues.shape = {};
+                const NameGuess g = guess_model_name(clues);
+                if (g.source == GuessSource::ArtistLabel && out.kind.size() + 1 + g.text.size() <= castlemist::db::kMaxClueKindBytes)
+                    out.kind += ' ' + g.text;
+            }
         }
+        // A model without one is only never found as similar.
+        ModelPrint shape;
+        if (read_model_print(bytes, tpl, shape, index_clue_limits()) == GuessRead::Ok)
+            out.shape = pack_model_print(shape);
     }
 }
 

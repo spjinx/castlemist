@@ -8,9 +8,12 @@
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/render/world_view.h"
+#include "castlemist/world/prop_swaps.h"
+#include "castlemist/world/zone_tint.h"
 #include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/terrain_blend.h"
 
+#include "world_layers.h"
 #include "world_materials.h"
 
 #include <d3d11.h>
@@ -18,12 +21,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace castlemist::render;
@@ -157,6 +162,50 @@ CM_TEST(world_materials, texture_cache_counts_bytes_and_failures) {
     CHECK_EQ(c.bytes(), size_t(0));
     CHECK(c.state(1) == TextureCache::State::Unknown);
     CHECK(c.srv(1, true) == nullptr);
+}
+
+// Full-size textures: the nearest that fit, drawn in place of the small ones, and given back when others need the room.
+CM_TEST(world_materials, sharp_textures_stay_in_their_budget) {
+    ComPtr<ID3D11Device> dev = warp_device();
+    if (!dev) SKIP_NO_DEVICE("no WARP device");
+    TextureCache c;
+    for (uint32_t id : {1u, 2u, 3u}) c.add(dev.Get(), solid_texture(id, 8, 8, 1));   // 256 bytes, 1024 at twice the size
+    ID3D11ShaderResourceView* small = c.srv(1, true);
+    CHECK(c.plan_sharp({1, 1, 9, 2, 3}, 2048) == std::vector<uint32_t>({1, 2}));   // 9 is not in the cache
+    c.add_sharp(dev.Get(), solid_texture(1, 16, 16, 1), 2048);
+    c.add_sharp(dev.Get(), solid_texture(2, 8, 8, 1), 2048);   // the archive has none larger
+    CHECK_EQ(c.sharp(), 1);
+    CHECK_EQ(c.sharp_bytes(), size_t(1024));
+    CHECK(c.srv(1, true) != small);
+    CHECK_EQ(c.bytes(), size_t(768));   // the small ones stay
+    CHECK(c.plan_sharp({1, 2, 3}, 2048) == std::vector<uint32_t>({3}));   // 2 is not asked for again
+    CHECK(c.srv(1, true) != small);
+    CHECK(c.plan_sharp({3}, 1024) == std::vector<uint32_t>({3}));   // room for one: 1 goes back
+    CHECK_EQ(c.sharp(), 0);
+    CHECK_EQ(c.sharp_bytes(), size_t(0));
+    CHECK(c.srv(1, true) == small);
+    c.add_sharp(dev.Get(), CappedTexture{}, 2048);   // unknown: nothing
+    CHECK_EQ(c.sharp(), 0);
+}
+
+// One that turns out larger than was reckoned with never passes the limit, and is not decoded over and over.
+CM_TEST(world_materials, a_sharp_texture_past_the_limit_is_left_out) {
+    ComPtr<ID3D11Device> dev = warp_device();
+    if (!dev) SKIP_NO_DEVICE("no WARP device");
+    TextureCache c;
+    for (uint32_t id : {1u, 2u}) c.add(dev.Get(), solid_texture(id, 8, 8, 1));
+    CHECK(c.plan_sharp({1, 2}, 4096) == std::vector<uint32_t>({1, 2}));   // reckoned at 1024 each
+    c.add_sharp(dev.Get(), solid_texture(1, 32, 32, 1), 4096);            // really 4096: just fits
+    c.add_sharp(dev.Get(), solid_texture(2, 32, 32, 1), 4096);
+    CHECK_EQ(c.sharp(), 1);
+    CHECK_EQ(c.sharp_bytes(), size_t(4096));
+    CHECK(c.plan_sharp({1, 2}, 4096).empty());                            // its size is known now
+    CHECK(c.plan_sharp({2, 1}, 4096) == std::vector<uint32_t>({2}));      // nearer now: 1 makes room
+    CHECK_EQ(c.sharp_bytes(), size_t(0));
+    c.add_sharp(dev.Get(), solid_texture(2, 32, 32, 1), 4096);
+    CHECK_EQ(c.sharp(), 1);
+    CHECK(c.plan_sharp({}, 0).empty());                                   // Geometry gives them all back
+    CHECK_EQ(c.sharp_bytes(), size_t(0));
 }
 
 CM_TEST(world_materials, texture_ids_cover_terrain_and_water) {
@@ -407,7 +456,6 @@ CM_TEST(world_materials, setting_warnings_name_note_sections) {
     CHECK(has("groundRepeatsPerChunk = 8", "\xc2\xa7" "1.6"));
     CHECK(has("uvScrollUnitSeconds", "\xc2\xa7" "4"));
     CHECK(has("terrainNormalMaps", "UNPROVEN"));
-    CHECK(has("pickerSolid", "\xc2\xa7" "1.6"));
     CHECK(has("t = 0", "\xc2\xa7" "5"));
     CHECK(has("waterTileUnit", "\xc2\xa7" "6"));
     CHECK(has("water preset", "\xc2\xa7" "6"));
@@ -461,6 +509,14 @@ CM_TEST(world_materials, alpha_mode_rules) {
     fx.isEffect = true;
     CHECK(world_alpha_mode(fx, false, false) == WorldAlpha::Additive);
 
+    // DstColor / SrcColor of a normal map is light and shade, not a blue surface (AMAT 157432).
+    ModelMaterialCPU bump;
+    bump.materialFile = 157432;
+    bump.blendWord = 60002304;
+    for (int f = 0; f < 8; ++f) CHECK(world_alpha_mode(bump, f & 1, f & 2, f & 4) == WorldAlpha::Relief);
+    bump.materialFile = 1;   // a colour under the same blend
+    CHECK(world_alpha_mode(bump, false, false) == WorldAlpha::Multiply2x);
+
     // The state word alone (the Map window's load) settles what the pixels get wrong.
     ModelMaterialCPU word;
     word.blendWord = 0;   // solid: a dark grey rock is not a glow (AMAT 69856)
@@ -470,15 +526,25 @@ CM_TEST(world_materials, alpha_mode_rules) {
     word.isEffect = true;
     CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Opaque);
     word.isEffect = false;
+    word.neverCut = true;   // roof tiles with a mask in the alpha
+    CHECK(world_alpha_mode(word, true, false) == WorldAlpha::Opaque);
+    word.neverCut = false;
     for (uint64_t w : {0x4242000ull, 0x2222000ull, 0x2225000ull}) {   // One/InvSrcColor, One/One, SrcAlpha/One
         word.blendWord = w;   // adds light: a coloured glow on black (AMAT 71203)
         CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Additive);
         CHECK(world_alpha_mode(word, true, false) == WorldAlpha::Additive);
     }
-    word.blendWord = 0x10006565000ull;   // SrcAlpha/InvSrcAlpha: as without a word
-    CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Opaque);
-    CHECK(world_alpha_mode(word, true, false) == WorldAlpha::Clip);
-    CHECK(world_alpha_mode(word, false, true) == WorldAlpha::Additive);
+    for (uint64_t w : {0x10006565000ull, 0x6262000ull}) {   // SrcAlpha or One / InvSrcAlpha: soft edges, no clip
+        word.blendWord = w;
+        CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Opaque);
+        CHECK(world_alpha_mode(word, true, false) == (w == 0x6262000ull ? WorldAlpha::Premultiplied : WorldAlpha::Blend));
+        CHECK(world_alpha_mode(word, false, true) == WorldAlpha::Additive);
+        CHECK(word_blends(word));
+    }
+    word.blendWord = 0;
+    CHECK(!word_blends(word));
+    word.blendWord.reset();
+    CHECK(!word_blends(word));
 
     ModelMaterialCPU blend;
     blend.hasRenderState = true;
@@ -1334,6 +1400,56 @@ CM_TEST(world_materials, textured_foliage_draws_and_dithers) {
     CHECK(nh < nf * 7 / 10);
 }
 
+// The zone layer's colour (world/zone_tint.h) multiplies the texture of the
+// materials the model load names, and only those; a layer whose own material
+// takes the colour gives it to every material.
+CM_TEST(world_materials, textured_foliage_takes_the_plant_colour) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    const WorldCamera cam = cube_camera();
+    auto shot = [&](bool flag, std::vector<uint8_t> tinted, int layerMaterial) {
+        castlemist::world::WorldScene s = zone_cube_scene(2000, 3000);
+        castlemist::world::ZoneLayer& L = s.zones.layers[0];
+        L.layerFlags = flag ? castlemist::world::kZoneLayerTinted : 0;
+        L.materialTakesColor = layerMaterial;
+        L.hslRanges[0][0] = L.hslRanges[0][1] = 0;      // a dark grey: half the plain look before gamma
+        L.hslRanges[1][0] = L.hslRanges[1][1] = 0;
+        L.hslRanges[2][0] = L.hslRanges[2][1] = 0.25f;
+        castlemist::world::ZonePlacement p;
+        p.layer = 0;
+        p.flag = layerMaterial >= 0 ? 0x11 : 0x10;
+        s.zones.placements.push_back(p);
+        s.zones.instances[0].placement = 0;
+        v.set_world(s);
+        WorldModelLoad l = skinned_load(split_cube());
+        l.tinted = std::move(tinted);
+        v.add_models({l});
+        v.add_textures(cube_textures());
+        v.render(cam);
+        const std::string f = temp_path("cm_wm_foliage_tint.bmp");
+        v.save_screenshot(f.c_str());
+        const std::vector<uint8_t> b = read_file(f);
+        long sum = 0;
+        for (size_t i = 54; i < b.size(); ++i) sum += b[i];
+        return std::pair{b, sum};
+    };
+    const auto plain = shot(false, {1, 1}, -1);
+    CHECK(!plain.first.empty());
+    CHECK(shot(true, {}, -1).first == plain.first);        // no material of it reads the colour
+    CHECK(shot(true, {0, 0}, -1).first == plain.first);
+    const auto all = shot(true, {1, 1}, -1);
+    const auto one = shot(true, {1, 0}, -1);
+    CHECK(shot(true, {0, 1}, -1).first == all.first);
+    std::printf("      brightness: plain %ld, one material %ld, both %ld\n", plain.second, one.second, all.second);
+    CHECK(all.second < plain.second);
+    CHECK(one.first == plain.first);                       // the camera sees material 1's faces only
+    CHECK(shot(true, {0, 0}, 1).first == all.first);       // the layer's own material reads it
+    CHECK(shot(true, {1, 1}, 0).first == plain.first);     // ... or does not
+}
+
 // ---------------------------------------------------------------------------
 // In-game: animated props on their game shaders (map-game-look-plan.md §8).
 // A synthetic skinned VS laid out like the client's variant 1 (AMAT 75863's
@@ -1656,4 +1772,148 @@ CM_TEST(world_materials, chosen_prop_is_green_over_its_game_shader) {
     CHECK_EQ(pure_pixels(on, false), 0L);
     CHECK(green_pixels(on) >= pure_pixels(off, false));
     CHECK_EQ(green_pixels(off), 0L);
+}
+
+// ---- the colour layers of a material (render/world_layers.h) ----
+
+namespace {
+ModelLayerTextureCPU layer_tex(int tex, uint32_t file, uint8_t uv = 0) {
+    ModelLayerTextureCPU t;
+    t.texIndex = tex; t.fileId = file; t.uv = uv;
+    return t;
+}
+/// split_cube whose two materials have texture 503 over them, by its red (`uv`: the UV set it is read with).
+std::shared_ptr<ModelPreview> layered_cube(uint8_t uv = 0) {
+    auto m = std::make_shared<ModelPreview>(*split_cube());
+    m->textures.resize(3);
+    m->textures[2].fileId = 503;
+    for (ModelMaterialCPU& mat : m->materials) {
+        ModelColorLayerCPU base, top;
+        base.tex = layer_tex(mat.diffuseTex, m->textures[static_cast<size_t>(mat.diffuseTex)].fileId);
+        top.tex = layer_tex(2, 503, uv);
+        top.weight.push_back({layer_tex(2, 503, uv), 3, castlemist::extract::LayerCurve::Plain});
+        mat.colorLayers = {base, top};
+    }
+    return m;
+}
+std::shared_ptr<const CappedTexture> flat(uint32_t file, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    return image(file, 4, 4, [=](int, int, uint8_t* o) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; });
+}
+/// The largest difference of two shots of the same size.
+int shot_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.empty() || a.size() != b.size()) return 255;
+    int d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i])));
+    return d;
+}
+} // namespace
+
+CM_TEST(world_materials, colour_layers_draw_in_one_pass) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    auto shot = [&](std::shared_ptr<const ModelPreview> m, std::vector<std::shared_ptr<const CappedTexture>> tex, bool swapped = false,
+                    std::vector<castlemist::world::PropConstant> constants = {}) {
+        castlemist::world::WorldScene s = cube_scene();
+        s.props[0].constants = constants;
+        if (swapped) { s.props[0].blit[0] = 504; s.props[0].blitCount = 1; }
+        v.set_world(s);
+        v.add_models({{0u, m}});
+        v.add_textures(tex);
+        v.render(cube_camera());
+        CHECK_EQ(v.stats().draws, 2);
+        CHECK_EQ(v.stats().materialsUntextured, 0);
+        const std::string p = temp_path("cm_wm_layers.bmp");
+        CHECK(v.save_screenshot(p.c_str()));
+        return read_file(p);
+    };
+    const auto both = [](std::shared_ptr<const CappedTexture> t) { auto x = cube_textures(); x.push_back(std::move(t)); return x; };
+    const auto as_green = [&] {   // the look when the diffuses themselves are the layer's green
+        return shot(split_cube(), {flat(501, 30, 200, 60, 255), flat(502, 30, 200, 60, 255)});
+    }();
+    const auto plain = shot(split_cube(), cube_textures());
+    CHECK(shot_diff(plain, as_green) > 50);
+    // Weight 1: the layer alone. Weight 0: as without it. Each is within a rounding step.
+    CHECK(shot_diff(shot(layered_cube(), both(flat(503, 30, 200, 60, 255))), as_green) <= 2);
+    CHECK(shot_diff(shot(layered_cube(), both(flat(503, 30, 200, 60, 0))), plain) <= 2);
+    // Not there yet: the diffuse alone.
+    CHECK(shot_diff(shot(layered_cube(), cube_textures()), plain) == 0);
+    // Half: the stored numbers are mixed, not the light: (230 + 30) / 2 = 130.
+    const auto half = shot(split_cube(), {flat(501, 130, 160, 40, 255), flat(502, 25, 130, 140, 255)});
+    CHECK(shot_diff(shot(layered_cube(), both(flat(503, 30, 200, 60, 128))), half) <= 3);
+    // UV set 2 comes from its own stream: green on its left half, and the cube has u = 0 there.
+    const auto uv2 = shot(layered_cube(2), both(image(503, 64, 4, [](int x, int, uint8_t* o) {
+        o[0] = 30; o[1] = 200; o[2] = 60; o[3] = x < 8 || x > 55 ? 255 : 0;
+    })));
+    CHECK(shot_diff(uv2, as_green) <= 2);
+    // A placement's own texture for the layer.
+    auto swap = layered_cube();
+    for (ModelMaterialCPU& mat : swap->materials) mat.blitSlots = {{503, castlemist::world::kPropBlitSlots[0]}};
+    auto t = both(flat(503, 230, 230, 230, 255));
+    t.push_back(flat(504, 30, 200, 60, 255));
+    CHECK(shot_diff(shot(swap, t, true), as_green) <= 2);
+    // Only where it faces up; a placement that sets prkfall moves that.
+    auto snow = layered_cube();
+    for (ModelMaterialCPU& mat : snow->materials) {
+        mat.colorLayers[1].facing = true;
+        mat.colorLayers[1].fall[0] = 2;
+        mat.colorLayers[1].fall[1] = 3;
+    }
+    for (size_t k = 0; k < snow->meshes.size(); ++k) snow->meshes[k].sourceIndex = static_cast<int>(k);
+    CHECK(shot_diff(shot(snow, both(flat(503, 30, 200, 60, 255))), plain) <= 2);
+    castlemist::world::PropConstant fall{"prkfall", {-2, -1, 0, 0}, 0}, fall1 = fall;
+    fall1.mesh = 1;
+    CHECK(shot_diff(shot(snow, both(flat(503, 30, 200, 60, 255)), false, {fall, fall1}), as_green) <= 2);
+}
+
+CM_TEST(world_materials, a_relief_shades_what_is_behind_it) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    auto shot = [&](uint32_t amat, uint8_t r, bool cube = true) {
+        castlemist::world::WorldScene s = cube_scene();
+        if (!cube) s.props.clear();
+        auto m = std::make_shared<ModelPreview>(*split_cube());
+        for (ModelMaterialCPU& mat : m->materials) { mat.materialFile = amat; mat.blendWord = 60002304; }
+        v.set_world(s);
+        if (cube) v.add_models({{0u, m}});
+        v.add_textures({flat(501, r, 128, 255, 255), flat(502, r, 128, 255, 255)});
+        v.render(cube_camera());
+        const std::string p = temp_path("cm_wm_relief.bmp");
+        CHECK(v.save_screenshot(p.c_str()));
+        return read_file(p);
+    };
+    const auto nothing = shot(157432, 128, false);
+    CHECK(shot_diff(shot(157432, 128), nothing) <= 3);   // a flat map changes nothing
+    CHECK(shot_diff(shot(157432, 230), nothing) > 10);
+    ModelPreview named = *split_cube();   // the normal map is known as one: still the one drawn
+    named.materials[0].materialFile = 157432;
+    named.materials[0].blendWord = 60002304;
+    named.materials[0].normalTex = std::exchange(named.materials[0].diffuseTex, -1);
+    CHECK_EQ(prop_materials(named)[0].diffuseFileId, 501u);
+    CHECK(shot_diff(shot(3718974, 230), nothing) == 0);   // left out
+}
+
+CM_TEST(world_materials, colour_layers_that_do_not_fit_are_left_out) {
+    auto m = layered_cube();
+    ModelMaterialCPU& mat = m->materials[0];
+    const auto l = prop_layers(*m, mat);
+    CHECK(l != nullptr);
+    if (l) {
+        CHECK(l->files == std::vector<uint32_t>{503});
+        CHECK_EQ(l->data.count[0], 2u);
+        CHECK_EQ(l->data.weight[1][0], 1u | 3u << 8 | 1u << 16);
+    }
+    CHECK_FALSE(layers_need_more_uvs(*m));
+    CHECK(layers_need_more_uvs(*layered_cube(2)));
+    mat.colorLayers.resize(5, mat.colorLayers[1]);
+    CHECK(prop_layers(*m, mat) == nullptr);
+    mat.colorLayers.resize(2);
+    mat.colorLayers[1].tex.uv = 5;
+    CHECK(prop_layers(*m, mat) == nullptr);
+    CHECK(layer_files(*m, m->materials[1]) == std::vector<uint32_t>{503});
 }

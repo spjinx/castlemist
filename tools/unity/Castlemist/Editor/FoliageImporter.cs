@@ -83,6 +83,13 @@ namespace Castlemist
                     catch (IOException e) { sum.errors.Add("cell " + c.Id + " foliage: " + path + ": " + e.Message); continue; }
                     if (recs.Count != c.FoliageRecords)
                         sum.errors.Add("cell " + c.Id + " foliage: " + path + " holds " + recs.Count + " records, the manifest says " + c.FoliageRecords);
+                    if (c.FoliageColors != null)
+                    {
+                        string cpath = root + "/" + c.FoliageColors.Replace('\\', '/');
+                        try { FoliageRecords.SetColors(recs, File.ReadAllBytes(cpath), cpath); }
+                        catch (ManifestException e) { sum.warnings.Add("cell " + c.Id + " plant colours: " + e.Message); }
+                        catch (IOException e) { sum.warnings.Add("cell " + c.Id + " plant colours: " + e.Message); }
+                    }
                     cellRecords[c.Id] = recs;
                 }
             Plan = FoliagePlan.Build(m, c => { List<FoliageRecord> r; return cellRecords.TryGetValue(c.Id, out r) ? r : null; }, opts, sum.errors);
@@ -143,6 +150,7 @@ namespace Castlemist
                         lg.SetLODs(new[] { new LOD(cull, rs.Where(r => r.gameObject.activeSelf).ToArray()) });
                         lg.RecalculateBounds();
                     }
+                    if (e.HiddenParts.TryGetValue("", out HashSet<string> off)) PropParts.SwitchOff(inst, off);   // a plant has no clip
                     foreach (LODGroup klg in inst.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(klg, Performance.KeepNearMetres);   // 2026-10-26
                     string path = folder + "/" + e.FileId + ".prefab";
                     bool ok;
@@ -175,6 +183,7 @@ namespace Castlemist
                 go.name = TreeName(m.Models[(int)r.Model].FileId, r, treeIndex);
                 go.transform.localPosition = new Vector3(r.T[0], r.T[1], r.T[2]);
                 WorldImporter.Place(go, prefab, new Quaternion(r.R[0], r.R[1], r.R[2], r.R[3]), r.S);
+                TintTree(go, r);
                 sum.foliageTrees++;
             }
             if (cp.Patches.Count > 0)
@@ -182,6 +191,74 @@ namespace Castlemist
                 if (fol == null) fol = Child(cell, "Foliage");
                 patches.Place(cp, Child(fol, "Patches"));
             }
+        }
+
+        // ---- the plants' own colours (cells[].foliage.colors, 2026-12-22)
+
+        /// Steps of a stored colour a tree's materials are made in: a map has thousands of colours, a few materials will do.
+        const int TintStep = 16;
+        readonly Dictionary<int, HashSet<string>> tintPaths = new Dictionary<int, HashSet<string>>();
+        Dictionary<string, string> stems;
+        int tintedTrees;
+        readonly PropColors.Variants variants = new PropColors.Variants();
+
+        /// The .mat files of @p model's tintMaterials.
+        HashSet<string> TintPaths(int model)
+        {
+            if (tintPaths.TryGetValue(model, out HashSet<string> r)) return r;
+            tintPaths[model] = r = new HashSet<string>();
+            WorldManifest.FoliageModel fm = m.Foliage != null ? m.Foliage.Models.FirstOrDefault(x => x.Model == model) : null;
+            WorldManifest.ModelEntry e = m.Models[model];
+            if (fm == null || fm.TintMaterials.Count == 0 || e.Materials == null || !File.Exists(root + "/" + e.Materials)) return r;
+            MaterialsFile f;
+            try { f = MaterialsFile.Parse(File.ReadAllText(root + "/" + e.Materials), root + "/" + e.Materials); }
+            catch (ManifestException) { return r; }   // the Materials step reported it
+            if (stems == null) stems = WorldImporter.SharedMaterialStems(root, m);
+            foreach (MaterialsFile.MaterialEntry me in f.Materials)
+                if (fm.TintMaterials.Contains(me.Name) || fm.TintMaterials.Contains(me.FileName))
+                {
+                    string path = WorldImporter.MaterialPath(root, m, e, me, stems);
+                    if (path != null) r.Add(path);
+                }
+            return r;
+        }
+
+        /// @p mats as a patch of @p model draws them: one whose _Color stands in for the plant's colour (57644) in white,
+        /// since the patch's mesh has the colours; @p on: which take a plant's colour.
+        internal Material[] PatchMaterials(int model, Material[] mats, out bool[] on)
+        {
+            HashSet<string> paths = TintPaths(model);
+            on = mats.Select(x => x != null && paths.Contains(AssetDatabase.GetAssetPath(x))).ToArray();
+            for (int i = 0; i < mats.Length; ++i)
+                if (on[i] && PropColors.StandsIn(mats[i])) mats[i] = variants.Of(mats[i], 128, 128, 128);
+            return mats;
+        }
+
+        /// A tree with a colour of its own draws variants of its materials (Materials/Tint/), shared by all of that colour.
+        void TintTree(GameObject go, FoliageRecord r)
+        {
+            if (r.TintOn == FoliageRecord.TintNone) return;
+            int q(byte v) => Mathf.Min(255, (v + TintStep / 2) / TintStep * TintStep);
+            int cr = q(r.TintR), cg = q(r.TintG), cb = q(r.TintB);
+            HashSet<string> paths = TintPaths((int)r.Model);
+            bool any = false;
+            foreach (Renderer rd in go.GetComponentsInChildren<Renderer>(true))
+            {
+                if (rd is ParticleSystemRenderer) continue;
+                Material[] mats = rd.sharedMaterials;
+                bool changed = false;
+                for (int i = 0; i < mats.Length; ++i)
+                {
+                    if (mats[i] == null || (r.TintOn != FoliageRecord.TintAll && !paths.Contains(AssetDatabase.GetAssetPath(mats[i])))) continue;
+                    if (cr == 128 && cg == 128 && cb == 128 && !PropColors.StandsIn(mats[i])) continue;
+                    Material v = variants.Of(mats[i], cr, cg, cb);
+                    if (v != mats[i]) { mats[i] = v; changed = true; }
+                }
+                if (!changed) continue;
+                rd.sharedMaterials = mats;
+                any = true;
+            }
+            if (any) ++tintedTrees;
         }
 
         /// A tree's GameObject name: <fileId>_<placement>. A collider linked by geometry only has
@@ -211,6 +288,7 @@ namespace Castlemist
                                  Plan.Hidden + " records hidden by Foliage, " + Plan.Thinned + " thinned by Density, " +
                                  Plan.FailedModel + " of failed models, " + Plan.Unplaced + " of other layer types");
             }
+            if (tintedTrees > 0) sum.warnings.Add("foliage: " + tintedTrees + " trees in their own colour");
             if (sum.foliageSkipped > 0)
                 sum.warnings.Add("foliage: " + sum.foliageSkipped + " records skipped (their model failed or has no prefab or mesh)");
         }

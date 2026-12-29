@@ -113,12 +113,19 @@ struct UnityTarget {
 UnityTarget plan_unity_export(const std::filesystem::path& project, UnityKind kind, std::string_view name,
                               std::string_view source);
 
+/// A folder a claim made.
+struct UnityMadeFolder {
+    std::filesystem::path path;
+    bool hadMeta = false;                  ///< its .meta was there without it (kept in version control): it stays
+};
 /// What claim_unity_target made for an export.
 struct UnityClaim {
     bool ok = false;
     std::string why;                       ///< plain words when not ok
     std::filesystem::path stage;           ///< model, NPC, avatar: the staging folder (commit/abandon remove it)
     std::filesystem::path writeTo;         ///< the folder the exporter writes: <stage>/<name>, or the world's folder
+    std::vector<UnityMadeFolder> made;     ///< the folders above it that were not there before, the outer one first
+    bool folderHadMeta = false;            ///< UnityMadeFolder::hadMeta of a world's own folder
 };
 /// Checks again that no folder on the way is a link, then makes Castlemist_Exports
 /// (and the kind's folder) and: for a model, NPC or avatar a new staging folder;
@@ -140,7 +147,8 @@ struct UnityCommit {
 /// A world (written in place): lists its files and writes the marker.
 UnityCommit commit_unity_export(const UnityTarget& target, const UnityClaim& claim);
 /// After a failed export: removes what this export made and nothing else: the staging
-/// folder, or a world's folder (claimed new by this export).
+/// folder, or a world's folder (claimed new by this export), and the folders above it that it
+/// made, when nothing else is in them.
 void abandon_unity_export(const UnityTarget& target, const UnityClaim& claim);
 
 /// The marker's source in @p folder ("" when none or not Castlemist's).

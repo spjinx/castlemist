@@ -277,10 +277,117 @@ namespace Castlemist
             public int CurveType = 1;
             public double CurveNoise;
             public double CurveGust, CurveGustFreq, CurveAmplitude = 1, CurvePhase, CurveOffset;
-            public bool Flickers { get { return CurveType != 1 || CurveNoise > 0; } }
+            /// 2026-12-29 (docs/research/gw2-map-lighting.md, "The light maths"): how strong the light is, averaged over its
+            /// flicker, 0 = off; null in an export from before. Intensity is stored one below it.
+            public double? Strength;
+            public int State;            // a group's two records are one light: 0 its day state, 1 its night state
+            public bool Flickers
+            {
+                get
+                {
+                    if (Strength == null) return CurveType != 1 || CurveNoise > 0;   // an older export: as before
+                    return (Flags & 2) == 0 && (GW2LightMath.CurveIndex(CurveType) > 0 || GW2LightMath.Wanders(CurveType) || CurveNoise != 0 || CurveGust != 0);
+                }
+            }
+        }
+        /// The export says how strong each map light is and which records are two states of one light.
+        public bool HasLightStrength;
+
+        /// The MapLights that shine by day (or @p night): one per light, in file order, the ones that are off left out.
+        /// Only with HasLightStrength.
+        public List<int> ShiningLights(bool night)
+        {
+            var on = new List<int>();
+            for (int i = 0; i < MapLights.Count; ++i)
+            {
+                if (MapLights[i].State != 0) continue;   // the record before it is the same light
+                int k = night && i + 1 < MapLights.Count && MapLights[i + 1].State == 1 ? i + 1 : i;
+                if (MapLights[k].Strength > 0 && MapLights[k].Far > 0) on.Add(k);
+            }
+            return on;
         }
         /// WP10: mapLights.portalLights / volumeLights (WP07): record counts; castlemist does not place them yet.
         public int PortalLights, VolumeLights;
+
+        /// Whether the export knows models[].looks (manifest propLooks); without, an instance's Blit is all there is.
+        public bool HasPropLooks;
+        /// The export says which materials take a placement's colour (models[].colorMaterials, left out of a model where
+        /// none does). False for an export from before: the importer works it out from the shader facts, and takes too many.
+        public bool HasColorMaterials;
+
+        /// models[].looks[]: positions in the model's materials.json.
+        public sealed class Look
+        {
+            public readonly Dictionary<int, int> Materials = new Dictionary<int, int>();   // material -> the one drawn instead
+            /// Single meshes, by ObjectName: their material, over Materials.
+            public readonly Dictionary<string, int> Meshes = new Dictionary<string, int>(StringComparer.Ordinal);
+        }
+
+        /// A glb node's name as the object imported from it and its LOD copies share it: without "_LOD<k>", ':' as '_'
+        /// (Unity's FBX importer), and cut to 58 bytes: Blender cuts to 63, with the "_LOD<k>" or without.
+        public static string ObjectName(string node)
+        {
+            int at = node.LastIndexOf("_LOD", StringComparison.Ordinal);
+            if (at > 0 && at + 4 < node.Length && node.Substring(at + 4).All(char.IsDigit)) node = node.Substring(0, at);
+            while (System.Text.Encoding.UTF8.GetByteCount(node) > 58) node = node.Substring(0, node.Length - 1);
+            return node.Replace(':', '_');
+        }
+
+        /// A colour texture of models[].colorLayers: textures/<Texture>.png at UV set Uv, scaled about GW2's origin (top left).
+        public class LayerTexture
+        {
+            public long Texture;
+            public int Uv;
+            public double Scale = 1;
+        }
+
+        /// How much of a layer shows: Curve ("2x", "x", "1-x", "2x-1", "2-2x", clamped to 0..1) of Channel (0 r .. 3 a).
+        public sealed class LayerWeight : LayerTexture { public int Channel, Curve; }
+
+        /// A texture a layer is multiplied by: 1 + Fade (2 rgb - 1).
+        public sealed class LayerMod : LayerTexture { public double Fade = 1; }
+
+        /// One layer of models[].colorLayers, in the numbers the textures store (sRGB, not decoded):
+        /// colour = lerp(colour below, Texture x Color x mods, Strength x weights x (the faces-up fade when UpFall)).
+        public sealed class ColorLayer : LayerTexture
+        {
+            public double Strength = 1;
+            public double[] UpFall, Color;
+            public readonly List<LayerWeight> Weights = new List<LayerWeight>();
+            public readonly List<LayerMod> Mods = new List<LayerMod>();
+            /// The placement's own colour (instances[].color) multiplies it.
+            public bool PlacementColor;
+
+            public static readonly string[] Curves = { "2x", "x", "1-x", "2x-1", "2-2x" };
+
+            static T At<T>(JObj o, T t) where T : LayerTexture
+            {
+                t.Texture = o.Long("texture");
+                t.Uv = o.Int("uv");
+                t.Scale = o.OptNum("uvScale", 1);
+                return t;
+            }
+
+            /// The layers of @p entry; null when one has a channel or a curve this version does not know.
+            public static List<ColorLayer> Read(JObj entry)
+            {
+                var res = new List<ColorLayer>();
+                foreach (JObj lo in entry.Objs("layers"))
+                {
+                    ColorLayer l = At(lo, new ColorLayer { Strength = lo.OptNum("strength", 1), UpFall = lo.OptVec("upFall", 2), Color = lo.OptVec("color", 3), PlacementColor = lo.Bool("placementColor", false) });
+                    foreach (JObj wo in lo.Objs("weight"))
+                    {
+                        string ch = wo.Str("channel");
+                        LayerWeight w = At(wo, new LayerWeight { Channel = ch.Length == 1 ? "rgba".IndexOf(ch[0]) : -1, Curve = Array.IndexOf(Curves, wo.Str("curve")) });
+                        if (w.Channel < 0 || w.Curve < 0) return null;
+                        l.Weights.Add(w);
+                    }
+                    foreach (JObj mo in lo.Objs("multiply")) l.Mods.Add(At(mo, new LayerMod { Fade = mo.OptNum("fade", 1) }));
+                    res.Add(l);
+                }
+                return res.Count > 0 ? res : null;
+            }
+        }
 
         public sealed class ModelEntry
         {
@@ -307,8 +414,22 @@ namespace Castlemist
             /// models[].lods.hiddenMeshes: the "lod01" stand-ins (mesh flag 0x1) of a model that also
             /// has a flag-4 one; never drawn. Empty when none.
             public List<string> HiddenMeshes = new List<string>();
+            /// models[].hiddenParts (2026-12-23): clip name ("" = none) -> the objects (ObjectName) a placement with it never shows.
+            public readonly Dictionary<string, HashSet<string>> HiddenParts = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            /// models[].colorMaterials (2026-12-23): the materials instances[].color is on. Read with HasColorMaterials.
+            public List<string> ColorMaterials = new List<string>();
+            /// models[].colorLayers (0.6.3): material key -> the colour textures its GW2 shader adds up, bottom first
+            /// (ColorLayer). A material without an entry, and an export before the field, draws its first texture.
+            public readonly Dictionary<string, List<ColorLayer>> ColorLayers = new Dictionary<string, List<ColorLayer>>(StringComparer.Ordinal);
             /// models[].materialKeys (Task 15d): the key of each materials.json entry; empty when absent.
             public List<string> MaterialKeys = new List<string>();
+            /// models[].looks (2026-12-22): what placements draw the model with instead of its own materials (PropLooks).
+            public List<Look> Looks = new List<Look>();
+            /// models[].permutation: the named set of materials the model file has for this entry; null = its first. The
+            /// model can be in models[] once per set, with one FileId.
+            public string Permutation;
+            /// What this entry's prefab, materials and clips are named after: the fileId, and the set's name when it has one.
+            public string AssetId { get { return Permutation == null ? FileId.ToString(CultureInfo.InvariantCulture) : FileId.ToString(CultureInfo.InvariantCulture) + "_" + Permutation.Replace(' ', '-'); } }
             public bool Ok { get { return Status == "ok"; } }
         }
 
@@ -334,6 +455,7 @@ namespace Castlemist
             public long[] Layers; // instances[].layers (2026-10-25): the laye chunk's layer ids; null = none
             public double[] Color; // instances[].color (2026-10-27): the prop's colour bytes as stored (B, G, R, A, UNPROVEN); null = neutral
             public long[] Blit;    // instances[].blit (2026-11-10): prp2 blitTextures fileIds (0 = no swap); null = none (PropBlits)
+            public int Look = -1;  // instances[].look (2026-12-22): position in the model's Looks; -1 = the model's own materials
         }
 
         public sealed class CellEntry
@@ -346,6 +468,11 @@ namespace Castlemist
             public readonly List<InstanceEntry> Instances = new List<InstanceEntry>();
             /// cells[].foliage (world-foliage D7); FoliageFile null: no records.
             public string FoliageFile;
+            /// cells[].foliage.colors, one colour per record (2026-12-22); null: none.
+            public string FoliageColors;
+            /// cells[].decals[] with a picture: its node in the cell's files -> the picture (2026-12-22). A decal of an
+            /// older export has none (a plain box) and is not drawn.
+            public readonly Dictionary<string, string> Decals = new Dictionary<string, string>(StringComparer.Ordinal);
             public int FoliageRecords, FoliageColliderTrees;
             /// rect (map x0, y0, x1, y1; null when absent) and chunks (cx0, cy0, cx1, cy1; null for a cell without terrain).
             public double[] Rect;
@@ -366,6 +493,8 @@ namespace Castlemist
             public double FadeFar;
             /// foliage.models[].terrainDetail: one mesh, one material, types 1-2 (a Unity detail in Terrain mode).
             public bool TerrainDetail;
+            /// foliage.models[].tintMaterials: the materials a plant's own colour is on (2026-12-22); empty in an older export.
+            public readonly HashSet<string> TintMaterials = new HashSet<string>(StringComparer.Ordinal);
         }
 
         /// unityTerrain (world-foliage D7): positions and sizes in Unity axes before unityScale, map units.
@@ -834,11 +963,17 @@ namespace Castlemist
                     Sounds = mo.OptStr("sounds"),
                     Status = mo.Str("status"),
                     Error = mo.OptStr("error"),
+                    Permutation = string.IsNullOrEmpty(mo.OptStr("permutation")) ? null : mo.OptStr("permutation"),
                     Triangles = (long)mo.OptNum("triangles", 0),
                     Clips = mo.Strings("clips"),
                     DarkDecalMaterials = mo.Strings("darkDecalMaterials"),
                     MaterialKeys = mo.Strings("materialKeys"),
+                    ColorMaterials = mo.Strings("colorMaterials"),
                 };
+                JObj hp = mo.OptObj("hiddenParts");
+                if (hp != null)
+                    foreach (string clip in hp.Raw.Keys.ToList())
+                        e.HiddenParts[clip] = new HashSet<string>(hp.Strings(clip).Select(ObjectName), StringComparer.Ordinal);
                 JObj lods = mo.OptObj("lods");
                 if (lods != null)
                 {
@@ -853,8 +988,27 @@ namespace Castlemist
                     double[] sc = u.Vec("scroll", 2);
                     e.UvScroll.Add(new UvScroll { Material = u.Str("material"), UvIndex = (int)u.OptNum("uvIndex", 0), U = sc[0], V = sc[1] });
                 }
+                foreach (JObj c in mo.Objs("colorLayers"))
+                {
+                    List<ColorLayer> cl = ColorLayer.Read(c);
+                    string key = c.OptStr("key");
+                    if (cl != null && key != null) e.ColorLayers[key] = cl;
+                }
+                foreach (JObj l in mo.Objs("looks"))
+                {
+                    var look = new Look();
+                    foreach (object o in l.Arr("materials"))
+                    {
+                        if (!(o is List<object> p) || p.Count != 2 || !(p[0] is double a) || !(p[1] is double b)) throw new ManifestException(l.Path + ".materials: not [from, to] pairs");
+                        look.Materials[(int)a] = (int)b;
+                    }
+                    foreach (JObj me in l.Objs("meshes")) look.Meshes[ObjectName(me.Str("node"))] = me.Int("material");
+                    e.Looks.Add(look);
+                }
                 m.Models.Add(e);
             }
+            m.HasPropLooks = r.OptObj("propLooks") != null;
+            m.HasColorMaterials = m.HasPropLooks || m.Models.Any(x => x.ColorMaterials.Count > 0);   // both came with 0.6.3
 
             // 2026-12-05 (R15-7): a cell id names one cell. The refresh plans, places and records cells by id, so a
             // repeated id is rejected here, before an import or refresh changes anything.
@@ -880,9 +1034,13 @@ namespace Castlemist
                 if (fo != null)
                 {
                     cell.FoliageFile = fo.Str("file");
+                    cell.FoliageColors = fo.OptStr("colors");
                     cell.FoliageRecords = fo.Int("records");
                     cell.FoliageColliderTrees = (int)fo.OptNum("colliderTrees", 0);
                 }
+                if (c.Has("decals"))
+                    foreach (JObj d in c.Objs("decals"))
+                        if (d.OptStr("picture") != null) cell.Decals[d.Str("node")] = d.OptStr("picture");
                 foreach (JObj inst in c.Objs("instances"))
                 {
                     JObj u = inst.Obj("unity");
@@ -902,6 +1060,7 @@ namespace Castlemist
                         Color = inst.OptVec("color", 4),
                         Blit = inst.Touch("blit") && inst.Raw.TryGetValue("blit", out object bo) && bo is List<object> bl && bl.Count > 0
                             ? bl.ConvertAll(x => x is double d ? (long)d : x is long l ? l : 0L).ToArray() : null,
+                        Look = (int)inst.OptNum("look", -1),
                     });
                 }
                 m.Cells.Add(cell);
@@ -933,8 +1092,11 @@ namespace Castlemist
                     m.Foliage.Layers.Add(layer);
                 }
                 foreach (JObj fm in fol.Objs("models"))
-                    m.Foliage.Models.Add(new FoliageModel { Model = fm.Int("model"), FadeFar = fm.OptNum("fadeFar", 0),
-                                                            TerrainDetail = fm.Bool("terrainDetail", false) });
+                {
+                    var model = new FoliageModel { Model = fm.Int("model"), FadeFar = fm.OptNum("fadeFar", 0), TerrainDetail = fm.Bool("terrainDetail", false) };
+                    foreach (object n in fm.OptArr("tintMaterials")) if (n is string s) model.TintMaterials.Add(s);
+                    m.Foliage.Models.Add(model);
+                }
             }
 
             JObj ut = r.OptObj("unityTerrain");
@@ -1075,12 +1237,14 @@ namespace Castlemist
                         CurveAmplitude = cv != null ? cv.OptNum("amplitude", 1) : 1, CurvePhase = cv != null ? cv.OptNum("phase", 0) : 0, CurveOffset = cv != null ? cv.OptNum("offset", 0) : 0,
                         Unity = l.Vec("unity", 3), Color = l.Vec("color", 3), Intensity = l.OptNum("intensity", 0),
                         Near = l.OptNum("near", 0), Far = l.OptNum("far", 0), Flags = (int)l.OptNum("flags", 0),
-                        Spot = l.Bool("spot", false), UnityDirection = l.OptVec("unityDirection", 3),
+                        Spot = l.Bool("spot", false), UnityDirection = Shines(l, m),
+                        Strength = l.IsNull("strength") ? (double?)null : l.OptNum("strength", 0), State = (int)l.OptNum("state", 0),
                         InnerAngle = l.OptNum("innerAngle", 0), OuterAngle = l.OptNum("outerAngle", 0),
                         Layers = l.Touch("layers") && l.Raw.TryGetValue("layers", out object llo) && llo is List<object> lll && lll.Count > 0
                             ? lll.ConvertAll(x => x is double d ? (long)d : x is long n ? n : -1L).ToArray() : null,
                     });
                 }
+                m.HasLightStrength = m.MapLights.Count > 0 && m.MapLights.TrueForAll(l => l.Strength.HasValue);
             }
 
             JObj env = r.OptObj("environment");
@@ -1095,6 +1259,13 @@ namespace Castlemist
 
             m.Warnings.AddRange(r.Strings("warnings"));
             return m;
+        }
+
+        /// Where a spot light shines, Unity axes: mapDirection through the frame, else unityDirection (an older export).
+        static double[] Shines(JObj l, WorldManifest m)
+        {
+            double[] stored = l.OptVec("unityDirection", 3), map = l.OptVec("mapDirection", 3);
+            return map != null ? m.MapToUnity(map) : stored;
         }
 
         /// frame.toUnity applied to a map-space vector (no scale).
@@ -1121,6 +1292,7 @@ namespace Castlemist
         {
             public string File;  // relative to the model folder (a world export's: ../../textures/gen/<sha1>_<Role>.png)
             public int Uv;
+            public long FileId;          // the game file it is made from; 0 = made from several, or not said
             public string MetalSource;   // packed maps: sources.metal ("conduct", "mtlness", "<mask>.R", ...); null otherwise
         }
 
@@ -1215,12 +1387,18 @@ namespace Castlemist
             /// The material's content key (Task 15d); null in an export before it.
             public string Key;
             public bool UsedByMeshes = true, Exact = true;
+            /// look.of (2026-12-22): the model's own material this one stands in for on some placements; -1 = its own.
+            public int LookOf = -1;
+            /// The colour textures the game adds up for it (models[].colorLayers, by Key: TakeLayers); null = its first alone.
+            public List<WorldManifest.ColorLayer> ColorLayers;
             /// The game shades it without lighting (fog only); false in an export before the field.
             public bool Unlit;
             public int Mode;
             public BlendRaw Blend;  // null: no game blend word
             public double AlphaCutoff = 0.25;
             public int RenderQueueOffset;
+            /// The base colour's alpha is how thick the paint is, and the game writes no depth for it.
+            public bool ThinPaint;
             /// Role ("baseColor", "normal", "packed", "emissionMap", ...) -> map.
             public readonly ReadTracked<MapRef> Maps;
             public bool HasEmission;
@@ -1343,6 +1521,15 @@ namespace Castlemist
             return facts;
         }
 
+        /// Gives each material its colour layers from the manifest's entry of its model; returns this.
+        public MaterialsFile TakeLayers(WorldManifest.ModelEntry model)
+        {
+            if (model.ColorLayers.Count > 0)
+                foreach (MaterialEntry e in Materials)
+                    if (e.Key != null && model.ColorLayers.TryGetValue(e.Key, out List<WorldManifest.ColorLayer> l)) e.ColorLayers = l;
+            return this;
+        }
+
         public static MaterialsFile Parse(string text, string what)
         {
             object parsed;
@@ -1367,7 +1554,10 @@ namespace Castlemist
                     Mode = (int)m.OptNum("mode", 0),
                     AlphaCutoff = m.OptNum("alphaCutoff", 0.25),
                     RenderQueueOffset = (int)m.OptNum("renderQueueOffset", 0),
+                    ThinPaint = m.Bool("thinPaint", false),
                 };
+                JObj lk = m.OptObj("look");
+                if (lk != null) e.LookOf = lk.Int("of");
                 JObj b = m.OptObj("blend");
                 if (b != null)
                     e.Blend = new BlendRaw
@@ -1383,7 +1573,7 @@ namespace Castlemist
                     {
                         JObj mr = maps.OptObj(role);
                         if (mr == null || mr.IsNull("file")) continue;
-                        e.Maps[role] = new MapRef { File = mr.Str("file"), Uv = (int)mr.OptNum("uv", 0),
+                        e.Maps[role] = new MapRef { File = mr.Str("file"), Uv = (int)mr.OptNum("uv", 0), FileId = (long)mr.OptNum("fileId", 0),
                                                     MetalSource = mr.OptObj("sources")?.OptStr("metal") };
                     }
                     e.HasExtras = maps.OptArr("extras").Count > 0;
@@ -1407,7 +1597,7 @@ namespace Castlemist
                         if (x.IsNull("file")) continue;
                         e.Extras.Add(new Extra
                         {
-                            Map = new MapRef { File = x.Str("file"), Uv = (int)x.OptNum("uv", 0) },
+                            Map = new MapRef { File = x.Str("file"), Uv = (int)x.OptNum("uv", 0), FileId = (long)x.OptNum("fileId", 0) },
                             Role = x.OptStr("role"),
                             Use = x.OptStr("use"),
                         });
@@ -1489,7 +1679,7 @@ namespace Castlemist
                 e.HasRim = !m.IsNull("rim");
                 e.HasProjector = !m.IsNull("projector");
                 JObj pj = m.OptObj("projector");   // census r6: the projector map (Castlemist/GW2 _R6Proj)
-                if (pj != null && !pj.IsNull("file")) e.Maps["projector"] = new MapRef { File = pj.Str("file"), Uv = (int)pj.OptNum("uv", 0) };
+                if (pj != null && !pj.IsNull("file")) e.Maps["projector"] = new MapRef { File = pj.Str("file"), Uv = (int)pj.OptNum("uv", 0), FileId = (long)pj.OptNum("fileId", 0) };
                 e.Warnings.AddRange(m.Strings("warnings"));
                 f.Materials.Add(e);
             }

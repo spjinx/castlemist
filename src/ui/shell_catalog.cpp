@@ -460,7 +460,8 @@ bool is_id_query(const std::string& query) {
 std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>& order, int node,
                                   const std::string& query, uint32_t file_id_base,
                                   const std::unordered_map<uint32_t, Name>& names,
-                                  const std::vector<uint32_t>& allowed, const std::vector<uint32_t>& name_hits) {
+                                  const std::vector<uint32_t>& allowed, const std::vector<uint32_t>& name_hits,
+                                  const std::vector<uint32_t>& guess_hits) {
     std::vector<uint8_t> leaf_on(c.leaf_node.size(), 0);
     if (node >= 0 && node < static_cast<int>(c.nodes.size()))
         for (uint16_t l : c.nodes[node].leaves) leaf_on[l] = 1;
@@ -500,7 +501,8 @@ std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>&
         return out;
     }
 
-    std::vector<uint8_t> hit(c.rows(), 0);
+    enum : uint8_t { kMiss, kGuess, kReal };
+    std::vector<uint8_t> hit(c.rows(), kMiss);
     auto contains = [&](const std::string& s) {
         if (s.size() < q.size()) return false;
         return std::search(s.begin(), s.end(), q.begin(), q.end(), [](char a, char b) {
@@ -510,11 +512,14 @@ std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>&
     // Not a folder's: its row may show a guess by now, and "gw2" is in every path.
     // name_hits has the rows that show a matching folder.
     for (const auto& [row, nm] : names)
-        if (row < hit.size() && !nm.folder && (contains(nm.text) || contains(nm.path))) hit[row] = 1;
+        if (row < hit.size() && !nm.folder && (contains(nm.text) || contains(nm.path))) hit[row] = nm.guess ? kGuess : kReal;
+    for (uint32_t base : guess_hits)
+        if (auto it = c.row_of_base.find(base); it != c.row_of_base.end()) hit[it->second] = std::max<uint8_t>(hit[it->second], kGuess);
     for (uint32_t base : name_hits)
-        if (auto it = c.row_of_base.find(base); it != c.row_of_base.end()) hit[it->second] = 1;
-    for (uint32_t r : order)
-        if (hit[r] && leaf_on[c.leaf[r]] && in_allowed(r)) out.push_back(r);
+        if (auto it = c.row_of_base.find(base); it != c.row_of_base.end()) hit[it->second] = kReal;
+    for (uint8_t kind : {kReal, kGuess})
+        for (uint32_t r : order)
+            if (hit[r] == kind && leaf_on[c.leaf[r]] && in_allowed(r)) out.push_back(r);
     return out;
 }
 

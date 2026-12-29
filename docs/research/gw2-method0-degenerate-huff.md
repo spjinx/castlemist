@@ -52,4 +52,6 @@ Almost always the **distance** table, usually the last block, on highly repetiti
 
 The header exists in **three copies**, all patched: `castlemist/include/`, `gw2mcp/native/include/` (used by gw2mcp CLI *and* gw2index via `-I $NAT/include`), and `gw2app/gw2_decompress_data.hpp`. Rebuild all three consumers, then force a re-index (`DELETE FROM entries WHERE error!=''` + resumable gw2index run) of both `gw2app/gw2_index.db` and `castlemist/gw2_index.db`.
 
+**Checking the decoders (2026-12-29):** `cmp_reference_method0.hpp` is a second, slow decoder that reads one bit at a time; `gw2dat_cli check-decoders` compares every decoder we have with it (`--file-id N`, `--base-ids <file>` or `--sample N`). 2,000 entries of all 54 kinds (1.1 GB) gave the same bytes. No entry of the live archive (823,640 with checksums, 144 GB unpacked) uses a bit past its last word, so the fast decoders now refuse a stream that does: before, up to four missing words were read as zeros and the end of the file came out wrong without an error.
+
 NB `sub_140D9D720` is Method **1** (delta vs a reference buffer, 3 tables/block + a signed-delta match class), NOT Method 0 — Method 0 inflate is `sub_140D9F8C0` (2 tables per block). See [[castlemist-app]], [[gw2index-tool]], [[gw2mcp-server]].

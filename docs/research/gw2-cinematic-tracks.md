@@ -11,8 +11,10 @@ provenance:
   - "GW2 packfile template, SceneDataV6 through SceneDataV36"
   - "2026-12-17 archive census and independent packed-field comparison"
   - "2026-12-21 census of v6 to v29: record end and pointer table of every file"
+  - "2026-12-23 checks of curves, axes and angles against 63 maps and the 64-bit client"
 implementation:
   - src/extract/cinematic.cpp
+  - src/extract/cinematic_play.cpp
   - src/ui/video_ui.cpp
   - tools/gw2dat_cli/main.cpp
 samples:
@@ -290,8 +292,92 @@ still prints curve and flag keys only.
 4. **Lights and colour.** 1,128 directional lights with keyed colour, strength and
    two angles.
 
-Not known yet, and needed before 2 and 3 can be called right: the axis order and the
-rotation order of 24 to 29, the space the positions are in (they reach tens of
-thousands of units, so probably map space), how the two tangents are meant to be used
-(their unit is in doubt too), and what model
-track 2 is. One real scene compared with a capture from the game would settle these.
+The axes, angles, tangents and model track 2 were not known at this point. The
+amendment below settles them.
+
+## Amendment 2026-12-23: how a scene plays
+
+Read from the archive (all 1,457 packs, and the 63 maps loaded for the checks below)
+and from the 64-bit client's own code (`CinTrack`, `CinCameraMgr`, `CinSequence`,
+`CinModel`; addresses are for the image at 0x140000000). Code:
+`src/extract/cinematic_play.cpp`. Angles are in degrees, positions in map units with
+up = -Z.
+
+**Curves** (client 0x140a65f20). Both tangents of a key belong to the stretch that
+starts at that key: `outTangent` is the slope leaving it, `inTangent` the slope
+arriving at the next key. Their unit is the change over the whole stretch. With u from
+0 to 1 between keys v0 and v1:
+
+`v = ((2 v0 - 2 v1 + out + in) u^3 + (3 v1 - 3 v0 - 2 out - in) u^2 + out u + v0)`
+
+Before the first key and after the last the value holds. A track without keys has the
+default of its type (table at 0x1425a71c8).
+
+Check: where three keys follow each other, the speed should not jump at the middle one.
+
+| Joints where the speed fits within 1 % | This reading | Tested |
+|---|---:|---:|
+| camera position | 87.4 % | 16,441 |
+| camera angles | 93.1 % | 16,456 |
+| field of view | 71.2 % | 1,152 |
+| model position | 86.0 % | 7,557 |
+
+Other readings of the same keys give 1 to 20 %: tangents per second 16 %, `inTangent`
+as the slope into its own key about 4 %.
+
+**Positions.** 24, 25, 26 are x, y, z of the map, as stored. 657 places where an actor
+stands, in 38 maps, against the ground there:
+
+| Reading | Ground within 6 units, per place | Per scene |
+|---|---:|---:|
+| x, y, z | 46.9 % | 51 % |
+| y, x, z | 19 % | 8.6 % |
+| any sign turned | 3.8 % or less | 6.8 % or less |
+
+(The rest stand on props, floors and ships, or fly.) 98.4 % of 7,320 camera samples have
+ground below them. 13 actors stand exactly on a prop of the same model that the map
+places (0.56 units apart or less).
+
+**Angles.** 29 is yaw, 27 pitch, 28 roll.
+
+- Camera (0x140a52860, 0x140a55970): `Rz(yaw) Ry(pitch) Rx(roll)`, looking along +X,
+  up -Z. A positive pitch looks up.
+- Model (0x140a61730): `Rz(yaw) Rx(pitch) Ry(-roll)`, facing -Y, with the size track
+  (30) first. The same as a map prop's turn with the yaw's sign changed.
+- Check, 129 scenes and 30,492 samples: actors on show lie within 35 degrees of the
+  picture's centre in 54.9 % of cases. Yaw turned by 90 or 180 degrees gives 3.9 to
+  5.7 %, a mirrored yaw 13 to 18 %.
+- The roll's axis: in 63 rolled poses on the screen layer (six files) a flat model faces
+  the viewer every time when the roll turns about Y, and in 22.7 % when it turns about X.
+  The roll's sign is read from the client only.
+
+**Two spaces.** Model property 44 (43 in v31, 42 in v29 and v30, 37 in v25, 33 in v15 to
+v18, 31 in v9): 0 stands in the map, 1 on a layer over the screen, at (x, z, -10000 - y)
+and seen along +Y. The model file is property 38 (37, 37, 32, 29, 27).
+
+**Bodies the game dresses.** Model property 52 (51 in v33) names who stands there:
+`playerlocal`, `playerlocalh`, `playerref` or `species`. With one of eight bare character
+files (42871, 42876, 43680, 44689, 45790, 45797, 46708, 46722) it is a stand-in for your
+character or one of your race: 5 of 5 such bodies in v33, 103 of 103 in v35 and v36. No
+older file has the property. Castlemist leaves them out and counts them.
+
+**Clips.** Track 3 starts a clip, track 2 is its speed (1 when absent; mostly 1, 0.5, 0
+and 2). The time inside the clip is value 4 plus the speed added up since the trigger
+(0x140a60f28, 0x140a61350). Flag 0: value 1 is the blend time, else 0.25 s. Flag 1: keep
+the time of the clip before. Flag 2: play once and hold. Value 3 above 0: stop after that
+long. Flag 3 is not known.
+
+**Cameras.** A cut trigger's token 1 names the camera. Of the sequences with a camera
+1,026 have one and no cuts, 161 have a cut list, and 17 have several cameras and no list
+(Castlemist uses the first). Track 13 is the vertical field of view, 75 when absent.
+Track 49 (48 up to v31) makes a camera follow a target; five cameras use it and
+Castlemist does not do it.
+
+**Lights.** 9, 8, 7 are red, green, blue. **Not settled:** whether a directional light's
+angles point to the light or away from it. Counts of lit faces gave .62, .52 and .44 for
+the readings tried, which decides nothing. Castlemist uses the map's own light in a map;
+without one it lights from the viewer with the scene's colour and strength.
+
+**The map.** The sequence's map path ends in the map's codename, found in the content
+database without regard to case. Of the sequences with a camera or a model, 988 lead to
+135 maps, about 95 name 27 maps that are not there, and 259 name none.

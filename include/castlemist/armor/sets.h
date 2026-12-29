@@ -77,11 +77,11 @@ struct Inputs {
     std::vector<cmap::SkinList> lists;
     std::vector<cmap::AchievementSkins> achievements;
     std::vector<uint32_t> outfit_skins;  ///< skins that outfits point at: left out of the sets
-    std::unordered_map<uint32_t, std::string> names;  ///< skin id -> game name (content_names.tsv)
+    std::unordered_map<uint32_t, std::string> names;  ///< skin id -> game name
 };
 
 /// The facts from the loaded content map (empty without one). `names` as read_skin_names()
-/// returns them. Builds the content map's reverse index on first use.
+/// returns them; skins it has no name for get the one in the game's own text, if any. Builds the content map's reverse index on first use.
 /// Threads: this reads the content map, so call it on the UI thread, or on a worker that
 /// holds the content map's reader guard (ui/content_map_service.h
 /// acquire_content_map_reader) for the whole call: a rebuild must not run under it. The

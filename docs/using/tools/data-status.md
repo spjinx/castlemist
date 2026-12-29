@@ -16,7 +16,7 @@ Each row has a state, a reason and a fix button.
 | Index | rebuild it. Only changed files are read again. |
 | Struct template | make it again in [setup](setup.md) |
 | Content map | rebuild it |
-| Game names | download them again |
+| Game names (optional) | download them again |
 | API keys | **Manage keys**. **Check API keys online** asks the API if each key still works. |
 | Saved looks, string keys, Blender | check that they are there |
 
@@ -24,8 +24,9 @@ Each row has a state, a reason and a fix button.
 
 | State | Means |
 | --- | --- |
-| **Up to date** | made for this game version |
+| **Current** | made for this game version |
 | **Stale** | made for an older game version. Rebuild it. |
+| **Not set up** | optional, and not there yet |
 | **Unknown** | nothing says which version it was made for. Rebuild it once to fix this. |
 
 The [Character Ripper](character-ripper.md) also shows stale rows when it opens.

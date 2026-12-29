@@ -15,6 +15,12 @@
 /// the list scrolled by one row step per turn of the event loop, and the model
 /// orbited by mouse moves sent to its surface (the classic orbit code, then a
 /// D3D11 render). Each turn's length is what a user sees as the frame time.
+/// CASTLEMIST_SHELL_BENCH=list times the list alone, in place of the shots: the start
+/// (process start to the first rows, and to the category tree), then picking
+/// categories, searching and sorting. Each line gives the time to the new rows, the
+/// longest the window stood still, and the rows' count and checksum, so two builds can
+/// be compared for speed and for the same rows. Then it opens entries of 50 kinds and
+/// logs the memory in use.
 ///
 /// CASTLEMIST_SHELL_STREAM=1 runs the list-stability check instead of the shots: it
 /// picks an entry while the list is still filling (the archive's plain list, before
@@ -36,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <windowsx.h>
+#include <psapi.h>
 
 namespace castlemist::shell {
 
@@ -48,9 +55,26 @@ public:
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         log.open(dir / "tour.txt");
-        fit_on_screen();
+        if (!list_bench_asked()) fit_on_screen();
         build();
         stream = std::getenv("CASTLEMIST_SHELL_STREAM") != nullptr;
+        if (list_bench_asked()) {
+            log << "start: the tour began " << ms_since_process_start() << " ms after the process\n";
+            wait_until([this] { return app.cat && !app.list_busy && !app.rows->view->empty(); }, [this] {
+                log << "start: first rows after " << ms_since_process_start() << " ms (indexed "
+                    << (app.cat && app.cat->indexed ? "yes" : "no") << ")\n";
+                wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; }, [this] {
+                    log << "start: category tree after " << ms_since_process_start() << " ms\n";
+                    log_memory("index loaded");
+                    // Release dating and the names go on in the background: let them end.
+                    wait_ms(15000, [this] {
+                        log_memory("settled");
+                        next();
+                    });
+                }, 120000);
+            }, 120000);
+            return;
+        }
         if (stream) {
             // As early as there are rows to pick from: the list is still filling.
             wait_until([this] { return app.cat && !app.list_busy && !app.rows->view->empty(); },
@@ -251,6 +275,102 @@ private:
     int bench_i = 0;
     HWND bench_view = nullptr;
     POINT bench_at{};
+
+    static bool list_bench_asked() {
+        const char* v = std::getenv("CASTLEMIST_SHELL_BENCH");
+        return v && std::string_view(v) == "list";
+    }
+    static long long ms_since_process_start() {
+        FILETIME made{}, a{}, b{}, c{}, now{};
+        GetProcessTimes(GetCurrentProcess(), &made, &a, &b, &c);
+        GetSystemTimePreciseAsFileTime(&now);
+        const auto ticks = [](const FILETIME& f) { return (static_cast<long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+        return (ticks(now) - ticks(made)) / 10000;
+    }
+    void log_memory(const char* when) {
+        PROCESS_MEMORY_COUNTERS_EX m{};
+        m.cb = sizeof m;
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m);
+        log << "memory, " << when << ": " << (m.PrivateUsage >> 20) << " MB in use, " << (m.PeakPagefileUsage >> 20) << " MB at most\n";
+        log.flush();
+    }
+    /// Runs @p act, waits for the list it asks for, and logs how long that took, the
+    /// longest turn of the event loop meanwhile, and the rows (count, FNV-1a of the ids).
+    void timed_list(std::string what, std::function<void()> act, std::function<void()> done) {
+        const auto began = Clock::now();
+        act();
+        const double call = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+        auto last = std::make_shared<Clock::time_point>(Clock::now());
+        auto longest = std::make_shared<double>(call);
+        auto poll = std::make_shared<std::function<void()>>();
+        *poll = [this, what, began, call, last, longest, poll, done] {
+            const auto now = Clock::now();
+            *longest = std::max(*longest, std::chrono::duration<double, std::milli>(now - *last).count());
+            *last = now;
+            if (app.list_busy) return timer.start(slint::TimerMode::SingleShot, milliseconds(1), *poll);
+            uint64_t sum = 1469598103934665603ull;
+            for (uint32_t r : *app.rows->view) sum = (sum ^ app.rows->cat->base_id[r]) * 1099511628211ull;
+            char line[200];
+            std::snprintf(line, sizeof line, "%-26s %7.1f ms, window still %7.1f ms (call %6.1f), %zu rows, sum %016llx\n", what.c_str(),
+                          std::chrono::duration<double, std::milli>(now - began).count(), *longest, call, app.rows->view->size(),
+                          static_cast<unsigned long long>(sum));
+            log << line;
+            log.flush();
+            done();
+        };
+        timer.start(slint::TimerMode::SingleShot, milliseconds(1), *poll);
+    }
+    void build_list_bench() {
+        const auto step = [this](std::string what, std::function<void()> act) {
+            steps.push_back([this, what, act](auto done) { timed_list(what, act, [this, done] { wait_ms(400, done); }); });
+        };
+        const auto search = [this](const char* text) {
+            app.query = text;
+            app.request_list();
+        };
+        for (const int round : {1, 2, 3}) {
+            const std::string n = " #" + std::to_string(round);
+            for (const char* label : {"Textures", "Meshes", "Sounds", "All entries"})
+                step(std::string("category ") + label + n, [this, label] { app.select_node(node_labelled(label)); });
+            for (const char* text : {"d", "dr", "dragon", "skin.armor", "1234", ""})
+                step(std::string("search \"") + text + "\"" + n, [search, text] { search(text); });
+            step("sort by Name" + n, [this] { app.ui->invoke_sort_by(0); });
+            step("Name, Z to A" + n, [this] { app.ui->invoke_sort_by(0); });
+            step("sort by Type" + n, [this] { app.ui->invoke_sort_by(2); });
+            step("sort by Size" + n, [this] { app.ui->invoke_sort_by(3); });
+            step("sort by Base ID" + n, [this] { app.ui->invoke_sort_by(1); });
+        }
+        steps.push_back([this](auto done) {
+            // A Name sort asks only named_bases(): every row with a name must be among them.
+            const std::vector<uint32_t> named = cm::named_bases();
+            size_t with_name = 0, missed = 0;
+            for (uint32_t base : app.cat->base_id)
+                if (!cm::row_name(base, false).text.empty()) {
+                    ++with_name;
+                    missed += !std::binary_search(named.begin(), named.end(), base);
+                }
+            log << "names: " << with_name << " rows have one, " << named.size() << " were asked, " << missed << " missed\n";
+            log_memory("after the list runs");
+            timed_run("list scroll", 180, [this](int i) { app.ui->invoke_scroll_list_to(1000.0f + i * kRowHeight / 2); }, done, 16);
+        });
+        steps.push_back([this](auto done) {
+            // One entry of each kind there is, in the taxonomy's order, 50 at most.
+            auto bases = std::make_shared<std::vector<uint32_t>>();
+            for (int k = 0; k < static_cast<int>(cm::Kind::Count) && bases->size() < 50; ++k)
+                if (const uint32_t row = app.cat->first_row_of_kind(static_cast<cm::Kind>(k)); row < app.cat->rows())
+                    bases->push_back(app.cat->base_id[row]);
+            open_all(bases, 0, done);
+        });
+    }
+    void open_all(std::shared_ptr<std::vector<uint32_t>> bases, size_t i, std::function<void()> done) {
+        if (i >= bases->size()) {
+            log_memory(("after opening " + std::to_string(i) + " kinds").c_str());
+            return done();
+        }
+        app.open_base((*bases)[i]);
+        wait_until([this, bases, i] { return app.applied_base == (*bases)[i]; },
+                   [this, bases, i, done] { wait_ms(300, [this, bases, i, done] { open_all(bases, i + 1, done); }); }, 15000);
+    }
 
     void report(const char* what, std::vector<double> v) {
         if (v.empty()) {
@@ -547,6 +667,7 @@ private:
     }
 
     void build() {
+        if (list_bench_asked()) return build_list_bench();
         if (std::getenv("CASTLEMIST_SHELL_STREAM")) return build_stream();
         steps.push_back([this](auto done) {
             pick();

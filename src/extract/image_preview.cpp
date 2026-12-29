@@ -85,6 +85,23 @@ const char* dxgi_short_name(uint32_t format) {
 // the DDS isn't a recognized BC format.
 bool fill_preview_from_dds(ExtractedEntry& result) {
     auto info = castlemist::dds::parse_dds(result.decompressed.data(), result.decompressed.size());
+    // One channel, 16 bits and floats: the browser shell draws only 32-bit and block formats.
+    // parse_dds takes a V8U8 bump map for B5G6R5; decode_rgba8 knows it.
+    if (!info || info->dxgi_format == DXGI_FORMAT_R8_UNORM || info->dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM ||
+        info->dxgi_format == DXGI_FORMAT_B5G6R5_UNORM) {
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> rgba;
+        if (castlemist::dds::decode_rgba8(result.decompressed.data(), result.decompressed.size(), w, h, rgba)) {
+            result.preview_dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            result.preview_width = w;
+            result.preview_height = h;
+            result.preview_pitch = w * 4;
+            result.preview_pixels = std::move(rgba);
+            result.preview_format_label = std::string("DDS ") +
+                (!info ? "R32F" : info->dxgi_format == DXGI_FORMAT_B5G6R5_UNORM ? "V8U8" : dxgi_short_name(info->dxgi_format));
+            return true;
+        }
+    }
     if (!info) {
         return false;
     }

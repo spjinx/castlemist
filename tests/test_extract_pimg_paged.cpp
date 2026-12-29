@@ -142,6 +142,43 @@ CM_TEST(pimg_paged, the_grid_of_an_atlas) {
     CHECK(!ex::paged_image_of(ex::PimgAtlas{}, false).valid());
 }
 
+// A PIMG with two layers is terrain data, not a picture: layer 0's channels are blend
+// weights, layer 1's are colour changes. The layers stand side by side, and a page's
+// values are drawn as stored: an alpha of 0 is a weight of 0, it does not clear the rest.
+CM_TEST(pimg_paged, the_layers_of_a_control_image_stand_side_by_side) {
+    ex::PimgAtlas a;
+    a.tileW = a.tileH = 64;
+    a.format = 0x35545844;  // 'DXT5'
+    ex::PimgAtlas::Layer l0, l1;
+    l0.format = 0x35545844;
+    l1.format = 0x31545844;  // 'DXT1'
+    a.layers = {l0, l1};
+    a.pages = {{3, 7, 0, {10, 20, 30, 0}, 0, 1}, {4, 7, 0, {40, 50, 60, 128}, 0, 1},
+               {3, 7, 0, {70, 80, 90, 255}, 1, 1}, {4, 7, 0, {1, 2, 3, 4}, 9, 1}};  // no layer 9: drawn in layer 0
+    a.minX = a.cropMinX = 3; a.maxX = a.cropMaxX = 4;
+    a.minY = a.cropMinY = a.maxY = a.cropMaxY = 7;
+    const uint8_t want[4][4] = {{10, 20, 30, 0}, {1, 2, 3, 4}, {70, 80, 90, 255}, {0, 0, 0, 0}};
+
+    const ex::PagedImage im = ex::paged_image_of(a, false);
+    CHECK_EQ(im.cols, 4);
+    CHECK_EQ(im.rows, 1);
+    CHECK(im.data);
+    CHECK_EQ(im.format, std::string("DXT5 + DXT1, layers side by side"));
+    ex::PagedPixels px;
+    CHECK(ex::paged_render(im, ex::PagedSource(""), 0, {0, 0, 4, 1}, px));
+    CHECK_EQ(px.width, 256);
+    if (px.width == 256)
+        for (int c = 0; c < 4; ++c) CHECK(std::memcmp(&px.rgba[size_t(c * 64 + 5) * 4], want[c], 4) == 0);
+
+    Gw2Dat none;
+    ExtractedEntry e;
+    ex::composite_pimg(a, none, e);
+    CHECK_EQ(e.preview_width, 256u);
+    CHECK_EQ(e.preview_height, 64u);
+    if (e.preview_width == 256u)
+        for (int c = 0; c < 4; ++c) CHECK(std::memcmp(&e.preview_pixels[size_t(c * 64 + 5) * 4], want[c], 4) == 0);
+}
+
 // The pages of one cell are drawn one over the other with the composed preview's own
 // blend: an opaque page hides what is under it, a clear one changes nothing, a partly
 // clear one mixes. A texture that cannot be read hides the cell with the marked block.

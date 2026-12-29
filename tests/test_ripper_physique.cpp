@@ -1,12 +1,11 @@
 /// @file
-/// @brief Body types (ripper/physique.h): a bone's size reaches its child bones unless the record
-///        keeps it (flag 1). Small rigs with worked numbers, the bone viewer's rule
-///        (ripper_physique_rule.h) as the reference, the rule as it was (ripper_physique_before.h)
-///        for the bytes that must not change, and -- with GW2_TEST_DAT -- every race's presets.
+/// @brief Body types (ripper/physique.h) by the game's bone scale rule (ripper/bone_rule.h): sizes
+///        and places are factors, a size reaches the child bones unless the record keeps it (flag
+///        1). Small rigs with worked numbers, the rule written out again (ripper_physique_rule.h)
+///        as the reference, and -- with GW2_TEST_DAT -- every race's presets.
 
 #include "test_framework.h"
 
-#include "ripper_physique_before.h"
 #include "ripper_physique_rule.h"
 #include "ripper_real_data.h"
 
@@ -33,7 +32,6 @@
 using namespace castlemist::ripper;
 namespace ch = castlemist::character;
 namespace rule = castlemist::test_ripper::rule;
-namespace before = castlemist::test_ripper::before;
 using castlemist::composite::BoneScaleGroup;
 using castlemist::composite::BoneScalePreset;
 using castlemist::composite::BoneScaleSub;
@@ -172,32 +170,6 @@ double worst(const std::vector<P3>& a, const std::vector<P3>& b) {
     return w;
 }
 
-// The whole of what apply_physique writes, byte for byte.
-bool same_bytes(const ModelPreview& a, const ModelPreview& b) {
-    if (a.joints.size() != b.joints.size() || a.meshes.size() != b.meshes.size() || a.animClips.size() != b.animClips.size())
-        return false;
-    for (size_t j = 0; j < a.joints.size(); ++j) {
-        const ModelJoint &x = a.joints[j], &y = b.joints[j];
-        if (std::memcmp(x.pos, y.pos, sizeof x.pos) || std::memcmp(x.localPos, y.localPos, sizeof x.localPos) ||
-            std::memcmp(x.localQuat, y.localQuat, sizeof x.localQuat) || std::memcmp(x.localScale, y.localScale, sizeof x.localScale) ||
-            std::memcmp(x.invWorld, y.invWorld, sizeof x.invWorld))
-            return false;
-    }
-    for (size_t i = 0; i < a.meshes.size(); ++i) {
-        const std::vector<GVertex> &x = a.meshes[i].vertices, &y = b.meshes[i].vertices;
-        if (x.size() != y.size() || (!x.empty() && std::memcmp(x.data(), y.data(), x.size() * sizeof(GVertex)))) return false;
-    }
-    for (size_t c = 0; c < a.animClips.size(); ++c) {
-        const auto &x = a.animClips[c].tracks, &y = b.animClips[c].tracks;
-        if (x.size() != y.size()) return false;
-        for (size_t t = 0; t < x.size(); ++t)
-            if (x[t].name != y[t].name || x[t].pos.knots != y[t].pos.knots || x[t].pos.controls != y[t].pos.controls ||
-                x[t].ori.controls != y[t].ori.controls || x[t].sca.controls != y[t].sca.controls)
-                return false;
-    }
-    return true;
-}
-
 // The exported bones keep unit scale: each bind frame is a turn and a place.
 void check_unit_scale(const ModelPreview& m) {
     for (const ModelJoint& j : m.joints)
@@ -263,15 +235,53 @@ CM_TEST(physique, an_uneven_size_reaches_the_child_bones) {
     CHECK_NEAR(first_on(m, 2).nx, 0.894427f, 1e-5);  // (1, 1/2), unit length
     CHECK_NEAR(first_on(m, 2).ny, 0.447214f, 1e-5);
     check_unit_scale(m);
+}
 
-    // A carried and a kept record on one bone: the bone takes both, its child the carried one.
-    ModelPreview both = rig(hands());
-    apply_physique(both, preset({record("bone:WristL", 0, {0, 0, 0, 0.5f, 0.5f, 0.5f, 0, 0, 0}),
-                                 record("bone:WristL", 1, {0, 0, 0, 0, 1, 0, 0, 0, 0})}));
-    CHECK_NEAR(first_on(both, 1).px, 2.75f, 1e-5);
-    CHECK_NEAR(first_on(both, 1).py, 0.5f, 1e-5);   // 0.2 * (1 + 0.5 + 1)
-    CHECK_NEAR(first_on(both, 2).px, 4.25f, 1e-5);
-    CHECK_NEAR(first_on(both, 2).py, 0.3f, 1e-5);
+// Two records on one bone multiply, and the first one says whether the size carries.
+CM_TEST(physique, records_on_one_bone_multiply) {
+    ModelPreview m = rig(hands());
+    apply_physique(m, preset({record("bone:WristL", 0, {0, 0, 0, 0.5f, 0.5f, 0.5f, 0.1f, 0, 0}),
+                              record("bone:WristL", 1, {0, 0, 0, 0, 1, 0, 0.2f, 0, 0})}));
+    CHECK_NEAR(m.joints[1].pos[0], 2.64f, 1e-5);      // 2 * 1.1 * 1.2
+    CHECK_NEAR(first_on(m, 1).py, 0.6f, 1e-5);        // 0.2 * 1.5 * 2
+    CHECK_NEAR(m.joints[2].pos[0], 4.14f, 1e-5);      // the finger 1 * 1.5 further
+    CHECK_NEAR(first_on(m, 2).py, 0.6f, 1e-5);
+}
+
+// The place values are factors on the bone's place on its parent, 0 = no change: both hands go
+// out alike. As a way to add, 0.5 along x would push both to the same side.
+CM_TEST(physique, a_place_is_a_factor) {
+    ModelPreview m = rig(hands());
+    CHECK_EQ(apply_physique(m, preset({record("bone:WristL", 2, {0, 0, 0, 0, 0, 0, 0.5f, 0.5f, 0.5f})})), size_t{2});
+    CHECK_NEAR(m.joints[1].pos[0], 3.0f, 1e-5);
+    CHECK_NEAR(m.joints[3].pos[0], -3.0f, 1e-5);
+    for (size_t j : {size_t{1}, size_t{3}}) {
+        CHECK_NEAR(m.joints[j].pos[1], 0.0f, 1e-6);   // nothing to multiply there
+        CHECK_NEAR(m.joints[j].pos[2], 0.0f, 1e-6);
+    }
+    CHECK_NEAR(m.joints[2].pos[0], 4.0f, 1e-5);       // the finger comes along, as far from the wrist as before
+    CHECK_NEAR(first_on(m, 2).px, 4.5f, 1e-5);
+}
+
+// A region's value goes to the record's own ends: below 0 by its min, above by its max. It is
+// not cut off there, and no factor is under 0.1.
+CM_TEST(physique, a_value_runs_to_the_records_own_ends) {
+    for (const auto& [value, want] : std::vector<std::pair<float, float>>{{-0.5f, 1.7f}, {1.2f, 3.92f}, {0.5f, 2.8f}, {-9.0f, 0.2f}}) {
+        BoneScalePreset p = preset({record("bone:WristL", 0, {0, 0, 0, 0, 0, 0, 1, 0, 0})}, value);
+        p.groups[0].subs[0].min = -0.3f;
+        p.groups[0].subs[0].max = 0.8f;
+        ModelPreview m = rig(hands());
+        apply_physique(m, p);
+        CHECK_NEAR(m.joints[1].pos[0], want, 1e-5);
+    }
+}
+
+// A record on the right wrist that is for both replaces the left one's, on both.
+CM_TEST(physique, the_last_change_for_both_sides_wins) {
+    ModelPreview m = rig(hands());
+    apply_physique(m, preset({record("bone:WristL", 3, {0, 0, 0, 0, 0, 0, 1, 0, 0}), record("bone:WristR", 2, {0, 0, 0, 0, 0, 0, 0.5f, 0, 0})}));
+    CHECK_NEAR(m.joints[1].pos[0], 3.0f, 1e-5);
+    CHECK_NEAR(m.joints[3].pos[0], -3.0f, 1e-5);
 }
 
 // Flag 2: the record is for the bone's twin too, each in its own frame, carried or kept.
@@ -306,8 +316,8 @@ CM_TEST(physique, a_mirrored_record_reaches_both_sides) {
 }
 
 // Turned frames, uneven sizes, turns and moves, kept and carried records together: the vertices
-// and the joints' places are the viewer's rule, and the bones keep unit scale.
-CM_TEST(physique, a_baked_preset_is_the_viewers_rule) {
+// and the joints' places are the game's rule, and the bones keep unit scale.
+CM_TEST(physique, a_baked_preset_is_the_games_rule) {
     const ModelPreview was = rig(turned_chain());
     const BoneScalePreset p = mixed();
     ModelPreview now = was;
@@ -318,50 +328,26 @@ CM_TEST(physique, a_baked_preset_is_the_viewers_rule) {
     for (size_t j = 0; j < now.joints.size(); ++j)
         for (size_t k = 0; k < 3; ++k) CHECK_NEAR(now.joints[j].pos[k], frames[j].t[k], 2e-5);
     check_unit_scale(now);
-    // The old rule kept every size on its bone: it is this rule with flag 1 on every record.
-    BoneScalePreset all_kept = p;
-    for (BoneScaleSub& s : all_kept.groups[0].subs) s.flag |= 1;
-    ModelPreview old_rule = was, kept = was;
-    before::apply_physique(old_rule, p);
-    apply_physique(kept, all_kept);
-    CHECK(same_bytes(old_rule, kept));
-    CHECK(worst(rule::stored(now), rule::stored(old_rule)) > 1.0);  // and the carried sizes are no detail
 }
 
-// A preset with no size that carries gives the bytes it gave before: kept sizes, turns, moves.
-CM_TEST(physique, a_preset_without_a_carried_size_is_unchanged) {
-    const BoneScalePreset kept = preset({record("bone:Spine01", 1, {4, -6, 3, 0.30f, -0.20f, 0.10f, 0.4f, 0, -0.3f}),
-                                         record("bone:Spine02", 3, {0, 8, 0, 0.25f, 0.10f, -0.15f, 0, 0.2f, 0}),
-                                         record("bone:ShoulderL", 0, {5, 0, 0, 0, 0, 0, 0.1f, 0, 0}),   // no size at all
-                                         record("bone:Head", 1, {0, 0, 0, -1, 0, 0, 0, 0, 0})});        // a kept size of 0
-    ModelPreview now = rig(turned_chain()), was = now;
-    CHECK(apply_physique(now, kept) > 0);
-    CHECK(before::apply_physique(was, kept) > 0);
-    CHECK(same_bytes(now, was));
-}
-
-// A carried size of 0 has no inverse for the child bones: it counts as 0.01, as in the viewer.
-CM_TEST(physique, a_carried_size_of_nothing_stays_finite) {
+// No size is under a tenth, so the child bones always have a way back.
+CM_TEST(physique, a_carried_size_of_nothing_is_a_tenth) {
     const ModelPreview was = rig(turned_chain());
     const BoneScalePreset p = preset({record("bone:ShoulderL", 0, {0, 0, 0, 0, 0, -1, 0, 0, 0})});
     ModelPreview now = was;
     apply_physique(now, p);
-    for (const P3& v : rule::stored(now))
-        for (double c : v) CHECK(std::isfinite(c));
-    for (const ModelJoint& j : now.joints)
-        for (float f : j.invWorld) CHECK(std::isfinite(f));
     const auto frames = rule::worlds(was.joints, rule::deltas(was, p), rule::bind_locals(was.joints));
     CHECK(worst(rule::stored(now), rule::skinned(was, frames)) < 2e-5);
     check_unit_scale(now);
 }
 
-// body_shape hands a view the same rule per joint: `local` before the joint's place on its parent
-// (carried down, sizes too), `skin` on what the joint itself moves. In the bind pose that is what
-// apply_physique bakes; in any other pose it is the viewer's rule on that pose.
+// body_shape hands a view the same rule per joint: `place` times the joint's place on its parent,
+// `local` before it (carried down, sizes too), `skin` on what the joint itself moves. In the bind pose that is what
+// apply_physique bakes; in any other pose it is the game's rule on that pose.
 CM_TEST(physique, body_shape_is_the_rule_in_every_pose) {
     const ModelPreview was = rig(turned_chain());
     const BoneScalePreset p = mixed();
-    const std::vector<JointShape> shape = body_shape(was, &p, {});
+    const std::vector<JointShape> shape = body_shape(was, &p, nullptr, {});
     CHECK_EQ(shape.size(), was.joints.size());
     const std::vector<rule::Delta> d = rule::deltas(was, p);
     for (int pose = 0; pose < 2; ++pose) {
@@ -376,7 +362,9 @@ CM_TEST(physique, body_shape_is_the_rule_in_every_pose) {
         for (size_t j = 0; j < was.joints.size(); ++j) {
             CHECK_EQ(shape[j].joint, was.joints[j].name);
             const int parent = was.joints[j].parent;
-            const rule::Xform own = locals[j] * rule::from_rows(shape[j].local);
+            rule::Xform own = locals[j];
+            for (size_t k = 0; k < 3; ++k) own.t[k] *= shape[j].place[k];
+            own = own * rule::from_rows(shape[j].local);
             view[j] = (parent >= 0 ? view[static_cast<size_t>(parent)] * own : own) ;
         }
         std::vector<rule::Xform> skin = view;
@@ -460,10 +448,9 @@ std::string heaviest_joint(const ModelPreview& m, size_t at) {
 
 } // namespace
 
-// Every race, sex and body type, on the bare character. A preset with no size that carries gives
-// the bytes the old rule gave. Every other one is the viewer's rule, and the table (lines that
-// start with "SIZE|") says how far it moved the vertices from where the old rule left them.
-CM_TEST(physique_dat, every_body_type_is_the_viewers_rule) {
+// Every race, sex and body type, on the bare character: each is the game's rule. The table (lines
+// that start with "SIZE|") says how far each moves the vertices from the model as it came.
+CM_TEST(physique_dat, every_body_type_is_the_games_rule) {
     castlemist::test_ripper::real_dat();
     std::printf("SIZE|race sex|type|joints with a carried size|largest move|mean move|vertices moved > 0.05|where|joints carrying\n");
     size_t unchanged = 0, changed = 0;
@@ -480,19 +467,13 @@ CM_TEST(physique_dat, every_body_type_is_the_viewers_rule) {
                     ++carriers;
                     carrying += (carrying.empty() ? "" : " ") + short_name(was.joints[j].name);
                 }
-            ModelPreview now = was, old_rule = was;
+            ModelPreview now = was;
             const size_t moved = apply_physique(now, presets[p]);
-            CHECK_EQ(before::apply_physique(old_rule, presets[p]), moved);
-            if (!carriers) {
-                CHECK(same_bytes(now, old_rule));
-                ++unchanged;
-                std::printf("SIZE|%s %s|%zu|0|0|0|0|-|-\n", r.race, r.gender, p);
-                continue;
-            }
-            ++changed;
-            // The viewer's rule, to what a float holds at a character's size (~100 units).
+            CHECK_EQ(moved, size_t(std::count_if(d.begin(), d.end(), [](const rule::Delta& x) { return x.any; })));
+            ++(moved ? changed : unchanged);
+            // The game's rule, to what a float holds at a character's size (~100 units).
             const std::vector<rule::Xform> frames = rule::worlds(was.joints, d, rule::bind_locals(was.joints));
-            const std::vector<P3> got = rule::stored(now), want = rule::skinned(was, frames), old = rule::stored(old_rule);
+            const std::vector<P3> got = rule::stored(now), want = rule::skinned(was, frames), old = rule::stored(was);
             CHECK(worst(got, want) < 2e-3);
             for (size_t j = 0; j < now.joints.size(); ++j)
                 CHECK(rule::distance({now.joints[j].pos[0], now.joints[j].pos[1], now.joints[j].pos[2]},
@@ -516,7 +497,7 @@ CM_TEST(physique_dat, every_body_type_is_the_viewers_rule) {
     std::fflush(stdout);
 }
 
-// Clips on a body type, against the viewer's rule on the animated skeleton. At every sample each
+// Clips on a body type, against the game's rule on the animated skeleton. At every sample each
 // joint's origin is where the rule puts it. A vertex that one joint moves, with even sizes only
 // above that joint, is where the rule puts it. Two things the baked form cannot follow, and the
 // lines "T66c|" say by how much:
@@ -524,11 +505,10 @@ CM_TEST(physique_dat, every_body_type_is_the_viewers_rule) {
 //    theirs, and in a pose the joints pull that one place (the rule as it was had this too);
 //  - a joint that turns under an uneven size keeps its bind pose's stretch (the bones keep unit
 //    scale; the game shears it).
-// The last columns are the rule as it was (no size carried) against the same reference.
-CM_TEST(physique_dat, clips_play_the_viewers_rule) {
+CM_TEST(physique_dat, clips_play_the_games_rule) {
     castlemist::test_ripper::real_dat();
     std::printf("T66c|race sex|type|samples|joint origins, largest|one joint, even above: largest|shared, even above: largest|mean|"
-                "uneven above: largest|mean|vertices|where|rule as it was: largest|mean\n");
+                "uneven above: largest|mean|vertices|where\n");
     for (const RaceSex& r : {kRaces[7], kRaces[5], kRaces[0]}) {  // norn women, human women, asura men
         ModelPreview authored = bare(r, true);
         CHECK(!authored.animClips.empty());
@@ -552,9 +532,9 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
                 if (parent < 0 || static_cast<size_t>(parent) >= j) continue;
                 const rule::Delta& u = d[static_cast<size_t>(parent)];
                 uneven_above[j] = uneven_above[static_cast<size_t>(parent)] ||
-                                  (u.any && (u.carried[0] != u.carried[1] || u.carried[1] != u.carried[2]));
+                                  u.uneven();
             }
-            ModelPreview m = authored, old_rule = authored;
+            ModelPreview m = authored;
             ClipRebaseReport rep;
             CHECK(apply_physique(m, presets[p], &rep) > 0);
             CHECK(rep.holds());
@@ -567,7 +547,6 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
             };
             std::printf("T66m|%s %s|%zu|tracks keyed again %zu, only stretched %zu|clip data x%.2f\n", r.race, r.gender, p, rep.baked,
                         rep.stretched, double(floats(m)) / double(floats(authored)));
-            before::apply_physique(old_rule, presets[p]);
             struct Stat {
                 double largest = 0, sum = 0;
                 size_t n = 0, where = 0;
@@ -576,7 +555,7 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
                     if (e > largest) largest = e, where = at;
                 }
                 double mean() const { return n ? sum / double(n) : 0.0; }
-            } one, shared, uneven, was;
+            } one, shared, uneven;
             double origin = 0;
             size_t samples = 0;
             for (size_t c = 0; c < m.animClips.size(); ++c) {
@@ -586,16 +565,14 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
                     std::vector<char> ok;
                     const std::vector<rule::Xform> locals = rule::pose_locals(authored.joints, clip_world_pose(authored, c, t), &ok);
                     const std::vector<rule::Xform> game = rule::worlds(authored.joints, d, locals);
-                    const std::vector<JointMatrix> posed = clip_world_pose(m, c, t), posed_old = clip_world_pose(old_rule, c, t);
-                    std::vector<rule::Xform> exported(posed.size()), exported_old(posed.size());
+                    const std::vector<JointMatrix> posed = clip_world_pose(m, c, t);
+                    std::vector<rule::Xform> exported(posed.size());
                     for (size_t j = 0; j < posed.size(); ++j) {
                         exported[j] = rule::from_rows(posed[j]);
-                        exported_old[j] = rule::from_rows(posed_old[j]);
                         if (ok[j]) origin = std::max(origin, rule::distance({exported[j].t[0], exported[j].t[1], exported[j].t[2]},
                                                                            {game[j].t[0], game[j].t[1], game[j].t[2]}));
                     }
-                    const std::vector<P3> got = rule::skinned(m, exported), want = rule::skinned(authored, game),
-                                          got_old = rule::skinned(old_rule, exported_old);
+                    const std::vector<P3> got = rule::skinned(m, exported), want = rule::skinned(authored, game);
                     CHECK_EQ(got.size(), want.size());
                     size_t i = 0;
                     for (const ModelMeshCPU& mesh : authored.meshes) {
@@ -609,10 +586,7 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
                                     under = under || uneven_above[v.bidx[k]];
                                     joints += v.bwt[k] > 0.001f;
                                 }
-                            if (sound) {
-                                (under ? uneven : joints <= 1 ? one : shared).add(rule::distance(got[i], want[i]), i);
-                                was.add(rule::distance(got_old[i], want[i]), i);
-                            }
+                            if (sound) (under ? uneven : joints <= 1 ? one : shared).add(rule::distance(got[i], want[i]), i);
                             ++i;
                         }
                     }
@@ -621,10 +595,76 @@ CM_TEST(physique_dat, clips_play_the_viewers_rule) {
             }
             CHECK(origin < 5e-3);
             CHECK(one.largest < 5e-3);
-            std::printf("T66c|%s %s|%zu|%zu|%.5f|%.5f|%.3f|%.4f|%.3f|%.4f|%zu|%s|%.3f|%.4f\n", r.race, r.gender, p, samples, origin,
+            std::printf("T66c|%s %s|%zu|%zu|%.5f|%.5f|%.3f|%.4f|%.3f|%.4f|%zu|%s\n", r.race, r.gender, p, samples, origin,
                         one.largest, shared.largest, shared.mean(), uneven.largest, uneven.mean(), uneven.n / std::max<size_t>(1, samples),
-                        uneven.n ? heaviest_joint(authored, uneven.where).c_str() : "-", was.largest, was.mean());
+                        uneven.n ? heaviest_joint(authored, uneven.where).c_str() : "-");
         }
     }
     std::fflush(stdout);
+}
+
+// What says that the place values are factors, 0 = no change, and not something to add. A body
+// type's left and right records name bones whose places on their parents are each other's
+// negative: the pair stays one with equal values if they multiply, with opposite ones if they
+// add. The file has them equal. And no value is over 1, whatever the bone's length.
+CM_TEST(physique_dat, place_values_are_factors) {
+    castlemist::test_ripper::real_dat();
+    size_t values = 0, nothing_to_multiply = 0, equal = 0, opposite = 0;
+    for (const RaceSex& r : kRaces) {
+        const ModelPreview m = bare(r, false);
+        const std::vector<rule::Xform> locals = rule::bind_locals(m.joints);
+        std::map<uint64_t, size_t> by_token;
+        std::map<std::string, size_t> by_name;
+        for (size_t j = 0; j < m.joints.size(); ++j) {
+            by_token.emplace(castlemist::model::tokenizeBoneName(m.joints[j].name), j);
+            by_name.emplace(m.joints[j].name, j);
+        }
+        for (const BoneScalePreset& p : presets_of(r))
+            for (const BoneScaleGroup& g : p.groups)
+                for (const BoneScaleSub& s : g.subs) {
+                    const auto at = by_token.find(s.bone);
+                    for (size_t k = 6; k < 9; ++k) CHECK(std::fabs(s.values[k]) <= 1.0f);
+                    if (at == by_token.end()) continue;
+                    // The right one of a left bone: WristL, IndexL01, FLCloth01.
+                    auto other = by_name.end();
+                    std::string name = m.joints[at->second].name;
+                    for (size_t c = 0; c < name.size() && other == by_name.end(); ++c)
+                        if (name[c] == 'L') name[c] = 'R', other = by_name.find(name), name[c] = 'L';
+                    const BoneScaleSub* pair = nullptr;
+                    for (const BoneScaleSub& o : g.subs)
+                        if (other != by_name.end() && o.bone == castlemist::model::tokenizeBoneName(other->first)) pair = &o;
+                    for (size_t k = 0; k < 3; ++k) {
+                        const double v = s.values[6 + k], here = locals[at->second].t[k];
+                        if (v == 0) continue;
+                        ++values;
+                        nothing_to_multiply += std::fabs(here) < 1e-3;
+                        if (!pair) continue;
+                        const double there = locals[other->second].t[k];
+                        if (std::fabs(here) < 0.5 || std::fabs(here + there) > 0.05 * std::fabs(here)) continue;
+                        equal += std::fabs(v - pair->values[6 + k]) < 1e-4;
+                        opposite += std::fabs(v + pair->values[6 + k]) < 1e-4;
+                    }
+                }
+    }
+    std::printf("PLACE|values %zu|on a coordinate of 0: %zu|mirrored pairs: equal %zu, opposite %zu\n", values, nothing_to_multiply, equal, opposite);
+    CHECK(values > 100);
+    CHECK(nothing_to_multiply * 20 < values);
+    CHECK(equal > 20);
+    CHECK(opposite * 10 < equal);
+    std::fflush(stdout);
+}
+
+// The left wrist's effect point is a mirror of the right one: its scale has one negative axis. Its
+// rotation must stay a rotation, and rotation x scale must still give the stored bind.
+CM_TEST(physique, a_mirrored_joint_keeps_a_true_rotation) {
+    for (int axis = 0; axis < 3; ++axis) {
+        ModelPreview m = rig(hands());
+        ModelJoint& finger = m.joints[2];
+        for (int r = 0; r < 4; ++r) finger.invWorld[r * 4 + axis] = -finger.invWorld[r * 4 + axis];   // its own frame, mirrored
+        finger.localScale[axis * 4] = -1;
+        apply_physique(m, preset({record("bone:WristL", 0, {0, 0, 0, 0.5f, 0.5f, 0.5f, 0, 0, 0})}));
+        const float* q = m.joints[2].localQuat;
+        CHECK_NEAR(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3], 1.0f, 1e-5);
+        CHECK_NEAR(std::fabs(q[3]), 1.0f, 1e-5);   // unturned: the mirror is in the scale alone
+    }
 }

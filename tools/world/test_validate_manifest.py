@@ -485,6 +485,30 @@ class Export(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("foliage size: " + self.BIN in l for l in lines), lines)
 
+    def test_decals_block_of_older_exports(self):
+        old = {"version": 10, "count": 3, "written": 2, "storedMeshes": 0, "extentsBoxes": 2, "outsideCells": 1,
+               "propIdsMatched": 4, "propIdsUnmatched": 0, "status": "UNPROVEN", "note": "as 0.6.2 wrote it"}
+        lines, ok = self.run_copy(edit=lambda j: j.__setitem__("decals", old))
+        self.assertTrue(ok, lines)
+        lines, ok = self.run_copy(edit=lambda j: j.__setitem__("decals", dict(old, boxes=1)))
+        self.assertTrue(any("unexpected property: decals.boxes" in l for l in lines), lines)
+
+    def test_foliage_colors(self):
+        rel = self.BIN[:-4] + ".colors.bin"
+
+        def write(size):
+            def prep(dst):
+                with open(os.path.join(dst, rel), "wb") as f:
+                    f.write(b"\x80" * size)
+            return prep
+        edit = lambda j: j["cells"][0]["foliage"].__setitem__("colors", rel)
+        lines, ok = self.run_copy(edit=edit, prep=write(16))
+        self.assertTrue(ok, lines)
+        lines, ok = self.run_copy(edit=edit, prep=write(15))
+        self.assertTrue(any("4 records x 4" in l for l in lines), lines)
+        lines, ok = self.run_copy(edit=edit)
+        self.assertTrue(any("missing file: " + rel in l for l in lines), lines)
+
     def test_foliage_missing_bin(self):
         lines, ok = self.run_copy(remove=self.BIN)
         self.assertFalse(ok)

@@ -11,7 +11,9 @@
 
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/sound_export.h"
+#include "castlemist/exportgltf/star_export.h"
 #include "castlemist/exportgltf/world_cell.h"
+#include "castlemist/exportgltf/world_decals.h"
 #include "castlemist/exportgltf/world_export.h"
 #include "castlemist/exportgltf/world_foliage.h"
 #include "castlemist/exportgltf/world_lods.h"
@@ -22,6 +24,7 @@
 #include "castlemist/world/anim.h"
 #include "castlemist/world/cells.h"
 #include "castlemist/world/dat_read.h"
+#include "castlemist/exportgltf/world_looks.h"
 #include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
@@ -41,6 +44,7 @@
 #include <filesystem>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -131,6 +135,7 @@ struct ModelOut {
     std::vector<uint64_t> clipTokens, allTokens;       ///< animClipTokens, animationTokens
     bool empty = false;                                ///< loaded, but no drawable meshes
     std::vector<VrchatFolderResult::MaterialKey> materialKeys;   ///< per materials.json entry (Task 15d)
+    std::map<uint32_t, uint32_t> lookOfSet;            ///< ModelLooks::ofSet
     /// WP04: per material, {amat, how, tier, source, derivable, unhandled, differs} for the materialFacts rollup.
     json facts = json::array();
 };
@@ -207,22 +212,112 @@ bool write_shader_facts(const fs::path& dir, const ShaderFactsTable& t) {
     return write_bytes(dir / "shader_facts.json", std::vector<uint8_t>(text.begin(), text.end()));
 }
 
+/// The texture swap and shader value sets of the props an export writes (world_looks.h).
+struct UsedSwaps {
+    cw::PropSwaps swaps;
+    std::vector<std::vector<uint32_t>> ofModel;   ///< per scene model: the sets a written prop has
+    explicit UsedSwaps(const cw::WorldScene& scene) : swaps(cw::prop_swaps(scene)), ofModel(scene.models.size()) {}
+    void add(uint32_t prop) {
+        const int32_t k = prop < swaps.ofProp.size() ? swaps.ofProp[prop] : -1;
+        if (k >= 0) used_.insert(static_cast<uint32_t>(k));
+    }
+    void done() {
+        for (uint32_t k : used_) ofModel[swaps.sets[k].model].push_back(k);
+    }
+private:
+    std::set<uint32_t> used_;
+};
+
+/// The model's folder and file name: "<fileId>", and "_<name>" for another set of its materials.
+std::string model_id(const cw::PropModel& m) {
+    std::string id = std::to_string(m.fileId);
+    if (!m.permutation) return id;
+    id += '_';
+    for (const char c : castlemist::model::labelName64(m.permutation)) id += c == ' ' ? '-' : c;
+    return id;
+}
+
+/// The names (mesh_node_name) of the parts @p m hides under each clip ("" = none), or null for none at all.
+json hidden_parts_json(const ModelPreview& m, const std::string& stem) {
+    json out;
+    auto add = [&](const std::string& clip, uint64_t token) {
+        const std::vector<int> hidden = placed_hidden_parts(m, token);
+        if (hidden.empty()) return;
+        json names = json::array();
+        for (size_t i = 0; i < m.meshes.size(); ++i)
+            if (mesh_drawable(m.meshes[i]) && std::binary_search(hidden.begin(), hidden.end(), m.meshes[i].sourceIndex))
+                names.push_back(mesh_node_name(m, i, stem));
+        if (!names.empty()) out[clip] = std::move(names);
+    };
+    add("", 0);
+    for (size_t c = 0; c < m.animClips.size() && c < m.animClipTokens.size(); ++c) add(m.animClips[c].name, m.animClipTokens[c]);
+    return out;
+}
+
+/// One material's colour layers for models[].colorLayers, bottom first (null: it has none, or a texture
+/// was not written). Textures by file id: textures/<fileId>.png.
+json color_layers_json(const ModelPreview& m, const ModelMaterialCPU& mat) {
+    static constexpr const char* kCurve[] = {"2x", "x", "1-x", "2x-1", "2-2x"};   // LayerCurve, clamped to 0..1
+    bool ok = true;
+    auto tex = [&](const ModelLayerTextureCPU& t) {
+        ok = ok && t.texIndex >= 0 && static_cast<size_t>(t.texIndex) < m.textures.size() &&
+             !m.textures[static_cast<size_t>(t.texIndex)].rgba.empty();
+        json j{{"texture", t.fileId}, {"uv", t.uv}};
+        if (t.scale != 1) j["uvScale"] = t.scale;
+        return j;
+    };
+    json out = json::array();
+    for (const ModelColorLayerCPU& l : mat.colorLayers) {
+        json j = tex(l.tex);
+        if (out.empty()) {
+            j["weight"] = json::array();
+        } else {
+            json w = json::array();
+            for (const auto& f : l.weight) {
+                json x = tex(f.tex);
+                x["channel"] = std::string(1, "rgba"[f.channel & 3]);
+                x["curve"] = kCurve[static_cast<size_t>(f.curve)];
+                w.push_back(std::move(x));
+            }
+            j["weight"] = std::move(w);
+            if (l.scale != 1) j["strength"] = l.scale;
+            if (l.facing) j["upFall"] = {l.fall[0], l.fall[1]};
+        }
+        json by = json::array();
+        for (const auto& t : l.times) {
+            json x = tex(t.tex);
+            x["fade"] = t.fade;
+            by.push_back(std::move(x));
+        }
+        j["multiply"] = std::move(by);
+        if (l.color[0] != 1 || l.color[1] != 1 || l.color[2] != 1) j["color"] = {l.color[0], l.color[1], l.color[2]};
+        j["placementColor"] = l.modelColor;
+        out.push_back(std::move(j));
+    }
+    return ok && !out.empty() ? out : json();
+}
+
 /// Fills the preview's textures from the capped decode, measures it, writes
 /// models/<fileId>/ and releases it. A null load or a failed write fails the
 /// model only; world::DatIoError reaches the pool (fatal).
 void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src, const fs::path& dir,
-                      const WorldFolderOptions& opts, const Pools& pools, ModelOut& out, bool materialsOnly = false) {
+                      const WorldFolderOptions& opts, const Pools& pools, const UsedSwaps& used, ModelOut& out,
+                      bool materialsOnly = false) {
     const uint32_t fileId = scene.models[mi].fileId;
     ManifestModel& mm = out.mm;
     mm.index = mi;
     mm.fileId = fileId;
-    std::shared_ptr<ModelPreview> m = src.load(mi, fileId);
+    const uint64_t permutation = scene.models[mi].permutation;
+    const std::string id = model_id(scene.models[mi]);
+    if (permutation) mm.permutation = castlemist::model::labelName64(permutation);
+    std::shared_ptr<ModelPreview> m = permutation ? src.load_permutation(mi, fileId, permutation) : src.load(mi, fileId);
     if (!m) { mm.error = "model did not load"; return; }
     append_cloth_meshes(*m);   // drawn in game as simulated cloth: exported in its rest shape
     append_lightning_meshes(*m);   // chains and beams: a mesh-less effect model is not empty
     mm.meshes = static_cast<int>(m->meshes.size());
     mm.materialCount = static_cast<int>(m->materials.size());
     mm.wind = model_wind(*m);   // world-foliage spec D7: recorded, not acted on (D10)
+    mm.tintMaterials = model_tint_materials(*m);
     if (m->meshes.empty() && !m->hasEffects()) {   // empty, not broken: counted apart (review M2)
         mm.error = "This model has no drawable meshes to export.";
         mm.empty = true;
@@ -230,6 +325,13 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         return;
     }
     try {
+        // The placements' looks: more materials, after the model's own (world_looks.h).
+        const size_t ownMaterials = m->materials.size(), ownTextures = m->textures.size();
+        const ModelLooks looks = add_model_looks(*m, used.swaps, used.ofModel[mi], id, [&](uint32_t f) {
+            const auto t = src.texture(f, opts.maxTextureSize);
+            return t && !t->mips.empty() && t->width > 0 && t->height > 0 &&
+                   t->mips[0].size() >= size_t(t->width) * size_t(t->height) * 4;
+        });
         // Textures: mip 0 of the capped decode, as the map window draws them.
         std::vector<std::shared_ptr<const CappedTexture>> capped(m->textures.size());
         std::set<uint32_t> ids;
@@ -246,16 +348,20 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
                 t.hasCutout = c->hasCutout;   // measured on the pixels, which a header-only load cannot
                 capped[i] = c;
             }
-            if (t.fileId != 0 && ids.insert(t.fileId).second) {
+            if (i < ownTextures && t.fileId != 0 && ids.insert(t.fileId).second) {
                 out.textures.push_back(t.fileId);
                 if (ok) out.texBytes[t.fileId] = capped_bytes(c->width, c->height);
             }
         }
-        for (const auto& [id, b] : out.texBytes) mm.textureBytes += b;
+        for (const auto& [tex, b] : out.texBytes) mm.textureBytes += b;
 
         // Task 15b: levels, switch distances, triangles per level; the stand-in meshes by the
         // node names models/<fileId>/<fileId>.glb gives them.
-        mm.lods = model_lods_json(*m, std::to_string(fileId));
+        mm.lods = model_lods_json(*m, id);
+        mm.hiddenParts = hidden_parts_json(*m, id);
+        for (const ModelMaterialCPU& mat : m->materials)
+            if (mat.placement_tints() && std::find(mm.colorMaterials.begin(), mm.colorMaterials.end(), material_name(mat)) == mm.colorMaterials.end())
+                mm.colorMaterials.push_back(material_name(mat));
         // models[].triangles is LOD0, as lods.triangles[0] counts it (model_lod_triangles): the
         // drawable meshes less the far stand-ins (lods.farTriangles), which only the last LOD
         // draws and the foliage patches leave out (FoliagePatches.PartsOf) -- or, for a model of
@@ -267,8 +373,9 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         out.allTokens = m->animationTokens;
 
         for (ModelMaterialCPU& mat : m->materials) {
-            for (const auto& [id, slot] : mat.blitSlots)
-                out.blitMaterials.emplace(slot, std::pair{mat.index, material_name(mat)});
+            if (looks.lookOf[static_cast<size_t>(&mat - m->materials.data())] < 0)
+                for (const auto& [file, slot] : mat.blitSlots)
+                    out.blitMaterials.emplace(slot, std::pair{mat.index, material_name(mat)});
             const bool hasDiffuse = mat.diffuseTex >= 0 && static_cast<size_t>(mat.diffuseTex) < m->textures.size();
             const CappedTexture* d = hasDiffuse ? capped[static_cast<size_t>(mat.diffuseTex)].get() : nullptr;
             // No render state (a wantGame = false load): the pixel guesses the
@@ -291,9 +398,10 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         // Task 15d: per material, the key input the importers act on beside materials.json:
         // its dark-decal switch and its uvScroll entry. Both go by material name
         // (models[].darkDecalMaterials, uvScroll), so every material of that name has them.
-        for (const ModelMaterialCPU& mat : m->materials) out.facts.push_back(material_fact_line(mat));   // WP04
-        std::vector<json> keyExtras;
+        for (size_t i = 0; i < ownMaterials; ++i) out.facts.push_back(material_fact_line(m->materials[i]));   // WP04
+        std::vector<json> keyExtras, layers;
         for (const ModelMaterialCPU& mat : m->materials) {
+            layers.push_back(color_layers_json(*m, mat));
             const std::string name = material_name(mat);
             json x{{"darkDecal", std::find(mm.darkDecalMaterials.begin(), mm.darkDecalMaterials.end(), name) !=
                                      mm.darkDecalMaterials.end()},
@@ -303,10 +411,10 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
                     x["uvScroll"] = {{"uvIndex", u["uvIndex"]}, {"scroll", u["scroll"]}};
                     break;
                 }
+            if (!layers.back().is_null()) x["colorLayers"] = layers.back();
             keyExtras.push_back(std::move(x));
         }
 
-        const std::string id = std::to_string(fileId);
         const fs::path folder = dir / "models" / id;
         VrchatFolderOptions vo;
         vo.gltf.rootMatrix = map_to_gltf_root(1.0);
@@ -326,6 +434,7 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         vo.generatedMapsPrefix = "../../textures/gen/";
         vo.materialKeys = true;
         vo.materialKeyExtras = std::move(keyExtras);
+        vo.lookOf = looks.lookOf;
         vo.shaderFacts = pools.facts;                     // WP07: shader_facts.json, one table per export
         vo.shaderFactsFile = "../../shader_facts.json";
         const VrchatFolderResult r = write_vrchat_folder(*m, utf8(folder), id, fileId, vo);
@@ -357,6 +466,11 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         if (!sounds.empty()) mm.sounds = mm.folder + "/" + sounds;
         out.materialKeys = r.materialKeys;
         for (const auto& k : r.materialKeys) mm.materialKeys.push_back(k.key);
+        for (size_t k = 0; k < layers.size() && k < r.materialKeys.size(); ++k)
+            if (!layers[k].is_null())
+                mm.colorLayers.push_back({{"material", r.materialKeys[k].name}, {"key", r.materialKeys[k].key}, {"layers", layers[k]}});
+        mm.looks = model_looks_json(looks);
+        out.lookOfSet = looks.ofSet;
     } catch (const cw::DatIoError&) {
         throw;
     } catch (const std::exception& e) {
@@ -942,6 +1056,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     // 1. The cells the region keeps, without stats (no splits): their props name the needed models.
     //    A region that keeps nothing is refused before the folder is touched.
     std::vector<uint32_t> needed;
+    UsedSwaps used(scene);
     {
         const cw::CellPlan first = cw::partition_cells(scene, cw::CellStats{}, opts.budget, opts.region);
         if (!opts.region.whole() && first.cells.empty()) {
@@ -955,7 +1070,11 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         std::vector<char> use(scene.models.size(), 0);
         for (const cw::Cell& c : first.cells)
             for (uint32_t pi : c.props)
-                if (pi < scene.props.size() && scene.props[pi].model < use.size()) use[scene.props[pi].model] = 1;
+                if (pi < scene.props.size() && scene.props[pi].model < use.size()) {
+                    use[scene.props[pi].model] = 1;
+                    used.add(pi);
+                }
+        used.done();
         // Zone-only models are used too (world-foliage spec D2, D7): the models of the
         // zone instances in the kept cells that the foliage mode keeps.
         if (opts.foliage != FoliageExport::Off)
@@ -982,7 +1101,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         opts.progress->count(0, needed.size(), "models");
     }
     run_pool(needed.size(), threads, fatal, [&](size_t k) {
-        export_one_model(scene, needed[k], src, dir, opts, pools, mouts[k]);
+        export_one_model(scene, needed[k], src, dir, opts, pools, used, mouts[k]);
         if (opts.progress) opts.progress->add_done();
     });
     src.release_textures();   // W9: the models are written; their textures are not needed again
@@ -1106,63 +1225,16 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         return it == texById.end() ? nullptr : it->second;
     };
 
-    // 4b. WP13: the map's decals (dcal). Their textures go into the shared pool (textures/<fileId>.png, as the
-    //     blits); each decal whose position (x, y) lies in a kept cell's rect becomes a Decal_<id> node of that
-    //     cell's glb (stored mesh, else a +-extents box; UNPROVEN). Materials: the raw AMAT, textures and
-    //     constants in the manifest (cells[].decals[].material); materials.json does not carry them.
+    // 4b. The map's decals (dcal), as the map window draws them (world_decals.h): each one that has a look and
+    //     whose position lies in a kept cell becomes a Decal_<id> node of that cell's glb, projected on the
+    //     terrain and on the props it names, with its picture baked into textures/gen/. Its own textures go
+    //     into the shared pool too; the raw AMAT and constants are in cells[].decals[].material.
     const auto& decalList = scene.extras.decals.decals;
-    std::vector<std::vector<CellDecal>> cellDecals(plan.cells.size());
-    std::vector<std::vector<size_t>> cellDecalIdx(plan.cells.size());
-    std::vector<std::string> decalNode(decalList.size());
-    std::vector<char> decalStored(decalList.size(), 0);
-    std::map<uint32_t, bool> decalTexOk;
-    size_t decalsOutside = 0, decalsEmpty = 0;
-    {
-        std::map<uint64_t, size_t> idCount;
-        for (const auto& d : decalList) ++idCount[d.id];
-        for (size_t k = 0; k < decalList.size(); ++k) {
-            const auto& d = decalList[k];
-            decalNode[k] = (d.id && idCount[d.id] == 1) ? "Decal_" + std::to_string(d.id) : "Decal_i" + std::to_string(k);
-            for (uint32_t f : d.textures) {
-                if (!f || decalTexOk.count(f)) continue;
-                const auto tex = src.texture(f, opts.maxTextureSize);
-                const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
-                bool ok = tex && !tex->mips.empty() && w > 0 && h > 0 && tex->mips[0].size() >= size_t(w) * h * 4;
-                std::string err;
-                if (!ok) mapTextureIssue(f, "decal", src.texture_failure(f));
-                else if (!(ok = pool->ensure(f, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err)))
-                    mapTextureIssue(f, "decal", extract::MissingTextureReason::WriteFailed);
-                decalTexOk[f] = ok;
-            }
-            size_t cell = SIZE_MAX;
-            for (size_t ci = 0; ci < plan.cells.size() && cell == SIZE_MAX; ++ci) {
-                const cw::Cell& c = plan.cells[ci];
-                if (c.all || (d.position[0] >= c.rect[0] && d.position[0] < c.rect[2] && d.position[1] >= c.rect[1] &&
-                              d.position[1] < c.rect[3]))
-                    cell = ci;
-            }
-            if (cell == SIZE_MAX) { ++decalsOutside; continue; }
-            bool stored = false;
-            CellDecal cd;
-            cd.mesh = build_decal_mesh(d, plan.cells[cell], &stored);
-            if (cd.mesh.vertices() == 0) { ++decalsEmpty; continue; }
-            decalStored[k] = stored ? 1 : 0;
-            cd.node = decalNode[k];
-            cd.material = "Decal_" + std::to_string(d.material);
-            const uint32_t first = d.textures.empty() ? 0 : d.textures.front();
-            if (first && decalTexOk[first]) cd.textureUri = "../textures/" + SharedImagePool::file_name(first);
-            cellDecals[cell].push_back(std::move(cd));
-            cellDecalIdx[cell].push_back(k);
-        }
-        size_t badTex = 0;
-        for (const auto& [f, ok] : decalTexOk) badTex += ok ? 0 : 1;
-        if (!decalList.empty())
-            warnings.push_back("decals: " + std::to_string(decalList.size() - decalsOutside - decalsEmpty) + " of " +
-                               std::to_string(decalList.size()) + " decals written as cell nodes (" +
-                               std::to_string(decalsOutside) + " outside the kept cells, " + std::to_string(decalsEmpty) +
-                               " with non-finite numbers), " + std::to_string(decalTexOk.size() - badTex) + " of " +
-                               std::to_string(decalTexOk.size()) + " decal textures written");
-    }
+    const DecalExport decals = export_world_decals({scene, plan.cells, src, *pools.dat, *pools.generated, opts.maxTextureSize,
+                                                    [&](size_t n, const std::function<void(size_t)>& f) { run_pool(n, threads, fatal, f); },
+                                                    [&](uint32_t id, extract::MissingTextureReason r) { mapTextureIssue(id, "decal", r); }});
+    if (fatal.stopped()) { rep.error = fatal.error; return rep; }
+    if (!decals.summary.empty()) warnings.push_back(decals.summary);
     lap("decals");
 
     // 5. Bake and write each cell, and its foliage records (world-foliage spec D7).
@@ -1203,7 +1275,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         opts.progress->count(0, plan.cells.size(), "pieces");
     }
     run_pool(plan.cells.size(), threads, fatal, [&](size_t k) {
-        export_one_cell(scene, plan.cells[k], lookup, chunkAt, dir, opts, fol, ownCollider, fatal, couts[k], &cellDecals[k]);
+        export_one_cell(scene, plan.cells[k], lookup, chunkAt, dir, opts, fol, ownCollider, fatal, couts[k], &decals.nodes[k]);
         if (opts.progress) opts.progress->add_done();
     });
     lap("cells");
@@ -1256,6 +1328,13 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             return;
         }
         c.mc.foliageFile = "foliage/" + name;
+        if (const std::vector<uint8_t> colors = foliage_colors(c.records); !colors.empty()) {
+            c.mc.foliageColors = "foliage/" + plan.cells[k].id + ".colors.bin";
+            if (!write_bytes(dir / c.mc.foliageColors, colors)) {
+                fatal.set("cannot write " + utf8(dir / c.mc.foliageColors));
+                return;
+            }
+        }
         c.records = {};
     });
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
@@ -1286,7 +1365,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     terrainTex.clear();
 
     // 6. The sky.
-    json skyJson = nullptr;
+    json skyJson = nullptr, liveStars = nullptr;
     if (!opts.sky) {
         // not asked for: sky null, nothing to say
     } else if (!sky) {
@@ -1303,6 +1382,16 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         cards.erase(std::remove_if(cards.begin(), cards.end(),
                                    [](const castlemist::model::Extractor::MapSkyCard& k) { return k.materialFile == 0; }),
                     cards.end());
+        if (opts.stars3d) {   // the stars as files of their own, so the bake leaves them out
+            if (can_export_live_stars(baked)) {
+                std::string why;
+                liveStars = write_live_stars(baked, utf8(dir), why);
+                if (liveStars.is_null()) { rep.error = why; return rep; }
+                baked.sky.starFile = 0;
+            } else {
+                warnings.push_back("stars: this map has no stars that can be shown in 3D; the baked sky is as without the option");
+            }
+        }
         if (opts.progress) opts.progress->next("Baking the sky");
         const sky::SkyExportReport sr = sky::write_skybox(baked, utf8(dir), "sky", so);
         if (sr.cancelled && fatal.stopped()) { rep.error = fatal.error; return rep; }   // "export cancelled"
@@ -1610,23 +1699,23 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             }
         }
 
-    // WP13: each written cell's decals (attached to man["cells"] below) and the decals block.
+    // Each written cell's decals (attached to man["cells"] below) and the decals block.
     std::map<std::string, json> cellDecalJson;
     json decalsBlock = nullptr;
     {
         std::unordered_map<uint64_t, int> propGuids;   // instances[].guid -> 1 (written)
         for (const cw::PropInstance& p : scene.props)
             if (p.guid) propGuids[p.guid] = 1;
-        size_t matched = 0, unmatched = 0, nodes = 0, storedMeshes = 0;
+        size_t matched = 0, unmatched = 0, nodes = 0;
         for (size_t ci = 0; ci < plan.cells.size(); ++ci) {
-            if (cellDecalIdx[ci].empty() || !couts[ci].written) continue;
+            if (decals.index[ci].empty() || !couts[ci].written) continue;
             json arr = json::array();
-            for (size_t k : cellDecalIdx[ci]) {
+            for (size_t k : decals.index[ci]) {
                 const auto& d = decalList[k];
                 json textures = json::array();
                 for (uint32_t f : d.textures)
                     textures.push_back({{"fileId", f},
-                                        {"path", f && decalTexOk[f] ? json("textures/" + SharedImagePool::file_name(f)) : json(nullptr)}});
+                                        {"path", decals.texture_ok(f) ? json("textures/" + SharedImagePool::file_name(f)) : json(nullptr)}});
                 json constants = json::array();
                 for (const auto& [tok, v] : d.constants) constants.push_back({{"token", tok}, {"value", {v[0], v[1], v[2], v[3]}}});
                 json propIds = json::array();
@@ -1637,8 +1726,9 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
                 float pu[3];
                 cw::map_to_unity(d.position, pu);
                 json j = {{"id", std::to_string(d.id)},
-                          {"node", decalNode[k]},
-                          {"mesh", decalStored[k] ? "stored" : "extentsBox"},
+                          {"node", decals.node[k]},
+                          {"mesh", "projected"},
+                          {"picture", decals.picture[k]},
                           {"map", {d.position[0], d.position[1], d.position[2]}},
                           {"unity", {pu[0], pu[1], pu[2]}},
                           {"extents", {d.extents[0], d.extents[1], d.extents[2]}},
@@ -1659,9 +1749,8 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
                                     {"rotation", d.animRotation}}},
                           {"propIds", propIds}};
                 const std::string bad = first_non_finite_value(j);
-                if (!bad.empty()) { warnings.push_back("decals: " + decalNode[k] + " left out of the manifest: non-finite " + bad); continue; }
+                if (!bad.empty()) { warnings.push_back("decals: " + decals.node[k] + " left out of the manifest: non-finite " + bad); continue; }
                 ++nodes;
-                storedMeshes += decalStored[k] ? 1 : 0;
                 arr.push_back(std::move(j));
             }
             cellDecalJson[plan.cells[ci].id] = std::move(arr);
@@ -1670,18 +1759,22 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             decalsBlock = {{"version", scene.extras.decals.version},
                              {"count", decalList.size()},
                              {"written", nodes},
-                             {"storedMeshes", storedMeshes},
-                             {"extentsBoxes", nodes - storedMeshes},
-                             {"outsideCells", decalsOutside},
+                             {"outsideCells", decals.outside},
+                             {"startHidden", decals.hidden},
+                             {"noSurface", decals.noSurface},
+                             {"notDrawn", decals.unknown},
+                             {"reliefs", decals.relief},
+                             {"nothingInBox", decals.empty},
                              {"propIdsMatched", matched},
                              {"propIdsUnmatched", unmatched},
-                             {"status", "UNPROVEN"},
-                             {"note", "dcal as stored. Each written decal is a node cells[].decals[].node of its cell's glb "
-                                      "(under \"Cell\"): the stored mesh (map space) or a box of +-extents placed with the "
-                                      "prop rotation rule; uv0 = the box's local x / y times uv0.scale plus uv0.offset. "
-                                      "Projection modes, flag bits, extents as half sizes, the rotation rule and the UV rule "
-                                      "are UNPROVEN. material.amat is the decal's AMAT (not in materials.json); "
-                                      "propIds are prp2 guids (cells[].instances[].guid)"}};
+                             {"status", "PROVEN"},
+                             {"note", "Each written decal is a node cells[].decals[].node of its cell's glb (under \"Cell\"): its "
+                                      "box cut out of the terrain and of the props it names (propIds = cells[].instances[].guid), "
+                                      "lifted one unit, as the game does. picture is colour x tint with the whole opacity in its "
+                                      "alpha, baked from material.textures and material.constants; bumps, shine and moving "
+                                      "textures (anim) are not in it. Left out: startHidden (off until the game turns them on), "
+                                      "noSurface (set to print on nothing), reliefs (bumps only, glTF cannot blend them), "
+                                      "notDrawn (a material this cannot read), nothingInBox. numbers as stored"}};
         }
     }
     WorldManifestInput in;
@@ -1697,6 +1790,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     in.particleFieldTextures = fieldTextures;
     in.cloudTextures = cloudTextures;
     in.cardTextures = cardTextures;
+    in.liveStars = liveStars;
     in.waterTextures = waterTextures;
     in.cubemapFiles = cubemapFiles;
     in.counts = {{"chunksUnbaked", unbaked}, {"animated", animated}, {"animatedResolved", resolved},
@@ -1711,6 +1805,13 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     in.clipOf = [&clipOf](uint32_t pi) {
         const auto it = clipOf.find(pi);
         return it == clipOf.end() ? std::string() : it->second;
+    };
+    in.lookOf = [&](uint32_t pi) {
+        const int32_t set = pi < used.swaps.ofProp.size() ? used.swaps.ofProp[pi] : -1;
+        const ModelOut* o = set < 0 ? nullptr : outOf[used.swaps.sets[static_cast<size_t>(set)].model];
+        if (!o) return -1;
+        const auto it = o->lookOfSet.find(static_cast<uint32_t>(set));
+        return it == o->lookOfSet.end() ? -1 : static_cast<int>(it->second);
     };
     json man = world_manifest_json(in);
     sort_texture_issues(rep.missingTextures);
@@ -1872,21 +1973,32 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
         warnings.push_back("materials-only: the target is map " + std::to_string(tman["map"]["fileId"].get<uint32_t>()) +
                            ", this scene is map " + std::to_string(scene.mapFileId));
 
-    // The target's written models, by fileId -> this scene's model index.
-    std::unordered_map<uint32_t, uint32_t> indexOf;
-    for (uint32_t i = 0; i < scene.models.size(); ++i) indexOf.emplace(scene.models[i].fileId, i);
+    // The target's written models, by folder name -> this scene's model index.
+    std::unordered_map<std::string, uint32_t> indexOf;
+    for (uint32_t i = 0; i < scene.models.size(); ++i) indexOf.emplace(model_id(scene.models[i]), i);
     std::vector<uint32_t> needed;
-    std::unordered_map<uint32_t, size_t> targetCount;   // fileId -> materials in the target's materials.json
+    std::unordered_map<uint32_t, size_t> targetCount;   // model index -> materials in the target's materials.json
     for (const json& tm : tman.value("models", json::array())) {
         if (tm.value("status", std::string()) != "ok" && !tm.contains("materials")) continue;
         if (!tm.contains("materials") || !tm["materials"].is_string()) continue;
         const uint32_t fid = tm.value("fileId", 0u);
-        const auto it = indexOf.find(fid);
-        if (it == indexOf.end()) { warnings.push_back("materials-only: model " + std::to_string(fid) + " is not in this scene"); continue; }
+        std::string id = std::to_string(fid);
+        if (const std::string set = tm.value("permutation", std::string()); !set.empty()) {
+            id += '_';
+            for (const char c : set) id += c == ' ' ? '-' : c;
+        }
+        const auto it = indexOf.find(id);
+        if (it == indexOf.end()) { warnings.push_back("materials-only: model " + id + " is not in this scene"); continue; }
         needed.push_back(it->second);
-        if (tm.contains("materialKeys") && tm["materialKeys"].is_array()) targetCount[fid] = tm["materialKeys"].size();
+        if (tm.contains("materialKeys") && tm["materialKeys"].is_array()) targetCount[it->second] = tm["materialKeys"].size();
     }
     if (needed.empty()) { rep.error = "the target export lists no written models"; return rep; }
+    // The looks the target's instances have; an export before looks gets none.
+    UsedSwaps used(scene);
+    for (const json& c : tman.value("cells", json::array()))
+        for (const json& i : c.value("instances", json::array()))
+            if (i.contains("look")) used.add(i.value("prop", UINT32_MAX));
+    used.done();
     if (!prepare_materials_dir(dir, dirUtf8, opts.overwrite, rep.error)) return rep;
     lap("world-cells");
 
@@ -1899,7 +2011,7 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
     pools.generated = std::make_shared<SharedImagePool>(utf8(dir / "textures" / "gen"));
     std::vector<ModelOut> mouts(needed.size());
     run_pool(needed.size(), threads, fatal,
-             [&](size_t k) { export_one_model(scene, needed[k], src, dir, opts, pools, mouts[k], true); });
+             [&](size_t k) { export_one_model(scene, needed[k], src, dir, opts, pools, used, mouts[k], true); });
     src.release_textures();
     lap("models");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
@@ -1914,7 +2026,7 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
             continue;
         }
         ++rep.modelsWritten;
-        const auto tc = targetCount.find(o.mm.fileId);
+        const auto tc = targetCount.find(o.mm.index);
         if (tc != targetCount.end() && tc->second != o.mm.materialKeys.size()) {
             ++rep.materialsOnlyCountMismatches;
             warnings.push_back("materials-only: model " + std::to_string(o.mm.fileId) + " has " +
@@ -1924,6 +2036,9 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
         models.push_back({{"fileId", o.mm.fileId}, {"index", o.mm.index}, {"materials", o.mm.materials},
                           {"materialKeys", o.mm.materialKeys}, {"darkDecalMaterials", o.mm.darkDecalMaterials},
                           {"uvScroll", o.mm.uvScroll}});
+        // One fileId is here once per material set: the set tells them apart, as in the world's manifest.
+        if (!o.mm.permutation.empty()) models.back()["permutation"] = o.mm.permutation;
+        if (!o.mm.looks.empty()) models.back()["looks"] = o.mm.looks;
     }
     rep.materialsOnlyModels = rep.modelsWritten;
     rep.materialFacts = material_facts_json(mouts);

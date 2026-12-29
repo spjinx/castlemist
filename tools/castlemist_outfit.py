@@ -69,7 +69,7 @@ def main():
     run([a.cli, "character", "--key-name", a.key_name, "--character", a.character, "--tab", str(a.tab),
          "--dat", a.dat, "--out", manifest], os.path.join(out, "1_character.log"))
     run([a.cli, "character-assemble", "--manifest", manifest, "--dat", a.dat, "--out", parts, "--metres",
-         "--weapons", "none"], os.path.join(out, "2_assemble.log"))
+         "--weapons", "none", "--infusion", "0"], os.path.join(out, "2_assemble.log"))
     # a holographic piece's dye: taken as its fourth dye channel (the shader reads one dye at
     # dyedot; which channel that is has not been checked against the game)
     holo = "#FF9303"

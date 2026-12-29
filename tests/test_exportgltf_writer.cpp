@@ -12,6 +12,7 @@
 
 #include "internal.h"
 #include "stb_image.h"
+#include "castlemist/extract/shader_recipe.h"
 
 #include "castlemist/exportgltf/sound_export.h"
 #include "castlemist/exportgltf/world_export.h"
@@ -21,13 +22,17 @@
 #include "castlemist/native/gw2model.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 namespace fs = std::filesystem;
 using namespace castlemist::exportgltf;
@@ -261,6 +266,79 @@ ModelPreview make_quad_with_effects() {
 }
 
 } // namespace
+
+CM_TEST(exportgltf, a_cancelled_export_writes_no_file) {
+    const fs::path dir = make_temp_dir("cancelled");
+    const std::atomic<bool> stop{true};
+    GltfExportOptions opts;
+    opts.cancel = &stop;
+    const GltfExportResult result = export_model_gltf(make_quad_with_effects(), (dir / "fx.glb").string(), opts);
+    CHECK_FALSE(result.ok);
+    CHECK_EQ(result.error, std::string("export cancelled"));
+    CHECK(fs::is_empty(dir));
+    fs::remove_all(dir);
+}
+
+// Cancelled while its textures are written: the model saved there before stays as it was.
+CM_TEST(exportgltf, a_cancel_halfway_keeps_the_file_that_was_there) {
+    const fs::path dir = make_temp_dir("cancelled_halfway"), images = dir / "images";
+    fs::create_directories(images);
+    const auto bytes = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const fs::path glb = dir / "fx.glb";
+    ModelPreview model = make_quad_with_effects();
+    CHECK(export_model_gltf(model, glb.string()).ok);
+    const std::string before = bytes(glb), particles = bytes(dir / "fx_particles.json");
+    CHECK(before.size() > 100 && !particles.empty());
+
+    model.emitters.pop_back();   // another model now
+    model.clouds[0].emitterIndices = {0};
+    constexpr size_t kTextures = 60;
+    for (uint32_t t = 0; t < kTextures; ++t) {
+        ModelTextureCPU tex;
+        tex.fileId = 900000 + t;
+        tex.width = tex.height = 512;
+        tex.rgba.resize(size_t{512} * 512 * 4);
+        uint32_t x = t + 1;
+        for (uint8_t& b : tex.rgba) b = static_cast<uint8_t>((x = x * 1664525u + 1013904223u) >> 24);
+        model.textures.push_back(std::move(tex));
+    }
+    std::atomic<bool> stop{false}, over{false};
+    std::thread user([&] {   // clicks once the first texture is there
+        while (!over && fs::is_empty(images)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        stop = true;
+    });
+    GltfExportOptions opts;
+    opts.cancel = &stop;
+    opts.imageDirUtf8 = images.string();
+    const GltfExportResult result = export_model_gltf(model, glb.string(), opts);
+    over = true;
+    user.join();
+    CHECK_FALSE(result.ok);
+    CHECK_EQ(result.error, std::string("export cancelled"));
+    const auto written = std::distance(fs::directory_iterator(images), fs::directory_iterator());
+    std::printf("  %d of %d textures written\n", static_cast<int>(written), static_cast<int>(kTextures));
+    CHECK(written > 0 && written < static_cast<int>(kTextures));   // it had begun, and was not through
+    CHECK(bytes(glb) == before);
+    CHECK(bytes(dir / "fx_particles.json") == particles);
+    fs::remove_all(dir);
+}
+
+// A write that fails (here: the old file may not be replaced) leaves it whole, and no half file.
+CM_TEST(exportgltf, a_failed_write_leaves_the_old_file_and_nothing_else) {
+    const fs::path dir = make_temp_dir("failed_write"), glb = dir / "fx.glb";
+    std::ofstream(glb, std::ios::binary) << "the old file";
+    fs::permissions(glb, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    const GltfExportResult result = export_model_gltf(make_quad_with_effects(), glb.string());
+    fs::permissions(glb, fs::perms::owner_write, fs::perm_options::add);
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("fx.glb") != std::string::npos);
+    CHECK_EQ(fs::file_size(glb), std::uintmax_t{12});
+    CHECK_EQ(std::distance(fs::directory_iterator(dir), fs::directory_iterator()), std::ptrdiff_t{1});
+    fs::remove_all(dir);
+}
 
 CM_TEST(exportgltf, particle_sidecar_written_for_model_with_effects) {
     ModelPreview model = make_quad_with_effects();
@@ -591,7 +669,7 @@ CM_TEST(exportgltf, model_export_structure) {
     size_t offset = bv["byteOffset"].get<size_t>();
     CHECK(starts_with_png_signature(g.bin.data() + offset, bv["byteLength"].get<size_t>()));
 
-    // Root node carries the fixed Z-up -> Y-up rotation and owns everything.
+    // Root node carries the turn that stands the model up and owns everything.
     // It's created last (after the mesh/joint nodes it parents), so find it
     // by name rather than assuming a position in the nodes array.
     const json* root = nullptr;
@@ -707,6 +785,43 @@ CM_TEST(exportgltf, multiply_becomes_a_see_through_base_colour) {
           (std::vector<int>{0, 0, 0, 255, 0, 0, 0, 128, 0, 128, 191, 200, 0, 0, 0, 0}));
 }
 
+// Two flames, each with a see-through surface made here (no file id): each glows with its own picture. A lit one
+// does not glow, and neither takes the glow of the diffuse, which it has not.
+CM_TEST(exportgltf, baked_surfaces_glow_with_their_own_pictures) {
+    ModelPreview model = make_effect_quad();
+    auto unlit = std::make_shared<castlemist::extract::ShaderRecipe>();
+    unlit->decoded = true;
+    unlit->lighting.lit = false;
+    auto lit = std::make_shared<castlemist::extract::ShaderRecipe>(*unlit);
+    lit->lighting.lit = true;
+    model.materials.resize(3, model.materials[0]);
+    model.meshes.resize(3, model.meshes[0]);
+    model.textures.clear();
+    for (uint32_t i = 0; i < 3; ++i) {
+        ModelTextureCPU t;
+        t.width = t.height = 1;
+        t.rgba = {uint8_t(i ? 0 : 255), 255, uint8_t(i ? 255 : 0), 200};
+        model.textures.push_back(t);
+        model.meshes[i].materialIndex = i;
+        ModelMaterialCPU& m = model.materials[i];
+        m.index = i;
+        m.diffuseTex = -1;
+        m.surfaceTex = int(i);
+        m.recipe = i == 2 ? lit : unlit;
+    }
+    model.materials[1].hasRenderState = true;
+    model.materials[1].renderState = 0x1919000;   // a multiply: its surface is its colour all the same
+    const fs::path path = make_temp_dir("surfaces") / "flames.glb";
+    CHECK(export_model_gltf(model, path.string()).ok);
+    const ParsedGlb g = parse_glb(read_bytes(path));
+    const json& mats = g.doc["materials"];
+    const auto source = [&](const json& ref) { return g.doc["textures"][ref["index"].get<size_t>()]["source"].get<int>(); };
+    CHECK(mats[0].contains("emissiveTexture") && mats[1].contains("emissiveTexture"));
+    CHECK(source(mats[0]["emissiveTexture"]) != source(mats[1]["emissiveTexture"]));
+    CHECK_FALSE(mats[2].contains("emissiveTexture"));
+    CHECK(source(mats[0]["pbrMetallicRoughness"]["baseColorTexture"]) != source(mats[1]["pbrMetallicRoughness"]["baseColorTexture"]));
+}
+
 CM_TEST(exportgltf, embedded_images_are_named_after_their_file_id) {
     ModelPreview model = make_effect_quad();
     fs::path dir = make_temp_dir("names");
@@ -784,8 +899,8 @@ CM_TEST(exportgltf, root_rotation_and_scale_are_configurable) {
     fs::path dir = make_temp_dir("rootxform");
     fs::path glbPath = dir / "quad.glb";
     GltfExportOptions opts;
-    opts.rootRotation = {0.0, -0.70710678, 0.70710678, 0.0};  // the character assembler's upright turn
-    opts.rootScale = 0.0254;                                   // GW2 inches -> metres
+    opts.rootRotation = kHangingRoot;
+    opts.rootScale = 0.0254;  // GW2 inches -> metres
     GltfExportResult result = export_model_gltf(model, glbPath.string(), opts);
     CHECK(result.ok);
 
@@ -794,13 +909,15 @@ CM_TEST(exportgltf, root_rotation_and_scale_are_configurable) {
     for (const json& node : g.doc["nodes"])
         if (node.value("name", std::string()) == "GW2_ZupToYup") root = &node;
     CHECK(root != nullptr);
-    CHECK_NEAR((*root)["rotation"][1].get<double>(), -0.70710678, 1e-6);
-    CHECK_NEAR((*root)["rotation"][2].get<double>(), 0.70710678, 1e-6);
+    CHECK_NEAR((*root)["rotation"][0].get<double>(), -0.70710678, 1e-6);
+    CHECK_NEAR((*root)["rotation"][3].get<double>(), 0.70710678, 1e-6);
     CHECK_NEAR((*root)["scale"][0].get<double>(), 0.0254, 1e-9);
     CHECK_NEAR((*root)["scale"][2].get<double>(), 0.0254, 1e-9);
 }
 
-CM_TEST(exportgltf, default_root_has_no_scale) {
+// Plain model exports came out upside down. GW2's height is -Z and its models look
+// along -Y: that must land on glTF's +Y (up) and +Z (front), the way characters stand.
+CM_TEST(exportgltf, default_root_has_no_scale_and_stands_the_model_up) {
     ModelPreview model = make_static_quad();
     fs::path dir = make_temp_dir("rootdefault");
     fs::path glbPath = dir / "quad.glb";
@@ -809,7 +926,14 @@ CM_TEST(exportgltf, default_root_has_no_scale) {
     for (const json& node : g.doc["nodes"])
         if (node.value("name", std::string()) == "GW2_ZupToYup") {
             CHECK(!node.contains("scale"));
-            CHECK_NEAR(node["rotation"][0].get<double>(), -0.70710678, 1e-6);
+            const auto turned = [&](double x, double y, double z) {   // q v q*
+                const double q[4] = {node["rotation"][0], node["rotation"][1], node["rotation"][2], node["rotation"][3]};
+                const double t[3] = {2 * (q[1] * z - q[2] * y), 2 * (q[2] * x - q[0] * z), 2 * (q[0] * y - q[1] * x)};
+                return std::array<double, 3>{x + q[3] * t[0] + q[1] * t[2] - q[2] * t[1], y + q[3] * t[1] + q[2] * t[0] - q[0] * t[2],
+                                             z + q[3] * t[2] + q[0] * t[1] - q[1] * t[0]};
+            };
+            CHECK_NEAR(turned(0, 0, -1)[1], 1.0, 1e-6);
+            CHECK_NEAR(turned(0, -1, 0)[2], 1.0, 1e-6);
         }
 }
 
@@ -1031,4 +1155,187 @@ CM_TEST(gltf_frames, export_frame_count_is_bounded) {
     CHECK(animation_sample_times(3e38f, 30) == zero);
     CHECK(animation_sample_times(1e9f, 30) == zero);
     CHECK(animation_sample_times(2.0f, 2147483647) == zero);
+}
+
+// Past 4 GB the 32-bit sizes in the file wrapped, and a broken .glb was written as a success.
+CM_TEST(gltf_writer, a_file_past_4_gb_is_refused) {
+    using castlemist::exportgltf::glb_size_error;
+    CHECK(glb_size_error(100, 0).empty());
+    CHECK(glb_size_error(100, UINT32_MAX - 128).empty());        // 12 + 8 + 100 + 8 + bin = exactly 2^32 - 1
+    CHECK(!glb_size_error(100, UINT32_MAX - 127ull).empty());
+    CHECK(glb_size_error(100, 7ull << 30).find("7168 MB") != std::string::npos);
+}
+
+namespace {
+
+using M44 = std::array<double, 16>;   // column-major, as glTF writes a matrix
+
+M44 mul(const M44& a, const M44& b) {
+    M44 r{};
+    for (size_t c = 0; c < 4; ++c)
+        for (size_t i = 0; i < 4; ++i)
+            for (size_t k = 0; k < 4; ++k) r[c * 4 + i] += a[k * 4 + i] * b[c * 4 + k];
+    return r;
+}
+
+std::array<double, 3> apply(const M44& m, const double* v, double w) {
+    std::array<double, 3> r{};
+    for (size_t i = 0; i < 3; ++i) r[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i] * w;
+    return r;
+}
+
+/// The first mesh of a skinned .glb as a viewer shows it at key `key` of its first clip (-1 = at rest):
+/// world positions with the first shape key at `shape`, world normals and bitangents, and the triangles.
+struct Shown {
+    std::vector<std::array<double, 3>> pos, nrm, bitangent;
+    std::vector<uint32_t> idx;
+    std::map<std::string, std::array<double, 3>> joints;
+};
+
+Shown show_glb(const ParsedGlb& g, int key, double shape) {
+    json nodes = g.doc["nodes"];
+    if (key >= 0)
+        for (const json& ch : g.doc["animations"][0]["channels"]) {
+            const json& smp = g.doc["animations"][0]["samplers"][ch["sampler"].get<size_t>()];
+            const std::vector<double> v = accessor_values(g, smp["output"].get<int>());
+            const std::string path = ch["target"]["path"];
+            const size_t n = path == "rotation" ? 4 : 3;
+            nodes[ch["target"]["node"].get<size_t>()][path] =
+                std::vector<double>(v.begin() + static_cast<std::ptrdiff_t>(n) * key, v.begin() + static_cast<std::ptrdiff_t>(n) * (key + 1));
+        }
+    std::vector<M44> world(nodes.size());
+    const std::function<void(size_t, const M44&)> walk = [&](size_t i, const M44& parent) {
+        const json& n = nodes[i];
+        M44 m{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        if (n.contains("matrix")) m = n["matrix"].get<M44>();
+        else {
+            const auto t = n.value("translation", std::vector<double>{0, 0, 0}), s = n.value("scale", std::vector<double>{1, 1, 1});
+            const auto q = n.value("rotation", std::vector<double>{0, 0, 0, 1});
+            const double x = q[0], y = q[1], z = q[2], w = q[3];
+            m = {s[0] * (1 - 2 * (y * y + z * z)), s[0] * 2 * (x * y + z * w), s[0] * 2 * (x * z - y * w), 0,
+                 s[1] * 2 * (x * y - z * w), s[1] * (1 - 2 * (x * x + z * z)), s[1] * 2 * (y * z + x * w), 0,
+                 s[2] * 2 * (x * z + y * w), s[2] * 2 * (y * z - x * w), s[2] * (1 - 2 * (x * x + y * y)), 0,
+                 t[0], t[1], t[2], 1};
+        }
+        world[i] = mul(parent, m);
+        for (const json& c : n.value("children", json::array())) walk(c.get<size_t>(), world[i]);
+    };
+    for (const json& r : g.doc["scenes"][0]["nodes"]) walk(r.get<size_t>(), {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+
+    Shown out;
+    const json& skin = g.doc["skins"][0];
+    const std::vector<double> ibm = accessor_values(g, skin["inverseBindMatrices"].get<int>());
+    std::vector<M44> bone;
+    for (size_t j = 0; j < skin["joints"].size(); ++j) {
+        const size_t node = skin["joints"][j].get<size_t>();
+        M44 inv;
+        std::copy_n(ibm.begin() + static_cast<std::ptrdiff_t>(j * 16), 16, inv.begin());
+        bone.push_back(mul(world[node], inv));
+        out.joints[nodes[node]["name"].get<std::string>()] = {world[node][12], world[node][13], world[node][14]};
+    }
+    const json& prim = g.doc["meshes"][0]["primitives"][0];
+    const auto attr = [&](const char* name) { return accessor_values(g, prim["attributes"][name].get<int>()); };
+    const std::vector<double> p = attr("POSITION"), n = attr("NORMAL"), t = attr("TANGENT"), js = attr("JOINTS_0"), ws = attr("WEIGHTS_0");
+    const std::vector<double> d = accessor_values(g, prim["targets"][0]["POSITION"].get<int>());
+    for (size_t v = 0; v * 3 < p.size(); ++v) {
+        M44 m{};
+        for (size_t k = 0; k < 4; ++k)
+            for (size_t e = 0; e < 16; ++e) m[e] += ws[v * 4 + k] * bone[static_cast<size_t>(js[v * 4 + k])][e];
+        const double q[3] = {p[v * 3] + shape * d[v * 3], p[v * 3 + 1] + shape * d[v * 3 + 1], p[v * 3 + 2] + shape * d[v * 3 + 2]};
+        // A reader builds the bitangent in the mesh's own space; a mirroring matrix then carries it along.
+        const double b[3] = {t[v * 4 + 3] * (n[v * 3 + 1] * t[v * 4 + 2] - n[v * 3 + 2] * t[v * 4 + 1]),
+                             t[v * 4 + 3] * (n[v * 3 + 2] * t[v * 4] - n[v * 3] * t[v * 4 + 2]),
+                             t[v * 4 + 3] * (n[v * 3] * t[v * 4 + 1] - n[v * 3 + 1] * t[v * 4])};
+        out.pos.push_back(apply(m, q, 1));
+        out.nrm.push_back(apply(m, &n[v * 3], 0));
+        out.bitangent.push_back(apply(m, b, 0));
+    }
+    for (const double i : accessor_values(g, prim["indices"].get<int>())) out.idx.push_back(static_cast<uint32_t>(i));
+    return out;
+}
+
+} // namespace
+
+// GW2's data is left-handed, so a plain model came out as a mirror image. `unmirror` must put every
+// point where the world export's reflecting root puts it (that one is right already), at rest, in a clip and
+// with a shape key, with faces turned the right way out -- and by data alone: the root stays a pure rotation.
+CM_TEST(exportgltf, unmirror_writes_the_model_the_right_way_round) {
+    ModelPreview model = make_skinned_quad();
+    ModelMeshCPU& mesh = model.meshes[0];
+    // Lopsided on every axis, so no turn can make up for a mirror image.
+    mesh.vertices[1].pz = 0.5f;
+    mesh.vertices[2].px = 1.7f;
+    MorphTargetCPU morph;
+    morph.name = "Smile";
+    morph.delta = {0.25f, 0, 0, 0, 0.5f, 0, 0.125f, 0, 1, 0, 0, 0};
+    mesh.morphs = {morph};
+    // The child turns about all three axes and slides sideways.
+    const float q[4] = {0.18257419f, 0.36514837f, 0.54772256f, 0.73029674f};
+    castlemist::granny::Track& track = model.animClips[0].tracks[0];
+    track.pos.controls = {1, 0, 0, 2, 0.5f, 0.25f};
+    track.ori.fmt = castlemist::granny::F_K32fC32f;
+    track.ori.dim = 4;
+    track.ori.knots = {0.0f, 1.0f};
+    track.ori.controls = {0, 0, 0, 1, q[0], q[1], q[2], q[3]};
+
+    const auto write = [&](bool unmirror, bool world) {
+        std::vector<uint8_t> glb;
+        GltfExportOptions opts;
+        opts.glbBytes = &glb;
+        opts.unmirror = unmirror;
+        if (world) opts.rootMatrix = map_to_gltf_root(1.0);
+        CHECK(export_model_gltf(model, "unmirror.glb", opts).ok);
+        return parse_glb(glb);
+    };
+    const ParsedGlb fixed = write(true, false), world = write(false, true), plain = write(false, false);
+    for (const json& n : fixed.doc["nodes"])
+        if (n.value("name", std::string()) == "GW2_ZupToYup") CHECK(!n.contains("scale") && !n.contains("matrix"));
+
+    const int last = fixed.doc["accessors"][fixed.doc["animations"][0]["samplers"][0]["input"].get<size_t>()]["count"].get<int>() - 1;
+    bool plain_differs = false;
+    for (const int key : {-1, 0, last})
+        for (const double shape : {0.0, 1.0}) {
+            const Shown a = show_glb(fixed, key, shape), b = show_glb(world, key, shape), c = show_glb(plain, key, shape);
+            CHECK_EQ(a.pos.size(), size_t{4});
+            for (size_t v = 0; v < a.pos.size(); ++v)
+                for (size_t k = 0; k < 3; ++k) {
+                    CHECK_NEAR(a.pos[v][k], b.pos[v][k], 1e-5);
+                    CHECK_NEAR(a.nrm[v][k], b.nrm[v][k], 1e-5);
+                    CHECK_NEAR(a.bitangent[v][k], b.bitangent[v][k], 1e-5);
+                    plain_differs |= std::fabs(c.pos[v][k] - b.pos[v][k]) > 0.1;
+                }
+            for (const auto& [name, at] : a.joints)
+                for (size_t k = 0; k < 3; ++k) CHECK_NEAR(at[k], b.joints.at(name)[k], 1e-5);
+        }
+    CHECK(plain_differs);
+    // Under the reflecting root a reader flips the winding itself (glTF 3.7.4); here the data has it.
+    const Shown a = show_glb(fixed, -1, 0), b = show_glb(world, -1, 0);
+    CHECK_EQ(a.idx.size(), b.idx.size());
+    for (size_t i = 0; i + 2 < a.idx.size(); i += 3) {
+        CHECK_EQ(a.idx[i], b.idx[i]);
+        CHECK_EQ(a.idx[i + 1], b.idx[i + 2]);
+        CHECK_EQ(a.idx[i + 2], b.idx[i + 1]);
+    }
+    CHECK_EQ(model.meshes[0].vertices[2].px, 1.7f);   // the caller's model is not touched
+}
+
+// The side file keeps GW2's own coordinates, as the world export's: the same reader places the same effects.
+CM_TEST(exportgltf, unmirror_leaves_the_particle_side_file_alone) {
+    ModelPreview model = make_quad_with_effects();
+    const ModelPreview rig = make_skinned_quad();
+    model.joints = rig.joints;
+    model.joints[1].invWorld[1] = 0.5f;
+    model.clouds[0].boneJoint = 1;
+    const fs::path dir = make_temp_dir("unmirror_fx");
+    fs::create_directories(dir / "a");
+    fs::create_directories(dir / "b");
+    GltfExportOptions opts;
+    opts.unmirror = true;
+    const GltfExportResult a = export_model_gltf(model, (dir / "a" / "fx.glb").string(), opts);
+    opts = {};
+    opts.rootMatrix = map_to_gltf_root(1.0);
+    const GltfExportResult b = export_model_gltf(model, (dir / "b" / "fx.glb").string(), opts);
+    CHECK(a.ok && b.ok);
+    CHECK(!read_bytes(a.particlesJsonPath).empty());
+    CHECK(read_bytes(a.particlesJsonPath) == read_bytes(b.particlesJsonPath));
 }

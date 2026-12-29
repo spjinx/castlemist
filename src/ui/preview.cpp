@@ -16,10 +16,12 @@
 #include <atomic>
 #include <cwchar>
 #include <cstdio>
+#include <mutex>
 
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/extract/see_through.h"
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/shader_dye.h"
@@ -292,11 +294,89 @@ castlemist::ripper::ShaderUniforms shader_dye_uniforms_now() {
     return rp::shader_dye_uniforms(m);
 }
 
+// The see-through surfaces of the model on show that the atlas or a dye changes (extract/see_through.h)
+// take up to seconds: the model is shown without, or with those of the last dyes, and they are put in when
+// ready. One of these holds all a bake reads, so that an export can finish it on the spot.
+struct SurfaceJob {
+    std::shared_ptr<const ModelPreview> source;   // armor_pristine: nobody writes to it
+    std::vector<ModelMaterialCPU> materials;
+    std::vector<uint32_t> which;
+    std::shared_ptr<const castlemist::ripper::ArmorPreviewTextures> atlas;   // null: dyes in the shader
+    std::weak_ptr<ModelPreview> shown;
+
+    /// The surfaces, made at the first call that is not stopped.
+    const std::vector<castlemist::extract::Surface>* get(const castlemist::extract::StopFn& stop) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!done_) {
+            made_ = castlemist::extract::make_surfaces(*source, materials, which, atlas ? &atlas->diffuse : nullptr,
+                                                       atlas && atlas->normal ? &*atlas->normal : nullptr, stop);
+            if (stop && stop()) return nullptr;
+            done_ = true;
+        }
+        return &made_;
+    }
+
+private:
+    std::mutex m_;
+    bool done_ = false;
+    std::vector<castlemist::extract::Surface> made_;
+};
+std::shared_ptr<SurfaceJob> g_surface_job;   // the window thread's: null when nothing is awaited
+uint64_t g_surface_id = 0;
+
+LatestJobRunner& surface_runner() {
+    static LatestJobRunner runner;
+    return runner;
+}
+
+void drop_surface_job() {
+    g_surface_job.reset();
+    surface_runner().cancel(++g_surface_id);
+}
+
+void start_surface_job(std::vector<uint32_t> which, std::shared_ptr<const castlemist::ripper::ArmorPreviewTextures> atlas) {
+    drop_surface_job();
+    if (which.empty()) return;
+    const auto job = std::make_shared<SurfaceJob>();
+    job->source = g_app->armor_pristine;
+    job->materials = g_app->current_entry().model->materials;
+    job->which = std::move(which);
+    job->atlas = std::move(atlas);
+    job->shown = g_app->current_entry().model;
+    g_surface_job = job;
+    surface_runner().submit(g_surface_id, [job, hwnd = g_app->hwnd_main](const LatestJobRunner::Token& token) {
+        try {
+            if (job->get([&token] { return token.superseded(); }))
+                PostMessageW(hwnd, WM_APP_SURFACES_DONE, static_cast<WPARAM>(token.id()), 0);
+        } catch (const std::exception&) {}   // shown without
+    });
+}
+
+/// The surfaces @p model has, to show until new ones are ready: a veil does not turn solid at every dye.
+std::vector<castlemist::extract::Surface> take_surfaces(ModelPreview& model) {
+    std::vector<castlemist::extract::Surface> out;
+    for (size_t i = 0; i < model.materials.size(); ++i) {
+        const ModelMaterialCPU& m = model.materials[i];
+        if (m.surfaceTex < 0 || static_cast<size_t>(m.surfaceTex) >= model.textures.size()) continue;
+        out.push_back({static_cast<uint32_t>(i), true, std::move(model.textures[static_cast<size_t>(m.surfaceTex)]), m.surfaceUv});
+    }
+    return out;
+}
+
+void put_back(ModelPreview& model, std::vector<castlemist::extract::Surface>&& last, const std::vector<uint32_t>& which) {
+    for (castlemist::extract::Surface& s : last)
+        if (std::find(which.begin(), which.end(), s.material) != which.end()) castlemist::extract::put_surface(model, std::move(s));
+}
+
 bool apply_shader_dyes() {
     namespace rp = castlemist::ripper;
     const rp::ShaderUniforms u = shader_dye_uniforms_now();
     ModelPreview& model = *g_app->current_entry().model;
-    rp::set_shader_dyes(model, *g_app->armor_pristine, u);
+    std::vector<uint32_t> later;
+    auto last = take_surfaces(model);
+    rp::set_shader_dyes(model, *g_app->armor_pristine, u, &later);
+    put_back(model, std::move(last), later);
+    start_surface_job(std::move(later), nullptr);
     apply_material_edits(model, &u);
     castlemist::render::refresh_model_materials(model);
     castlemist::gw2bgfxview::set_uniform_overrides(u);
@@ -307,6 +387,26 @@ bool apply_shader_dyes() {
 }
 
 } // namespace
+
+void on_surfaces_done(uint64_t id) {
+    if (!g_app || id != g_surface_id || !g_surface_job) return;   // another model or dye since
+    const std::shared_ptr<SurfaceJob> job = std::move(g_surface_job);
+    g_surface_job.reset();
+    const std::shared_ptr<ModelPreview> model = g_app->current_entry().model;
+    if (!model || job->shown.lock() != model) return;
+    for (const auto& s : *job->get({})) castlemist::extract::put_surface(*model, castlemist::extract::Surface(s));
+    castlemist::render::refresh_model_materials(*model);
+    castlemist::texpanel::set_model(g_app->hwnd_tex_info, model.get());
+    if (g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+}
+
+std::shared_ptr<ModelPreview> copy_shown_model() {
+    if (g_surface_job) {   // the rest of the second it takes
+        g_surface_job->get({});
+        on_surfaces_done(g_surface_id);
+    }
+    return std::make_shared<ModelPreview>(*g_app->current_entry().model);
+}
 
 bool rebake_armor_dyes() {
     if (!g_app || !g_app->armor_pristine || !g_app->current_entry().model || !g_app->dat_loaded) return false;
@@ -319,14 +419,19 @@ bool rebake_armor_dyes() {
         // In place: the texture panel and the animation UI hold pointers to this
         // model. Only what apply_armor_preview changes is put back first.
         ModelPreview& model = *g_app->current_entry().model;
+        auto last = take_surfaces(model);
         model.textures = pristine.textures;
         model.materials = pristine.materials;
         model.gameMaterials = pristine.gameMaterials;
-        castlemist::ripper::apply_armor_preview(model, *atlas);
+        std::vector<uint32_t> later;
+        castlemist::ripper::apply_armor_preview(model, *atlas, &later);
+        put_back(model, std::move(last), later);
         apply_material_edits(model, nullptr);
         castlemist::render::refresh_model_materials(model);
         castlemist::gw2bgfxview::set_atlas_textures(&atlas->diffuse, atlas->normal ? &*atlas->normal : nullptr);
         castlemist::texpanel::set_model(g_app->hwnd_tex_info, &model);
+        start_surface_job(std::move(later),
+                          std::make_shared<const castlemist::ripper::ArmorPreviewTextures>(std::move(*atlas)));
     } catch (const std::exception&) {
         return false;
     }
@@ -356,11 +461,32 @@ void announce_entry_opened(uint32_t mft_index) {
     shell::notify(opened);
 }
 
+void show_made_model(std::shared_ptr<ModelPreview> model, std::string title, std::string note) {
+    // As for a loose file (open_loose_file_path): an extraction still in flight is for the
+    // row shown before, and must not replace this.
+    g_app->preview_request.invalidate();
+    cancel_preview_extract();
+    show_loading(false, 0);
+    ExtractedEntry e;
+    e.kind = PreviewKind::Model;
+    e.model = std::move(model);
+    apply_extracted_entry(UINT32_MAX, std::move(e));
+    g_app->made_title = std::move(title);
+    g_app->made_note = std::move(note);
+    castlemist::info::show_made_info(g_app->hwnd_info, g_app->current_entry(), utf8_to_wide(g_app->made_title),
+                                     utf8_to_wide(g_app->made_note));
+    shell::Event applied{shell::EventKind::EntryApplied};
+    applied.mft_index = UINT32_MAX;
+    shell::notify(applied);
+}
+
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     if (g_app == nullptr) {
         return;
     }
 
+    drop_surface_job();
+    wake_lost_views();
     g_app->clear_loose(); // open_loose_file_path() sets it again after this
     stop_audio(); // stop any audio from the previously selected entry
     // MUST happen before current_entry is replaced: the Bink player reads the
@@ -419,9 +545,12 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                             g_app->data_gw2, mft_index, model, castlemist::ripper::preview_dyes(g_app->armor_dyes))) {
                         g_app->armor_pristine = std::make_shared<ModelPreview>(model);
                         g_app->armor_channels = atlas->channels;
-                        castlemist::ripper::apply_armor_preview(model, *atlas);
+                        std::vector<uint32_t> later;
+                        castlemist::ripper::apply_armor_preview(model, *atlas, &later);
                         castlemist::gw2bgfxview::set_atlas_textures(&atlas->diffuse,
                                                                     atlas->normal ? &*atlas->normal : nullptr);
+                        start_surface_job(std::move(later), std::make_shared<const castlemist::ripper::ArmorPreviewTextures>(
+                                                                std::move(*atlas)));
                     }
                 } catch (const std::exception&) { /* preview as authored */ }
             }
@@ -435,7 +564,9 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                 if (std::any_of(g_app->shader_dyes.begin(), g_app->shader_dyes.end(),
                                 [](const castlemist::ripper::DyeChoice& d) { return d.color_id != 0; })) {
                     const auto u = shader_dye_uniforms_now();
-                    castlemist::ripper::set_shader_dyes(*g_app->current_entry().model, *g_app->armor_pristine, u);
+                    std::vector<uint32_t> later;
+                    castlemist::ripper::set_shader_dyes(*g_app->current_entry().model, *g_app->armor_pristine, u, &later);
+                    start_surface_job(std::move(later), nullptr);
                     castlemist::gw2bgfxview::set_uniform_overrides(u);
                 }
             }
@@ -644,7 +775,8 @@ void cancel_preview_extract() {
 }
 
 bool finish_entry_reads(int ms) {
-    const bool entry = extract_runner().finish(ms);
+    const bool surfaces = surface_runner().finish(ms);
+    const bool entry = extract_runner().finish(ms) && surfaces;
     return struct_reader().finish(ms) && entry;
 }
 
@@ -668,6 +800,7 @@ void on_entry_selected(uint32_t mft_index) {
     // Immediately wipe the previous entry's data from all three content panels
     // so nothing stale lingers while the new entry decodes in the background;
     // the WM_APP_EXTRACT_DONE handler refills them once it's ready.
+    drop_surface_job();
     stop_video(); // the Bink stream reads out of the buffer we're about to free
     g_app->set_current_entry({});
     g_app->has_loaded_entry = false;
@@ -683,12 +816,11 @@ void on_entry_selected(uint32_t mft_index) {
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
     show_loading(true, mft_index);
-    if (!g_app->loose_path.empty()) {
-        // Leaving a loose file: its details go now, not at the apply (which a failed
-        // extraction never reaches). The archive's own header stays.
-        g_app->clear_loose();
-        castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
-    }
+    // The last entry's (or loose file's) details go now, not at the apply, which a failed
+    // extraction never reaches: they stood, and copied, under this entry's name. The
+    // archive's own header stays.
+    g_app->clear_loose();
+    castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
     announce_entry_opened(mft_index);
 
     std::string file_path = g_app->data_gw2.file_info.file_path;
@@ -697,10 +829,9 @@ void on_entry_selected(uint32_t mft_index) {
     // A model's name guess is worked out on the worker too (name_guess_text takes it),
     // unless the row is named by its asset path, which needs no guess.
     const bool want_guess = g_app->dat_loaded && !g_app->index_asset_paths.contains(mft_index + 1);
-    if (const auto meta = g_app->index_meta.find(mft_index + 1); meta != g_app->index_meta.end()) {
-        const size_t container = meta->second & 0xFFFF;
-        if (container < g_app->idx_cont_names.size() && g_app->idx_cont_names[container] == "mapc") read_map_names();
-    }
+    if (IndexMeta::Entry meta; g_app->index_meta.get(mft_index + 1, meta) && meta.container < g_app->idx_cont_names.size() &&
+                               g_app->idx_cont_names[meta.container] == "mapc")
+        read_map_names();
     // A map entry's summary needs its file id (load_world), and a map shadow's
     // preview all of them; cheap to look up here, where the archive is open.
     std::vector<uint32_t> file_ids = get_by_file_id(g_app->data_gw2, mft_index + 1);

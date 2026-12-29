@@ -74,7 +74,7 @@ namespace Castlemist
                         // 2026-10-22: its particle systems timed to its clip, at its scale (ParticleEffects.Fit).
                         if (e.Materials != null)
                         {
-                            string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
+                            string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.AssetId);
                             if (sidecar != null) ParticleEffects.Fit(go, sidecar, i.Clip, unityScale);
                         }
                         sum.instances++;
@@ -253,7 +253,7 @@ namespace Castlemist
                     }
                     if (e.Materials != null)
                     {
-                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
+                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.AssetId);
                         if (sidecar != null) ParticleEffects.Fit(t.gameObject, sidecar, i.Clip, unityScale);
                     }
                     ++done;
@@ -393,6 +393,10 @@ namespace Castlemist
                         if (mr != null && waterMats.TryGetValue(c.Id, out mat)) mr.sharedMaterial = mat;
                         water = true;
                         sum.water++;
+                    }
+                    else if (n.StartsWith("Decal_", StringComparison.Ordinal))
+                    {
+                        if (!PlaceDecal(c, cell, t, n, mr, isRoot) && isRoot) keepRoot = false;
                     }
                     else if (n.StartsWith("Collider_", StringComparison.Ordinal))
                     {

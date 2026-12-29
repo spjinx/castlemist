@@ -25,13 +25,29 @@ Fonts are under **Fonts**: TrueType, WOFF, EOT and the game's bitmap fonts.
 | File | Viewer shows |
 | --- | --- |
 | TrueType, WOFF, EOT | the font's name and its own copyright note, a line of text at five sizes, and every character with its code |
-| Font table (AFNT) | the game's bitmap fonts and the character ranges of each. **Open** shows a range's glyphs. |
+| Font table (AFNT) | the game's own bitmap fonts: your text in any of them, and the letters of each range |
 | Glyph pages | the glyphs of one range, a page at a time, and which fonts use them |
 
 Type your own text in the **Sample text** box. A character the font does not
 have shows as an empty box. Text is drawn letter by letter from left to right, so
 Arabic and Hebrew do not look as they should. The font is never installed on your
 PC.
+
+### Your text in a game font
+
+1. Open **Fonts > Bitmap > Font table (AFNT)**.
+2. Pick a font on the left. **Cell** is its size in pixels.
+3. Type in the box. Press Enter for a new line.
+4. **Save PNG** saves the picture: white letters on a clear background.
+
+A letter the font does not have shows as an empty box, and the page counts them.
+To see the letters of a range, click the range in the list. **Text** brings your
+text back. **Open** opens the range's glyph file.
+
+The game does not store the space between letters, so it can differ a little from
+what you see in the game.
+
+### Glyph pages
 
 On a glyph page, the arrows change the page. **Save page** saves what you see
 as a PNG. **Save all** saves every page into a folder. Export still gives you

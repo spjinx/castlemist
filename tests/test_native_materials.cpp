@@ -205,6 +205,22 @@ CM_TEST(native_materials, tex_transforms_past_the_file_are_dropped) {
     CHECK(m.materials[0].texTransforms.empty());
 }
 
+// A file cut in the middle of a texture is refused. Its byte fields used to be read
+// from the memory after the file.
+CM_TEST(native_materials, a_texture_cut_in_half_is_refused) {
+    json t = modlTemplate(texTransformV66(), false);
+    t["types"]["TMat"]["fields"].push_back(arrayOf("textures", "array_ptr", "TTex"));
+    t["types"]["TTex"]["fields"] = json::array({field("textureFlags", "dword"), field("uvPSInputIndex", "byte"),
+                                               field("uvAnimId", "byte")});
+    const auto bytes = modlFile(4 + 8, [&](Payload& p, size_t mat) {
+        const size_t tex = p.alloc(6 + 4);   // one whole texture and the first field of the next
+        p.arr(mat + 4, 2, tex);
+    });
+    bool refused = false;
+    try { Extractor(bytes, t).extract(); } catch (const std::exception&) { refused = true; }
+    CHECK(refused);
+}
+
 // propAnimArray keeps `color` and `animSequence` (§5: 463 = "on");
 // propArray has no animSequence and keeps 0.
 CM_TEST(native_materials, prop_color_and_anim_sequence) {
@@ -907,6 +923,37 @@ CM_TEST(native_vertex, cloth_without_tangents_gets_the_frame_of_its_uvs) {
         CHECK_NEAR(v.bx, 0.0f, 1e-5f);
         CHECK_NEAR(v.by, -1.0f, 1e-5f);
     }
+}
+
+CM_TEST(native_cloth, a_piece_names_the_bone_that_shows_it) {
+    const auto read = [](const char* kind) {
+        const json tpl = {
+            {"chunks", {{"MODL", {{"1", "Root"}}}}},
+            {"types", {
+                {"Root", {{"fields", {arrayOf("clothData", "array_ptr", "Cloth")}}}},
+                {"Cloth", {{"fields", {{{"name", "indices"}, {"kind", "array_ptr"}, {"element", "word"}},
+                                       {{"name", "mesh"}, {"kind", "struct"}, {"type", "PackVertexType"}},
+                                       field("visBone", kind)}}}},
+                {"PackVertexType", {{"fields", {field("fvf", "dword"),
+                    {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
+            }}
+        };
+        const auto v = vertex_payload(0x109, 0.0f);
+        Payload p;
+        const size_t root = p.alloc(8), cloth = p.alloc(28), indices = p.alloc(6);
+        p.arr(root, 1, cloth);
+        p.arr(cloth, 3, indices);
+        p.u32(cloth + 8, 0x109);
+        p.arr(cloth + 12, uint32_t(v.b.size()), p.b.size());
+        p.b.insert(p.b.end(), v.b.begin(), v.b.end());
+        p.u64(cloth + 20, 0x1234567890ull);
+        return Extractor(make_packfile("MODL", "MODL", 1, p.b), tpl).extract();
+    };
+    const auto model = read("token64");
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    if (model.clothPieces.empty()) return;
+    CHECK_EQ(model.clothPieces[0].visBone, uint64_t{0x1234567890});
+    CHECK_EQ(model.clothPieces[0].fvf, 0x109u);
 }
 
 // ---- cloth bone weights (ModelClothData.groups; docs/research/gw2-cloth-weights.md) ----

@@ -26,6 +26,7 @@
 #include "castlemist/character/look_store.h"
 #include "castlemist/db/data_status.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/format/content_map.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/ripper/vrchat.h"
 
@@ -80,7 +81,7 @@ fs::path exe_dir() {
 fs::path stamps_path() { return exe_dir() / L"data_stamps.json"; }
 
 // The dat and template paths are kept in the ANSI code page (they were opened
-// through to_ansi), not UTF-8.
+// through to_ansi): UTF-8 only by the app's manifest.
 fs::path from_ansi(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -285,9 +286,8 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                            {Freshness::Missing, "Not built yet."}, DataFix::BuildContentMap));
         rows.back().item = DataItem::ContentMap;
     } else {
-        Verdict v = castlemist::db::judge_stamped(stamps.get("content_map"), in.fp);
-        if (v.state == Freshness::Stale)
-            v.detail += " Skins, dyes and palettes may resolve to the wrong files.";
+        const Verdict v = castlemist::db::judge_content_map(castlemist::cmap::other_layout(in.cmap_path.wstring()),
+                                                            stamps.get("content_map"), in.fp);
         rows.push_back(row(L"Content map (content_map.bin)", L"Character Ripper, chat links, names", in.cmap_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::RebuildContentMap));
         rows.back().item = DataItem::ContentMap;
@@ -296,18 +296,18 @@ std::vector<DataRow> evaluate(const Inputs& in) {
     // ---- game names
     if (!file_exists(in.names_path)) {
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path,
-                           {Freshness::Optional, "None cached; names are fetched as you browse."},
+                           {Freshness::Optional, "Not downloaded. Most names come from the game file. The download adds more."},
                            DataFix::DownloadNames));
         rows.back().item = DataItem::Names;
     } else if (auto st = stamps.get("content_names")) {
         Verdict v = castlemist::db::judge_stamped(st, in.fp);
-        if (v.state == Freshness::Stale) v.detail = "Downloaded before the last game patch: new items have no name yet.";
+        if (v.state == Freshness::Stale) v.detail = "Downloaded before the last game patch. Some new items may have no name yet.";
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::DownloadNames));
         rows.back().item = DataItem::Names;
     } else {
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path,
-                           {Freshness::Unknown, "Filled as you browse. Download all game names to complete it."},
+                           {Freshness::Unknown, "Optional. Most names come from the game file. The download adds more."},
                            DataFix::DownloadNames));
         rows.back().item = DataItem::Names;
     }

@@ -49,7 +49,7 @@ namespace Castlemist
                     var inst = (GameObject)PrefabUtility.InstantiatePrefab(asset);
                     try
                     {
-                        inst.name = e.FileId.ToString();
+                        inst.name = e.AssetId;
                         // 2026-10-22: per renderer (SceneSetup.StaticFlagsFor): occluder only when opaque,
                         // ContributeGI with Light Probes GI, ReflectionProbeStatic; StaticFlags with Occlusion off.
                         foreach (Transform t in inst.GetComponentsInChildren<Transform>(true))
@@ -71,14 +71,14 @@ namespace Castlemist
                         foreach (LODGroup klg in inst.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(klg, Performance.KeepNearMetres);   // 2026-10-26
                         // 2026-10-22: the model's particle clouds as particle systems (ParticleEffects).
                         string modelFolder = e.Materials != null ? Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/') : null;
-                        string sidecar = modelFolder != null ? ParticleEffects.SidecarFor(modelFolder, e.FileId) : null;
+                        string sidecar = modelFolder != null ? ParticleEffects.SidecarFor(modelFolder, e.AssetId) : null;
                         if (sidecar != null)
                         {
                             try
                             {
                                 MaterialsFile mf = MaterialsFile.Parse(File.ReadAllText(P(e.Materials)), P(e.Materials));
                                 // Per model: material names repeat across models for different textures.
-                                string pmat = root + "/Materials/Particles/" + e.FileId;
+                                string pmat = root + "/Materials/Particles/" + e.AssetId;
                                 EnsureFolder(pmat);
                                 sum.particleSystems += ParticleEffects.AddTo(inst, sidecar, mf, modelFolder, ctx,
                                                                              pmat, sum.warnings);
@@ -86,7 +86,7 @@ namespace Castlemist
                             }
                             catch (ManifestException ex) { sum.errors.Add(ex.Message); }
                         }
-                        string path = root + "/Prefabs/" + e.FileId + ".prefab";
+                        string path = root + "/Prefabs/" + e.AssetId + ".prefab";
                         bool ok;
                         GameObject saved = PrefabUtility.SaveAsPrefabAsset(inst, path, out ok);
                         if (!ok || saved == null) { sum.errors.Add(path + ": prefab not saved"); continue; }

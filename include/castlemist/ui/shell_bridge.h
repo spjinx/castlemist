@@ -18,10 +18,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "castlemist/ui/shell_viewers.h"
+#include "castlemist/ui/sliced.h"
 
 namespace castlemist::ui::shell {
 
@@ -30,6 +32,7 @@ namespace castlemist::ui::shell {
 enum class EventKind {
     ArchiveInstalled,  ///< a Gw2.dat was opened (text: its path)
     IndexChanged,      ///< an index was opened, refused or closed
+    IndexOpening,      ///< an index that may answer is being opened (readable_index); IndexChanged follows
     NamesChanged,      ///< names or guesses arrived (base_ids; all: any visible row)
     EntryOpened,       ///< an entry started loading (mft_index), from any source
     EntryApplied,      ///< its preview is on show, or failed (mft_index)
@@ -80,9 +83,18 @@ void set_classic_next_time(bool on);
 /// Process setup (theme, fonts, common controls, OLE, window classes) and the
 /// classic window, created as a child of @p shell_window. Null on failure.
 HWND start_core(HINSTANCE instance, HWND shell_window);
+/// Then its picture and its model view, one per call, so that the window answers in between:
+/// true when there was one left to make. Nothing may be opened in it before.
+bool start_core_view();
+/// Starts what the window will need and other threads can make: call it before the window exists.
+void prepare_ahead();
+/// It is ready: start_core_view() has nothing to wait for.
+bool prepared();
 /// What the classic startup does once its window shows: the command line
 /// (Gw2.dat, baseId), the index autoload, the data-status check and the setup offer.
-void finish_startup();
+/// Gw2.dat and the index are read in the background; @p then runs once the command line's
+/// archive is open (at once without one), while the index may still be on its way.
+void finish_startup(std::function<void()> then);
 /// Asks the classic window to close (it may ask about a running export, or wait
 /// for an index job); CoreClosed follows when it does.
 void request_close();
@@ -127,6 +139,9 @@ std::vector<uint32_t> file_ids_of_base(uint32_t base_id);
 /// The base id file id @p file_id maps to, or 0.
 uint32_t base_of_file_id(uint32_t file_id);
 bool index_open();
+/// The connection (db::ConnectionState) of the index the category tree can be read from, 0 without
+/// one: already while the classic window still reads its own columns (EventKind::IndexOpening).
+uint64_t readable_index();
 
 /// The Name cell of a base id, as the classic list draws it (mft::row_name_of).
 struct RowName {
@@ -137,6 +152,15 @@ struct RowName {
     bool folder = false;   ///< text is only the content folder of something that uses the file
 };
 RowName row_name(uint32_t base_id, bool fetch);
+/// Every base id row_name(base, false) may have a text for, sorted: for all others it has none.
+std::vector<uint32_t> named_bases();
+/// The same in slices, into @p out; to be dropped when names_epoch() moves.
+Sliced list_named_bases(std::vector<uint32_t>& out);
+/// Moves when the archive, the content map or the index's words change.
+uint64_t names_epoch();
+/// The archive had no content map this version can use: it is being built. The status bar says so until
+/// it ends: lines about the index leave it alone.
+bool renewing_content_map();
 /// The name a viewer writes for a file it mentions: @p n's text, or empty when that is only
 /// a content folder, which names no file (the list marks it; a viewer's text cannot).
 std::string viewer_name(const RowName& n);
@@ -144,6 +168,10 @@ std::string viewer_name(const RowName& n);
 std::string viewer_name_of_file(uint32_t file_id);
 /// Base ids whose game name contains @p text (the classic name search).
 std::vector<uint32_t> name_search(const std::string& text);
+/// The rows without a name whose "~" guess has @p text, from the words in the index.
+std::vector<uint32_t> name_search_guesses(const std::string& text);
+/// Both searches in slices, into @p names and @p guesses; to be dropped when names_epoch() moves.
+Sliced search_names(std::string text, std::vector<uint32_t>& names, std::vector<uint32_t>& guesses);
 
 /// The Content, Era and Seen filters (0, 1, 2): their choices and the current one.
 struct FilterChoices {
@@ -166,6 +194,14 @@ bool filters_active();
 void open_entry(uint32_t mft_index);
 bool has_current_entry();
 uint32_t current_entry_index();
+/// What is on show. A menu notes it before it opens: a pick made for one entry is none for the next.
+struct ShownEntry {
+    uint64_t archive_gen = 0;
+    uint32_t index = 0;
+    std::shared_ptr<const void> model;   ///< the model shown, which can change under one entry
+    bool operator==(const ShownEntry&) const = default;
+};
+ShownEntry shown_entry();
 /// The facts the viewer registry picks a viewer from, for the entry on show.
 EntryFacts current_facts();
 /// The data the preview header shows for the entry on show.
@@ -219,6 +255,12 @@ bool open_loose_file(const std::wstring& path);
 /// The path of the file the preview shows when it came from disk, not the archive;
 /// empty once an archive entry is shown.
 std::wstring loose_file_path();
+/// The name and the description of a preview a tool made (an NPC's dressed body), which is
+/// neither an archive entry nor a file; both empty for any other.
+struct MadePreview {
+    std::string title, note;
+};
+MadePreview made_preview();
 
 // ----------------------------------------------------------------- theme --
 

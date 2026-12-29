@@ -5,6 +5,7 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/format/content_objects.h"
+#include "castlemist/format/content_text_names.h"
 #include "castlemist/render/gw2bgfx_view.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 namespace castlemist::ui {
 
 void render_content_sub() {
+    wake_lost_views();
     ExtractedEntry& e = g_app->content_sub;
     castlemist::gfx::clear_texture();
     castlemist::render::clear_model();
@@ -66,9 +68,9 @@ std::wstring content_asset_kind(uint32_t fid) {
 constexpr const wchar_t* kNamePending = L"\x2026";  // shown while a name is being looked up
 
 // An entry's game name, by its API id (data_id): blank when its type has no
-// API names or the API has none, an ellipsis while it is being looked up.
+// names or it has none, an ellipsis while it is being looked up.
 std::wstring content_object_name(const ContentObject& o) {
-    if (!castlemist::cmap::content_kind(o.type)) return L"";
+    if (!castlemist::cmap::named_kind(o.type)) return L"";
     const std::string* n = cached_content_name(o.type, o.data_id);
     return n ? utf8_to_wide(*n) : kNamePending;
 }

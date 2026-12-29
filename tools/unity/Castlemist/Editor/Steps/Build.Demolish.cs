@@ -36,7 +36,7 @@ namespace Castlemist
                     clipNames[k] = name;
                     AnimationClip idle = FindClip(P(e.Fbx), "zeropose");
                     EnsureFolder(root + "/Controllers");
-                    models[k] = Demolishables.BuildController(root + "/Controllers/" + e.FileId + "_Demolish.controller",
+                    models[k] = Demolishables.BuildController(root + "/Controllers/" + e.AssetId + "_Demolish.controller",
                                                               idle != null ? WithConstants(k, e, idle, "zeropose") : null,
                                                               WithConstants(k, e, dem, name));
                 }
@@ -60,7 +60,7 @@ namespace Castlemist
                         Transform col = own != null ? own.Find("PropCollider_" + i.Prop) : null;
                         if (col == null) col = inst.Find(Demolishables.ColliderName);
                         string sidecar = e.Materials != null
-                            ? ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId) : null;
+                            ? ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.AssetId) : null;
                         if (!Demolishables.SetupInstance(inst.gameObject, ac, clipNames[i.Model], sidecar, unityScale, col, permissions, sum.warnings))
                         {
                             sum.warnings.Add("demolish: Castlemist.GW2Demolishable is not compiled yet: refresh again once UdonSharp has compiled");

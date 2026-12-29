@@ -36,6 +36,14 @@ std::wstring from_ascii(const std::string& ascii) {
     return w;
 }
 
+unsigned text_code_page() {
+    if (const UINT acp = GetACP(); acp != CP_UTF8) return acp;
+    DWORD page = 0;   // 0 as well for a language that never had one
+    GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                    reinterpret_cast<LPWSTR>(&page), sizeof page / sizeof(wchar_t));
+    return page ? page : CP_UTF8;
+}
+
 std::wstring bytes_to_wide(const std::vector<uint8_t>& data, size_t max_bytes) {
     if (data.empty()) return {};
     int len = static_cast<int>(std::min<size_t>(data.size(), max_bytes));
@@ -44,8 +52,8 @@ std::wstring bytes_to_wide(const std::vector<uint8_t>& data, size_t max_bytes) {
     UINT cp = CP_UTF8;
     int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, len, nullptr, 0);
     if (need <= 0) {
-        cp = CP_ACP;
-        need = MultiByteToWideChar(CP_ACP, 0, p, len, nullptr, 0);
+        cp = text_code_page();
+        need = MultiByteToWideChar(cp, 0, p, len, nullptr, 0);
     }
     if (need <= 0) return {};
 

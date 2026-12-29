@@ -70,7 +70,7 @@ std::string font_char_utf8(uint32_t c) {
     return s;
 }
 
-std::u32string font_text_chars(const std::string& utf8, size_t max) {
+std::u32string font_text_chars(const std::string& utf8, size_t max, bool keep_lines) {
     std::u32string out;
     const auto* p = reinterpret_cast<const uint8_t*>(utf8.data());
     const size_t n = utf8.size();
@@ -99,6 +99,11 @@ std::u32string font_text_chars(const std::string& utf8, size_t max) {
             else len = 1;
         }
         i += len;
+        if (keep_lines && c == '\n') {
+            out.push_back(U'\n');
+            continue;
+        }
+        if (keep_lines && c == '\r') continue;
         if (c == '\r' || c == '\n' || c == '\t') c = ' ';
         if (c < 0x20) continue;
         // Marks that pick a look or join the characters beside them: nothing to draw on their own.
@@ -218,13 +223,13 @@ std::vector<FontSlotRow> font_slot_rows(const fontfmt::AfntFont& f) {
 
 // ------------------------------------------------------------ glyph pages --
 
-GlyphPaging glyph_paging(const fontfmt::GlyphFile& f) {
+GlyphPaging glyph_paging(const fontfmt::GlyphFile& f, int max_cols, int max_rows) {
     GlyphPaging p;
     p.cell_w = std::max(1, f.cell_width) + 1;
     p.cell_h = std::max(1, f.cell_height) + 1;
     // A page stays under 2,048 pixels a side, whatever the glyph size.
-    p.cols = std::clamp(2047 / p.cell_w, 1, 32);
-    p.rows = std::clamp(2047 / p.cell_h, 1, 24);
+    p.cols = std::clamp(2047 / p.cell_w, 1, std::clamp(max_cols, 1, 32));
+    p.rows = std::clamp(2047 / p.cell_h, 1, std::clamp(max_rows, 1, 24));
     p.per_page = static_cast<size_t>(p.cols) * static_cast<size_t>(p.rows);
     p.pages = (f.glyphs.size() + p.per_page - 1) / p.per_page;
     return p;
@@ -395,19 +400,25 @@ FontDocEntry font_doc_entry() {
 }
 
 std::vector<uint8_t> font_read_entry(uint32_t base, size_t max_size) {
+    const auto read = font_entry_reader(base, max_size);
+    return read ? read() : std::vector<uint8_t>{};
+}
+
+std::function<std::vector<uint8_t>()> font_entry_reader(uint32_t base, size_t max_size) {
     if (!g_app || !g_app->dat_loaded || base == 0) return {};
     const auto& list = g_app->data_gw2.mft_data_list;
     uint32_t row = 0;
     if (!mft_row_of_base_id(g_app->data_gw2, base, row) || row >= list.size()) return {};
-    try {
-        const MftData entry = list[row];
-        const std::vector<uint8_t> raw = read_entry_bytes(g_app->data_gw2.file_info.file_path, entry);
-        std::vector<uint8_t> out = castlemist::cmp::decode_entry(raw, entry.compression_flag != 0, max_size + 1);
-        if (out.size() > max_size) return {};
-        return out;
-    } catch (const std::exception&) {
-        return {};
-    }
+    return [path = g_app->data_gw2.file_info.file_path, entry = MftData(list[row]), max_size]() -> std::vector<uint8_t> {
+        try {
+            const std::vector<uint8_t> raw = read_entry_bytes(path, entry);
+            std::vector<uint8_t> out = castlemist::cmp::decode_entry(raw, entry.compression_flag != 0, max_size + 1);
+            if (out.size() > max_size) return {};
+            return out;
+        } catch (const std::exception&) {
+            return {};
+        }
+    };
 }
 
 bool font_save_png(const ImagePixels& image, const std::wstring& path, std::string& why) {

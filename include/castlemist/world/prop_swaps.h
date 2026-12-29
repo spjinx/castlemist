@@ -38,12 +38,23 @@ uint32_t swapped_texture(const BlitSlots& slots, uint32_t fileId, const PropBlit
 ///        all of a model's materials, joined.
 PropBlit effective_blit(const BlitSlots& slots, const PropBlit& blit);
 
+/// @brief A placement's `color`, or 0 x 4 when it says nothing: the neutral 0x80 x 4, or 0 x 4
+///        (not set).
+std::array<uint8_t, 4> placed_color(const uint8_t stored[4]);
+
+/// @brief The shaders' ModelColor (r, g, b, a; 0.5 is neutral, they double it) for a stored colour.
+///        Byte order B, G, R, A is LIKELY (docs/research/gw2-map-overrides.md).
+std::array<float, 4> model_color(const std::array<uint8_t, 4>& stored);
+
 /// @brief One distinct set of changes some placements of a model carry: other textures,
-///        other shader values (prp2 `constants`), or both.
+///        other shader values (prp2 `constants`), a colour, parts its clip hides.
 struct PropSwap {
     uint32_t model = 0;   ///< index into WorldScene::models
     PropBlit blit{};
     std::vector<PropConstant> constants;
+    std::array<uint8_t, 4> color{};   ///< placed_color(): 0 x 4 = neutral
+    uint64_t clip = 0;                ///< PropInstance::animSequence, for the parts it hides
+    std::vector<int> hidden;          ///< the parts it hides (ModelMeshCPU::sourceIndex, ascending), known once the model is in
     auto operator<=>(const PropSwap&) const = default;
 };
 

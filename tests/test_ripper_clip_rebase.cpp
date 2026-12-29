@@ -7,7 +7,6 @@
 #include "test_framework.h"
 
 #include "research_synthetic.h"
-#include "ripper_physique_before.h"
 #include "ripper_physique_rule.h"
 
 #include "castlemist/exportgltf/gltf_export.h"
@@ -290,24 +289,18 @@ std::map<std::string, std::string> kept_names(const VrchatPrep& prep) {
     return out;
 }
 
-// The worlds the clip should give each joint once a physique moved the bind: each joint's
-// physique delta (its new bind local after its old one) before its animated local.
-std::vector<M4> physique_worlds(const ModelPreview& authored, const ModelPreview& moved, size_t clip, float t) {
-    const std::vector<JointMatrix> aw = clip_world_pose(authored, clip, t);
-    std::vector<M4> out(authored.joints.size());
-    for (size_t j = 0; j < authored.joints.size(); ++j) {
-        const int p = authored.joints[j].parent;
-        const M4 old_bind_local = p < 0 ? bind_world(authored.joints[j])
-                                        : tr::m4_mul(bind_world(authored.joints[j]), inverse(bind_world(authored.joints[static_cast<size_t>(p)])));
-        const int mj = index_of(moved, authored.joints[j].name);
-        const int mp = moved.joints[static_cast<size_t>(mj)].parent;
-        const M4 new_bind_local = mp < 0 ? bind_world(moved.joints[static_cast<size_t>(mj)])
-                                         : tr::m4_mul(bind_world(moved.joints[static_cast<size_t>(mj)]),
-                                                      inverse(bind_world(moved.joints[static_cast<size_t>(mp)])));
-        const M4 delta = tr::m4_mul(new_bind_local, inverse(old_bind_local));
-        const M4 anim_local = p < 0 ? to_m4(aw[j]) : tr::m4_mul(to_m4(aw[j]), inverse(to_m4(aw[static_cast<size_t>(p)])));
-        const M4 local = tr::m4_mul(delta, anim_local);
-        out[j] = p < 0 ? local : tr::m4_mul(local, out[static_cast<size_t>(p)]);  // parents precede children here
+// The worlds the clip should give each joint under a physique: the game's rule on the animated
+// skeleton, written out again (ripper_physique_rule.h).
+std::vector<M4> physique_worlds(const ModelPreview& authored, const castlemist::composite::BoneScalePreset& p, size_t clip, float t) {
+    const std::vector<rule::Xform> game = rule::worlds(authored.joints, rule::deltas(authored, p),
+                                                       rule::pose_locals(authored.joints, clip_world_pose(authored, clip, t)));
+    std::vector<M4> out(game.size());
+    for (size_t j = 0; j < game.size(); ++j) {
+        for (size_t r = 0; r < 3; ++r) {
+            for (size_t c = 0; c < 3; ++c) out[j][c * 4 + r] = game[j].m[r * 3 + c];
+            out[j][12 + r] = game[j].t[r];
+        }
+        out[j][15] = 1;
     }
     return out;
 }
@@ -581,9 +574,9 @@ CM_TEST(clip_rebase, moving_clip_keeps_world_transforms_after_folding) {
     CHECK(worst_unrebased > 0.5);
 }
 
-// A physique moves each joint in its own frame: the animated local follows the bind's delta.
+// A physique turns each joint in its own frame and multiplies its animated place by the factors.
 // (Sizes kept to their bones here; one that carries also stretches places: the tests below.)
-CM_TEST(clip_rebase, physique_applies_its_delta_before_the_animated_local) {
+CM_TEST(clip_rebase, physique_changes_the_animated_local) {
     const ModelPreview authored = humanoid();
     ModelPreview m = authored;
     ClipRebaseReport r;
@@ -591,7 +584,7 @@ CM_TEST(clip_rebase, physique_applies_its_delta_before_the_animated_local) {
     CHECK(r.holds());
     CHECK(r.baked > 0);
     for (float t : times_of(m, kMove)) {
-        const std::vector<M4> want = physique_worlds(authored, m, kMove, t);
+        const std::vector<M4> want = physique_worlds(authored, physique(true), kMove, t);
         const std::vector<JointMatrix> got = clip_world_pose(m, kMove, t);
         for (size_t j = 0; j < m.joints.size(); ++j) {
             CHECK(position_error(to_m4(got[j]), want[j]) <= kClipRebasePositionTolerance);
@@ -600,32 +593,19 @@ CM_TEST(clip_rebase, physique_applies_its_delta_before_the_animated_local) {
     }
 }
 
-// A physique with no size that carries leaves the model and its clips byte for byte as the rule
-// before gave them (ripper_physique_before.h).
-CM_TEST(clip_rebase, physique_without_a_carried_size_keeps_its_bytes) {
-    ModelPreview m = humanoid(), was = humanoid();
-    add_probe(m);
-    add_probe(was);
-    ClipRebaseReport r, r_was;
-    CHECK(apply_physique(m, physique(true), &r) > 0);
-    CHECK(castlemist::test_ripper::before::apply_physique(was, physique(true), &r_was) > 0);
-    CHECK_EQ(r.baked, r_was.baked);
-    CHECK(r.baked > 0);
-    for (size_t j = 0; j < m.joints.size(); ++j) {
-        CHECK(std::memcmp(m.joints[j].invWorld, was.joints[j].invWorld, sizeof m.joints[j].invWorld) == 0);
-        CHECK(std::memcmp(m.joints[j].localPos, was.joints[j].localPos, sizeof m.joints[j].localPos) == 0);
-        CHECK(std::memcmp(m.joints[j].localQuat, was.joints[j].localQuat, sizeof m.joints[j].localQuat) == 0);
-    }
-    CHECK(std::memcmp(m.meshes.back().vertices.data(), was.meshes.back().vertices.data(), m.meshes.back().vertices.size() * sizeof(GVertex)) == 0);
-    for (size_t c = 0; c < m.animClips.size(); ++c) {
-        CHECK_EQ(m.animClips[c].tracks.size(), was.animClips[c].tracks.size());
-        for (size_t k = 0; k < m.animClips[c].tracks.size(); ++k) {
-            CHECK(m.animClips[c].tracks[k].name == was.animClips[c].tracks[k].name);
-            CHECK(m.animClips[c].tracks[k].pos.controls == was.animClips[c].tracks[k].pos.controls);
-            CHECK(m.animClips[c].tracks[k].ori.controls == was.animClips[c].tracks[k].ori.controls);
-            CHECK(m.animClips[c].tracks[k].sca.controls == was.animClips[c].tracks[k].sca.controls);
-        }
-    }
+// A place factor multiplies the place the clip gives, not only the bind's: the hips travel to
+// (0, 6, -37) at 0.4 s, and half as far again on y is 9.
+CM_TEST(clip_rebase, a_place_factor_follows_the_animated_place) {
+    ModelPreview m = humanoid();
+    ClipRebaseReport r;
+    CHECK_EQ(apply_physique(m, preset_of({sub("bone:COG", {0, 0, 0, 0, 0, 0, 0.5f, 0.5f, 0.1f})}), &r), size_t{1});
+    CHECK(r.holds());
+    const JointMatrix at = clip_world_pose(m, kMove, 0.4f)[1], rest = clip_world_pose(m, kRest, 0.4f)[1];
+    CHECK_NEAR(at[12], 0.0, 1e-3);
+    CHECK_NEAR(at[13], 9.0, 1e-3);
+    CHECK_NEAR(at[14], -40.7, 1e-3);
+    CHECK_NEAR(rest[13], 0.0, 1e-3);
+    CHECK_NEAR(rest[14], -41.8, 1e-3);
 }
 
 // Even sizes that carry (x = y = z), with turns, moves and a kept size beside them: at every

@@ -7,6 +7,7 @@
 #include "castlemist/ui/shell_bridge.h"
 
 #include "detail/app_state.h"
+#include "detail/background_open.h"
 #include "detail/content_links.h"
 #include "detail/map_window.h"
 #include "detail/shell_pane_theme.h"
@@ -21,6 +22,7 @@
 #include "castlemist/core/env.h"
 #include "castlemist/core/text.h"
 #include "castlemist/extract/pimg_paged.h"
+#include "castlemist/render/device_maker.h"
 #include "castlemist/ui/mft_listview.h"
 #include "castlemist/ui/shell_anim.h"
 #include "castlemist/ui/shell_anim_docs.h"
@@ -188,10 +190,26 @@ HWND start_core(HINSTANCE instance, HWND shell_window) {
     return g_core;
 }
 
-void finish_startup() {
+void prepare_ahead() {
+    castlemist::render::prepare_device();
+    castlemist::render::prepare_shaders();
+}
+
+bool prepared() { return castlemist::render::device_prepared(); }
+
+bool start_core_view() {
+    static int made = 0;
+    if (!g_core || !g_app || made == 2) return false;
+    ++made == 1 ? start_picture_view(g_core) : start_model_view(g_core);
+    return true;
+}
+
+void finish_startup(std::function<void()> then) {
     if (!g_core) return;
-    apply_command_line(g_core);
-    startup_autoload(g_core, /*mapwin_hook=*/false);
+    apply_command_line(g_core, [then = std::move(then)] {
+        startup_autoload(g_core, /*mapwin_hook=*/false);
+        then();
+    });
 }
 
 void request_close() {
@@ -300,11 +318,16 @@ uint32_t base_of_file_id(uint32_t file_id) {
 
 bool index_open() { return g_app && g_app->index_loaded; }
 
+uint64_t readable_index() {
+    return index_open() || index_opening() ? castlemist::db::connection_state().connection : 0;
+}
+
 std::wstring index_path() { return index_open() ? castlemist::db::path() : std::wstring(); }
 std::string template_path() { return castlemist::tpl::source_path(); }
 bool index_is_file(const std::wstring& path) { return index_open() && castlemist::db::is_open_file(path); }
 
 bool begin_external_index_build() {
+    if (g_app) settle_background_reads();
     if (!index_open() || index_build_active()) return false;
     // As Castlemist's own publish does (file_ops.cpp, start_index_publish): a dating
     // job holds the index open on its own connections, so it is cancelled and kept off.
@@ -321,13 +344,15 @@ bool end_external_index_build(const std::wstring& path) {
         SetWindowTextW(g_app->hwnd_status_label, (L"The index could not be opened again: " + utf8_to_wide(error)).c_str());
         return false;
     }
-    finish_open_index(g_core, /*silent=*/true);
+    start_open_index(g_core, /*silent=*/true, [] {});
     return true;
 }
 
 bool open_loose_file(const std::wstring& path) { return g_app && g_core && open_loose_file_path(g_core, path.c_str()); }
 
 std::wstring loose_file_path() { return g_app ? g_app->loose_path : std::wstring(); }
+
+MadePreview made_preview() { return g_app ? MadePreview{g_app->made_title, g_app->made_note} : MadePreview{}; }
 
 RowName row_name(uint32_t base_id, bool fetch) {
     RowName out;
@@ -341,6 +366,11 @@ RowName row_name(uint32_t base_id, bool fetch) {
     if (tier == castlemist::mft::RowNameTier::AssetPath || out.folder) out.path = wide_to_utf8(path);
     return out;
 }
+
+std::vector<uint32_t> named_bases() { return base_ids_with_names(); }
+Sliced list_named_bases(std::vector<uint32_t>& out) { return list_names(out); }
+uint64_t names_epoch() { return castlemist::ui::names_epoch(); }
+bool renewing_content_map() { return castlemist::ui::renewing_content_map(); }
 
 std::string viewer_name(const RowName& n) { return n.folder ? std::string() : n.text; }
 
@@ -357,6 +387,22 @@ std::vector<uint32_t> name_search(const std::string& text) {
     std::vector<uint32_t> ids = base_ids_matching_name(name_query_key(w), &cached);
     std::sort(ids.begin(), ids.end());
     return ids;
+}
+
+std::vector<uint32_t> name_search_guesses(const std::string& text) {
+    if (!g_app || !g_app->dat_loaded) return {};
+    const std::wstring w = utf8_to_wide(text);
+    return is_name_query(w) ? base_ids_matching_guess(name_query_key(w)) : std::vector<uint32_t>();
+}
+
+Sliced search_names(std::string text, std::vector<uint32_t>& names, std::vector<uint32_t>& guesses) {
+    if (!g_app || !g_app->dat_loaded) co_return;
+    const std::wstring w = utf8_to_wide(text);
+    if (!is_name_query(w)) co_return;
+    size_t cached = 0;
+    co_await find_names(name_query_key(w), names, &cached);
+    std::sort(names.begin(), names.end());
+    co_await find_guesses(name_query_key(w), guesses);
 }
 
 FilterChoices filter_choices(int which) {
@@ -406,6 +452,10 @@ void open_entry(uint32_t mft_index) {
 
 bool has_current_entry() { return g_app && (g_app->has_loaded_entry || g_app->preview_request.in_flight); }
 uint32_t current_entry_index() { return g_app ? g_app->current_mft_index : 0; }
+ShownEntry shown_entry() {
+    if (!g_app) return {archive_generation(), 0, nullptr};
+    return {archive_generation(), g_app->current_mft_index, g_app->current_entry().model};
+}
 
 EntryFacts current_facts() {
     EntryFacts f;
@@ -478,10 +528,11 @@ bool run_legacy_command(UINT_PTR id) {
 
 std::string command_title_now(std::string_view id, std::string_view title) {
     std::string out(title);
-    if (id != "export.map-sounds") return out;
+    if (id != "export.map-sounds" && id != "export.stars-3d") return out;
+    const bool on = id == "export.stars-3d" ? map_export_stars_3d() : map_export_sounds();
     static constexpr std::string_view kBoth = "(on / off)";
     const size_t at = out.find(kBoth);
-    if (at != std::string::npos) out.replace(at, kBoth.size(), map_export_sounds() ? "(now on)" : "(now off)");
+    if (at != std::string::npos) out.replace(at, kBoth.size(), on ? "(now on)" : "(now off)");
     return out;
 }
 

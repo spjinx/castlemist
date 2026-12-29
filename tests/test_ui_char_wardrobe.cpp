@@ -141,3 +141,43 @@ CM_TEST(char_wardrobe, the_icon_cache_keeps_the_last_used) {
     for (uint32_t i = 100; i < 1000; ++i) cache.put(i, 0);
     CHECK_EQ(cache.size(), size_t{3});
 }
+
+CM_TEST(char_wardrobe, infusions_are_listed_after_none_as_the_race_shows_them) {
+    namespace in = castlemist::infusion;
+    in::Table t;
+    const auto add = [&](uint32_t item, bool colour, const char* around, bool humans_only) {
+        in::Infusion i;
+        i.item = item;
+        i.items = {item};
+        i.icon = item * 10;
+        i.variants.resize(2);   // 1: nothing
+        if (colour) i.variants[0].tints.resize(1);
+        if (around) {
+            in::Attached a;
+            a.at = castlemist::model::tokenizeBoneName(around);
+            i.variants[0].attached = {a};
+        }
+        for (size_t v = 0; v < i.variant.size(); ++v) i.variant[v] = humans_only && v / 2 != 2;
+        t.list.push_back(i);
+    };
+    add(1, true, nullptr, false), add(2, false, "aura", false), add(3, true, "eyel", false), add(4, true, nullptr, true);
+    const auto name = [](uint32_t id) { return std::string(id == 1 ? "Zinc" : id == 2 ? "Aura" : id == 3 ? "Eyes" : ""); };
+    const std::vector<WardrobeRow> rows = infusion_rows(t, "CharrMale", name);
+    const auto listed = [&](const char* query) {
+        std::vector<std::string> out;
+        for (uint32_t i : find_in_wardrobe(rows, kInfusionBit, query)) out.push_back(rows[i].name);
+        return out;
+    };
+    CHECK(listed("") == Names({"None", "Aura", "Eyes", "Zinc"}));   // the fourth does nothing on a charr
+    CHECK(listed("infusion") == Names({"Infusion 4"}));
+    CHECK(listed("eye") == Names({"Eyes"}));
+    for (int s = 0; s < static_cast<int>(Slot::Count); ++s) CHECK(find_in_wardrobe(rows, static_cast<Slot>(s), "").empty());
+    CHECK(rows[0].infusion && rows[0].skin == 0 && rows[0].icons.empty());
+    CHECK_EQ(wardrobe_detail(rows[1], "Charr Male"), std::string("Effect around the body"));
+    CHECK(rows[1].hint.find("not shown") != std::string::npos);
+    CHECK(rows[2].hint.find("glow of the eyes") != std::string::npos);
+    CHECK_EQ(wardrobe_detail(rows[4], "Charr Male"), std::string("Changes the body"));
+    CHECK(rows[4].hint.empty());
+    CHECK_EQ(wardrobe_detail(rows[3], "Charr Male"), std::string("Does nothing on Charr Male"));
+    CHECK(rows[1].icon_key() != rows[1].skin);
+}

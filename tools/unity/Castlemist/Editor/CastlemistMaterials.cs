@@ -36,7 +36,7 @@ namespace Castlemist
         }
 
         /// The render queue of the distort surfaces (BuildDistort says why), and AMAT 57644's fixed ivy green.
-        public const int DistortQueue = 2900;
+        public const int DistortQueue = 2900, BumpDecalQueue = (int)RenderQueue.AlphaTest + 30;
         public static readonly Color IvyTint = new Color(0.62f, 0.78f, 0.30f, 1f);
 
         /// The GW2 parallax-layer effects (shader_profiles.cpp fx-parallax-layer 842652,
@@ -852,12 +852,14 @@ namespace Castlemist
                 SetF(mat, "_BasePtrb", (float)e.Const("difptrb", 0, 0.0));
             }
             if (e.Map("distortion") != null && !mat.GetTexture("_PerturbTex")) unmapped.Add("distortion");
-            bool decalUsed = On(mat, "_UseInterior") && mat.GetFloat("_InteriorMode") > 1.5f;
+            // the game's own sum of its colour textures, in place of the decal, mod and projector blocks (CastlemistColorLayers.cs)
+            bool layered = ColorLayers(ctx, mat, tag, modelFolder, e);
+            bool decalUsed = layered || On(mat, "_UseInterior") && mat.GetFloat("_InteriorMode") > 1.5f;
             if (e.Map("decal") != null && !decalUsed) unmapped.Add("decal");
             if (e.Map("decalMask") != null && !decalUsed) unmapped.Add("decalMask");
             if (!IsParallax(e) && e.Map("alphaMask") != null) unmapped.Add("alphaMask");
             if (e.HasRim) unmapped.Add("rim");
-            if (e.HasProjector && !On(mat, "_R6Proj")) unmapped.Add("projector");   // census r6 draws it (_R6Proj)
+            if (e.HasProjector && !layered && !On(mat, "_R6Proj")) unmapped.Add("projector");   // census r6 draws it (_R6Proj)
             if (unmapped.Count > 0)
                 ctx.Warnings.Add(tag + ": not mapped by the castlemist shaders: " + string.Join(", ", unmapped));
 
@@ -2088,7 +2090,7 @@ namespace Castlemist
                 // terrain, multiplied at Transparent drew over the water (GW2 Water writes no depth) and the other transparents.
                 // Drawn right after the opaque / cut-out / blended-clip props instead: the water's grab then sees them on the
                 // seabed, and everything see-through draws over them.
-                mat.renderQueue = (int)RenderQueue.AlphaTest + 30;
+                mat.renderQueue = BumpDecalQueue;
                 SetF(mat, "_Unlit", 1f);
                 SetF(mat, "_UseBumpShade", 1f);
                 SetF(mat, "_UseFogNeutral", 1f);
@@ -3321,6 +3323,7 @@ namespace Castlemist
                                          "_TarRampNormal", "_TarMask", "_TarRamp", "_VoidFlow", "_VoidFlowB", "_VoidNoise",
                                          "_VoidTendrils", "_VoidRainbow" })
                 if (mat.HasProperty(t)) mat.SetTexture(t, null);
+            ResetColorLayers(mat);
             SetColor(mat, "_BurnColor", Color.black);
             SetF(mat, "_CutoutScale", 1f);
             SetF(mat, "_InteriorStepOffset", 1f);

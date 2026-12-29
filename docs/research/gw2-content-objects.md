@@ -11,12 +11,17 @@ provenance:
   - Retail Gw2.dat, all 32 cntc packs, 36,743 namespace rows (2026-12-22)
   - Public GW2 API v2 names with ids, 107,338 rows (keyless, 2026-12-22)
   - Hash search over pack strings, proven folder names, API names and numbered names
+  - Word model over the open game texts, model labels and proven names (2026-12-29)
 implementation:
   - src/format/content_objects.cpp
   - src/format/content_object_store.cpp
   - src/format/content_object_table.cpp
   - tools/object_names/recover.py
   - tools/object_names/search.cpp
+  - tools/object_names/grow.py
+  - tools/object_names/grammar.cpp
+  - tools/object_names/families.cpp
+  - tools/object_names/read_words.cpp
   - tools/object_names/fetch_api_names.py
   - tools/gw2dat_cli/main.cpp
 samples:
@@ -121,7 +126,16 @@ is the code of a type-60 object in `Gw2.Common.Region`.
 
 ## What was recovered
 
-29,614 names, on 29,616 of the 611,363 named objects (4.8%).
+42,703 names, on 42,708 of the 611,363 named objects (7.0%). Without the two navigation types,
+whose names are all alike, that is 13,791 objects; it was 790.
+
+| Search | Names | Wrong names to expect |
+|---|---:|---:|
+| Word lists (`recover.py`, the first section below) | 29,614 | 0.77 |
+| Word model (`grow.py objects`, checked by `check`) | 8,043 | 1.3 |
+| Names in sets (`grow.py sets`, `sets-deep`) | 5,046 | under 1 (no set of decoys was found) |
+
+### Word lists
 
 | Rule | Names | Expected chance matches |
 |---|---:|---:|
@@ -158,60 +172,86 @@ are padded to two digits. About 790 names are real words: regions, creature fami
 professions, weapon types, hints, emotes, some minis, titles and items, and numbered audio
 names such as `Cave 03`, `Torch 12`, `Campfire 02`.
 
-| Type | Label | Objects | Stored names | Proven |
+### Word model
+
+A working name follows a pattern of its folder and type: `Skin <set> <weapon>`, `Eye Charr
+<colour>`, `MONSTER ONLY <creature> <weapon>`, `Progress Achievement Slayer <creature>`. The API
+has only the display name, so a list of display names hits next to nothing.
+
+- `grammar.cpp` learns which word follows which, from the proven names of the same folder, its
+  parents, the type and all types, then from general text: 209,023 open game texts, the pack
+  strings, API names, model labels, asset paths. It makes every name with a probability of at
+  least 1e-6 for a folder, the likeliest first: 8.7 thousand million names a round.
+- An object is also asked for names made of its own words: its display name, and the names of
+  the objects it points at or that point at it. This cracked the first patterns.
+- A name with probability P that fits a code is P x 2^30 times likelier to be right than chance.
+  The share of a folder's objects such names reach comes from all its hits together, so one hit
+  among 400 objects counts for nothing. A name is taken at 999 to 1.
+- The wrong names are counted, not only worked out: each code is also searched with 8 fixed bit
+  patterns laid over it. No object has those codes, so every one that would be taken is a wrong
+  name. That gives 1.3 for the whole set in the last run; the model's own sum says 0.3.
+- `check` takes out a tenth of the names at a time and asks for them again. A name the rest no
+  longer supports is dropped (302 times in three checks; most looked right).
+- Rounds feed each other: new names teach the next round, new folder names give new places.
+  The last round added 85 objects and 4 folders, so more rounds of the same bring little.
+
+**Sets.** `families.cpp` tries one base with many endings (numbers, weapons, armour parts,
+races, colours). Three members must lie close together in one folder and type.
+
+100 random new names were read next to their folder, type, game text and tied objects. All
+fit; about 15 of them have no text or tie of their own, only their folder and siblings.
+
+| Type | Label | Stored names | Before | Now |
 |---:|---|---:|---:|---:|
 | 306 | (NavigationLinkDef) | 17,213 | 17,213 | 17,213 |
-| 307 | (NavigationNodeDef) | 11,813 | 11,813 | 11,613 |
-| 108 | | 44,029 | 44,029 | 216 |
-| 106 | | 42,671 | 42,671 | 140 |
-| 67 | | 23,692 | 23,692 | 48 |
-| 35 | Item | 110,383 | 110,383 | 41 |
-| 60 | (region) | 58 | 58 | 30 |
-| 192 | (family) | 228 | 228 | 27 |
-| 375 | | 179 | 179 | 26 |
-| 277 | | 1,896 | 1,896 | 25 |
-| 334 | | 128 | 128 | 25 |
-| 48 | Minipet | 1,043 | 1,043 | 22 |
-| 73 | (title) | 658 | 658 | 22 |
-| 140 | | 15,510 | 15,510 | 19 |
-| 64 | Skill | 81,362 | 81,362 | 14 |
-| 65 | | 7,770 | 7,770 | 13 |
-| 77 | | 2,425 | 2,425 | 12 |
-| 137 | | 10 | 10 | 10 |
-| 293 | | 3,733 | 3,733 | 10 |
-| 315 | (profession) | 9 | 9 | 9 |
-| 54 | | 54 | 54 | 9 |
-| 29 | | 1,028 | 1,028 | 9 |
-| 160 | | 7,124 | 7,124 | 9 |
-| 45 | Map | 1,560 | 1,560 | 6 |
-| 183 | | 46,623 | 46,623 | 0 |
-| 174 | | 29,529 | 29,529 | 4 |
-| 53 | | 24,737 | 24,737 | 1 |
-| 12 | Crafting Recipe | 15,625 | 15,625 | 0 |
-| 66 | Skin | 14,279 | 14,279 | 0 |
-| 0 | Achievement | 10,112 | 10,112 | 0 |
-| other 273 types with names | | 138,558 | 95,882 | 44 |
+| 307 | (NavigationNodeDef) | 11,813 | 11,613 | 11,704 |
+| 35 | Item | 110,383 | 41 | 3,256 |
+| 66 | Skin | 14,279 | 0 | 1,482 |
+| 64 | Skill | 81,362 | 14 | 1,136 |
+| 9 | (colour) | 1,493 | 0 | 1,090 |
+| 106 | (sound place) | 42,671 | 140 | 699 |
+| 65 | (skill set) | 7,770 | 13 | 662 |
+| 277 | (map floor part) | 1,896 | 24 | 377 |
+| 67 | (creature) | 23,692 | 48 | 370 |
+| 108 | (effect place) | 44,029 | 216 | 355 |
+| 53 | (progress) | 24,737 | 1 | 300 |
+| 45 | Map | 1,560 | 6 | 289 |
+| 0 | Achievement | 10,112 | 0 | 266 |
+| 276 | (map floor) | 367 | 4 | 194 |
+| 48 | Minipet | 1,043 | 22 | 187 |
+| 76 | (training point) | 958 | 0 | 160 |
+| 353 | (reward track) | 529 | 0 | 142 |
+| 414 | | 3,524 | 0 | 142 |
+| 257 | | 527 | 0 | 135 |
+| 183 | (effect) | 46,623 | 0 | 133 |
+| 77 | (trait) | 2,425 | 12 | 127 |
+| 29 | (hint) | 1,028 | 9 | 117 |
+| 293 | | 3,733 | 10 | 116 |
+| 73 | (title) | 658 | 22 | 103 |
+| 192 | (family) | 228 | 27 | 102 |
+| other types | | 156,710 | 181 | 1,851 |
+| **All** | | **611,363** | **29,616** | **42,708** |
 
 Labels in brackets are read off the recovered names, not from the client.
 `gw2dat_cli content --objects` prints the whole table (the `types` array).
 
 ## What stays unknown
 
-- 581,746 stored names (95.2%). Most are working names that no public list holds, such as
-  "X06 Ch01B Voyage Prep Crew". The API's display names are rarely the working names: 62
-  of 107,338 matched.
+- 568,655 stored names (93.0%). Most are working names with words no source holds. Some big
+  folders gave no pattern at all: weapons (`Gw2.Common.Item.Weapon`), core armour, crafting
+  recipes. 230 likely words in every mix of three or four hit them no more than chance.
 - The 378,863 objects that store no name. 145,056 have a uid and are shown as `#uid`.
   233,807 have neither (types 141, 175, 176, 257 and others: parts of a parent object) and
   get an empty name: show them by type only.
-- The game's text files (strs) were not used. They hold the same display names the API has.
+- 720,121 game texts are locked and were not used beyond the keys at hand; 209,023 are open.
 - The 193 credits objects (type 173). 148 of them match people's names from the pack
   strings. They are left out of the table on purpose: it would be a list of people.
-- Type labels. Only 13 of the 324 types have a label in the program (`known_content_type_name`,
+- Type labels. Most of the 324 types have no label in the program (`known_content_type_name`,
   the one table for the program and the command line; the rest read "Type 106").
 
 ## The shipped table
 
-`src/format/content_object_table.cpp` is written by `recover.py`. It is 16 KB:
+`src/format/content_object_table.cpp` is written by `recover.py` or `grow.py`. It is 298 KB (it was 16):
 
 ```text
 @gFof3              the folder whose namespace row has this code
@@ -219,7 +259,7 @@ Halloween           a name
 Cave <TAB>2<TAB>1-8,12   a numbered run: "Cave 01" ... "Cave 08", "Cave 12"
 ```
 
-Runs keep it small: the 29,614 names would be about 650 KB as plain lines. A name is only a
+Runs keep it small. A name is only a
 claim. At load each name is hashed, and it is filed under its folder's code and its own
 hash, which is what an object stores. So a name can only ever label an object whose stored
 code is its hash. A table with a bad line is refused whole.
@@ -240,6 +280,8 @@ const ContentObjectLabel label = index.label((*objects)[i]);
 Measured on the real archive, Debug build: all 32 packs decompressed and their 990,226
 objects read in 2.7 s, the index built in 0.2 s, every object labelled and filtered in 1.0 s.
 Nothing is cached and the content map cache is not touched.
+With the tables of 2026-12-29 (298 KB and 382 KB of text) the index is built in 145 ms, optimised
+build, when the objects are read. The main list checks only the folder table, once per archive.
 
 **The store.** `load_content_objects` (`content_object_store.h`) reads every pack once into a
 `ContentObjectStore`: folders with their folders and objects in display order, parts under
@@ -265,7 +307,7 @@ objects without a proven name. A hit gets `"name_guess": true` and stays
 `"name_proven": false`. `name_guesses.expected_incidental_matches` is words x targets / 2^30:
 18.7 for the default 32,768 words, which guess 135 names.
 
-To make the table again:
+To make the first table again:
 
 ```powershell
 gw2dat_cli cntc-dump --dat $env:GW2_TEST_DAT --index gw2_index.db --out-dir packs
@@ -277,5 +319,14 @@ python -I tools/object_names/recover.py --packs packs --search obj_search.exe --
   --table src/format/content_object_table.cpp
 ```
 
-The packs, the API answers and the run folder are game data: keep them out of the
-repository. The run takes about 90 seconds; the API fetch is about 600 requests.
+To grow it (build lines are in the .cpp files; the steps can be given in any order):
+
+```powershell
+python -I tools/object_names/grow.py --packs packs --words words --bin bin --run run2 `
+  folders objects sets sets-deep folders objects check tables
+```
+
+It starts from the shipped tables and takes about 75 minutes with 8 threads.
+
+The packs, the word lists, the API answers and the run folder are game data: keep them out of the
+repository. The first run takes about 90 seconds; the API fetch is about 600 requests.

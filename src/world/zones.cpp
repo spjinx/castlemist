@@ -251,7 +251,8 @@ void build_zones(const Ex::MapZon2& z, const Ex::MapHavok& h, const std::vector<
 
     // ---- Step 5: instances. Models join the shared table; a model already there keeps its index.
     std::unordered_map<uint32_t, uint32_t> modelOf;
-    for (uint32_t m = 0; m < scene.models.size(); ++m) modelOf.try_emplace(scene.models[m].fileId, m);
+    for (uint32_t m = 0; m < scene.models.size(); ++m)
+        if (!scene.models[m].permutation) modelOf.try_emplace(scene.models[m].fileId, m);
     std::unordered_map<uint32_t, uint32_t> used;   // fileId -> model index, for the zone instances
     for (uint32_t ei = 0; ei < entries.size(); ++ei) {
         if (!fileOf[ei]) continue;

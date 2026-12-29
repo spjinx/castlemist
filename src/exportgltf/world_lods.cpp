@@ -2,6 +2,10 @@
 /// @brief Model LODs for the world export (world_lods.h).
 #include "castlemist/exportgltf/world_lods.h"
 
+#include "castlemist/extract/clip_visibility.h"
+#include "castlemist/extract/cloth_mesh.h"
+#include "castlemist/world/anim.h"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -33,38 +37,78 @@ bool prop_lod_override(float lod1, float lod2, uint32_t flags, float out[2]) {
 
 bool mesh_drawable(const ModelMeshCPU& m) { return !m.vertices.empty() && m.indices.size() >= 3; }
 
+std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequence) {
+    namespace ex = castlemist::extract;
+    std::vector<int> out;
+    if (m.animClipVis.empty()) return out;
+    const std::vector<int> clips = castlemist::world::resolve_prop_sequence(m.animClipTokens, animSequence);
+    ex::PartVisibility rest;
+    if (clips.empty()) {
+        for (const ModelMeshCPU& mesh : m.meshes) rest.add(0, mesh.visBone, mesh_is_lod_proxy(mesh));
+        rest.set_clips(m.animClipVis, ex::rest_visibility_clip(std::min(m.animClips.size(), m.animClipVis.size()),
+                                                               [&](size_t c) { return m.animClips[c].name; }));
+        rest.update(-1, 0.0f);
+    }
+    // Shown at some time of clip c: visible at its start, or a key inside it shows it.
+    auto shows = [&](size_t c, uint64_t bone) {
+        if (c >= m.animClipVis.size() || ex::bone_visible_at(m.animClipVis[c], bone, 0.0f)) return true;
+        const float end = c < m.animClips.size() ? m.animClips[c].duration : 0.0f;
+        for (const auto& [token, keys] : m.animClipVis[c])
+            if (token == bone)
+                return std::any_of(keys.begin(), keys.end(), [&](float k) { return k > ex::kVisKeyEps && k < end - ex::kVisKeyEps; });
+        return true;
+    };
+    for (size_t i = 0; i < m.meshes.size(); ++i) {
+        const ModelMeshCPU& mesh = m.meshes[i];
+        if (mesh.visBone == 0 || mesh.sourceIndex < 0 || mesh_is_lod_proxy(mesh)) continue;
+        const bool shown = clips.empty() ? rest.shown(i)
+                                         : std::any_of(clips.begin(), clips.end(), [&](int c) { return shows(static_cast<size_t>(c), mesh.visBone); });
+        if (!shown) out.push_back(mesh.sourceIndex);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+int keep_placed_parts(ModelPreview& m, const std::vector<uint64_t>& sequences) {
+    const size_t before = m.meshes.size();
+    std::erase_if(m.meshes, [](const ModelMeshCPU& mesh) { return !mesh_drawable(mesh); });   // no body to stand in for
+    const size_t drawable = m.meshes.size();
+    std::vector<uint32_t> flags;
+    for (const ModelMeshCPU& mesh : m.meshes) flags.push_back(mesh.meshFlags);
+    const std::vector<bool> near = castlemist::extract::lod_view_default_shown(flags);
+    std::vector<int> hidden;
+    for (size_t k = 0; k < sequences.size(); ++k) {
+        const std::vector<int> h = placed_hidden_parts(m, sequences[k]);
+        if (k == 0) hidden = h;
+        else std::erase_if(hidden, [&](int s) { return !std::binary_search(h.begin(), h.end(), s); });
+    }
+    size_t i = 0;
+    std::erase_if(m.meshes, [&](const ModelMeshCPU& mesh) {
+        const size_t at = i++;
+        return !near[at] || std::binary_search(hidden.begin(), hidden.end(), mesh.sourceIndex);
+    });
+    m.placedHidden = drawable && m.meshes.empty();
+    return static_cast<int>(before - m.meshes.size());
+}
+
 int append_cloth_meshes(ModelPreview& m) {
     int added = 0;
-    for (const ClothPieceCPU& cp : m.clothPieces) {
-        if (cp.vertices.empty() || cp.indices.size() < 3) continue;
-        ModelMeshCPU mesh;
-        mesh.vertices = cp.vertices;
-        mesh.indices = cp.indices;
-        mesh.indices.resize(mesh.indices.size() / 3 * 3);
-        mesh.materialIndex = cp.materialIndex;
-        mesh.vertexCount = static_cast<uint32_t>(cp.vertices.size());
-        mesh.meshName = "cloth";
-        long agree = 0;
-        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
-            const GVertex* t[3];
-            bool ok = true;
-            for (int k = 0; k < 3; ++k) {
-                if (mesh.indices[i + k] >= mesh.vertices.size()) { ok = false; break; }
-                t[k] = &mesh.vertices[mesh.indices[i + k]];
-            }
-            if (!ok) continue;
-            const float ax = t[1]->px - t[0]->px, ay = t[1]->py - t[0]->py, az = t[1]->pz - t[0]->pz;
-            const float bx = t[2]->px - t[0]->px, by = t[2]->py - t[0]->py, bz = t[2]->pz - t[0]->pz;
-            const float gx = ay * bz - az * by, gy = az * bx - ax * bz, gz = ax * by - ay * bx;
-            const float nx = t[0]->nx + t[1]->nx + t[2]->nx, ny = t[0]->ny + t[1]->ny + t[2]->ny,
-                        nz = t[0]->nz + t[1]->nz + t[2]->nz;
-            agree += (gx * nx + gy * ny + gz * nz) >= 0 ? 1 : -1;
+    for (size_t k = 0; k < m.clothPieces.size(); ++k) {
+        const uint32_t pinned = m.clothPieces[k].lockCount;
+        const auto have = std::find_if(m.meshes.begin(), m.meshes.end(),
+                                       [&](const ModelMeshCPU& x) { return x.sourceIndex == castlemist::extract::kClothPart + static_cast<int>(k); });
+        if (have != m.meshes.end()) {   // a load with ModelLoadOptions::clothMeshes
+            cloth_wave_weights(*have, pinned);
+            continue;
         }
-        if (agree < 0)
-            for (GVertex& v : mesh.vertices) {
-                v.nx = -v.nx; v.ny = -v.ny; v.nz = -v.nz;  // the tangents follow the UVs, not the side
-            }
-        cloth_wave_weights(mesh, cp.lockCount);
+        ModelMeshCPU mesh = castlemist::extract::cloth_mesh(m.clothPieces[k], k);
+        if (mesh.vertices.empty()) continue;
+        // A world's cloth hangs still on its prop: Unity puts it under the nearest bone and moves it
+        // by the wave mask (WorldImporter.AttachCloth).
+        mesh.hasSkin = false;
+        mesh.hasTangents = false;
+        cloth_wave_weights(mesh, pinned);
         m.meshes.push_back(std::move(mesh));
         ++added;
     }

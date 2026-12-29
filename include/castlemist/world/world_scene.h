@@ -5,6 +5,7 @@
 #pragma once
 
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/world/decal_look.h"
 #include "castlemist/world/zones.h"
 
 #include <cstdint>
@@ -43,8 +44,8 @@ struct TerrainMaterial {
     std::vector<uint32_t> normalFileIds;
     uint32_t materialFileId = 0;            ///< loResMaterial.materialFile (the terrain shader, AMAT)
     uint32_t pickerFileId = 0, picker2FileId = 0;  ///< blend pages: PIMG layer 0 ("blend") / 1 ("modx"); 0 = none
-    /// Stored `solidColor` of the layer 0 / 1 page when that page has no file
-    /// (byte order as stored, channel meaning UNPROVEN); zero otherwise.
+    /// `solidColor` of the layer 0 / 1 page when that page has no file, as R, G, B, A:
+    /// the file stores B, G, R, A (gw2-world-frame.md §4.2, solid_page_rgba). Zero otherwise.
     uint8_t pickerSolid[4] = {0, 0, 0, 0}, picker2Solid[4] = {0, 0, 0, 0};
     /// This chunk's sub-rect in its page, in page-image UV: u from the image's
     /// first column (west edge), v from its first stored row (north edge).
@@ -123,7 +124,12 @@ struct Terrain {
 };
 
 /// @brief A distinct prop model, referenced by PropInstance::model.
-struct PropModel { uint32_t fileId = 0; };
+struct PropModel {
+    uint32_t fileId = 0;
+    /// prp2 `permutation` (token64): the named set of the model's materials these placements
+    /// use; 0 = its first set. The same file under two sets is two models.
+    uint64_t permutation = 0;
+};
 
 /// @brief One shader value a placement sets for itself (prp2 `constants`).
 struct PropConstant {
@@ -139,7 +145,7 @@ struct PropInstance {
     float world[16] = {};                   ///< column-major, map space
     float pos[3] = {}, rot[3] = {}; float scale = 1;  ///< as stored, for references
     uint64_t animSequence = 0;              ///< propAnimArray: the clip's token64 name, as stored
-    uint8_t color[4] = {0, 0, 0, 0};        ///< `color` as stored (meaning UNPROVEN)
+    uint8_t color[4] = {0, 0, 0, 0};        ///< `color` as stored: the shaders' ModelColor (world/prop_swaps.h prop_model_color)
     /// `lod1`, `lod2`, `flags` as stored (prp2; a propInstanceArray transform has its
     /// base record's). world/lods.h prop_lod_override reads them.
     float lod1 = 0, lod2 = 0;
@@ -253,6 +259,8 @@ struct MapDef {
 /// @brief WP13: the map chunks read as stored (dcal, msn, area, audi, surf) and the env spawn lists.
 struct MapExtras {
     castlemist::model::Extractor::MapDecals decals;
+    std::vector<DecalLook> decalLooks;                ///< per decal: its colour, opacity and blend (decal_look.h)
+    std::vector<DecalOnProp> decalProps;              ///< which decals print on which props, by model (decal_props)
     castlemist::model::Extractor::MapMission mission;
     castlemist::model::Extractor::MapAreas areas;
     castlemist::model::Extractor::MapAudio audio;

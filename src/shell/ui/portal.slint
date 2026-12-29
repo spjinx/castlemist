@@ -10,6 +10,7 @@
 // through its callbacks. Both cards take the whole preview body: the native pane is
 // hidden for them, so nothing here is drawn over a native surface.
 
+import { PanelScroll } from "scrolling.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ScrollThumb, SearchBox } from "widgets.slint";
@@ -566,7 +567,7 @@ component MapDetail inherits Rectangle {
             color: Theme.muted;
             font-size: Theme.small;
         }
-        if PortalView.current-start >= 0 : ModelList { narrow: root.narrow; vertical-stretch: 1; }
+        if PortalView.current-start >= 0 : ModelList { narrow: root.narrow; vertical-stretch: 1; min-height: 160px; }
         if PortalView.current-start < 0 : Rectangle { vertical-stretch: 1; }
         if PortalView.redirects.length > 0 : VerticalLayout {
             spacing: 2px;
@@ -591,6 +592,24 @@ component MapDetail inherits Rectangle {
             color: Theme.muted;
             font-size: 11px;
             overflow: elide;
+        }
+    }
+}
+
+// The map, scrolled when the pane is too low for all of it with a few model rows.
+component MapDetailPane inherits Rectangle {
+    in property <bool> narrow;
+    min-height: 0px;
+    pane := PanelScroll {
+        width: parent.width;
+        height: parent.height;
+        content-height: detail.height;
+        detail := MapDetail {
+            narrow: root.narrow;
+            x: 0;
+            y: 0;
+            width: pane.width;
+            height: max(pane.height, self.min-height);
         }
     }
 }
@@ -641,7 +660,7 @@ export component PortalCard inherits Rectangle {
     }
     if !PortalView.loading && PortalView.error == "" && !root.narrow : HorizontalLayout {
         MapColumn { width: 320px; }
-        if PortalView.current-map >= 0 : MapDetail { horizontal-stretch: 1; }
+        if PortalView.current-map >= 0 : MapDetailPane { horizontal-stretch: 1; }
         if PortalView.current-map < 0 : Notice {
             horizontal-stretch: 1;
             text: PortalView.maps.length == 0 ? "This file lists no maps." : "Pick a map to see its start points.";
@@ -652,7 +671,7 @@ export component PortalCard inherits Rectangle {
             stacked: true;
             height: min(PortalView.maps.length * 46px + 72px, 210px);
         }
-        if PortalView.current-map >= 0 : MapDetail { narrow: true; vertical-stretch: 1; }
+        if PortalView.current-map >= 0 : MapDetailPane { narrow: true; vertical-stretch: 1; }
         if PortalView.current-map < 0 : Notice {
             vertical-stretch: 1;
             text: PortalView.maps.length == 0 ? "This file lists no maps." : "Pick a map to see its start points.";

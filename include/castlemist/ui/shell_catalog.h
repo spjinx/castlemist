@@ -83,6 +83,7 @@ struct Name {
     bool guess = false; ///< a guess (drawn muted, "~")
     std::string path;   ///< the developer asset path it came from, when it did; a folder's whole name
     bool folder = false; ///< only a content folder: sorted last, and found by the classic name search alone
+    bool operator==(const Name&) const = default;
 };
 
 struct Catalog {
@@ -178,12 +179,14 @@ std::vector<uint32_t> sort_rows(const Catalog& c, SortColumn col, bool ascending
 ///  - digits: a base id starting with them, or the base id @p file_id_base the
 ///    archive maps them to as a file id;
 ///  - text: a case-insensitive part of the name or asset path in @p names, or one
-///    of @p name_hits (sorted base ids the legacy name search found).
+///    of @p name_hits (sorted base ids the legacy name search found). A row found only
+///    by its guessed name, or one of @p guess_hits, comes after all of those.
 std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>& order, int node,
                                   const std::string& query, uint32_t file_id_base,
                                   const std::unordered_map<uint32_t, Name>& names,
                                   const std::vector<uint32_t>& allowed = {},
-                                  const std::vector<uint32_t>& name_hits = {});
+                                  const std::vector<uint32_t>& name_hits = {},
+                                  const std::vector<uint32_t>& guess_hits = {});
 
 /// True when @p query is a number (the id search) rather than text.
 bool is_id_query(const std::string& query);

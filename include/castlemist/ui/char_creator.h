@@ -15,6 +15,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ui/char_editor.h"
 #include "castlemist/ui/preview_controls.h"
+#include "castlemist/ui/shell_photo.h"
 
 namespace castlemist::ui {
 class Game11Surface;
@@ -53,6 +55,8 @@ public:
 
     /// The pane changed by itself (a composed character came in).
     std::function<void()> on_change;
+    /// The graphics card was reset and the character is gone from the view: note() says so.
+    std::function<void()> on_emptied;
 
     const std::string& error() const { return error_; }
     /// The editor; call edited() after changing the character through it. Not its clip
@@ -80,9 +84,13 @@ public:
     void wear(Slot slot, const SlotRequest& request);
     void step(Slot slot, int direction);
     void remove(Slot slot);
+    /// Puts the infusion with item @p id on, 0 = none: read on the worker, then a piece at a time.
+    void infuse(uint32_t id);
+    /// It is on (or @p error says why not).
+    std::function<void(const std::string& error)> on_infused;
     /// A change ended: @p error is empty when it is on the character. Can come before the call returns.
     std::function<void(Slot slot, const std::string& error)> on_changed;
-    bool changing() const { return !coming_.empty(); }
+    bool changing() const { return !coming_.empty() || infusing_; }
     /// @}
 
     /// @name The pane
@@ -104,6 +112,9 @@ public:
     int composed_count() const { return composed_; }   ///< characters composed so far
     bool save_frame(const std::string& bmp_path, RECT& screen_rect);
     unsigned long long frames() const;
+    /// Photo mode's subject: the composed character with every move, as the modes other than
+    /// Game 1:1 show it (photo mode does not draw Game 1:1).
+    shell::PhotoSource photo();
     /// @}
 
     /// @name The clip
@@ -127,6 +138,7 @@ private:
     float duration() const;
     void prepare(std::shared_ptr<const Editor::Plan> plan);
     void put_next();                     ///< one part of the character that is going on
+    void infuse_next();                  ///< the infusion on one more of its pieces
     void started();
     /// Reads what @p wanted names on the worker, then @p change here. Both can run again.
     void change(Slot slot, uint32_t model, std::function<std::shared_ptr<const Editor::Wanted>()> wanted,
@@ -153,7 +165,12 @@ private:
         std::vector<std::string> notes;
     };
     std::optional<Putting> putting_;  // a character read and going on, part by part
+    std::optional<std::vector<std::string>> untold_;   // notes of one that went on while a later build was on its way
     int composed_ = 0;
+    bool infusing_ = false;
+    unsigned infusion_ = 0;   // infuse()'s newest
+    std::string infuse_error_;
+    std::shared_ptr<std::atomic<bool>> photo_stop_;   // photo mode waits for no moves any more
     RECT at_{};
     bool placed_ = false;
 };

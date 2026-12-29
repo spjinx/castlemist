@@ -37,6 +37,7 @@ struct ModelPart {
     int index = 0;        ///< the renderer's submesh number, which show_model_part takes
     std::wstring name;    ///< the file's name for it, else "Mesh 3"
     std::wstring mesh;    ///< "mesh 3" beside a name, "" when that is the name
+    int vertices = 0;     ///< what it draws at the level of detail on show
     bool shown = false;   ///< the view on screen draws it now
     bool picked = false;  ///< the user's choice; the clip no longer shows or hides it
     bool operator==(const ModelPart&) const = default;
