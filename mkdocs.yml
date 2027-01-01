@@ -56,6 +56,7 @@ nav:
       - Search and commands: using/search.md
       - Game names: using/names.md
       - Exporting: using/exports.md
+      - Make a problem report: using/problem-report.md
       - Viewers:
           - using/viewers/index.md
           - Models: using/viewers/models.md

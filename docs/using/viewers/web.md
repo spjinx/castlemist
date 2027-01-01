@@ -57,7 +57,7 @@ the original file.
 
 - **Binaries** (DLL, EXE) and **Other** files show as hex.
 - **Hex** and **Raw** tabs work on any file. See
-  [The main window](../main-window.md#the-middle-tabs).
+  [The main window](../main-window.md#the-middle).
 - **File > Open File (outside a .dat)...** previews a single file from disk.
 
 **See also:** [Text and strings](text.md).
