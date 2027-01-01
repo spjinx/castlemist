@@ -301,6 +301,10 @@ uint8_t doubled_alpha(uint8_t a);
 ///        discards on `saturate(2a) < 0.5`, i.e. a < 0.25.
 inline constexpr double kAlphaCutoff = 0.25;
 
+/// @brief The UV set a material's texture reads, as a vertex has them (0..7). A few materials name one past them (194
+///        in a material of model 86120): that is read as set 0, as in the views.
+constexpr uint8_t vertex_uv_set(uint8_t named) { return named < 8 ? named : 0; }
+
 /// @brief One material as written to `materials[]`; index parallels `model.materials`.
 /// @param slotSources When set: per model material, each glTF texture slot it
 ///        wrote ("baseColor", "metallicRoughness", "normal", "occlusion",

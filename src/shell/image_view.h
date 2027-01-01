@@ -53,6 +53,7 @@
 #include "shell.h"  // generated from ui/shell.slint (ImageViews, ImageFrame)
 
 #include "castlemist/ui/shell_image.h"
+#include "castlemist/ui/shell_map_pictures.h"
 #include "castlemist/ui/shell_paged.h"
 
 namespace castlemist::shell {
@@ -86,6 +87,9 @@ public:
     void clear(int slot, const std::string& status = {});
     /// More for the corner after the size and format ("10 mip levels"); "" for none.
     void set_note(int slot, const std::string& note);
+    /// World map pictures with the game's water, or as stored (cm::map_game_water()): the
+    /// toolbar's switch. Every such picture on show is drawn again.
+    void set_game_water(bool on);
     /// The theme changed: the checker's greys follow it.
     void set_dark(bool dark);
     /// Channels (cm::ImageChannel bits) and quarter turns for @p slot, as the toolbar
@@ -132,6 +136,7 @@ public:
         std::function<void(std::function<float(int, int, float, float)>)> on_fit_zoom;
         std::function<void(std::function<void(int, float, float, float, float, float)>)> on_view_changed;
         std::function<void(std::function<void(int, float, float)>)> on_save_requested;
+        std::function<void(std::function<void(bool)>)> on_map_water;
         std::function<float()> scale_factor;   ///< device pixels per logical pixel
         std::function<void(std::function<void(int, slint::Color)>)> on_remember_background;
     };
@@ -170,6 +175,9 @@ private:
         uint64_t gen = 0;           ///< grows with every request; a result for an older one is dropped
         bool busy = false;
         std::unique_ptr<Paged> paged;   ///< set while the slot shows a paged map
+        bool water() const { return paged ? paged->map->water : pixels.water; }
+        /// The buttons, and what the image's alpha is (cm::image_water_bits).
+        unsigned drawing() const { return channels | cm::image_water_bits(water()); }
     };
     struct Job {
         int slot = 0;
@@ -191,6 +199,7 @@ private:
         bool opaque = true;
         slint::SharedPixelBuffer<slint::Rgba8Pixel> drawn;
         unsigned channels = cm::kImageAll;   ///< what `drawn` was drawn with
+        unsigned water_bits = 0;             ///< and cm::image_water_bits then
         int turns = 0;
         bool new_image = false;
     };
@@ -262,6 +271,9 @@ std::shared_ptr<ImageHub> ImageHub::create(const slint::ComponentHandle<Window>&
     };
     b.on_save_requested = [weak](std::function<void(int, float, float)> f) {
         if (auto w = weak.lock()) (*w)->template global<ImageViews>().on_save_requested(std::move(f));
+    };
+    b.on_map_water = [weak](std::function<void(bool)> f) {
+        if (auto w = weak.lock()) (*w)->template global<ImageViews>().on_map_water(std::move(f));
     };
     b.scale_factor = [weak]() -> float {
         if (auto w = weak.lock()) return (*w)->window().scale_factor();

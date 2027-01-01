@@ -1,0 +1,771 @@
+// Tools > Mounts and more: the skins of mounts, gliders, jade bots, mail carriers, magic doors and
+// tools (castlemist/ui/shell_mounts.h).
+//
+// Left the kinds, then the pictures, in the middle the one picked in 3D, on the right its dyes, who
+// rides it and what it does. The 3D view is a native window over `host`: nothing drops down over it.
+// Only the pictures on show exist: C++ (src/shell/mounts_window.cpp) fills them in whenever `first`,
+// `shown` or the list changes.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton, StarButton, ExportStrip, ExportJobRow, SideStop, TabStop } from "widgets.slint";
+import { PButton, PScroll, PCombo, Volume } from "popup_widgets.slint";
+import { KSlider, KButton, Head } from "panel_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { AboutButton } from "star.slint";
+
+export { Theme, Wiki, ExportJobRow }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> cell: 88px;
+}
+
+export struct MoSide {
+    kind: int,
+    label: string,
+    count: string,
+    current: bool,
+    empty: bool,
+    part: bool,        // one of the mounts
+}
+
+export struct MoCell {
+    at: int,           // its place in the list
+    name: string,
+    faint: bool,       // no open name
+    number: string,
+    picture: image,
+    state: int,        // 0 loading, 1 there, 2 none
+}
+
+export struct MoDye {
+    slot: int,
+    name: string,
+    swatch: color,
+    set: bool,         // not the game's own
+    shows: bool,       // the model has a place for it
+    picked: bool,      // the palette below dyes it
+}
+
+export struct MoColor {
+    name: string,
+    swatch: color,
+}
+
+export struct MoMove {
+    at: int,           // in the tool's list; -1: the name of a group
+    label: string,
+    clip: string,
+    time: string,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+// The dye slots as boxes: the color, and its name under it.
+component DyeBoxes inherits HorizontalLayout {
+    in property <[MoDye]> dyes;
+    callback picked(int);
+    height: 50px;
+    spacing: 6px;
+    for d in root.dyes : Rectangle {
+        horizontal-stretch: 1;
+        opacity: d.shows ? 1 : 0.4;
+        accessible-role: button;
+        accessible-label: "Dye " + (d.slot + 1) + ": " + d.name;
+        accessible-enabled: d.shows;
+        accessible-action-default => { root.picked(d.slot); }
+        TabStop { enabled: d.shows; pressed => { root.picked(d.slot); } }
+        Rectangle {
+            y: 0;
+            height: 30px;
+            border-radius: 5px;
+            border-width: d.picked ? 2px : 1px;
+            border-color: d.picked ? Theme.accent : dye-touch.has-hover && d.shows ? Theme.muted : Theme.edge(30%);
+            background: d.swatch;
+        }
+        Text {
+            y: 33px;
+            width: parent.width;
+            height: 16px;
+            text: d.name;
+            color: d.set ? Theme.text : Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        dye-touch := TouchArea { enabled: d.shows; clicked => { root.picked(d.slot); } }
+    }
+}
+
+// The game's dyes as a grid of colors; the one under the pointer is named.
+component DyeGrid inherits Rectangle {
+    in property <[MoColor]> palette;
+    in property <int> current: -1;
+    callback picked(int);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.bg;
+    clip: true;
+    property <int> columns: 18;
+    property <length> cell: max(8px, floor((self.width - 16px) / self.columns / 1px) * 1px);
+    property <int> hover: cells-touch.has-hover && cells-touch.mouse-x >= 0 && cells-touch.mouse-x < self.cell * self.columns
+        ? floor(cells-touch.mouse-y / self.cell) * self.columns + floor(cells-touch.mouse-x / self.cell) : -1;
+    PScroll {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-height: ceil(root.palette.length / root.columns) * root.cell + 8px;
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: root.cell * root.columns;
+            height: ceil(root.palette.length / root.columns) * root.cell;
+            for c[i] in root.palette : Rectangle {
+                property <bool> on: i == root.current;
+                x: Math.mod(i, root.columns) * root.cell + (self.on ? 0px : 1px);
+                y: floor(i / root.columns) * root.cell + (self.on ? 0px : 1px);
+                width: root.cell - (self.on ? 0px : 2px);
+                height: root.cell - (self.on ? 0px : 2px);
+                background: c.swatch;
+                border-radius: 2px;
+                border-width: self.on ? 2px : i == root.hover ? 1px : 0px;
+                border-color: Theme.text;
+            }
+            cells-touch := TouchArea {
+                clicked => {
+                    if root.hover >= 0 && root.hover < root.palette.length { root.picked(root.hover); }
+                }
+            }
+        }
+    }
+    if root.hover >= 0 && root.hover < root.palette.length : Rectangle {
+        x: 1px;
+        y: parent.height - self.height - 1px;
+        width: parent.width - 12px;
+        height: 20px;
+        background: Theme.panel;
+        Text {
+            x: 6px;
+            width: parent.width - 12px;
+            text: root.palette[root.hover].name;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    if root.palette.length == 0 : Text {
+        text: "No dye has this name.";
+        color: Theme.muted;
+        font-size: Theme.small;
+    }
+}
+
+component SideLine inherits Rectangle {
+    in property <MoSide> s;
+    callback clicked;
+    callback step(int) -> bool;
+    height: s.part ? 24px : 28px;
+    background: s.current ? Theme.selected : side-touch.has-hover ? Theme.hover : transparent;
+    opacity: s.empty && !s.current ? 0.5 : 1;
+    accessible-role: tab;
+    accessible-label: s.label + ", " + s.count;
+    accessible-item-selected: s.current;
+    accessible-action-default => { root.clicked(); }
+    side-touch := TouchArea { clicked => { root.clicked(); } }
+    SideStop { current: s.current; step(d) => { return root.step(d); } }
+    Rectangle { x: 0; width: 2px; background: s.current ? Theme.accent : transparent; }
+    Text {
+        x: s.part ? 28px : 14px;
+        width: parent.width - self.x - 56px;
+        height: parent.height;
+        text: s.label;
+        color: !s.part || s.current ? Theme.text : Theme.muted;
+        font-size: s.part ? Theme.small : Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: parent.width - 56px;
+        width: 42px;
+        height: parent.height;
+        text: s.count;
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+component PictureCell inherits Rectangle {
+    in property <MoCell> c;
+    in property <bool> current;
+    in property <bool> hover;
+    callback clicked;
+    border-radius: 6px;
+    border-width: root.current ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.current ? Theme.selected : root.hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: c.name + ", " + c.number;
+    accessible-item-selected: root.current;
+    accessible-item-index: c.at;
+    accessible-action-default => { root.clicked(); }
+    if c.state == 1 : Image {
+        x: (parent.width - Drawn.cell) / 2;
+        y: 6px;
+        width: Drawn.cell;
+        height: Drawn.cell;
+        source: c.picture;
+        image-fit: contain;
+    }
+    if c.state != 1 : Rectangle {
+        x: (parent.width - Drawn.cell) / 2;
+        y: 6px;
+        width: Drawn.cell;
+        height: Drawn.cell;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        Text {
+            text: c.state == 0 ? "\u{2026}" : "No picture";
+            color: Theme.muted;
+            font-size: 11px;
+        }
+    }
+    Text {
+        x: 4px;
+        y: 97px;
+        width: parent.width - 8px;
+        height: 32px;
+        text: c.name;
+        color: c.faint ? Theme.muted : Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: TextVerticalAlignment.top;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+    Text {
+        x: 4px;
+        y: 130px;
+        width: parent.width - 8px;
+        height: 14px;
+        text: c.number;
+        color: Theme.muted;
+        font-size: 11px;
+        horizontal-alignment: center;
+    }
+}
+
+component MoveLine inherits Rectangle {
+    in property <MoMove> m;
+    in property <bool> current;
+    callback clicked;
+    height: 26px;
+    if m.at < 0 : Text {
+        x: 14px;
+        width: parent.width - 28px;
+        height: parent.height;
+        text: m.label;
+        color: Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if m.at >= 0 : Rectangle {
+        x: 8px;
+        width: parent.width - 20px;
+        border-radius: Theme.radius;
+        background: root.current ? Theme.selected : move-touch.has-hover ? Theme.hover : transparent;
+        accessible-role: list-item;
+        accessible-label: m.label + ", " + m.clip;
+        accessible-item-selected: root.current;
+        accessible-action-default => { root.clicked(); }
+        move-touch := TouchArea { clicked => { root.clicked(); } }
+        Text {
+            x: 8px;
+            width: parent.width * 0.5 - 8px;
+            height: parent.height;
+            text: m.label;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width * 0.5 + 6px;
+            width: parent.width * 0.5 - 58px;
+            height: parent.height;
+            text: m.clip == m.label ? "" : m.clip;
+            color: Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width - 50px;
+            width: 42px;
+            height: parent.height;
+            text: m.time;
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Of one that has several models: which one is on show.
+component Pager inherits HorizontalLayout {
+    in property <int> at;
+    in property <int> of;
+    callback stepped(int);
+    spacing: 4px;
+    IconButton { glyph: Glyph.chevron-left; tip: "The model before"; clicked => { root.stepped(-1); } }
+    Text {
+        text: "Model " + (root.at + 1) + " of " + root.of;
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    IconButton { glyph: Glyph.chevron-right; tip: "The next model"; clicked => { root.stepped(1); } }
+}
+
+export component MountsWindow inherits Window {
+    title: "Mounts and more";
+    preferred-width: 1440px;
+    preferred-height: 840px;
+    min-width: 1280px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[MoSide]> side;
+    in property <[MoCell]> cells;
+    in property <int> count;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <int> star;            // StarButton.state
+    callback star-clicked();
+    callback about-clicked();          // its page in Tools > All about it
+    in property <string> picked-line;
+    in property <string> picked-about;
+    in property <string> picked-files;
+    in property <int> models;
+    in property <int> model-at;
+
+    in property <string> view-text;
+    in property <string> view-note;
+    in property <bool> view-there;
+
+    in property <[MoDye]> dyes;
+    in property <bool> can-dye;
+    in property <bool> dyed;
+    in property <string> dye-note;
+    in property <int> dye-slot: -1;
+    in property <[MoColor]> palette;
+    in property <int> palette-current: -1;
+    in-out property <string> dye-filter;
+
+    in property <bool> can-ride;
+    in property <[string]> riders;
+    in property <int> rider;
+    in property <string> rider-note;
+
+    in property <[MoMove]> moves;
+    in property <int> move: -1;
+    in property <bool> playing;
+    in property <int> move-place;        // thousandths of the clip that plays
+    in property <string> move-time;
+    in property <bool> has-sound;
+    in property <bool> sound: true;
+    in property <float> volume: 0.5;
+
+    in property <bool> can-open;
+    in property <bool> can-save;
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <[ExportJobRow]> export-jobs;
+    callback export-cancel(int);
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+    // The pictures on show: from which, and how many.
+    out property <int> first: grid.top * grid.cols;
+    out property <int> shown: (grid.shown-rows + 1) * grid.cols;
+
+    callback side-picked(int);
+    callback search-edited(string);
+    callback cell-picked(int);
+    callback cell-opened(int);
+    callback cells-moved();
+    callback model-stepped(int);
+    callback view-reset();
+    callback dye-slot-picked(int);
+    callback dye-picked(int);
+    callback dye-filter-edited(string);
+    callback own-dyes();
+    callback rider-picked(int);
+    callback move-picked(int);
+    callback play-toggled();
+    callback move-sought(int);
+    callback sound-toggled();
+    callback volume-changed(float);
+    in property <bool> is-finisher;
+    callback play-finisher();
+    callback open-model();
+    callback save-glb();
+    callback save-fbx();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    // What the columns beside it leave the 3D view. Not its own width: what stands under it may hold that open.
+    property <length> view-room: self.width - 178px - 356px - 336px - 3px;
+    changed first => { root.cells-moved(); }
+    changed shown => { root.cells-moved(); }
+
+    public function to-top() { grid.scroll-to(0); }
+    public function reveal(at: int) { grid.reveal(at); }
+    public function scroll-moves(by: length) { parts.content-y = -by; }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The kinds.
+            Rectangle {
+                width: 178px;
+                background: Theme.panel;
+                PScroll {
+                    content-height: side-box.preferred-height;
+                    side-box := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        for s[i] in root.side : SideLine {
+                            s: s;
+                            clicked => { root.side-picked(s.kind); }
+                            step(d) => { if i + d < 0 || i + d >= root.side.length { return false; } root.side-picked(root.side[i + d].kind); return true; }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The pictures.
+            VerticalLayout {
+                width: 356px;
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding: 9px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        search-box := SearchBox {
+                            horizontal-stretch: 1;
+                            text <=> root.search-text;
+                            placeholder: "Name, number or chat link";
+                            name: "Search the skins";
+                            key(e) => {
+                                if e.text == Key.DownArrow { keys.focus(); grid.move-to(root.current < 0 ? 0 : root.current + grid.cols); return accept; }
+                                reject
+                            }
+                            edited(t) => { root.search-edited(t); }
+                        }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                grid := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    property <length> cell-w: 113px;
+                    property <length> cell-h: 152px;
+                    property <length> x0: max(4px, (self.width - 12px - self.cols * self.cell-w) / 2);
+                    property <length> scroll-y;      // <= 0; whole rows are shown from `top`
+                    property <length> wheel;
+                    property <int> cols: max(1, floor((self.width - 14px) / self.cell-w));
+                    property <int> total-rows: ceil(root.count / self.cols);
+                    property <int> full-rows: max(1, floor(self.height / self.cell-h));
+                    property <int> shown-rows: max(1, ceil(self.height / self.cell-h));
+                    property <int> max-top: max(0, self.total-rows - self.full-rows);
+                    property <int> top: clamp(round(-self.scroll-y / self.cell-h), 0, self.max-top);
+                    property <int> under: !touch.has-hover || touch.mouse-x < self.x0 || touch.mouse-x >= self.x0 + self.cols * self.cell-w ? -1
+                        : (self.top + floor(touch.mouse-y / self.cell-h)) * self.cols + floor((touch.mouse-x - self.x0) / self.cell-w);
+                    function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.cell-h; }
+                    function reveal(at: int) {
+                        if at < 0 { return; }
+                        if floor(at / self.cols) < self.top {
+                            self.scroll-to(floor(at / self.cols));
+                        } else if floor(at / self.cols) >= self.top + self.full-rows {
+                            self.scroll-to(floor(at / self.cols) - self.full-rows + 1);
+                        }
+                    }
+                    function move-to(at: int) {
+                        if root.count == 0 { return; }
+                        self.reveal(clamp(at, 0, root.count - 1));
+                        root.cell-picked(clamp(at, 0, root.count - 1));
+                    }
+
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.LeftArrow { grid.move-to(root.current - 1); return accept; }
+                            if e.text == Key.RightArrow { grid.move-to(root.current + 1); return accept; }
+                            if e.text == Key.UpArrow { grid.move-to(max(0, root.current - grid.cols)); return accept; }
+                            if e.text == Key.DownArrow { grid.move-to(root.current + grid.cols); return accept; }
+                            if e.text == Key.PageUp { grid.move-to(max(0, root.current - grid.full-rows * grid.cols)); return accept; }
+                            if e.text == Key.PageDown { grid.move-to(root.current + grid.full-rows * grid.cols); return accept; }
+                            if e.text == Key.Home { grid.move-to(0); return accept; }
+                            if e.text == Key.End { grid.move-to(root.count - 1); return accept; }
+                            if e.text == Key.Return && root.current >= 0 { root.cell-opened(root.current); return accept; }
+                            if e.text == " " { root.play-toggled(); return accept; }
+                            return reject;
+                        }
+                    }
+
+                    for c in root.cells : PictureCell {
+                        x: grid.x0 + mod(c.at, grid.cols) * grid.cell-w + 3px;
+                        y: (floor(c.at / grid.cols) - grid.top) * grid.cell-h + 4px;
+                        width: grid.cell-w - 6px;
+                        height: grid.cell-h - 6px;
+                        c: c;
+                        current: c.at == root.current;
+                        hover: c.at == grid.under;
+                        clicked => { root.cell-picked(c.at); }
+                    }
+
+                    touch := TouchArea {
+                        width: parent.width - 12px;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                keys.focus();
+                                if grid.under >= 0 && grid.under < root.count { root.cell-picked(grid.under); }
+                            }
+                        }
+                        double-clicked => {
+                            if grid.under >= 0 && grid.under < root.count { root.cell-opened(grid.under); }
+                        }
+                        scroll-event(e) => {
+                            // A row a notch; a touchpad's small steps add up.
+                            grid.wheel += e.delta-y;
+                            if abs(grid.wheel / 1px) >= 50 {
+                                grid.scroll-to(grid.top - round(grid.wheel / 60px));
+                                grid.wheel = 0;
+                            }
+                            return accept;
+                        }
+                    }
+
+                    if root.count == 0 : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> grid.scroll-y;
+                        content-height: grid.total-rows * grid.cell-h;
+                        visible-height: grid.full-rows * grid.cell-h;
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The one picked, in 3D.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                host := Rectangle {
+                    property <bool> narrow: root.view-room < 640px;   // no room for the pager beside the move
+                    vertical-stretch: 1;
+                    horizontal-stretch: 1;
+                    background: Theme.panel;
+                    if !root.view-there : Text {
+                        width: parent.width - 48px;
+                        text: root.view-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Line { height: 1px; }
+                if root.models > 1 && host.narrow : HorizontalLayout {
+                    height: 36px;
+                    padding-top: 6px;
+                    alignment: center;
+                    Pager { at: root.model-at; of: root.models; stepped(by) => { root.model-stepped(by); } }
+                }
+                HorizontalLayout {
+                    height: 42px;
+                    padding: 6px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    PButton {
+                        text: root.playing ? "Pause" : "Play";
+                        enabled: root.move >= 0 && root.view-there;
+                        clicked => { root.play-toggled(); }
+                    }
+                    KSlider {
+                        horizontal-stretch: 1;
+                        label: "Move";
+                        label-width: 36px;
+                        max: 1000;
+                        step: 10;
+                        value: root.move-place;
+                        value-text: root.move-time;
+                        enabled: root.move >= 0 && root.view-there;
+                        moved(v) => { root.move-sought(v); }
+                    }
+                    PButton { glyph: root.sound ? "\u{E767}" : "\u{E74F}"; active: root.sound; enabled: root.has-sound; clicked => { root.sound-toggled(); } }
+                    // A small window has room for the button alone.
+                    if root.view-room >= 510px : Volume { value: root.volume; enabled: root.sound && root.has-sound; changed-to(v) => { root.volume-changed(v); } }
+                    if root.models > 1 && !host.narrow : Pager { at: root.model-at; of: root.models; stepped(by) => { root.model-stepped(by); } }
+                    PButton { text: "Reset view"; enabled: root.view-there; clicked => { root.view-reset(); } }
+                }
+            }
+            Line { width: 1px; }
+            // What it wears, who rides it and what it does.
+            VerticalLayout {
+                width: 336px;
+                if root.picked : VerticalLayout {
+                    padding: 14px;
+                    padding-bottom: 8px;
+                    spacing: 5px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.star != 0 : VerticalLayout {
+                            alignment: start;
+                            StarButton { state: root.star; clicked => { root.star-clicked(); } }
+                        }
+                        if root.star != 0 : VerticalLayout {
+                            alignment: start;
+                            AboutButton { clicked => { root.about-clicked(); } }
+                        }
+                        Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; vertical-alignment: center; }
+                    }
+                    Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if root.picked-about != "" : Text { max-height: 68px; text: root.picked-about; color: Theme.text; font-size: Theme.small; wrap: word-wrap; overflow: elide; }
+                    if root.view-note != "" : Text { text: root.view-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    Text { text: root.picked-files; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                }
+                if root.picked : Line { height: 1px; }
+                parts := PScroll {
+                    vertical-stretch: 1;
+                    content-height: part-box.preferred-height;
+                    part-box := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-top: 6px;
+                        padding-bottom: 10px;
+                        if root.view-there : VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 16px;
+                            spacing: 6px;
+                            Head { text: "DYES"; }
+                            if root.can-dye : DyeBoxes { dyes: root.dyes; picked(i) => { root.dye-slot-picked(i); } }
+                            if !root.can-dye && root.dye-note != "" : Text { text: root.dye-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            if root.dye-slot >= 0 : VerticalLayout {
+                                spacing: 6px;
+                                SearchBox {
+                                    text <=> root.dye-filter;
+                                    placeholder: "Find a dye";
+                                    name: "Find a dye";
+                                    edited(t) => { root.dye-filter-edited(t); }
+                                }
+                                DyeGrid {
+                                    height: 190px;
+                                    palette: root.palette;
+                                    current: root.palette-current;
+                                    picked(i) => { root.dye-picked(i); }
+                                }
+                            }
+                            if root.can-dye : HorizontalLayout {
+                                alignment: start;
+                                KButton { text: "Game's own dyes"; enabled: root.dyed; clicked => { root.own-dyes(); } }
+                            }
+                            if root.can-ride : Head { text: "RIDER"; }
+                            if root.can-ride : HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Put my rider on it"; color: Theme.text; font-size: Theme.small; vertical-alignment: center; }
+                                PCombo {
+                                    horizontal-stretch: 1;
+                                    items: root.riders;
+                                    current: root.rider;
+                                    label: "Who rides it";
+                                    selected(i) => { root.rider-picked(i); }
+                                }
+                            }
+                            if root.can-ride && root.rider-note != "" : Text { text: root.rider-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            Head { text: "MOVES"; }
+                            if root.moves.length == 0 : Text { text: "This model does not move."; color: Theme.muted; font-size: Theme.small; }
+                        }
+                        if root.view-there : VerticalLayout {
+                            padding-top: 4px;
+                            for m in root.moves : MoveLine { m: m; current: m.at >= 0 && m.at == root.move; clicked => { root.move-picked(m.at); } }
+                        }
+                    }
+                }
+                Line { height: 1px; }
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        PButton { text: "Open model"; primary: true; enabled: root.can-open; clicked => { root.open-model(); } }
+                        WikiButton { }
+                    }
+                    if root.is-finisher : HorizontalLayout {
+                        alignment: start;
+                        PButton { text: "See it on a body"; clicked => { root.play-finisher(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        PButton { text: "Export .glb"; enabled: root.can-save; clicked => { root.save-glb(); } }
+                        PButton { text: "Export .fbx"; enabled: root.can-save; clicked => { root.save-fbx(); } }
+                    }
+                }
+            }
+        }
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.busy : VerticalLayout {
+                    alignment: center;
+                    ProgressBar { progress: root.progress; }
+                }
+            }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+}

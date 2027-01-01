@@ -101,6 +101,8 @@ Then:
 
 A skybox export (**Export Skybox (Map)...**) is a folder of pictures, one set
 per sky mode (`day`, `night`, ...). `sky.json` says which picture goes where.
+`day` and `night` are the main sky in the game. Folders such as `mode2` hold
+the map's other sky pictures.
 
 - On a **Skybox/Panoramic** material, use `<mode>/baked/equirect.png`.
 - On a **Skybox/6 Sided** material, use the six faces in `baked/` (or
@@ -142,6 +144,18 @@ object. Baked light uses these colours too.
   Terrain, trees and grass keep their plain colour.
 - Both need a map exported with Castlemist 0.6.3 or newer. Older exports still
   import without them.
+
+## With your other world tools
+
+If your project has these, Castlemist can use them for the map. Its own look
+stays the default.
+
+- **[MicroSplat](../compatibility/microsplat.md):** ground that stays sharp
+  up close.
+- **[Mochie water](../compatibility/mochie-water.md):** water with real waves,
+  in the map's own colours.
+- **[RedSim rain, snow and fog](../compatibility/redsim-weather.md):** weather
+  over the whole map, ready for a menu.
 
 ## Lamps, torches and floating particles
 

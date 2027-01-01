@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/avatar_manifest.h"
+
+namespace castlemist::composite {
+struct BoneScalePreset;
+struct Composite;
+struct CompositeRace;
+}
 
 namespace castlemist::ripper {
 
@@ -41,13 +48,19 @@ struct AssemblyOptions {
     const std::atomic<bool>* cancel = nullptr;
     WeaponPlacement weapons = WeaponPlacement::Stowed;
     int face = 0;        // index into the race's faces
+    int face_variant = 0;  // 1..15: the same face with another surface, where the race has one (0 = the face's own)
     int hair = 0;        // index into the race's hair styles
     int beard = -1;      // index into the race's beards; -1 = none
-    int skin_style = 0;  // index into the race's bare-body styles
+    /// Index into the race's bare-body styles (its muscles); -1 = the one the game has for `physique`
+    /// (skin_style_of()). Set for NPCs and for the body types the game has twice, once with each skin.
+    int skin_style = -1;
     /// The character creator's physique (body type): index into the race's
     /// bodyBoneScales presets (ripper/physique.h), baked into the meshes and
     /// the bind pose; -1 = the models as they come.
     int physique = -1;
+    /// An NPC's body: index into the presets all races share (Composite::bone_scales), used where
+    /// `physique` is -1; -1 = none.
+    int npc_build = -1;
     /// Real-world metres (GW2 inches x 0.0254) for going straight to
     /// Unity/VRChat. Off by default: the same GW2 units as castlemist's other
     /// exports, so pieces and characters line up in one Blender scene.
@@ -64,6 +77,9 @@ struct AssemblyOptions {
     /// Per-piece mode: also write the aquatic helm (the aquabreather, slot HelmAquatic) as its own piece.
     /// Off by default: it never joins the land armor (the combined character, the body hiding).
     bool aquatic = false;
+    /// The parts of the back item the game hides while it is worn (AssemblyReport::back_parts), by bone, that are
+    /// to be there all the same.
+    std::set<uint64_t> back_parts;
     /// Character-creator colours, as dye shifts (ripper/look.h resolves a saved
     /// look to these). skin_tint colours the bare body, face and ears;
     /// hair_tint / hair_tint2 the hair's two dye channels (sylvari: skin, then
@@ -78,7 +94,9 @@ struct AssemblyOptions {
     std::optional<character::DyeShift> pattern_tint;  // none: kDefaultPatternShift
     /// Glow (sylvari): the pattern lit in this colour, as an emissive texture.
     std::optional<std::array<uint8_t, 3>> glow_rgb;
-    float glow_intensity = 1;
+    float glow_intensity = 1;   ///< 0..kMostGlow
+    /// The glow colour's own swatch, which is dim: the game's shaders make it brighter themselves. None: from glow_rgb.
+    std::optional<std::array<uint8_t, 3>> glow_swatch;
     /// The game's face sliders as shape keys (ripper/face_morphs.h) on every mesh they move;
     /// `face_sliders` (name -> 0..1, missing = the middle; older names are matched) sets their
     /// default weights.
@@ -105,6 +123,16 @@ struct AssemblyOptions {
     /// With `animations`: also keep only the clips whose name (clean_clip_name)
     /// starts with one of these; applied after `clip_select`. Empty = no filter.
     std::vector<std::string> clip_prefixes;
+    /// With `animations`: read these clips alone (token64), not all of the race's ~70 animation
+    /// files, which take many seconds. For a still pose. Empty = as above.
+    std::vector<uint64_t> only_clips;
+    /// With `animations`: the clips of these files too, before all others (a rider's clips for one
+    /// mount, ripper/riders.h). Set, the race's own files are read for `only_clips` alone.
+    std::vector<uint32_t> clip_files;
+    /// With `clip_prefixes`: the game's stand-in list (read_clip_fallbacks). A name the prefixes
+    /// ask for and the race has no clip for brings the clip the game plays in its place
+    /// (stand_ins_for; AssemblyReport::clip_stand_ins says which). Empty = only what the names match.
+    std::vector<castlemist::model::AnimFallback> clip_fallbacks;
     /// Max-fidelity research export (G2-T10; combined mode only): the race
     /// skeleton exactly as the dat has it (no VRChat preparation, no joint
     /// folding, pruning or renaming), clips under their dat names even when
@@ -123,6 +151,9 @@ struct AssemblyOptions {
     /// atlas and a back item's dye constants set, so the model view's Shader mode draws the
     /// character. Off by default: the exports write one atlas material.
     bool game_materials = false;
+    /// The views: also what of the armor lives, its own moving bones, effects and glow
+    /// (ModelPreview::live). Off by default: a file has none of it.
+    bool live = false;
     /// Research: every use the animator plans and the emote table make of a clip
     /// (CharacterAnimator::uses), whatever `clip_select` / `clip_prefixes` keep; the
     /// sidecar resolves each clip's stance and loop from these (research_clip_playback).
@@ -154,11 +185,21 @@ struct AssemblyPart {
     uint32_t mesh = 0;
     std::string file;    // separate mode: the .glb it went into (file name only)
     std::vector<std::string> covered_by;  // a body or head part: the worn slots that cover it in game
+    std::vector<std::string> hides;       // an armor piece: the bare body parts its hideFlags hide (bracelets: none)
 };
 
 /// The armor slot worn over a body part or undergarment by its report name ("body chest": "Coat"); "" for any
 /// other part (what hides hair and beard is up to the piece).
 std::string slot_over(const std::string& part);
+
+/// Parts of the back item that the game hides while it is worn: the meshes on one bone.
+struct BackPart {
+    uint64_t bone = 0;    // ModelMeshCPU::visBone
+    std::string name;     // the bone's, as the file has it
+    size_t meshes = 0;
+    size_t vertices = 0;
+    bool shown = false;   // AssemblyOptions::back_parts asked for it
+};
 
 struct AssemblyReport {
     std::vector<exportgltf::TextureIssue> missingTextures;
@@ -168,12 +209,20 @@ struct AssemblyReport {
     size_t joints = 0;
     std::vector<std::string> physbone_chains;  // vrchat: chain roots for VRC PhysBones
     std::vector<AssemblyClip> clips;           // options.animations: the clips the character carries
+    /// options.clip_fallbacks: the clip names asked for that the race lacks, each with the game's
+    /// stand-in that is in the file (one entry per clip).
+    std::vector<std::pair<std::string, std::string>> clip_stand_ins;
     VrchatPrep vrchat_prep;                    // vrchat (assemble_character): for the avatar manifest
     /// Things the export did on a best-effort basis (it still succeeded): at most one entry per
     /// cause, each a whole sentence for the user (Q35: warn, never refuse).
     std::vector<std::string> warnings;
     /// The ones of these about CharacterManifest::infusion: what of it is not in the file.
     std::vector<std::string> infusion_notes;
+    /// The slots of the pieces that show CharacterManifest::emblem.
+    std::vector<std::string> emblem_on;
+    std::vector<BackPart> back_parts;
+    /// What of these is not in the file, in a sentence; "" when nothing is left out.
+    std::string back_note;
     /// options.face_morphs: the race's sliders with the chosen face's bone regions; null when the
     /// game's data has none.
     std::shared_ptr<const FaceRig> face_rig;
@@ -262,7 +311,8 @@ bool render_character_glb(ModelPreview model, const std::string& glb_path, const
 struct CombinedPolicy {
     bool hide_body_under_armor = true;       ///< the body part an armor piece covers is not in view
     bool hair_under_helm_scalp_only = true;  ///< a hair-hiding helm leaves the scalp only
-    bool drop_shared_holster = true;         ///< no two weapons on one holster
+    bool only_worn_set = true;               ///< as the game: the weapon set in use alone (the second when the first is
+                                             ///< empty), and no back item under a shield on the back
     bool pre_armor_body_atlas = false;       ///< body and hair on the atlas as it is before armor
     bool dat_clip_names = false;             ///< clips keep their dat names under clip_select
     bool vrchat_prepare = false;             ///< make_vrchat_ready before writing
@@ -273,10 +323,49 @@ CombinedPolicy combined_policy(const AssemblyOptions& options);
 
 enum class LookPart { Face, Hair, Ears, Beard };
 
+/// The preset @p options shapes the body with (`physique`, else `npc_build`); null for none.
+const composite::BoneScalePreset* body_build(const composite::Composite& comp, const composite::CompositeRace& race,
+                                             const AssemblyOptions& options);
+
 /// How many physiques (character-creator body types) the manifest's race has;
 /// 0 + `*error` when the dat or its race can't be read. Opens the dat: run it
 /// off the UI thread.
 int physique_count(const character::CharacterManifest& manifest, const std::string& dat_path, std::string* error = nullptr);
+
+/// A body type to pick: a size, and its skin when the game has that size with another one too.
+struct BodyType {
+    int physique = -1;
+    int skin_style = -1;   ///< AssemblyOptions::skin_style
+    bool operator==(const BodyType&) const = default;
+};
+/// physique_count()'s, then the ones that are an earlier size with another skin.
+std::vector<BodyType> body_types(const character::CharacterManifest& manifest, const std::string& dat_path, std::string* error = nullptr);
+
+/// The pictures of every option of one part of a look (the race's faces, hair styles...), or of its skin patterns, one at
+/// a time and in any order: for a list that shows them as they come. Opens the dat and builds a head for each: use it off
+/// the UI thread, all of it on one.
+class LookPictures {
+public:
+    /// The head in @p options' look, with that one choice swapped.
+    LookPictures(const character::CharacterManifest& manifest, const std::string& dat_path, LookPart part, const AssemblyOptions& options);
+    /// Skin patterns: the chest mask blended from @p skin_rgb (no pattern) to @p pattern_rgb.
+    LookPictures(const character::CharacterManifest& manifest, const std::string& dat_path, std::array<uint8_t, 3> skin_rgb,
+                 std::array<uint8_t, 3> pattern_rgb);
+    ~LookPictures();
+    LookPictures(const LookPictures&) = delete;
+    LookPictures& operator=(const LookPictures&) = delete;
+
+    const std::string& error() const;   ///< why there are none; "" when the dat was read
+    size_t count() const;
+    /// False: a style with no model in this dat; draw() gives a crossed-out picture.
+    bool has_model(size_t option) const;
+    /// @p size px square; a pattern is @p size wide and half as high. @p without as in look_thumbnails().
+    ImageRgba draw(size_t option, int size, ImageRgba* without = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 /// Thumbnails of every face / hair style / ear / beard option of the
 /// manifest's race: the head in `options`' look with that
@@ -300,15 +389,14 @@ std::vector<ImageRgba> pattern_thumbnails(const character::CharacterManifest& ma
 /// second set, then the underwater weapons.
 extern const char* const kWeaponSlots[6];
 
-/// Picks a body holster for each stowed weapon. `stow_joints[i]` are weapon
-/// i's own stow points ("actionpoint:RStowBack", ...), weapons in priority
-/// order (`slots[i]` names them, e.g. "WeaponB2"). Maximises the weapons on a
-/// holster of their own; ties favour earlier slots, then main hands (x1,
-/// AquaticA) on the right and off-hands (x2, AquaticB) on the left. Returns the
-/// chosen weapon stow joint per weapon ("" = it has none); a weapon that could
-/// only share gets the same holster as an earlier one.
-std::vector<std::string> choose_holsters(const std::vector<std::string>& slots,
-                                         const std::vector<std::vector<std::string>>& stow_joints);
+/// Where the character atlas holds what the game's glow mask shows, a square from this texel to the far corner: the skin
+/// shaders read the mask at (uv - 0.375488) * 1.601251.
+inline constexpr int kGlowMaskAt = 384, kGlowMaskSide = 640;
+/// The strongest glow a player can pick: the look has a number from 0 to 255, and the game takes it times 2 / 255.
+inline constexpr float kMostGlow = 2.0f;
+/// The `sylglow` constant of the game's shaders for these options: the glow colour and how strong it is. All zero
+/// without a glow colour: then nothing glows, as in Full and in the exports.
+std::array<float, 4> shader_glow(const AssemblyOptions& options);
 
 } // namespace castlemist::ripper
 

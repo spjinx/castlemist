@@ -33,6 +33,9 @@
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/render/model_view.h"
+#include "castlemist/render/photo.h"
+#include "castlemist/render/plant_view.h"
+#include "castlemist/render/portrait_view.h"
 
 #include "dxbc_patch.h"
 
@@ -49,6 +52,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -534,6 +538,14 @@ CM_TEST(gw2bgfx_reload, effects_follow_their_bone_in_both_views) {
     HWND wnd = CreateWindowExA(0, "cm_test_gw2bgfx_reload", "d3d", WS_POPUP, 0, 0, kW, kH, nullptr, nullptr,
                                GetModuleHandleA(nullptr), nullptr);
     CHECK(wnd != nullptr);
+    struct Down {   // also when a check fails: the next test makes a view of its own
+        HWND wnd;
+        ~Down() {
+            r::clear_model();
+            r::shutdown();
+            DestroyWindow(wnd);
+        }
+    } down{wnd};
     CHECK(r::initialize(wnd));
     r::set_model(*e.model);
     r::set_show_effects(true);
@@ -590,14 +602,11 @@ CM_TEST(gw2bgfx_reload, effects_follow_their_bone_in_both_views) {
         r::render();
         CHECK_NEAR(sim->origin(farthest).x, bind.emitters[farthest].origin.x, 1e-4f);
     }
-    r::clear_model();
-    r::shutdown();
-    DestroyWindow(wnd);
 }
 
 // A material that moves by the clock keeps the view painting, and only while its part is shown.
-// Most shaders declare `Time` and do nothing with it: the plant (its wind is off here) and the
-// sword's body must not. The swirl's picture must differ between two times, so the answer is
+// Most shaders declare `Time` and do nothing with it: the plant sways, and must not keep it busy without wind.
+// The sword's fire slides over it without `Time` (MODL texTransforms). The swirl's picture must differ between two times, so the answer is
 // about something seen, and a stopped clock moves nothing.
 CM_TEST(gw2bgfx_reload, moving_materials_keep_the_view_painting) {
     Gw2Dat& dat = dat_or_skip();
@@ -607,7 +616,16 @@ CM_TEST(gw2bgfx_reload, moving_materials_keep_the_view_painting) {
         Surface s;
         s.start(nullptr);
         load(dat, plant);
+        CHECK(bv::moves_by_itself());
+        const auto a = shot("", 0.0f);
+        Sleep(300);
+        CHECK(differing_pixels(a, shot("", 0.0f)) > size_t(50));
+        castlemist::render::set_plants_in_wind(false);
         CHECK(!bv::moves_by_itself());
+        const auto still = shot("", 0.0f);
+        Sleep(300);
+        CHECK_EQ(differing_pixels(still, shot("", 0.0f)), size_t(0));
+        castlemist::render::set_plants_in_wind(true);
         load(dat, swirl);
         CHECK(bv::moves_by_itself());
         for (uint32_t slot = 0; bv::part_state(slot) >= 0; ++slot) bv::set_part_shown(slot, false);
@@ -615,7 +633,7 @@ CM_TEST(gw2bgfx_reload, moving_materials_keep_the_view_painting) {
         bv::reset_parts();
         CHECK(bv::moves_by_itself());
         load(dat, sword);
-        CHECK(!bv::moves_by_itself());
+        CHECK(bv::moves_by_itself());
     }
     std::vector<uint8_t> at[2];
     for (int i = 0; i < 2; ++i) {
@@ -864,6 +882,19 @@ CM_TEST(gw2bgfx_reload, tray_food_follows_the_tray) {
     }
 }
 
+// The guild bow has an empty place for the guild's emblem. Game 1:1 put white in it, and the whole bow was white.
+CM_TEST(gw2bgfx_reload, a_guild_bow_without_an_emblem_is_not_white) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    load(dat, FIXTURE_ROW(dat, 65766, "MODL"));
+    const std::vector<uint8_t> game = shot("", 0.0f);
+    const size_t drawn = foreground_pixels(game);
+    std::printf("    %zu of %zu pixels white\n", white_pixels(game, 4), drawn);
+    CHECK(drawn > size_t(2000));
+    CHECK(white_pixels(game, 4) < drawn / 10);
+}
+
 // 17797's skin has blint 10 and a mask that masks nothing: Game 1:1 and the Shader view drew
 // nearly all of it white. Held down, its colours show.
 CM_TEST(gw2bgfx_reload, unmasked_back_light_does_not_turn_the_skin_white) {
@@ -910,6 +941,55 @@ CM_TEST(gw2bgfx_reload, unmasked_back_light_does_not_turn_the_skin_white) {
     }
 }
 
+// A woman with the game's own portrait points: both views show her from there, over the same pixels.
+CM_TEST(gw2bgfx_reload, portrait_is_the_same_in_both_views) {
+    namespace r = castlemist::render;
+    Gw2Dat& dat = dat_or_skip();
+    const uint32_t row = FIXTURE_ROW(dat, 3628514, "MODL");
+    Surface s;
+    s.start();
+    load(dat, row);
+    const ExtractedEntry entry = extract_entry(dat, row);
+    CHECK(entry.model != nullptr);
+    const HWND wnd = CreateWindowExA(0, "STATIC", "portrait test", WS_POPUP, 0, 0, kW, kH, nullptr, nullptr,
+                                     GetModuleHandleA(nullptr), nullptr);
+    CHECK(r::initialize(wnd));
+    r::on_resize(kW, kH);
+    r::set_model(*entry.model);
+    CHECK_EQ(r::portrait_count(), 2);
+    for (int side = 0; side < 2; ++side) {
+        const auto camera = r::portrait_camera(side);
+        CHECK(camera && camera->own);
+        if (!camera) break;
+        r::place_portrait(*camera);
+        bv::place_portrait(*camera);
+        const std::vector<uint8_t> game = shot("", 0.0f);
+        CHECK(bv::at_portrait());
+        std::string error;
+        auto photo = r::PhotoShot::begin(kW, kH, true, 1, error);
+        CHECK(photo != nullptr);
+        while (photo && !photo->done())
+            if (!photo->step()) break;
+        const r::PhotoPixels ours = r::resolve_photo(photo->take());
+        size_t both = 0, either = 0;
+        for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+            const uint8_t* g = &game[54 + i * 4];
+            const bool a = ours.rgba[i * 4 + 3] > 127, b = g[0] != 0x2b || g[1] != 0x24 || g[2] != 0x20;
+            both += a && b;
+            either += a || b;
+        }
+        std::printf("  side %d: %zu of %zu pixels in both\n", side, both, either);
+        CHECK(either > size_t(kW) * kH / 8);
+        CHECK(both > either * 95 / 100);
+    }
+    bv::orbit(0.2f, 0.0f);
+    CHECK(!bv::at_portrait());
+    bv::reset_view();
+    CHECK(!bv::portrait());
+    r::shutdown();
+    DestroyWindow(wnd);
+}
+
 // Glass samples the scene behind it (AMAT texture role 36), not the flat grey stand-in. Through
 // the side of the cylinder (three draws, the middle one glass) the background's blue shows at
 // one point and the bronze end cap, behind the glass, at another; with the stand-in both were
@@ -936,6 +1016,79 @@ CM_TEST(gw2bgfx_reload, glass_shows_the_scene_behind_it) {
     bv::render();
     bv::on_resize(kW, kH);
     CHECK_EQ(differing_pixels(shot("", 0.0f), first), size_t(0));
+}
+
+// What the meshes on materials that read the scene's depth add over the solid parts, in Game
+// 1:1: the fire sheets of a sword (2393736) fade out where they touch the blade, as their
+// shaders ask. With one far value for the depth they burn over it as if nothing were there.
+// Also: a new size and back draws the same, so the depth target follows.
+CM_TEST(gw2bgfx_reload, soft_edges_fade_where_they_touch_the_model) {
+    Gw2Dat& dat = dat_or_skip();
+    const uint32_t row = FIXTURE_ROW(dat, 2393736, "MODL");
+    const auto pv = extract_entry(dat, row);
+    if (!pv.model) SKIP("model 2393736 did not build on this dat");
+    std::set<int> soft;   // material indices
+    for (size_t i = 0; i < pv.model->gameMaterials.size(); ++i) {
+        const GameMaterial& m = pv.model->gameMaterials[i];
+        if (castlemist::extract::reads_scene_depth(m.psUniforms) &&
+            std::any_of(m.samplers.begin(), m.samplers.end(), [](const GameSamplerCPU& s) { return s.engineRole == 35; }))
+            soft.insert(int(i));
+    }
+    CHECK(!soft.empty());
+    Surface s;
+    s.start();
+    load(dat, row);
+    bv::set_show_effects(false);
+    bv::zoom(0.5f);
+    const auto show = [&](bool solid, bool glow) {
+        for (int i = 0; i < bv::draw_count(); ++i) bv::set_draw_user_hidden(i, !(soft.count(bv::draw_material(i)) ? glow : solid));
+        return shot("", 0.0f);
+    };
+    const std::vector<uint8_t> all = show(true, true), solid = show(true, false), glow = show(false, true), none = show(false, false);
+    // Over the solid parts: what the glow adds before them, and what it adds before nothing.
+    double before = 0, alone = 0;
+    size_t pixels = 0;
+    for (size_t i = 54; i + 4 <= all.size(); i += 4) {
+        if (std::memcmp(&solid[i], &none[i], 3) == 0) continue;
+        ++pixels;
+        for (int c = 0; c < 3; ++c) {
+            before += std::abs(int(all[i + c]) - int(solid[i + c]));
+            alone += std::abs(int(glow[i + c]) - int(none[i + c]));
+        }
+    }
+    std::printf("    glow over %zu pixels of the blade: %.0f with it behind, %.0f with nothing\n", pixels, before, alone);
+    CHECK(pixels > size_t(500));
+    CHECK(alone > 0);
+    CHECK(before > 0);              // not gone altogether
+    CHECK(before < alone * 0.05);   // 0.004; 0.36 with one far value
+    show(true, true);
+    bv::on_resize(kW / 2, kH / 2);
+    bv::render();
+    bv::on_resize(kW, kH);
+    CHECK_EQ(differing_pixels(show(true, true), all), size_t(0));
+}
+
+// A material that moves its UV sets by itself (MODL texTransforms) scrolls in Game 1:1 as in the
+// Shader view: the brazier 91494's dome has two layers of fire that do. The picture follows the
+// clock, and the view keeps painting for it.
+CM_TEST(gw2bgfx_reload, materials_scroll_by_themselves) {
+    Gw2Dat& dat = dat_or_skip();
+    const uint32_t row = FIXTURE_ROW(dat, 91494, "MODL");
+    const auto at = [&](const char* time) {
+        Surface s;
+        s.start(time);
+        load(dat, row);
+        bv::set_show_effects(false);
+        return shot("", 0.0f);
+    };
+    const std::vector<uint8_t> first = at("3"), again = at("3"), later = at("5");
+    CHECK_EQ(differing_pixels(first, again), size_t(0));
+    CHECK(differing_pixels(first, later) > size_t(5000));
+    Surface s;
+    s.start(nullptr);
+    load(dat, row);
+    bv::set_show_effects(false);
+    CHECK(bv::moves_by_itself());
 }
 
 // Textures seen at a shallow angle stay sharp: the surface asks bgfx for the highest
@@ -982,6 +1135,7 @@ struct FullView {
         r::set_gizmo_mode(r::GizmoMode::None);
     }
     ~FullView() {
+        r::set_time_pin(-1);   // the clock of the tests after this one
         if (up) castlemist::render::shutdown();
         DestroyWindow(wnd);
     }
@@ -1160,6 +1314,29 @@ CM_TEST(gw2bgfx_reload, full_view_shows_what_is_behind_glass) {
     CHECK(seen_through > covered / 20);
 }
 
+// A coat's file has no colour of its own: the client paints it per character, and the paint's alpha
+// says what glows. The Shader view bound the light in its place, so the whole coat glowed white.
+CM_TEST(gw2bgfx_reload, a_bare_coat_does_not_glow) {
+    namespace r = castlemist::render;
+    Gw2Dat& dat = dat_or_skip();
+    FullView view;   // its time is pinned near the top of the glow's pulse
+    CHECK(view.up);
+    for (const uint32_t file : {904035u, 1751187u, 1751447u}) {
+        const ExtractedEntry entry = extract_entry(dat, FIXTURE_ROW(dat, file, "MODL"));
+        CHECK(entry.model != nullptr);
+        r::set_model(*entry.model);
+        const std::vector<uint8_t> coat = view.shot(r::RenderMode::GameShader);
+        for (int i = 0; i < r::submesh_count(); ++i) r::set_part_shown(i, false);
+        const std::vector<uint8_t> empty = view.shot(r::RenderMode::GameShader);
+        size_t drawn = 0;
+        for (size_t i = 54; i + 2 < coat.size(); i += 3)
+            drawn += coat[i] != empty[i] || coat[i + 1] != empty[i + 1] || coat[i + 2] != empty[i + 2];
+        std::printf("  %u: %zu of %zu pixels white\n", file, white_pixels(coat, 3), drawn);
+        CHECK(drawn > size_t(3000));
+        CHECK(white_pixels(coat, 3) < drawn / 10);
+    }
+}
+
 // The sword's stripe (AMAT 3790448) samples the scene copy for its opacity alone: it is no
 // glass and keeps its own colours. Drawn as glass it was grey.
 CM_TEST(gw2bgfx_reload, full_view_keeps_a_stripe_that_reads_only_the_scenes_stencil) {
@@ -1206,4 +1383,142 @@ CM_TEST(gw2bgfx_reload, full_view_tints_a_bubble_by_its_own_texture) {
     }
     CHECK(brighter > 2000);
     CHECK(darker > 2000);
+}
+
+// Bare seconds in the wave parts of `Time` held this crystal's glow dark for good.
+CM_TEST(gw2bgfx_reload, shader_mode_pulses_and_a_held_time_gives_one_picture) {
+    Gw2Dat& dat = dat_or_skip();
+    FullView view;
+    if (!view.up) SKIP_NO_DEVICE("no D3D11 device");
+    const auto model = ::load_model_by_fileid(dat, 2594040, ModelLoadOptions{});
+    if (!model) SKIP_NO_DATA("this Gw2.dat has no model 2594040");
+    r::set_model(*model);
+    const auto at = [&](float seconds) {
+        r::set_time_pin(seconds);
+        return view.shot(r::RenderMode::GameShader);
+    };
+    const auto light = [](const std::vector<uint8_t>& shot) {
+        double sum = 0;
+        for (const uint8_t byte : shot) sum += byte;
+        return sum;
+    };
+    const auto low = at(72.75f), high = at(77.25f);
+    CHECK(light(high) > light(low) * 1.1);
+    CHECK(at(72.75f) == low);
+    CHECK(at(77.25f) == high);
+}
+
+// What stood black in Shader and never in the game: Sunrise's blade, a cubemap of its own; a dagger whose cubemap
+// also reads as a flat picture; a thing that takes its brightness from the model's own colour; and a khopesh inside
+// a hull that paints nothing.
+CM_TEST(gw2bgfx_reload, shader_mode_has_no_black_blades) {
+    Gw2Dat& dat = dat_or_skip();
+    FullView view;
+    if (!view.up) SKIP_NO_DEVICE("no D3D11 device");
+    for (const uint32_t file : {543946u, 1203873u, 1833358u, 3806614u}) {
+        const auto model = ::load_model_by_fileid(dat, file, ModelLoadOptions{});
+        if (!model) SKIP_NO_DATA("this Gw2.dat has no model " + std::to_string(file));
+        r::set_model(*model);
+        const std::vector<uint8_t> bmp = view.shot(r::RenderMode::GameShader);
+        size_t shown = 0, black = 0;
+        for (size_t i = 54; i + 3 <= bmp.size(); i += 3) {
+            if (std::memcmp(&bmp[i], &bmp[54], 3) == 0) continue;
+            ++shown;
+            black += bmp[i] < 6 && bmp[i + 1] < 6 && bmp[i + 2] < 6;
+        }
+        std::printf("  model %u: %zu pixels, %zu black\n", file, shown, black);
+        CHECK(shown > 500);
+        CHECK(black * 5 < shown);
+        const auto hulls = std::count_if(model->materials.begin(), model->materials.end(), [](const ModelMaterialCPU& m) { return m.paintsNothing; });
+        CHECK_EQ(hulls, file == 3806614u ? 1 : 0);
+    }
+    const auto sunrise = ::load_model_by_fileid(dat, 543946, ModelLoadOptions{});
+    CHECK(sunrise && std::any_of(sunrise->gameMaterials.begin(), sunrise->gameMaterials.end(), [](const GameMaterial& g) {
+        return std::any_of(g.samplers.begin(), g.samplers.end(), [](const GameSamplerCPU& s) { return s.isCube && s.cube && s.fileId == 221585; });
+    }));
+}
+
+// The Full look, which the windows with a small 3D view use too, painted that blade with the picture that only bends
+// the reflection: almost black.
+CM_TEST(gw2bgfx_reload, full_view_shows_the_sky_in_a_blade) {
+    Gw2Dat& dat = dat_or_skip();
+    FullView view;
+    if (!view.up) SKIP_NO_DEVICE("no D3D11 device");
+    const auto model = ::load_model_by_fileid(dat, 543946, ModelLoadOptions{});
+    if (!model) SKIP_NO_DATA("this Gw2.dat has no model 543946");
+    r::set_model(*model);
+    for (int i = 0; i < r::submesh_count(); ++i) {
+        const uint32_t mesh = r::part_slot(i);
+        const uint32_t mat = mesh < model->meshes.size() ? model->meshes[mesh].materialIndex : 0;
+        r::set_part_shown(i, mat < model->materials.size() && model->materials[mat].materialFile == 221571);
+    }
+    const auto brightness = [&](r::RenderMode mode) {
+        const std::vector<uint8_t> bmp = view.shot(mode);
+        double sum = 0;
+        size_t n = 0;
+        for (size_t i = 54; i + 3 <= bmp.size(); i += 3)
+            if (std::memcmp(&bmp[i], &bmp[54], 3) != 0) sum += bmp[i] + bmp[i + 1] + bmp[i + 2], n += 3;
+        return n > 1500 ? sum / double(n) : 0.0;
+    };
+    const double shader = brightness(r::RenderMode::GameShader), full = brightness(r::RenderMode::Full);
+    std::printf("  the blade: %.1f in Shader, %.1f in Full\n", shader, full);
+    CHECK(shader > 40);
+    CHECK(full > shader * 0.75 && full < shader * 1.33);
+}
+
+// Solid materials whose diffuse is black and whose colour is in a second picture over it: a decal by the mask's green,
+// a decal with light of its own, and a decal by its own alpha.
+CM_TEST(gw2bgfx_reload, full_view_shows_a_second_picture) {
+    Gw2Dat& dat = dat_or_skip();
+    FullView view;
+    if (!view.up) SKIP_NO_DEVICE("no D3D11 device");
+    struct Sample { uint32_t model, amat; };
+    for (const Sample& s : {Sample{2028697, 1601802}, {1201332, 56852}, {1202814, 24474}, {2242825, 511755}}) {
+        auto model = ::load_model_by_fileid(dat, s.model, ModelLoadOptions{});
+        if (!model) SKIP_NO_DATA("this Gw2.dat has no model " + std::to_string(s.model));
+        const auto brightness = [&](r::RenderMode mode) {
+            r::set_model(*model);
+            for (int i = 0; i < r::submesh_count(); ++i) {
+                const uint32_t mesh = r::part_slot(i);
+                const uint32_t mat = mesh < model->meshes.size() ? model->meshes[mesh].materialIndex : 0;
+                r::set_part_shown(i, mat < model->materials.size() && model->materials[mat].materialFile == s.amat);
+            }
+            const std::vector<uint8_t> bmp = view.shot(mode);
+            double sum = 0;
+            size_t n = 0;
+            for (size_t i = 54; i + 3 <= bmp.size(); i += 3)
+                if (std::memcmp(&bmp[i], &bmp[54], 3) != 0) sum += bmp[i] + bmp[i + 1] + bmp[i + 2], n += 3;
+            return n ? sum / double(n) : 0.0;
+        };
+        const double shader = brightness(r::RenderMode::GameShader), full = brightness(r::RenderMode::Full);
+        for (GameMaterial& g : model->gameMaterials) g.recipe.reset();   // as before: the diffuse alone
+        const double alone = brightness(r::RenderMode::Full);
+        std::printf("  model %u, material %u: %.1f in Shader, %.1f in Full, %.1f without it\n", s.model, s.amat, shader, full, alone);
+        CHECK(full > alone * 1.05);
+        if (s.amat != 511755) CHECK(full > 20);
+    }
+}
+
+// Two clips at once: a part is hidden when the clips that hide it have more than half.
+CM_TEST(gw2bgfx_reload, a_mix_shows_the_stronger_clips_parts) {
+    Gw2Dat& dat = dat_or_skip();
+    const uint32_t door = FIXTURE_ROW(dat, kDoorFileId, "MODL");
+    Surface s;
+    s.start();
+    const LightFromBelow light;
+    load(dat, door);
+    const auto model = load_model_by_fileid(dat, kDoorFileId, false);
+    CHECK(model != nullptr);
+    int unlurk = -1;
+    for (size_t i = 0; i < model->animClips.size(); ++i)
+        if (model->animClips[i].name == "Unlurk") unlurk = static_cast<int>(i);
+    CHECK(unlurk >= 0);
+    const auto panel = [](const std::vector<uint8_t>& bmp) { return mean_luma(bmp, 229, 160, 253, 200); };
+    bv::begin_pose_mix(std::make_shared<std::vector<castlemist::granny::Anim>>(model->animClips),
+                       std::make_shared<std::vector<castlemist::extract::ClipVisTracks>>(model->animClipVis));
+    bv::set_pose_mix({{unlurk, 0.5f, 0.6f, false}, {unlurk, 1.6f, 0.4f, false}}, 0, 0);   // 0.5 s: no door yet
+    CHECK(panel(shot("", 0.0f)) < 45.0);
+    bv::set_pose_mix({{unlurk, 0.5f, 0.4f, false}, {unlurk, 1.6f, 0.6f, false}}, 0, 0);
+    CHECK(panel(shot("", 0.0f)) > 90.0);
+    bv::end_pose_mix();
 }

@@ -15,6 +15,10 @@
 /// What to pick, each optional:
 ///   CASTLEMIST_SHELL_TOUR_ANIMDOCS_SEQUENCE  the sequence filter (default "summon")
 ///   CASTLEMIST_SHELL_TOUR_ANIMDOCS_EMOTE     the emote filter (default "shake")
+///   CASTLEMIST_SHELL_TOUR_ANIMDOCS_SKILL     a sequence: only its cards, then the one with the
+///                                            most triggers at Slow, normal
+///                                            and Quickness, the same second each time, held and
+///                                            as the plain clip, in a wide and the smallest window
 
 #include "shell_anim_docs.h"
 
@@ -44,8 +48,18 @@ public:
         std::filesystem::create_directories(dir, ec);
         log.open(dir / "tour.txt");
         log << std::unitbuf;
-        fit_on_screen();
-        build();
+        if (const std::string skill = env("CASTLEMIST_SHELL_TOUR_ANIMDOCS_SKILL", ""); !skill.empty()) {
+            resize(1456, 900);
+            build_skill(skill, "wide");
+            steps.push_back([this](auto done) {
+                resize(1000, 560);
+                wait_ms(500, done);
+            });
+            build_skill(skill, "small");
+        } else {
+            fit_on_screen();
+            build();
+        }
         wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; },
                    [this] {
                        log << "catalogue " << (app.cat ? app.cat->rows() : 0) << " rows, indexed "
@@ -77,6 +91,10 @@ private:
         app.ui->window().set_position(slint::PhysicalPosition({static_cast<int32_t>(work.left + 20), static_cast<int32_t>(work.top + 20)}));
         app.ui->window().set_size(slint::PhysicalSize({static_cast<uint32_t>(w), static_cast<uint32_t>(h)}));
         log << "window " << w << " x " << h << ", renderer " << (app.gpu ? "GPU" : "software") << "\n";
+    }
+    void resize(uint32_t w, uint32_t h) {
+        app.ui->window().set_maximized(false);
+        app.ui->window().set_size(slint::PhysicalSize({w, h}));
     }
     void next() {
         if (at >= steps.size()) {
@@ -120,7 +138,7 @@ private:
             });
         }, 240000);
     }
-    void shot(const char* name, std::function<void()> then) {
+    void shot(std::string name, std::function<void()> then) {
         wait_ms(700, [this, name, then] {
             std::vector<Overlay> overlays;
             Overlay o;
@@ -201,6 +219,84 @@ private:
             for (const cm::SeqChip& k : c.chips) log << "      trigger " << k.text << "\n";
             if (!c.charge.empty()) log << "      " << c.charge << "\n";
         }
+    }
+
+    /// The skill row at three speeds. The window stays where it is.
+    void build_skill(const std::string& name, const std::string& tag) {
+        const auto picture = [tag](const std::string& what) { return "skill-" + tag + "-" + what + ".png"; };
+        steps.push_back([this](auto done) {
+            app.ui->set_inspector_open(false);
+            open(pick(cm::Kind::AnimSequences, 0, 0, true), done);
+        });
+        steps.push_back([this](auto done) {
+            app.run_command("view.anim-sequences");  // the graph may be on show
+            wait_ms(1500, [this, done] { wait_docs(done); });
+        });
+        steps.push_back([this, name, picture](auto done) {
+            app.anim_docs->set_filter(name);
+            int row = app.anim_docs->seq_rows().empty() ? -1 : 0;
+            for (size_t i = 0; i < app.anim_docs->seq_rows().size(); ++i)
+                if (app.anim_docs->seq_rows()[i].name == name) row = static_cast<int>(i);
+            app.anim_docs->click_item(row);
+            report_cards();
+            shot(picture("cards"), [this, picture, done] {
+                app.ui->global<AnimDocsView>().set_cards_scroll_y(-260);  // to the first card's triggers
+                shot(picture("triggers"), done);
+            });
+        });
+        steps.push_back([this](auto done) {
+            int best = 0;
+            for (size_t i = 0; i < app.anim_docs->cards().size(); ++i)
+                if (app.anim_docs->cards()[i].chips.size() > app.anim_docs->cards()[static_cast<size_t>(best)].chips.size())
+                    best = static_cast<int>(i);
+            app.anim_docs->play_card(best);
+            wait_ms(1500, [this, done] { wait_anim([this, done] {
+                if (const cm::AnimState* s = app.anim->state())
+                    log << "  model " << s->host_file << ", clip \"" << s->clip_name << "\", " << s->duration << " s, skill "
+                        << (s->skill ? "yes" : "NO") << ", \"" << s->status << "\" \"" << s->error << "\"\n";
+                done();
+            }); });
+        });
+        const auto at_speed = [this, picture](const char* what, double speed) {
+            steps.push_back([this, picture, what, speed](auto done) {
+                if (app.anim->playing()) app.anim->toggle_play();
+                SkillBar& bar = app.anim->skill_bar();
+                bar.set_speed(speed);
+                app.anim->seek(app.anim->duration() > 0 ? 1.0f / app.anim->duration() : 0.0f, true);  // one second in
+                log << "  " << what << ": " << bar.play().facts() << " | " << bar.play().note() << " | at " << app.anim->time()
+                    << " s the clip is at " << bar.play().clip_time(app.anim->time()) << " s\n";
+                for (const cm::AnimEventRow& r : app.anim->timeline().rows)
+                    log << "    " << r.time << " " << r.kind << " " << r.name << " " << r.payload << "\n";
+                shot(picture(what), done);
+            });
+        };
+        at_speed("slow", castlemist::extract::kSlowSpeed);
+        at_speed("normal", 1.0);
+        at_speed("quick", castlemist::extract::kQuicknessSpeed);
+        // The real clock: two seconds of playing are two seconds of the skill.
+        steps.push_back([this, picture](auto done) {
+            SkillBar& bar = app.anim->skill_bar();
+            bar.set_speed(1.0);
+            bar.set_repeats(0);
+            app.anim->seek(0.0f, true);
+            const auto start = Clock::now();
+            app.anim->toggle_play();
+            wait_ms(4000, [this, picture, done, start] {
+                const cm::SkillPlay& play = app.anim->skill_bar().play();
+                log << "  held for " << std::chrono::duration<double>(Clock::now() - start).count() << " s: " << play.passes_held()
+                    << " passes of " << play.plan().onePass << " s, at " << app.anim->time() << " s\n";
+                shot(picture("held"), done);
+            });
+        });
+        steps.push_back([this, picture](auto done) {
+            app.anim->skill_bar().set_repeats(1);
+            app.anim->skill_bar().set_real(false);
+            log << "  the plain clip: " << app.anim->duration() << " s\n";
+            shot(picture("clip"), [this, done] {
+                app.anim->skill_bar().set_real(true);
+                done();
+            });
+        });
     }
 
     void build() {

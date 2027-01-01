@@ -6,6 +6,7 @@
 
 #include "test_framework.h"
 
+#include "sound_code_fixture.h"
 #include "sound_fields_fixture.h"
 
 #include "castlemist/exportgltf/sound_export.h"
@@ -273,6 +274,45 @@ CM_TEST(sound_bone, the_export_carries_the_shared_scripts_apart) {
         CHECK(doc["shared"][1]["sounds"][0]["name"] == "growl");
     }
     fs::remove_all(dir, ec);
+}
+
+// A marker whose cue is a handler carries the sounds that handler starts, for someone else's
+// character on dirt; a marker that names a sound stays as it was.
+CM_TEST(sound_bone, the_export_says_what_a_handler_starts) {
+    using namespace sound_code_fixture;
+    Code who;
+    who.word("chartype").call(GetScriptProperty).word("localplayer").equal();
+    const size_t other = who.jump_if_not();
+    who.play("lbark");
+    const size_t done = who.jump();
+    who.to_here(other);
+    who.num(0.5f).word("nbark").call(SetCue);
+    who.to_here(done);
+    who.end();
+    ex::SoundScriptView v = script({"lbark", "nbark"}, {{"hbark", who}}, {}, {{"root", 9}});
+    const ex::SoundScriptView shared = script({"growl"}, {});
+    ex::ScriptTrigger t;
+    for (const char* cue : {"hbark", "lbark", "growl", "nowhere"}) {
+        ex::ScriptMarker m;
+        m.cue = tok(cue);
+        m.time = 1.0f;
+        if (std::string(cue) == "hbark") m.handler = 0;
+        if (std::string(cue) == "lbark") m.sound = 0;
+        t.markers.push_back(m);
+    }
+    v.triggers.push_back(t);
+    json doc = {{"triggers", {{{"markers", {{{"time", 1.0}}, {{"time", 1.0}}, {{"time", 1.0}}, {{"time", 1.0}}}}}}}};
+    castlemist::exportgltf::add_sound_plays(doc, v, ex::sound_run_set(v, {{9, &shared}}));
+    const json& m = doc["triggers"][0]["markers"];
+    CHECK(m[0]["plays"].size() == 1);
+    if (m[0]["plays"].size() == 1) {
+        CHECK(m[0]["plays"][0]["name"] == "nbark");
+        CHECK(m[0]["plays"][0]["time"] == 1.5);
+        CHECK_FALSE(m[0]["plays"][0].contains("script"));
+    }
+    CHECK_FALSE(m[1].contains("plays"));
+    CHECK(m[2]["plays"].size() == 1 && m[2]["plays"][0]["script"] == 9);
+    CHECK_FALSE(m[3].contains("plays"));
 }
 
 // ------------------------------------------------------ footsteps --

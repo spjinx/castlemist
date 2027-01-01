@@ -28,7 +28,9 @@ constexpr uint32_t DDPF_ALPHA = 0x2;
 constexpr uint32_t DDPF_FOURCC = 0x4;
 constexpr uint32_t DDPF_RGB = 0x40;
 constexpr uint32_t DDPF_LUMINANCE = 0x20000;
+constexpr uint32_t DDSCAPS2_ALL_FACES = 0xFE00;   // a cubemap, and each of its six faces
 constexpr uint32_t D3D10_RESOURCE_DIMENSION_TEXTURE2D = 3;
+constexpr uint32_t D3D10_MISC_TEXTURECUBE = 0x4;
 
 #pragma pack(push, 1)
 struct DdsPixelFormat {
@@ -451,6 +453,39 @@ std::vector<uint8_t> rgba8_mip(const uint8_t* data, size_t size, const DdsTextur
             dst[3] = texture.force_opaque ? 255 : src[3];
         }
     }
+    return out;
+}
+
+std::optional<DdsCube> parse_cube(const uint8_t* data, size_t size) {
+    const std::optional<DdsInfo> info = parse_dds(data, size);
+    if (!info || info->width != info->height) return std::nullopt;
+    DdsHeader header;
+    std::memcpy(&header, data + sizeof(uint32_t), sizeof(header));
+    bool cube = (header.caps2 & DDSCAPS2_ALL_FACES) == DDSCAPS2_ALL_FACES;
+    if (header.pixel_format.four_cc == FOURCC_DX10) {
+        DdsHeaderDxt10 extra;
+        std::memcpy(&extra, data + sizeof(uint32_t) + sizeof(header), sizeof(extra));
+        cube = (extra.misc_flag & D3D10_MISC_TEXTURECUBE) && extra.array_size <= 1;
+    }
+    if (!cube) return std::nullopt;
+
+    const std::optional<BcFormat> bc = bc_format_from_dxgi(info->dxgi_format);
+    const size_t texel = bc ? 0 : info->sys_mem_pitch / info->width;
+    DdsCube out;
+    out.dxgi_format = info->dxgi_format;
+    out.size = info->width;
+    out.mip_count = std::max(1u, header.mip_map_count);
+    if (out.mip_count > 16 || (out.size >> (out.mip_count - 1)) == 0) return std::nullopt;
+    size_t offset = info->data_offset;
+    for (int face = 0; face < 6; ++face)
+        for (uint32_t level = 0; level < out.mip_count; ++level) {
+            const uint32_t edge = out.size >> level;
+            const size_t pitch = bc ? size_t(blocks_across(edge)) * bc->block_bytes : size_t(edge) * texel;
+            const size_t rows = bc ? blocks_across(edge) : edge;
+            if (offset > size || pitch > (size - offset) / rows) return std::nullopt;
+            out.levels.push_back({edge, edge, offset, pitch});
+            offset += pitch * rows;
+        }
     return out;
 }
 

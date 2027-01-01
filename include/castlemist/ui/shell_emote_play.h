@@ -53,7 +53,8 @@ struct EmotePart {
     int clip = -1;              ///< emote_parts: index into the model's clips; EmotePlay: into its carrier's
     float start = 0, span = 1;  ///< 0..1 of the variant's own bar (intro + loop + outro)
     float seconds = 0;          ///< the clip's own length, once it is decoded
-    float play = 0;             ///< how long it runs: `seconds`, or a loop's own time when that is longer
+    float play = 0;             ///< how long it runs: the rest of the clip, or a loop's own time when that is longer
+    float from = 0;             ///< seconds into the clip where it starts (the emote's start offset; the first part only)
 };
 /// The clips of a variant among a model's clip @p tokens, in playing order. Empty when
 /// the model has none. @p missing gets the names of timed parts that have no clip while

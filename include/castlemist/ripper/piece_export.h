@@ -20,6 +20,7 @@ struct PieceContext {
     Gw2Dat* dat = nullptr;                          // open archive; used from one thread only
     const composite::Composite* comp = nullptr;     // parsed Composite file
     std::string race_key;                           // API race + gender, e.g. "SylvariFemale"
+    bool keep_far_copies = false;                   // weapons and back items: keep exportgltf/far_copies.h's meshes
 };
 
 struct PieceExportResult {
@@ -29,6 +30,7 @@ struct PieceExportResult {
     std::string reason;  // why it was skipped / failed, empty on success
     uint32_t mesh = 0, texture_base = 0;
     int dyed_channels = 0;   // dyes that reached a mask and were baked
+    size_t far_copies = 0;   // far copies left out
     int undyed_channels = 0; // dyes the piece has but whose mask was missing/undecodable
 };
 

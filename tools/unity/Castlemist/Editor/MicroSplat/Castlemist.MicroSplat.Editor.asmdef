@@ -1,0 +1,29 @@
+{
+    "name": "Castlemist.MicroSplat.Editor",
+    "rootNamespace": "Castlemist",
+    "references": [
+        "Castlemist.Editor",
+        "JBooth.MicroSplat.Core",
+        "JBooth.MicroSplat.Core.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "CASTLEMIST_MICROSPLAT",
+        "__MICROSPLAT__"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.jbooth.microsplat.core",
+            "expression": "3.9.0",
+            "define": "CASTLEMIST_MICROSPLAT"
+        }
+    ],
+    "noEngineReferences": false
+}

@@ -2,6 +2,7 @@
 /// @brief The research export (G2-T10, sidecar version 2): see
 ///        castlemist/ripper/research.h.
 
+#include "castlemist/core/long_path.h"
 #include "castlemist/ripper/research.h"
 
 #include <algorithm>
@@ -21,7 +22,7 @@
 #include "castlemist/character/manifest_json.h"
 #include "castlemist/core/sha256.h"
 #include "castlemist/exportgltf/world_lods.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/face_morphs.h"
 
 #ifdef _WIN32
@@ -272,7 +273,8 @@ json research_look_record(const character::CharacterLook& look, bool saved) {
            {"pattern_color", look.pattern_color},
            {"glow_color", look.glow_color},
            {"glow_intensity", look.glow_intensity},
-           {"physique", look.physique}};
+           {"physique", look.physique},
+           {"skin_style", look.skin_style}};
     j["sliders"] = known_sliders(look.sliders, withheld);
     if (withheld) j["slidersWithheld"] = withheld;
     return j;
@@ -291,6 +293,7 @@ json research_clip_playback(uint64_t token, const std::vector<AnimatorClipUse>& 
         if (u.token != token) continue;
         list.push_back({{"stance", u.stance ? json(std::string(1, u.stance)) : json(nullptr)},
                         {"exactStance", u.exactStance},
+                        {"source", u.from == ClipFrom::None ? json(nullptr) : json(clip_from_word(u.from))},
                         {"role", u.role},
                         {"name", u.name},
                         {"loop", u.loop < 0 ? json(nullptr) : json(u.loop == 1)},
@@ -383,6 +386,7 @@ json research_sidecar(const ModelPreview& model, const AssemblyOptions& opt, con
                     {"face", opt.face},             {"hair", opt.hair}, {"beard", opt.beard},
                     {"skinStyle", opt.skin_style},  {"ears", opt.ears},
                     {"pattern", opt.pattern},       {"physique", opt.physique},
+                    {"npcBuild", opt.npc_build},
                     {"metres", opt.metres},         {"aquatic", opt.aquatic},
                     {"faceMorphs", opt.face_morphs}, {"faceSliders", sliders},
                     {"animations", opt.animations}, {"clipSelect", opt.clip_select.size()},
@@ -694,7 +698,7 @@ bool write_research_export(const ModelPreview& model, const std::string& glb_pat
     const fs::path side_file = from_utf8(research_sidecar_path(glb_path));
     const std::string glb_name = to_utf8(glb_file), side_name = to_utf8(side_file);
     std::error_code ec;
-    if (glb_file.has_parent_path()) fs::create_directories(glb_file.parent_path(), ec);
+    if (glb_file.has_parent_path()) core::make_dirs(glb_file.parent_path(), ec);
 
     std::random_device rd;
     char tag[32];

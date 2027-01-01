@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "castlemist/native/granny_pose.hpp"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::ripper {
 namespace {
@@ -63,7 +65,8 @@ int find_joint(const ModelPreview& m, const std::string& name) {
     return -1;
 }
 
-// Appends src's textures, materials and game materials (indices shifted) and returns the material offset.
+// Appends src's textures, materials and game materials (indices shifted) and returns the material offset. The game
+// materials stay side by side with the materials (the views find both by position): the character's atlas has none.
 uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
     const int tex_off = static_cast<int>(dst.textures.size());
     const uint32_t mat_off = static_cast<uint32_t>(dst.materials.size());
@@ -81,6 +84,13 @@ uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
         m.index += mat_off;
         dst.materials.push_back(std::move(m));
     }
+    // The views go by place: gameMaterials runs parallel to materials. A character's own atlas material has none, and
+    // every weapon after it was drawn with the shader of the material before its own.
+    if (!src.gameMaterials.empty())
+        while (dst.gameMaterials.size() < mat_off) {
+            const uint32_t at = static_cast<uint32_t>(dst.gameMaterials.size());
+            dst.gameMaterials.emplace_back().index = at;
+        }
     for (GameMaterial g : src.gameMaterials) {
         g.index += mat_off;
         for (GameSamplerCPU& s : g.samplers)
@@ -88,6 +98,12 @@ uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
         dst.gameMaterials.push_back(std::move(g));
     }
     return mat_off;
+}
+
+// A mesh's material after append_materials. One past the end of its own model's is no material at all (an editor's
+// helper mesh) and stays that, whatever is added after it.
+uint32_t joined_material(uint32_t own, const ModelPreview& src, uint32_t mat_off) {
+    return own < src.materials.size() ? own + mat_off : std::numeric_limits<uint32_t>::max();
 }
 
 void add_totals(ModelPreview& dst, const ModelMeshCPU& mesh) {
@@ -278,7 +294,7 @@ bool attach_skinned(ModelPreview& dst, const ModelPreview& src, const std::strin
 
     const uint32_t mat_off = append_materials(dst, src);
     for (ModelMeshCPU mesh : src.meshes) {
-        mesh.materialIndex += mat_off;
+        mesh.materialIndex = joined_material(mesh.materialIndex, src, mat_off);
         const bool rigid = !mesh.hasSkin;
         mesh.hasSkin = true;
         for (GVertex& v : mesh.vertices) {
@@ -307,6 +323,89 @@ bool attach_skinned(ModelPreview& dst, const ModelPreview& src, const std::strin
         take_out_size(dst, first_joint, resized, skinned);
     }
     return true;
+}
+
+size_t move_sockets(ModelPreview& m, const std::vector<castlemist::model::BoneOffset>& moves) {
+    const size_t n = m.joints.size();
+    std::vector<const castlemist::model::BoneOffset*> own(n, nullptr);
+    size_t moved = 0;
+    for (size_t j = 0; j < n && !moves.empty(); ++j) {
+        const uint64_t token = castlemist::model::tokenizeBoneName(m.joints[j].name);
+        for (const castlemist::model::BoneOffset& o : moves)
+            if (o.bone == token) own[j] = &o;
+        moved += own[j] != nullptr;
+    }
+    if (!moved) return 0;
+    std::vector<Mat> was(n);
+    for (size_t j = 0; j < n; ++j) was[j] = inverse(load(m.joints[j].invWorld));
+    std::vector<std::optional<Mat>> now(n);   // bone -> model; what does not move keeps its bytes
+    const auto place = [&](auto&& self, size_t j) -> const Mat& {
+        if (now[j]) return *now[j];
+        const int p = m.joints[j].parent;
+        const bool child = p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j;
+        const Mat above = child ? self(self, static_cast<size_t>(p)) : Mat{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        if (!own[j] && (!child || above == was[static_cast<size_t>(p)])) return *(now[j] = was[j]);
+        Mat local = child ? mul(was[j], load(m.joints[static_cast<size_t>(p)].invWorld)) : was[j];
+        if (own[j]) {
+            ModelJoint turn;
+            std::copy_n(own[j]->turn, 4, turn.localQuat);
+            const double at[3] = {local[12], local[13], local[14]};
+            local[12] = local[13] = local[14] = 0;
+            local = mul(local_matrix(turn), local);
+            for (int k = 0; k < 3; ++k) local[12 + k] = at[k] + own[j]->move[k];
+        }
+        return *(now[j] = mul(local, above));
+    };
+    for (size_t j = 0; j < n; ++j) place(place, j);
+    for (size_t j = 0; j < n; ++j) {
+        ModelJoint& joint = m.joints[j];
+        if (own[j]) {
+            for (int k = 0; k < 3; ++k) joint.localPos[k] += own[j]->move[k];
+            castlemist::model::turn_bone(*own[j], joint.localQuat);
+        }
+        if (*now[j] == was[j]) continue;
+        const Mat inv = inverse(*now[j]);
+        for (int k = 0; k < 16; ++k) joint.invWorld[k] = static_cast<float>(inv[static_cast<size_t>(k)]);
+        for (int k = 0; k < 3; ++k) joint.pos[k] = static_cast<float>((*now[j])[static_cast<size_t>(12 + k)]);
+    }
+    for (granny::Anim& clip : m.animClips)
+        for (granny::Track& t : clip.tracks)
+            for (size_t j = 0; j < n; ++j) {
+                if (!own[j] || m.joints[j].name != t.name) continue;
+                if (t.pos.dim == 3)
+                    for (size_t i = 0; i < t.pos.controls.size(); ++i) t.pos.controls[i] += own[j]->move[i % 3];
+                if (t.ori.dim == 4)
+                    for (size_t i = 0; i + 3 < t.ori.controls.size(); i += 4) castlemist::model::turn_bone(*own[j], &t.ori.controls[i]);
+                break;
+            }
+    return moved;
+}
+
+void size_sockets(ModelPreview& m, const std::vector<std::string>& names, float size) {
+    if (!(size > 0) || std::fabs(size - 1) < 1e-4f) return;
+    // By joint: how much its own size changes, and how much what its parent's axes measure does.
+    const size_t n = m.joints.size();
+    std::vector<float> own(n, 1), under(n, 1);
+    for (size_t j = 0; j < n; ++j)
+        if (std::find(names.begin(), names.end(), m.joints[j].name) != names.end()) own[j] = size;
+    for (size_t j = 0; j < n; ++j)
+        if (const int p = m.joints[j].parent; p >= 0 && static_cast<size_t>(p) < n && own[static_cast<size_t>(p)] != 1) under[j] = 1 / size;
+    for (size_t j = 0; j < n; ++j) {
+        ModelJoint& joint = m.joints[j];
+        if (own[j] != 1)   // model -> bone: the bone's axes are longer, what is measured in them smaller
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 3; ++col) joint.invWorld[row * 4 + col] /= own[j];
+        for (float& v : joint.localScale) v *= own[j] * under[j];
+        for (float& v : joint.localPos) v *= under[j];
+    }
+    for (granny::Anim& clip : m.animClips)
+        for (granny::Track& t : clip.tracks)
+            for (size_t j = 0; j < n; ++j) {
+                if (m.joints[j].name != t.name) continue;
+                for (float& v : t.sca.controls) v *= own[j] * under[j];
+                for (float& v : t.pos.controls) v *= under[j];
+                break;
+            }
 }
 
 bool pose_at_rest(ModelPreview& m, const granny::Anim& clip, float t) {
@@ -437,13 +536,14 @@ bool pose_at_rest(ModelPreview& m, const granny::Anim& clip, float t) {
     return true;
 }
 
-size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
+size_t merge_into(ModelPreview& dst, const ModelPreview& src, bool even_bones) {
     const size_t first = dst.meshes.size();
     if (dst.joints.empty()) {
         dst.joints = src.joints;
         dst.skeletonVersion = src.skeletonVersion;
         dst.skeletonType = src.skeletonType;
         dst.externalSkeletonRef = src.externalSkeletonRef;
+        dst.rigProps = src.rigProps;
     }
 
     // src joint index -> dst joint index, appending the ones dst lacks in src
@@ -457,6 +557,9 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
         auto it = by_name.find(src.joints[i].name);
         if (it != by_name.end()) {
             remap[i] = it->second;
+            // How the bone swings: as the body has it, unless this piece has its own say.
+            std::shared_ptr<const castlemist::model::SpringBone>& had = dst.joints[static_cast<size_t>(it->second)].spring;
+            if (const auto& own = src.joints[i].spring; own && (own->own || !had)) had = own;
             continue;
         }
         ModelJoint j = src.joints[i];
@@ -473,7 +576,7 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
                 for (int k = 0; k < 3; ++k) other_size |= std::fabs(j.localScale[k * 4] - was[k * 4]) > 1e-3f;
             }
         }
-        resized.push_back(other_size);
+        resized.push_back(other_size || even_bones);
         remap[i] = static_cast<int>(dst.joints.size());
         by_name.emplace(j.name, remap[i]);
         dst.joints.push_back(std::move(j));
@@ -481,7 +584,7 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
 
     const uint32_t mat_off = append_materials(dst, src);
     for (ModelMeshCPU mesh : src.meshes) {
-        mesh.materialIndex += mat_off;
+        mesh.materialIndex = joined_material(mesh.materialIndex, src, mat_off);
         if (!remap.empty())
             for (GVertex& v : mesh.vertices)
                 for (uint32_t& b : v.bidx)
@@ -500,10 +603,10 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
     return first;
 }
 
-size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::string& joint) {
+size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::string& joint, bool even_bones) {
     const int sj = find_joint(src, joint);
     const int bj = find_joint(dst, joint);
-    if (sj < 0 || bj < 0) return merge_into(dst, src);
+    if (sj < 0 || bj < 0) return merge_into(dst, src, even_bones);
     // Turned and moved, never resized: a joint with a scaled bind (the Springer Kit's holster
     // made it 20 times wider, 2026-12-21) must not scale the piece.
     Mat t = attach_transform(src, sj, dst, bj);
@@ -515,7 +618,7 @@ size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::stri
             for (int k = 0; k < 3; ++k) a[k] -= d * b[k];
         }
         const double len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-        if (!(len > 1e-9) || !std::isfinite(len)) return merge_into(dst, src);  // no usable frame
+        if (!(len > 1e-9) || !std::isfinite(len)) return merge_into(dst, src, even_bones);  // no usable frame
         for (int k = 0; k < 3; ++k) a[k] /= len;
     }
     const Mat from = inverse(load(src.joints[static_cast<size_t>(sj)].invWorld));
@@ -525,7 +628,7 @@ size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::stri
             (from[12] * t[static_cast<size_t>(k)] + from[13] * t[4 + static_cast<size_t>(k)] + from[14] * t[8 + static_cast<size_t>(k)]);
     double off = 0;
     for (int i = 0; i < 16; ++i) off = std::max(off, std::fabs(t[i] - (i % 5 == 0 ? 1.0 : 0.0)));
-    if (off < 1e-4) return merge_into(dst, src);  // already there
+    if (off < 1e-4) return merge_into(dst, src, even_bones);  // already there
 
     ModelPreview moved = src;
     const Mat t_inv = inverse(t);
@@ -543,21 +646,21 @@ size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::stri
         const int dp = find_joint(dst, src.joints[static_cast<size_t>(j.parent)].name);
         if (dp >= 0) set_local(j, mul(world, load(dst.joints[static_cast<size_t>(dp)].invWorld)));
     }
-    return merge_into(dst, moved);
+    return merge_into(dst, moved, even_bones);
 }
 
 bool attach_rigid(ModelPreview& dst, const ModelPreview& weapon, const std::string& weapon_joint,
                   const std::string& body_joint) {
     const int wj = find_joint(weapon, weapon_joint);
     const int bj = find_joint(dst, body_joint);
-    if (wj < 0 || bj < 0) return false;
+    if ((wj < 0 && !weapon_joint.empty()) || bj < 0) return false;
 
     // Weapon model space -> weapon point space -> body model space.
-    const Mat t = attach_transform(weapon, wj, dst, bj);
+    const Mat t = wj >= 0 ? attach_transform(weapon, wj, dst, bj) : inverse(load(dst.joints[static_cast<size_t>(bj)].invWorld));
 
     const uint32_t mat_off = append_materials(dst, weapon);
     for (ModelMeshCPU mesh : weapon.meshes) {
-        mesh.materialIndex += mat_off;
+        mesh.materialIndex = joined_material(mesh.materialIndex, weapon, mat_off);
         mesh.hasSkin = true;
         for (GVertex& v : mesh.vertices) {
             transform_vertex(t, v);

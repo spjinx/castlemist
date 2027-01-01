@@ -13,6 +13,8 @@
 
 import { Theme, Glyph } from "theme.slint";
 import { PanelScroll } from "scrolling.slint";
+import { VariantsView, VariantsBox } from "variants.slint";
+import { TabStop } from "widgets.slint";
 
 export struct ControlItem {
     label: string,
@@ -163,12 +165,34 @@ export struct SimilarItem {
 // The Inspect panel's similar models (src/shell/shell_similar.cpp).
 export global SimilarView {
     in-out property <bool> open: false; // closed, nothing is searched
+    out property <length> picture-side: 60px;   // C++ makes the pictures as large
     in property <string> title;
     in property <[SimilarItem]> rows;
     in property <string> more;          // "" when every one is listed
+    in property <bool> can-update;      // a newer index would have them
+    callback update-index();
     in-out property <int> jump;         // counted up: scroll to the section
     callback opened(int);
     callback more-rows();
+}
+
+// A map the model on show stands on.
+export struct ModelMapItem {
+    name: string,
+    count: string,
+    guess: bool,        // the developers' word for the map, not the game's name
+}
+
+// The Inspect panel's maps of the model (src/shell/shell_model_maps.cpp).
+export global ModelMapsView {
+    in-out property <bool> open: true;
+    in property <string> count;         // of the maps, beside the heading; "" while not known
+    in property <string> text;          // in place of the maps: it stands on none, and what uses it
+    in property <[ModelMapItem]> rows;
+    in property <string> more;          // "" when every one is listed
+    callback opened(int);
+    callback more-rows();
+    callback find();
 }
 
 // One part (submesh) of the model on show.
@@ -213,6 +237,18 @@ export global ModelShapesView {
     callback show-more();
 }
 
+// The Inspect panel's Rider part (src/shell/shell_riders.cpp).
+export global ModelRiderView {
+    in property <bool> offered;         // the model on show has a seat
+    in property <string> who;           // "" for nobody
+    in property <bool> seats-known;     // it has more than one
+    in property <bool> all-seats: true;
+    in property <bool> busy;
+    in property <string> note;
+    callback who-open(length, length);
+    callback seats(bool);               // true: all of them
+}
+
 // The animation strip's speed and sounds (src/shell/shell_model_play.cpp).
 export global ModelPlayView {
     in property <string> speed-label: "1\u{00D7}";
@@ -220,18 +256,88 @@ export global ModelPlayView {
     in property <bool> sounds-on;
     in property <int> volume: 50;
     in property <string> note;          // "3 sounds in this clip"
+    in property <string> ground: "Dirt";   // what the model walks on, for its sounds
+    in property <bool> weapon;          // a weapon skin with sounds of its own
+    in property <bool> steps;           // a creature whose files name no footsteps
+    in property <bool> steps-on;        // it gets some all the same
     callback speed-open(length, length);
     callback sounds-toggled();
     callback volume-moved(int);
+    callback ground-open(length, length);
+    callback steps-toggled();
+    callback weapon-drawn(bool);        // false: put away
+}
+
+// The toolbar's "Look at camera" (src/shell/shell_model_play.cpp).
+export global ModelLookView {
+    in property <bool> ok;
+    in property <bool> on;
+    in property <string> note;          // why it is greyed out, or why the model does not turn
+    in-out property <bool> asked;       // the mouse is on it
+    callback toggled();
+}
+
+// The toolbar's "Ground" and its line of sliders (src/shell/shell_model_play.cpp).
+export global ModelGroundView {
+    in property <bool> ok;
+    in property <bool> on;
+    in property <string> note;          // why it is greyed out
+    in property <int> slope;            // degrees
+    in property <int> turn;             // degrees
+    in property <int> step;             // units
+    callback toggled();
+    callback moved(int, int, int);      // slope, turn, step
+}
+
+// The inspector's "Swinging parts" (src/shell/shell_model_play.cpp).
+export global ModelSwingView {
+    in property <bool> ok;              // the model has bones that swing
+    in property <bool> on: true;
+    callback toggled();
+}
+
+// The inspector's "Wind" (src/shell/shell_model_play.cpp).
+export global ModelWindView {
+    in property <bool> ok;              // the model is a plant
+    in property <bool> on: true;
+    callback toggled();
+}
+
+// The toolbar's Photo button (src/shell/shell_model_play.cpp).
+export global ModelPhotoView {
+    in property <bool> ok;              // there is a model to take a picture of
+    callback open();
+}
+
+// The toolbar's Portrait button (src/shell/shell_model_play.cpp).
+export global ModelPortraitView {
+    in property <bool> shown;           // the model has a place for the camera
+    in property <bool> ok;
+    in property <bool> on;              // the view is there
+    in property <bool> more;            // another press takes the other side
+    callback pressed();
+}
+
+// The toolbar's Pose button (src/shell/shell_model_play.cpp).
+export global ModelPoseView {
+    in property <bool> ok;              // the model has bones to bend
+    in property <bool> on;              // the user bent it
+    callback open();
 }
 
 export global VGlyph {
+    out property <string> portrait: "\u{E77B}";
+    out property <string> pose: "\u{E805}";
     out property <string> play: "\u{E768}";
     out property <string> pause: "\u{E769}";
     out property <string> stop: "\u{E71A}";
     out property <string> grid: "\u{E80A}";
     out property <string> skeleton: "\u{E77B}";
     out property <string> reset: "\u{E72C}";
+    out property <string> photo: "\u{E722}";
+    out property <string> eye: "\u{E890}";
+    out property <string> ground: "\u{E805}";
+    out property <string> combat: "\u{E945}";
     out property <string> zoom-in: "\u{E8A3}";
     out property <string> zoom-out: "\u{E71F}";
     out property <string> rotate: "\u{E7AD}";
@@ -288,6 +394,7 @@ export component ToolButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
+    TabStop { enabled: root.enabled; pressed => { root.clicked(); } }
 }
 
 // A thin vertical rule between toolbar groups.
@@ -331,6 +438,7 @@ export component ChoiceButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height); }
     }
+    TabStop { enabled: root.enabled; pressed => { root.open(root.absolute-position.x, root.absolute-position.y + root.height); } }
 }
 
 // A slider: `moved(v, false)` while dragged, `moved(v, true)` when let go or clicked.
@@ -474,6 +582,90 @@ component ViewToggles inherits HorizontalLayout {
     }
 }
 
+component LookButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.eye;
+    text: root.compact ? "" : "Look at camera";
+    enabled: ModelLookView.ok;
+    checked: ModelLookView.on;
+    tip: ModelLookView.note == "" ? "Look at camera: the head and body turn to you, as in the game" : "Look at camera: " + ModelLookView.note;
+    clicked => { ModelLookView.toggled(); }
+    // Over the button's own area, which feels nothing while it is greyed out.
+    TouchArea {
+        enabled: !root.enabled;
+        changed has-hover => { ModelLookView.asked = self.has-hover; }
+    }
+}
+
+component PoseButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.pose;
+    text: root.compact ? "" : "Pose";
+    enabled: ModelPoseView.ok;
+    checked: ModelPoseView.on;
+    tip: ModelPoseView.ok ? "Pose: stop at this moment and bend the model yourself" : "Pose: this model has no bones to bend";
+    clicked => { ModelPoseView.open(); }
+}
+
+component GroundButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.ground;
+    text: root.compact ? "" : "Ground";
+    enabled: ModelGroundView.ok;
+    checked: ModelGroundView.ok && ModelGroundView.on;
+    tip: ModelGroundView.note == "" ? "Ground: tilt the ground, and the feet stand on it as in the game" : "Ground: " + ModelGroundView.note;
+    clicked => { ModelGroundView.toggled(); }
+}
+
+// How the ground lies: its slope, which way it goes up, and a step under the left foot.
+export component GroundSliders inherits HorizontalLayout {
+    in property <int> slope;
+    in property <int> turn;
+    in property <int> step;
+    callback moved(int, int, int);
+    height: 28px;
+    spacing: 8px;
+    Text { width: 62px; text: "Slope " + root.slope + "\u{B0}"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Slider { value: root.slope; max: 45; tip: "How steep the ground is"; moved(v, final) => { root.moved(v, root.turn, root.step); } }
+    }
+    Text { width: 62px; text: "Turn " + root.turn + "\u{B0}"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Slider { value: root.turn / 15; max: 23; tip: "Which way the ground goes up: 0 is ahead, 90 is to the left"; moved(v, final) => { root.moved(root.slope, v * 15, root.step); } }
+    }
+    Text { width: 52px; text: "Step " + root.step; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Slider { value: root.step; max: 20; tip: "A step under the left foot, in inches"; moved(v, final) => { root.moved(root.slope, root.turn, v); } }
+    }
+}
+
+component PhotoButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.photo;
+    text: root.compact ? "" : "Photo";
+    enabled: ModelPhotoView.ok;
+    tip: "Photo mode: pose, light and save a picture";
+    clicked => { ModelPhotoView.open(); }
+}
+
+component PortraitButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.portrait;
+    text: root.compact ? "" : "Portrait";
+    enabled: ModelPortraitView.ok;
+    checked: ModelPortraitView.on;
+    tip: !ModelPortraitView.ok ? "Portrait: not with the levels side by side"
+        : ModelPortraitView.on && ModelPortraitView.more ? "Portrait: press again for the other side. Reset view goes back"
+        : "Portrait: the head, as the game shows it when you talk. Photo saves it";
+    clicked => { ModelPortraitView.pressed(); }
+}
+
 component ResetViewButton inherits ToolButton {
     in property <bool> compact;
     glyph: VGlyph.reset;
@@ -486,16 +678,30 @@ export component ModelToolbar inherits Rectangle {
     // The view's width, set by the shell from the pane's own (never from this bar's: a loop).
     in property <length> room: 1000px;
     callback click(int);
-    // Narrow: Grid, Skeleton and Reset view show their glyphs only (with tooltips).
-    property <bool> compact: root.room < 600px;
-    // Narrower: the buttons go on two or three lines, so none is cut off.
-    property <int> lines: root.room >= 440px ? 1 : root.room >= 250px ? 2 : 3;
-    height: 6px + root.lines * 34px;
+    // Narrow: Look at camera shows its glyph only, as Ground does, then Grid, Skeleton, Portrait, Pose, Photo and Reset view do too.
+    property <bool> compact: root.room < 804px + (ModelPortraitView.shown ? 86px : 0px);
+    property <length> more: ModelPortraitView.shown ? 34px : 0px;   // the Portrait button, for a model that has one
+    // Narrower: the buttons go on two to four lines, so none is cut off.
+    property <int> lines: root.room >= 538px + root.more ? 1 : root.room >= 378px + root.more ? 2 : root.room >= 224px + root.more ? 3 : 4;
+    // One line more while the model stands on a ground.
+    property <bool> ground: ModelGroundView.ok && ModelGroundView.on;
+    height: 6px + root.lines * 34px + (root.ground ? 34px : 0px);
     min-width: 0px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    if root.ground : GroundSliders {
+        x: 12px;
+        y: 6px + root.lines * 34px;
+        width: min(620px, root.room - 24px);
+        slope: ModelGroundView.slope;
+        turn: ModelGroundView.turn;
+        step: ModelGroundView.step;
+        moved(slope, turn, step) => { ModelGroundView.moved(slope, turn, step); }
+    }
     if root.lines == 1 : HorizontalLayout {
+        y: 0;
+        height: 40px;
         padding-left: 10px;
         padding-right: 10px;
         padding-top: 6px;
@@ -508,17 +714,23 @@ export component ModelToolbar inherits Rectangle {
         }
         ToolSep { }
         ViewToggles { controls: root.controls; compact: root.compact; click(id) => { root.click(id); } }
-        // Why "Game 1:1" is greyed out, or just the space before the camera reset.
+        LookButton { compact: root.room < 940px + (ModelPortraitView.shown ? 86px : 0px); }
+        GroundButton { compact: root.room < 940px + (ModelPortraitView.shown ? 86px : 0px); }
+        // Why "Game 1:1" or "Look at camera" is greyed out, or just the space before the camera reset.
         Text {
             horizontal-stretch: 1;
             min-width: 0px;
-            text: root.controls[Ctl.mode-game].applies ? root.controls[Ctl.mode-game].text : "";
+            text: ModelLookView.note != "" && (ModelLookView.asked || ModelLookView.on) ? ModelLookView.note
+                : root.controls[Ctl.mode-game].applies ? root.controls[Ctl.mode-game].text : "";
             color: Theme.muted;
             font-size: Theme.small;
             horizontal-alignment: right;
             vertical-alignment: center;
             overflow: elide;
         }
+        if ModelPortraitView.shown : PortraitButton { compact: root.compact; }
+        PoseButton { compact: root.compact; }
+        PhotoButton { compact: root.compact; }
         ResetViewButton { compact: root.compact; clicked => { root.click(Ctl.view-reset); } }
     }
     if root.lines > 1 : ModeGroup {
@@ -542,8 +754,51 @@ export component ModelToolbar inherits Rectangle {
         height: 28px;
         spacing: 2px;
         ViewToggles { controls: root.controls; compact: true; click(id) => { root.click(id); } }
+        LookButton { compact: true; }
+        GroundButton { compact: true; }
+        if root.lines < 4 && ModelPortraitView.shown : PortraitButton { compact: true; }
+        if root.lines < 4 : PoseButton { compact: true; }
+        if root.lines < 4 : PhotoButton { compact: true; }
+        if root.lines < 4 : ResetViewButton { compact: true; clicked => { root.click(Ctl.view-reset); } }
+    }
+    if root.lines == 4 : HorizontalLayout {
+        x: 8px;
+        y: 108px;
+        width: self.preferred-width;
+        height: 28px;
+        spacing: 2px;
+        if ModelPortraitView.shown : PortraitButton { compact: true; }
+        PoseButton { compact: true; }
+        PhotoButton { compact: true; }
         ResetViewButton { compact: true; clicked => { root.click(Ctl.view-reset); } }
     }
+}
+
+// What only some models have beside the sound switch, while it is on: a weapon skin's own sounds, and footsteps
+// for a creature without any.
+export component SoundExtras inherits HorizontalLayout {
+    callback used();
+    height: 28px;
+    spacing: 8px;
+    if ModelPlayView.weapon : ToolButton {
+        glyph: VGlyph.play;
+        text: "Draw";
+        tip: "Hear the skin's own sound: the weapon is drawn";
+        clicked => { root.used(); ModelPlayView.weapon-drawn(true); }
+    }
+    if ModelPlayView.weapon : ToolButton {
+        glyph: VGlyph.play;
+        text: "Put away";
+        tip: "Hear the skin's own sound: the weapon is put away";
+        clicked => { root.used(); ModelPlayView.weapon-drawn(false); }
+    }
+    if ModelPlayView.steps : ToolButton {
+        text: "Footsteps for silent creatures";
+        tip: "Not from the game files";
+        checked: ModelPlayView.steps-on;
+        clicked => { root.used(); ModelPlayView.steps-toggled(); }
+    }
+    Rectangle { horizontal-stretch: 1; min-width: 0px; }
 }
 
 // The play bar under a model. One line, or two in a narrow view: the clip and the speed, then
@@ -557,15 +812,23 @@ export component AnimationStrip inherits Rectangle {
     callback choice-open(int, length, length);
     property <bool> volume-on: ModelPlayView.has-sounds && ModelPlayView.sounds-on;
     property <length> speed-w: 76px + (ModelPlayView.has-sounds ? 36px : 0px);   // with the sound button
-    property <bool> two: root.room < 506px + root.speed-w + (root.volume-on ? 88px : 0px);
+    property <bool> two: root.room < 506px + root.speed-w + (root.volume-on ? 200px : 0px);
     property <bool> volume-shown: root.volume-on && root.room >= 300px;
-    property <bool> note-shown: root.volume-on && !root.two && root.room >= 846px;
-    property <length> right-w: root.speed-w + (root.volume-shown ? 88px : 0px) + (root.note-shown ? 140px : 0px);
-    height: root.two ? 78px : 44px;
+    property <bool> ground-shown: root.volume-on && root.room >= 412px;
+    property <bool> note-shown: root.volume-on && !root.two && root.room >= 958px;
+    property <length> right-w: root.speed-w + (root.volume-shown ? 88px : 0px) + (root.ground-shown ? 112px : 0px) + (root.note-shown ? 140px : 0px);
+    property <bool> extras: root.volume-on && (ModelPlayView.weapon || ModelPlayView.steps);   // a line of their own
+    property <length> lines: root.two ? 78px : 44px;
+    height: root.lines + (root.extras ? 34px : 0px);
     min-width: 0px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    if root.extras : SoundExtras {
+        x: 10px;
+        y: root.lines - 2px;
+        width: max(0px, root.room - 22px);
+    }
     ChoiceButton {
         x: 10px;
         y: 8px;
@@ -638,6 +901,12 @@ export component AnimationStrip inherits Rectangle {
                 moved(v, f) => { ModelPlayView.volume-moved(v); }
             }
         }
+        if root.ground-shown : ChoiceButton {
+            width: 104px;
+            text: ModelPlayView.ground;
+            tip: "Ground: what it walks on";
+            open(x, y) => { ModelPlayView.ground-open(x, y); }
+        }
         if root.note-shown : Text {
             width: 132px;
             text: ModelPlayView.note;
@@ -646,6 +915,51 @@ export component AnimationStrip inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
+    }
+}
+
+// A model's sounds in one line: on or off, how loud, and what it walks on.
+export component SoundRow inherits HorizontalLayout {
+    in property <bool> on;
+    in property <int> volume: 50;
+    in property <string> ground;
+    in property <string> note;
+    callback toggled();
+    callback volume-moved(int);
+    callback ground-open(length, length);
+    height: 28px;
+    spacing: 8px;
+    ToolButton {
+        glyph: root.on ? VGlyph.volume : VGlyph.mute;
+        text: root.on ? "" : "Sounds";
+        tip: root.on ? "Turn the sounds off" : "Play the sounds of its moves";
+        checked: root.on;
+        clicked => { root.toggled(); }
+    }
+    if root.on : Rectangle {
+        width: 80px;
+        Slider {
+            y: 3px;
+            width: parent.width;
+            value: root.volume;
+            tip: "Sound volume";
+            moved(v, f) => { root.volume-moved(v); }
+        }
+    }
+    ChoiceButton {   // also without the sounds: the steps leave dust and prints on it
+        width: 124px;
+        text: root.ground;
+        tip: "The ground it walks on: for sounds, dust and footprints";
+        open(x, y) => { root.ground-open(x, y); }
+    }
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: root.on ? root.note : "";
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
     }
 }
 
@@ -765,7 +1079,7 @@ component SimilarRow inherits Rectangle {
         padding-right: 6px;
         spacing: 8px;
         Rectangle {
-            width: 60px;
+            width: SimilarView.picture-side;
             border-radius: Theme.radius;
             background: Theme.dark ? #4b5262 : #dde1e8;   // a middle tone: dark and pale models both show
             clip: true;
@@ -789,7 +1103,7 @@ export component InspectPanel inherits Rectangle {
     in property <[ControlItem]> controls;
     // The colour-by legend; empty while the view shows shading.
     in property <[LegendRow]> legend;
-    in-out property <[bool]> open: [true, true, true, true, true, true, true, true];
+    in-out property <[bool]> open: [true, true, true, true, true, true, true, true, true, true];
     callback click(int);
     callback set(int, int, bool);
     callback choice-open(int, length, length);
@@ -800,6 +1114,9 @@ export component InspectPanel inherits Rectangle {
         col := VerticalLayout {
             width: root.width;
             alignment: start;
+            // The looks this file holds, when it has more than one
+            if VariantsView.rows.length > 0 : SectionHead { title: "Variants"; open: root.open[9]; toggled => { root.open[9] = !root.open[9]; } }
+            if VariantsView.rows.length > 0 && root.open[9] : VariantsBox { }
             // Submeshes & LOD
             SectionHead { title: "Submeshes & LOD"; open: root.open[0]; toggled => { root.open[0] = !root.open[0]; } }
             if root.open[0] : VerticalLayout {
@@ -866,6 +1183,33 @@ export component InspectPanel inherits Rectangle {
                     ToolButton { text: ModelPartsView.more; clicked => { ModelPartsView.show-more(); } }
                 }
                 if ModelFactsView.distance != "" : FactLine { label: "Camera"; value: ModelFactsView.distance; }
+            }
+            // A mount or a chair: who sits on it
+            if ModelRiderView.offered : SectionHead { title: "Rider"; open: root.open[8]; toggled => { root.open[8] = !root.open[8]; } }
+            if ModelRiderView.offered && root.open[8] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                ChoiceButton {
+                    text: ModelRiderView.who;
+                    placeholder: "None";
+                    tip: "Rider";
+                    open(x, y) => { ModelRiderView.who-open(x, y); }
+                }
+                if ModelRiderView.seats-known : HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    Text { text: "Seats"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    ToolButton { text: "All"; checked: ModelRiderView.all-seats; clicked => { ModelRiderView.seats(true); } }
+                    ToolButton { text: "Driver"; checked: !ModelRiderView.all-seats; clicked => { ModelRiderView.seats(false); } }
+                }
+                if ModelRiderView.note != "" : Text {
+                    text: ModelRiderView.note;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
             }
             // The file's own blend shapes, each with a slider
             if ModelShapesView.title != "" : SectionHead { title: "Blend shapes"; open: root.open[7]; toggled => { root.open[7] = !root.open[7]; } }
@@ -964,10 +1308,50 @@ export component InspectPanel inherits Rectangle {
                     font-size: Theme.small;
                     wrap: word-wrap;
                 }
+                if SimilarView.can-update : HorizontalLayout {
+                    alignment: start;
+                    ToolButton { text: "Update the index"; checked: true; clicked => { SimilarView.update-index(); } }
+                }
                 for s[i] in SimilarView.rows : SimilarRow { item: s; opened => { SimilarView.opened(i); } }
                 if SimilarView.more != "" : HorizontalLayout {
                     alignment: start;
                     ToolButton { text: SimilarView.more; clicked => { SimilarView.more-rows(); } }
+                }
+            }
+            // Where it stands
+            SectionHead { title: "On these maps" + (ModelMapsView.count == "" ? "" : "  (" + ModelMapsView.count + ")"); open: ModelMapsView.open; toggled => { ModelMapsView.open = !ModelMapsView.open; } }
+            if ModelMapsView.open : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                if ModelMapsView.text != "" : Text {
+                    text: ModelMapsView.text;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                for m[i] in ModelMapsView.rows : Rectangle {
+                    height: 24px;
+                    border-radius: Theme.radius;
+                    background: map-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Its places on " + m.name + ", " + m.count;
+                    accessible-action-default => { ModelMapsView.opened(i); }
+                    map-touch := TouchArea { mouse-cursor: pointer; clicked => { ModelMapsView.opened(i); } }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        Text { horizontal-stretch: 1; min-width: 0px; text: m.name; color: m.guess ? Theme.muted : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        Text { text: m.count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    }
+                }
+                if ModelMapsView.rows.length > 0 : HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    if ModelMapsView.more != "" : ToolButton { text: ModelMapsView.more; clicked => { ModelMapsView.more-rows(); } }
+                    ToolButton { text: "Find a prop"; tip: "Every place it stands, and fly there"; clicked => { ModelMapsView.find(); } }
                 }
             }
             // Textures & Materials
@@ -989,6 +1373,23 @@ export component InspectPanel inherits Rectangle {
                     InspectToggle { item: root.controls[Ctl.textures-panel]; clicked => { root.click(Ctl.textures-panel); } }
                     InspectToggle { item: root.controls[Ctl.effects]; clicked => { root.click(Ctl.effects); } }
                     InspectToggle { item: root.controls[Ctl.cloth]; clicked => { root.click(Ctl.cloth); } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    ToolButton {
+                        text: "Swinging parts";
+                        enabled: ModelSwingView.ok;
+                        checked: ModelSwingView.ok && ModelSwingView.on;
+                        tip: ModelSwingView.ok ? "Ears, tails, capes and coat flaps swing, as in the game" : "This model has no parts that swing";
+                        clicked => { ModelSwingView.toggled(); }
+                    }
+                    if ModelWindView.ok : ToolButton {
+                        text: "Wind";
+                        checked: ModelWindView.on;
+                        tip: "A light wind, as on the game's maps: plants sway, and smoke, dust and leaves drift with it";
+                        clicked => { ModelWindView.toggled(); }
+                    }
                 }
                 HorizontalLayout {
                     alignment: start;
@@ -1140,13 +1541,13 @@ export component InspectPanel inherits Rectangle {
                 padding-bottom: 10px;
                 spacing: 2px;
                 Field {
-                    label: "Colour by";
+                    label: "Color by";
                     visible: root.controls[Ctl.color-by].applies;
                     ChoiceButton {
                         horizontal-stretch: 1;
                         text: root.controls[Ctl.color-by].text;
                         enabled: root.controls[Ctl.color-by].enabled;
-                        tip: "Colour each submesh, material or UV island in its own colour, or show the normals";
+                        tip: "Color each submesh, material or UV island in its own color, or show the normals";
                         open(x, y) => { root.choice-open(Ctl.color-by, x, y); }
                     }
                 }

@@ -33,8 +33,9 @@ std::vector<uint32_t> worn_infusions(const EquipmentTab& tab);
 /// core -> equipment tabs -> the requested tab (default: the active one) ->
 /// items -> skins -> colors -> resolve_character(). Throws ApiError, including
 /// ApiError(0, "Character has no equipment tab <n>") for a tab that doesn't exist.
+/// @p guild_emblem: when a skin is worn that shows one, one more question: the emblem of the character's guild.
 FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<int> tab,
-                            const AssetLookup& assets);
+                            const AssetLookup& assets, bool guild_emblem = true);
 
 } // namespace castlemist::character
 

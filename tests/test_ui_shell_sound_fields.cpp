@@ -6,6 +6,8 @@
 
 #include "test_framework.h"
 
+#include "echo_fixture.h"
+#include "sound_code_fixture.h"
 #include "sound_fields_fixture.h"
 
 #include "castlemist/extract/audio_view.h"
@@ -69,14 +71,13 @@ CM_TEST(shell_sound_fields, the_filter_finds_a_sound_by_its_bone) {
     CHECK(shell::script_rows(full_view(), o).empty());
 }
 
-// The row's note names the modes, and says which names are guesses.
-CM_TEST(shell_sound_fields, the_note_names_the_modes_and_marks_the_guesses) {
+CM_TEST(shell_sound_fields, the_note_names_the_modes) {
     const auto rows = shell::script_rows(full_view(), shell::ScriptRowOptions{});
     if (rows.size() != 1) { CHECK(false); return; }
     const std::string& tip = rows[0].tip;
-    CHECK(tip.find("Loops 4 times (guess)") != std::string::npos);
-    CHECK(tip.find("High priority (guess). At most 2 at once.") != std::string::npos);
-    CHECK(tip.find("Random spot nearby (guess)") != std::string::npos);
+    CHECK(tip.find("Loops 4 times") != std::string::npos);
+    CHECK(tip.find("High priority. At most 2 at once.") != std::string::npos);
+    CHECK(tip.find("Random spot around the listener.") != std::string::npos);
     CHECK(tip.find("Starts 0.5 \xE2\x80\x93 2 s into the file.") != std::string::npos);
     CHECK(tip.find("Fades in over 0.1 s, out over 0.5 s.") != std::string::npos);
     CHECK(tip.find("Channel fade 0.25 s in, 0.75 s out.") != std::string::npos);
@@ -87,10 +88,10 @@ CM_TEST(shell_sound_fields, the_note_names_the_modes_and_marks_the_guesses) {
     CHECK(tip.find("Playback mode") == std::string::npos);
     const auto plain = shell::script_rows(two_sounds(), shell::ScriptRowOptions{});
     if (plain.size() != 2) { CHECK(false); return; }
-    CHECK(plain[0].tip.find("Does not loop (guess). Lowest priority (guess).") == 0);
+    CHECK(plain[0].tip.find("Does not loop. Lowest priority. Any number at once.") == 0);
 }
 
-// The row in plain words: only what is not normal, and a guess says it is one.
+// The row in plain words: only what is not normal.
 CM_TEST(shell_sound_fields, a_row_says_how_a_sound_plays_in_plain_words) {
     ex::ScriptSound s;
     s.loopMode = 0;
@@ -98,7 +99,7 @@ CM_TEST(shell_sound_fields, a_row_says_how_a_sound_plays_in_plain_words) {
     s.channelPriority = 2;
     s.channelMax = 1;
     s.fadeIn = s.fadeOut = 0.0f;
-    CHECK_EQ(shell::script_sound_words(s), std::string());   // a quiet row; loop mode 0 is never stated as a fact
+    CHECK_EQ(shell::script_sound_words(s), std::string());   // a quiet row; the limit does not count without its flag
     s.fadeIn = 0.05f;
     CHECK_EQ(shell::script_sound_words(s), std::string());   // too short to hear as a fade
     s.fadeIn = 0.0f;
@@ -112,19 +113,29 @@ CM_TEST(shell_sound_fields, a_row_says_how_a_sound_plays_in_plain_words) {
     s.repeatTime.lo = 5.0f;
     s.repeatTime.hi = 12.0f;
     s.repeatTime.bias = 2;
-    CHECK_EQ(shell::script_sound_words(s), std::string("Repeats after 5 \xE2\x80\x93 12 s (guess)"));
+    CHECK_EQ(shell::script_sound_words(s), std::string("Plays again 5 \xE2\x80\x93 12 s after its start"));
+    s.repeatTimeFrom = 1;
+    s.flags = 8;                                         // for ever: the count does not matter
+    s.repeatCount.lo = 2.0f;
+    s.repeatCount.hi = 5.0f;
+    CHECK_EQ(shell::script_sound_words(s), std::string("Plays again 5 \xE2\x80\x93 12 s after its end"));
+    s.flags = 0;
+    CHECK_EQ(shell::script_sound_words(s), std::string("Plays again 2 \xE2\x80\x93 5 times, 5 \xE2\x80\x93 12 s after its end"));
+    s.repeatCount = {};
     s.repeatTime = {};
     s.loopMode = 1;
     s.channelPriority = 3;
     s.channelMax = 2;
+    s.flags = 0x4000;
     const std::string dot = "  \xC2\xB7  ";
-    CHECK_EQ(shell::script_sound_words(s), "Loops" + dot + "High priority (guess)" + dot + "At most 2 at once");
+    CHECK_EQ(shell::script_sound_words(s), "Loops" + dot + "High priority" + dot + "At most 2 at once");
     s.loopCount = 5;
     s.channelPriority = 2;
-    s.channelMax = 0;
-    CHECK_EQ(shell::script_sound_words(s), "Loops 5 times (guess)" + dot + "Any number at once (guess)");
-    s.loopMode = 7;
     s.channelMax = 1;
+    CHECK_EQ(shell::script_sound_words(s), "Loops 5 times" + dot + "One at a time");
+    s.flags = 0x10;                                      // endless: neither the count nor the limit counts
+    CHECK_EQ(shell::script_sound_words(s), std::string("Loops"));
+    s.loopMode = 7;
     CHECK_EQ(shell::script_sound_words(s), std::string("Loop mode 7 (meaning unknown)"));
 }
 
@@ -137,8 +148,8 @@ CM_TEST(shell_sound_fields, the_stored_fields_keep_the_raw_numbers) {
     for (const shell::ScriptRow& r : rows) {
         if (r.kind != shell::ScriptRowKind::Field) continue;
         if (r.name == "loopMode") { ++seen; CHECK_EQ(r.a, std::string("1")); CHECK_EQ(r.b, std::string("Looping")); }
-        if (r.name == "channelPriority") { ++seen; CHECK_EQ(r.a, std::string("3")); CHECK_EQ(r.b, std::string("High priority (guess)")); }
-        if (r.name == "positionMode") { ++seen; CHECK_EQ(r.a, std::string("2")); CHECK_EQ(r.b, std::string("Random spot nearby (guess)")); }
+        if (r.name == "channelPriority") { ++seen; CHECK_EQ(r.a, std::string("3")); CHECK_EQ(r.b, std::string("High priority")); }
+        if (r.name == "positionMode") { ++seen; CHECK_EQ(r.a, std::string("2")); CHECK_EQ(r.b, std::string("Random spot around the listener")); }
         if (r.name == "playbackMode" || r.name == "fileIterateMode" || r.name == "flags") ++seen;
         if (r.name == "startTimeOffset") { ++seen; CHECK_EQ(r.a, std::string("0.5 \xE2\x80\x93 2 (bias 4)")); }
     }
@@ -146,7 +157,7 @@ CM_TEST(shell_sound_fields, the_stored_fields_keep_the_raw_numbers) {
 }
 
 CM_TEST(shell_sound_fields, an_enum_label_says_guess_or_no_name) {
-    CHECK_EQ(shell::script_enum_label(ex::script_loop_mode(0)), std::string("No looping (guess)"));
+    CHECK_EQ(shell::script_enum_label(ex::script_loop_mode(0)), std::string("No looping"));
     CHECK_EQ(shell::script_enum_label(ex::script_loop_mode(1)), std::string("Looping"));
     CHECK_EQ(shell::script_enum_label(ex::script_position_mode(9)), std::string("mode 9 (no name known)"));
 }
@@ -243,8 +254,8 @@ CM_TEST(shell_sound_fields, a_script_with_steps_offers_its_grounds) {
     CHECK_EQ(g[1].label, std::string("Sand"));
     CHECK_EQ(g[1].word, std::string("snd"));
     CHECK_EQ(g[1].count, size_t(4));
-    // No sure name: the raw word.
-    CHECK_EQ(g[2].label, std::string("crm"));
+    // The name is from the long word the game has for it, ceramic01.
+    CHECK_EQ(g[2].label, std::string("Ceramic"));
     CHECK_EQ(g[2].count, size_t(2));
     // A script with no steps offers nothing.
     CHECK(shell::script_ground_choices(full_view()).empty());
@@ -273,5 +284,126 @@ CM_TEST(shell_sound_fields, a_chosen_ground_lists_and_plays_its_steps) {
     if (sound >= 0) CHECK_EQ(v.sounds[static_cast<size_t>(sound)].label, std::string("lfootlgsnd"));
     CHECK_EQ(shell::script_ground_sound(v, "snw"), -1);
     CHECK_EQ(shell::script_step_label(v, 0), std::string());
-    CHECK_EQ(shell::script_step_label(v, 6), std::string("Step on crm, large, other characters"));
+    CHECK_EQ(shell::script_step_label(v, 6), std::string("Step on Ceramic, large, other characters"));
+}
+
+// ---- echo ----
+
+CM_TEST(shell_sound_fields, the_settings_script_has_an_echo_tab) {
+    const ex::SoundScriptView v = ex::read_sound_script(echo_fixture::settings_script("cavea"), echo_fixture::echoTemplate());
+    const auto tabs = shell::script_tabs(v);
+    CHECK(!tabs.empty() && tabs.back().tab == shell::ScriptTab::Echo && tabs.back().count == 2);
+    CHECK(shell::script_summary(v).find("turns on the echo \xE2\x80\x9C" "Cave") != std::string::npos);
+    shell::ScriptRowOptions o;
+    o.tab = shell::ScriptTab::Echo;
+    const auto rows = shell::script_rows(v, o);
+    // Four headings; 2 places, 2 grounds, 2 kinds of sound, 2 groups.
+    CHECK_EQ(rows.size(), size_t(12));
+    if (rows.size() != 12) return;
+    CHECK(rows[0].kind == shell::ScriptRowKind::Heading);
+    CHECK_EQ(rows[1].name, std::string("Cave"));
+    CHECK_EQ(rows[1].chip, std::string("cavea"));
+    CHECK(rows[1].a.find("rings for 2.5 s") == 0);
+    CHECK(rows[1].tip.find("likely does not play it") != std::string::npos);
+    CHECK_EQ(rows[4].name, std::string("Stone"));
+    CHECK_EQ(rows[4].a, std::string("10 %"));
+    CHECK_EQ(rows[8].a, std::string("no echo"));       // music
+    CHECK_EQ(rows[10].a, std::string("into master"));
+    o.filter = "stone";
+    CHECK_EQ(shell::script_rows(v, o).size(), size_t(2));
+    // A script without them has no such tab.
+    CHECK(shell::script_tabs(full_view()).back().tab != shell::ScriptTab::Echo);
+}
+
+// ---- mixes, and who makes others quieter ----
+
+CM_TEST(shell_sound_fields, the_settings_script_has_a_mixes_tab) {
+    const ex::SoundScriptView v = ex::read_sound_script(echo_fixture::settings_script("cavea"), echo_fixture::echoTemplate());
+    const auto tabs = shell::script_tabs(v);
+    CHECK(tabs.size() > 2 && tabs[tabs.size() - 2].tab == shell::ScriptTab::Mixes && tabs[tabs.size() - 2].count == 3);
+    shell::ScriptRowOptions o;
+    o.tab = shell::ScriptTab::Mixes;
+    const auto closed = shell::script_rows(v, o);
+    CHECK_EQ(closed.size(), size_t(5));   // two headings, three mixes
+    if (closed.size() != 5) return;
+    CHECK_EQ(closed[1].name, std::string("Normal"));
+    CHECK_EQ(closed[1].a, std::string("when nothing else is on"));
+    CHECK_EQ(closed[2].name, std::string("Under water"));
+    CHECK_EQ(closed[2].chip, std::string("underwtr"));
+    CHECK_EQ(closed[2].a, std::string("in 1.5 s, out 1.25 s"));
+    CHECK_EQ(closed[2].b, std::string("when the camera is below the water"));
+    CHECK_EQ(closed[2].c, std::string("1 change"));
+    CHECK_EQ(closed[4].name, std::string("boss"));
+    o.expanded = {closed[2].key};
+    const auto open = shell::script_rows(v, o);
+    CHECK_EQ(open.size(), size_t(7));
+    if (open.size() != 7) return;
+    CHECK(open[3].a.find("dB softer") != std::string::npos);
+    CHECK(open[3].b.find("dull: little is left above 1,770 Hz") != std::string::npos);
+    CHECK_EQ(open[4].name, std::string("All others"));
+    o.filter = "water";
+    CHECK_EQ(shell::script_rows(v, o).size(), size_t(4));   // its heading, itself and its two lines
+}
+
+CM_TEST(shell_sound_fields, a_script_that_makes_others_quieter_says_whom) {
+    using namespace sound_code_fixture;
+    Code c, late;
+    const auto duck = [](Code& to, const char* kind, float near_m, float far_m, float near_db, float far_db) {
+        to.num(far_db).num(near_db).num(far_m).num(near_m).word(kind).call(45);
+    };
+    duck(c, "music", 15, 25, -9, 0);
+    duck(c, "ambient", 15, 25, -4, -4);
+    c.end();
+    const ex::SoundScriptView v = script({"a"}, {{"voice", c}});
+    CHECK(shell::script_tabs(v).back().tab == shell::ScriptTab::Quieter);
+    CHECK_EQ(shell::script_tabs(v).back().count, size_t(2));
+    shell::ScriptRowOptions o;
+    o.tab = shell::ScriptTab::Quieter;
+    const auto rows = shell::script_rows(v, o);
+    CHECK_EQ(rows.size(), size_t(3));
+    if (rows.size() != 3) return;
+    CHECK_EQ(rows[1].name, std::string("Music"));
+    CHECK_EQ(rows[1].a, std::string("9 dB softer"));
+    CHECK_EQ(rows[1].b, std::string("up to 15 m, as usual from 25 m on"));
+    CHECK_EQ(rows[1].c, std::string("in 2 s, out 2 s"));
+    CHECK_EQ(rows[1].tip, std::string("Set by voice"));
+    CHECK_EQ(rows[2].name, std::string("Background"));
+    CHECK_EQ(rows[2].b, std::string("at any distance"));
+    // Its numbers come while it plays: the tab says so.
+    duck(late, "music", 15, 25, 0, 0);
+    late.end();
+    const auto none = shell::script_rows(script({"a"}, {{"voice", late}}), o);
+    CHECK(none.size() == 2 && none[1].b.find("does not say") != std::string::npos);
+    CHECK(shell::script_tabs(full_view()).back().tab != shell::ScriptTab::Quieter);
+}
+
+CM_TEST(shell_sound_fields, the_scripts_own_echo_comes_first) {
+    const ex::EchoSettings e = echo_fixture::settings();
+    ex::SoundScriptView v;
+    auto places = shell::echo_choices(e, v);
+    CHECK_EQ(places.size(), size_t(2));
+    CHECK_EQ(places[0].label, std::string("Cave"));
+    v.reverbOverride = echo_fixture::tok("citya");
+    places = shell::echo_choices(e, v);
+    CHECK_EQ(places[0].label, std::string("City (from this script)"));
+    CHECK(places[0].own && !places[1].own);
+}
+
+CM_TEST(shell_sound_fields, the_echo_line_says_what_it_does) {
+    const ex::EchoSettings e = echo_fixture::settings();
+    ex::SoundScriptView v;
+    ex::ScriptSound s;
+    s.category = echo_fixture::tok("amb");
+    const float send = shell::echo_send(e, s);
+    CHECK_NEAR(ex::echo_listen_distance(e, s), 20, 1e-3);
+    CHECK_NEAR(send, 0.75 * std::pow(10.0, -0.3), 1e-4);
+    s.category = echo_fixture::tok("music");
+    CHECK_NEAR(shell::echo_send(e, s), 0, 1e-6);
+    const uint64_t cave = echo_fixture::tok("cavea");
+    CHECK_EQ(shell::echo_note(e, v, cave, 0, true), std::string("The game plays this sound without echo"));
+    CHECK(shell::echo_note(e, v, cave, send, false).find("one of the game's places") != std::string::npos);
+    CHECK(shell::echo_note(e, v, cave, send, true).find("Rings for 2.5 s") == 0);
+    CHECK(shell::echo_note(e, v, cave, send, true).find("not the same") != std::string::npos);
+    v.reverbOverride = cave;
+    CHECK(shell::echo_note(e, v, cave, send, false).find("This script turns on this echo") == 0);
 }

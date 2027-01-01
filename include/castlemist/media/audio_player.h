@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 namespace castlemist::snd {
@@ -107,8 +108,18 @@ size_t voices_playing();
 /// Stops every voice. The clip of play() goes on.
 void stop_voices();
 
+/// @p heard is called when a clip or a video with sound starts in a viewer: the music player
+/// pauses then. On the thread that starts it. {} takes it back.
+void on_clip_start(std::function<void()> heard);
+/// What play(), play_decoded(), seek() and the video player call.
+void clip_starts();
+
 /// Release the devices on shutdown.
 void shutdown();
+
+/// CASTLEMIST_SILENT=1: no sound device is opened. A clip then does not start; the Map window's sounds, a cutscene's
+/// music and the music player run on against a clock.
+bool silent();
 
 } // namespace castlemist::snd
 

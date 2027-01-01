@@ -4,7 +4,10 @@
 #include "shell_content.h"
 
 #include "shell_app.h"
+#include "tooltip_card.h"
+#include "wiki_hook.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/format/content_schema.h"
 #include "castlemist/ui/shell_bridge.h"
@@ -27,7 +30,7 @@ constexpr size_t kRowsOnScreen = 80;              // more rows than any window s
 constexpr milliseconds kKeep = std::chrono::minutes(2);
 constexpr size_t kLooseStep = SIZE_MAX;           // a file from disk is no step of the window's history
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 std::string number(size_t n) { return cm::portal_number(static_cast<int64_t>(n)); }
 std::string type_text(uint32_t type) { return cm::content_type_label(type).text; }
@@ -63,6 +66,7 @@ public:
         return v_.field_item(i);
     }
     void changed() { notify_reset(); }
+    void redraw(size_t i) { notify_row_changed(i); }
     void redraw_links() {
         for (size_t i = 0; i < row_count(); ++i)
             if (v_.fields_[i].link) notify_row_changed(i);
@@ -123,7 +127,7 @@ void ContentViewer::retire() {
     session_.reset();
     db_.reset();
     objects_.reset();
-    db_seen_ = list_seen_ = 0;
+    db_seen_ = list_seen_ = text_seen_ = 0;
     types_.clear();
     fields_.clear();
     type_items_->set_vector({});
@@ -182,6 +186,7 @@ void ContentViewer::entry_opened() {
     scroll_timer_.stop();
     history_.leave();
     open_ = false;
+    if (app_.tooltip) app_.tooltip->hide(this);
     free_timer_.start(slint::TimerMode::SingleShot, kKeep, [this] {
         if (!open_) retire();
     });
@@ -306,6 +311,16 @@ void ContentViewer::sync() {
     if (s.list_serial != list_seen_ && !s.listing) {
         list_seen_ = s.list_serial;
         push_objects();
+    }
+    if (s.text_serial != text_seen_) {
+        text_seen_ = s.text_serial;
+        if (s.texts) {
+            // Texts that did not read stay "…"; asking for them again would never end.
+            cm::put_content_texts(fields_, *s.texts);
+            for (size_t i = 0; i < fields_.size(); ++i)
+                if (fields_[i].text || fields_[i].label_text) field_model_->redraw(i);
+            push_picked();
+        }
     }
     push_list_head();
     v.set_ready(true);
@@ -436,6 +451,15 @@ void ContentViewer::push_title() {
     const auto& v = app_.ui->global<ContentView>();
     const cm::ContentKey k = history_.place().object;
     const castlemist::cntc::Object* o = db_ && k.ok() ? db_->object(k) : nullptr;
+    if (app_.wiki) {
+        cm::WikiThing thing;
+        if (o) {
+            const cm::ContentId id = cm::content_id(*db_, k);
+            if (const cm::WikiKind kind = cm::wiki_kind_of(o->type); id.data && kind != cm::WikiKind::None)
+                thing = {kind, id.value, cm::content_game_name(o->type, id.value, true).value_or(std::string())};
+        }
+        app_.wiki->pick(thing);
+    }
     v.set_has_object(o != nullptr);
     if (!o) return;
     const cm::ContentTitle t = title_of(k);
@@ -449,8 +473,15 @@ void ContentViewer::show_object() {
     const cm::ContentPlace& p = history_.place();
     const castlemist::cntc::Object* o = db_ && p.object.ok() ? db_->object(p.object) : nullptr;
     fields_ = o ? cm::content_field_rows(*db_, p.object) : std::vector<cm::ContentFieldRow>{};
+    static const cm::ContentTexts kNoTexts;
+    const auto texts = session_ ? session_->state().texts : nullptr;
+    if (auto ids = cm::put_content_texts(fields_, texts ? *texts : kNoTexts); !ids.empty()) session_->texts(std::move(ids));
     field_model_->changed();
     push_title();
+    if (app_.tooltip) {
+        if (o) app_.tooltip->show(this, o->type, {db_->pack(p.object.pack)->file_id, p.object.begin});
+        else app_.tooltip->hide(this, true);
+    }
     v.set_current_field(p.field < static_cast<int>(fields_.size()) ? p.field : -1);
     push_picked();
     // The Details panel's "Game content" follows, for the entry it is about.

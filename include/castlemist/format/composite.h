@@ -36,6 +36,10 @@ struct BlitRectSet {
 };
 
 /// One appearance component for one race/gender. fileIds are 0 when unset.
+/// CompositeFileData::flags: the first dye channel takes the character's skin colour and is no dye button (bark and
+/// leaves of Sylvari armor, Sylvari hair; docs/research/gw2-engine-body-and-gear.md section 1).
+constexpr uint8_t kSkinColorChannel = 2;
+
 struct CompositeFileData {
     uint64_t token = 0;
     uint8_t type = 0;  // piece kind: 8 boots, 9 coat, 10 gloves, 11 helm, 12 leggings, 13 aquatic helm, 14 shoulders
@@ -46,6 +50,9 @@ struct CompositeFileData {
     uint32_t mask_cut = 0, texture_base = 0, texture_normal = 0;
     uint32_t dye_flags = 0, hide_flags = 0, skin_flags = 0;
     uint8_t blit_set = 0;  // index into Composite::blit_sets
+
+    /// Whether dye channel @p c (0-3) is the player's to dye: it has a mask, and does not take the skin colour.
+    bool offers_dye(size_t c) const { return c < 4 && mask_dye[c] && !(c == 0 && (flags & kSkinColorChannel)); }
 };
 
 /// One record of a physique / face preset group (53 bytes, packed): the bone
@@ -56,6 +63,7 @@ struct BoneScaleSub {
     uint8_t flag = 0;
     float max = 0, min = 0;
     std::array<float, 9> values{};
+    bool operator==(const BoneScaleSub&) const = default;
 };
 /// A scale group of a preset (chest, hips, shoulders, legs, ... -- 5-bit packed
 /// names), its weight and its records.
@@ -63,16 +71,19 @@ struct BoneScaleGroup {
     uint64_t token = 0;
     float weight = 0;
     std::vector<BoneScaleSub> subs;
+    bool operator==(const BoneScaleGroup&) const = default;
 };
 struct MorphWeight {
     uint64_t name = 0;
     float value = 0;
+    bool operator==(const MorphWeight&) const = default;
 };
 
 /// A physique (bodyBoneScales) or face (faceBoneScales) preset.
 struct BoneScalePreset {
     std::vector<BoneScaleGroup> groups;
     std::vector<MorphWeight> morph_weights;
+    bool operator==(const BoneScalePreset&) const = default;
 };
 
 /// A variant colour (PackCompositeColorV20): five bytes.
@@ -86,7 +97,7 @@ struct VariantComponent {
 /// A race's variant: an NPC look preset (token = the look name, 5-bit packed).
 struct CompositeVariant {
     uint64_t token = 0;
-    uint32_t bone_scale_index = 0;
+    uint32_t bone_scale_index = 0;   // into Composite::bone_scales; 0xFFFFFFFF = none
     std::vector<VariantComponent> components;
     VariantColor eye, hair, hair2, pattern, skin;
     uint32_t skin_index = 0, skin_style = 0;

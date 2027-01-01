@@ -147,7 +147,7 @@ CM_TEST(world, terrain_layout_rejects_odd_sample_count) {
     auto l = castlemist::world::terrain_layout(128, 192, 32, 24 * 35 * 35 + 1);
     CHECK_FALSE(l.ok);
     CHECK_FALSE(l.why.empty());
-    auto l0 = castlemist::world::terrain_layout(128, 192, 0, 24 * 35 * 35 + 1);   // no field, nothing solves
+    auto l0 = castlemist::world::terrain_layout(128, 192, 0, 24 * 35 * 35 + 1);   // no field
     CHECK_FALSE(l0.ok);
     CHECK_FALSE(l0.why.empty());
 }
@@ -228,8 +228,8 @@ CM_TEST(world, terrain_no_rect_warns) {
 }
 
 // §3.2: with verticesPerChunkSide present, dims = chunks * segments is checked.
-// 8 x 4 dims, 2 segments, two 5 x 5 chunks: the sample count gives a 2 x 1
-// grid, which is 4 x 2 quads, not 8 x 4. No terrain, and the reason is named.
+// 8 x 4 dims are 4 x 2 chunks of 2 quads, so 200 samples; the map has only 50.
+// No terrain, and the reason is named.
 CM_TEST(world, terrain_dims_not_chunks_times_segments_warns) {
     castlemist::model::Extractor::MapTerrain t;
     t.present = true;
@@ -238,17 +238,29 @@ CM_TEST(world, terrain_dims_not_chunks_times_segments_warns) {
     t.heights.assign(50, 1.0f);
     const auto l = castlemist::world::terrain_layout(t.dimX, t.dimY, t.vertsPerChunkSide, t.heights.size());
     CHECK_FALSE(l.ok);
-    CHECK(l.why.find("not chunks 2x1 times verticesPerChunkSide 2") != std::string::npos);
+    CHECK(l.why.find("4x2 chunks of 5x5 samples, 200 in all; the map has 50") != std::string::npos);
     std::vector<std::string> warnings;
     auto terr = castlemist::world::build_terrain(t, warnings);
     CHECK_FALSE(terr.present);
     CHECK_EQ(warnings.size(), size_t(1));
-    CHECK(!warnings.empty() && warnings[0].rfind("terrain: dims 8x4 are not chunks 2x1", 0) == 0);
+    CHECK(!warnings.empty() && warnings[0].rfind("terrain: dims 8x4 are 4x2 chunks", 0) == 0);
     // The consistent map (dims 4 x 2) still lays out.
     CHECK(castlemist::world::terrain_layout(4, 2, 2, 50).ok);
-    // A chunk count that is no exact grid for the aspect is rejected (integer check):
-    // 3 chunks at 4:2 would need chunksX = sqrt(6).
+    // One chunk too many for the dims, and dims that leave a rest.
     CHECK_FALSE(castlemist::world::terrain_layout(4, 2, 2, 75).ok);
+    CHECK_FALSE(castlemist::world::terrain_layout(5, 2, 2, 50).ok);
+}
+
+// The game reads a side of 0 as 32, and refuses a map of more than 0x1000000 quads.
+CM_TEST(world, terrain_layout_side_zero_is_32_and_size_limit) {
+    const auto l = castlemist::world::terrain_layout(64, 32, 0, 2 * 35 * 35);
+    CHECK(l.ok);
+    CHECK_EQ(l.segments, 32);
+    CHECK_EQ(l.chunksX, 2);
+    CHECK_EQ(l.chunksY, 1);
+    CHECK_FALSE(castlemist::world::terrain_layout(4, 2, 0, 50).ok);   // whole chunks of 2, but not of 32
+    CHECK(castlemist::world::terrain_layout(4096, 4096, 4096, size_t{4099} * 4099).ok);
+    CHECK_FALSE(castlemist::world::terrain_layout(8192, 4096, 4096, size_t{2} * 4099 * 4099).ok);
 }
 
 // ---- terrain materials (docs/research/gw2-world-frame.md §4) ----
@@ -328,7 +340,7 @@ CM_TEST(world, terrain_material_index_out_of_range) {
     CHECK_EQ(terr.chunks[1].material.tilingCount, 0);
     CHECK_EQ(castlemist::world::ground_repeats(terr.chunks[1].material, 0), 8.0f);
     CHECK_EQ(count("terrain materials: materialFileId is loResMaterial on 2 chunks"), size_t(1));
-    CHECK_EQ(count("terrain materials: 1 chunks have a uvData"), size_t(1));
+    CHECK_EQ(count("terrain materials: 1 chunks have a moving ground texture"), size_t(1));
     CHECK_EQ(count("terrain materials: 0 chunk blend pages"), size_t(0));   // no solid pages: no line
     CHECK_EQ(terr.chunks[0].material.pickerScale, 0.0f);                   // no pages: unknown
 }
@@ -440,35 +452,38 @@ CM_TEST(world, collision_bad_indices_skipped) {
     CHECK_EQ(mentions, size_t(1));
 }
 
-// §7.1-7.2: what is kept but suspect is counted in one warning each: a
-// placement whose sequence names an animation other than animations[last],
-// a geometry with no animations, and scale 0.
+// §7.1: a placement takes the hulls of the animation its sequence names, wherever that is in
+// the list; one its geometry lacks gives none. Each doubtful case is one warning.
 CM_TEST(world, collision_suspect_placements_warned) {
     castlemist::model::Extractor::MapHavok h;
     h.present = true;
     h.hulls.resize(2);
     h.geometryAnimations = {{0, 1}, {}};
     h.animationCollisions = {{0}, {1}};
-    h.animationSequences = {100, 200};
+    h.animationSequences = {100, 0x2CDF07C8BA};   // the second: zeropose
     auto place = [](uint32_t g, bool hasSeq, uint64_t seq, float scale) {
         castlemist::model::Extractor::HavokPlacement p;
         p.geometryIndex = g; p.group = "prop"; p.hasSequence = hasSeq; p.sequence = seq; p.scale = scale;
         return p;
     };
-    h.placements = {place(0, true, 100, 1),    // names animation 0, not the last: warned
-                    place(0, true, 200, 1),    // names the last: fine
-                    place(0, false, 0, 0),     // no sequence field; scale 0: warned
+    h.placements = {place(0, true, 100, 1),    // names animation 0, not the last
+                    place(0, true, 200, 1),    // a sequence the geometry lacks: no hull, warned
+                    place(0, false, 0, 0),     // no sequence: zeropose; scale 0: warned
                     place(1, true, 100, 1)};   // geometry with no animations: warned
     castlemist::world::WorldScene scene;
     castlemist::world::build_collision(h, scene);
-    CHECK_EQ(scene.collision.instances.size(), size_t(3));
+    CHECK_EQ(scene.collision.instances.size(), size_t(2));
+    CHECK_EQ(scene.collision.instances.front().mesh, uint32_t(0));
+    CHECK_EQ(scene.collision.instances.back().mesh, uint32_t(1));
+    CHECK_EQ(castlemist::world::collision_sequence("zone", 0), uint64_t(0x83E502B9FA));
+    CHECK_EQ(castlemist::world::collision_sequence("obs", 7), uint64_t(0x2CDF07C8BA));
     auto has = [&](const char* text) {
         size_t n = 0;
         for (const auto& w : scene.warnings) n += w.find(text) != std::string::npos;
         return n;
     };
     CHECK_EQ(scene.warnings.size(), size_t(3));
-    CHECK_EQ(has("collision: 1 placements use animations[last]"), size_t(1));
+    CHECK_EQ(has("collision: 1 placements name a sequence"), size_t(1));
     CHECK_EQ(has("collision: 1 placements name a geometry with no animations"), size_t(1));
     CHECK_EQ(has("collision: 1 placements have scale 0"), size_t(1));
 }
@@ -501,17 +516,51 @@ CM_TEST(world, water_v0_warns) {
     CHECK_EQ(warnings_starting(scene, "watr: V0 not read"), size_t(1));
 }
 
-// §6: no water data means no water and no warning: nothing is invented.
-CM_TEST(world, water_absent_is_empty) {
+// A map with no watr chunk has the game's default water: a plane at height 0.
+CM_TEST(world, water_absent_is_the_default_plane) {
     castlemist::world::WorldScene scene;
-    scene.water.hasPlane = true;   // replaced, not kept
+    scene.water.planeZ = 5;   // replaced, not kept
     castlemist::world::build_water({}, scene);
-    CHECK(!scene.water.hasPlane);
+    CHECK(scene.water.hasPlane);
+    CHECK_EQ(scene.water.planeZ, 0.0f);
+    CHECK_EQ(scene.water.planeFlags, uint32_t(1));
     CHECK(!scene.water.hasHavkSurfaceZ);
     CHECK(scene.water.surfaces.empty());
     CHECK(scene.water.rivers.empty());
     CHECK(!scene.water.shore.present);
     CHECK(scene.warnings.empty());
+}
+
+// A chunk's uvData carries its third UV set along, in texture lengths a second.
+CM_TEST(world, ground_scroll_wraps_the_stored_speed) {
+    castlemist::world::TerrainMaterial m;
+    m.uvData.translation[0] = -0.25f;
+    m.uvData.translation[1] = 0.1f;
+    float o[2] = {9, 9};
+    castlemist::world::ground_scroll(m, 25, o);   // no uvData: still
+    CHECK_EQ(o[0], 0.0f);
+    CHECK_EQ(o[1], 0.0f);
+    m.hasUvData = true;
+    castlemist::world::ground_scroll(m, 25, o);
+    CHECK(std::fabs(o[0] - 0.75f) < 1e-5f);
+    CHECK(std::fabs(o[1] - 0.5f) < 1e-5f);
+    CHECK(!castlemist::world::ground_moves(m));   // slot 0 on the second set
+    m.groundUvSet[0] = 2;
+    CHECK(castlemist::world::ground_moves(m));
+}
+
+// waterFlags without bit 0: the map has no water plane, whatever its height.
+CM_TEST(world, water_flag_turns_the_plane_off) {
+    castlemist::world::WaterSources in;
+    in.watr.chunk = true;
+    in.watr.version = 1;
+    in.watr.hasSurfacesField = true;
+    in.watr.hasPlane = true;
+    in.watr.flags = 0;
+    castlemist::world::WorldScene scene;
+    castlemist::world::build_water(in, scene);
+    CHECK(!scene.water.hasPlane);
+    CHECK_EQ(warnings_starting(scene, "watr: waterFlags 0: this map has no water plane"), size_t(1));
 }
 
 // §6: the plane, havk height, surfaces, rivers and shore are copied as
@@ -569,12 +618,10 @@ CM_TEST(world, water_copies_sources_and_names_gaps) {
     CHECK_EQ(w.volumes[1].name, std::string("Pool"));
     CHECK(w.shore.present);
     CHECK_EQ(w.shore.chains.size(), size_t(1));
-    CHECK_EQ(warnings_starting(scene, "watr: waterPlaneZ has no outline"), size_t(1));
-    CHECK_EQ(warnings_starting(scene, "watr: waterFlags 3 kept as stored; meaning UNPROVEN"), size_t(1));
-    CHECK_EQ(warnings_starting(scene, "shor: 1 shore chains read with field names after T3D's SHOR.ts, UNPROVEN"),
+    CHECK_EQ(warnings_starting(scene, "shor: 1 shore chains read by the game's own field names, UNPROVEN"),
              size_t(1));
-    CHECK_EQ(warnings_starting(scene, "watr: 1 waterSurfaces"), size_t(1));
-    CHECK_EQ(warnings_starting(scene, "rive: 1 rivers"), size_t(1));
+    CHECK_EQ(warnings_starting(scene, "watr: "), size_t(0));   // the surfaces are drawn now (water_shape.h)
+    CHECK_EQ(warnings_starting(scene, "rive: "), size_t(0));
     CHECK_EQ(warnings_starting(scene, "havk: 2 waterVolumes read as stored"), size_t(1));   // WP07
     CHECK_EQ(warnings_starting(scene, "havk: 2 waterVolumes not read"), size_t(0));
     CHECK_EQ(warnings_starting(scene, "env: 6 water presets"), size_t(1));
@@ -591,6 +638,7 @@ CM_TEST(world, water_plane_havk_disagree_warns) {
     in.watr.hasSurfacesField = true;
     in.watr.hasPlane = true;
     in.watr.planeZ = 0;
+    in.watr.flags = 1;
     in.havk.hasSurfaceZ = true;
     in.havk.surfaceZ = 40;
     castlemist::world::WorldScene scene;
@@ -807,7 +855,7 @@ CM_TEST(world, terrain_materials_keep_positions_and_uvdata) {
     CHECK(mat.hasUvData);
     CHECK(std::fabs(mat.uvData.translation[1] - 0.2f) < 1e-6f);
     bool noted = false;
-    for (const auto& w : warnings) noted = noted || w.find("note §" "1.5") != std::string::npos;
+    for (const auto& w : warnings) noted = noted || w.find("1 chunks have a moving ground texture") != std::string::npos;
     CHECK(noted);
 }
 

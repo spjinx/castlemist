@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "world_lights_hlsl.h"
+#include "world_shadows_hlsl.h"
 
 namespace castlemist::render::world_shaders {
 
@@ -70,7 +71,7 @@ float4 PSMain(VSOut i) : SV_Target {
 /// t from the north). Slots: t0-t3 color, colorb, colorc, colord (sRGB view
 /// when srgbColourTextures); t4 blend page, t5 modx page; t6-t9 the normal
 /// maps (a missing one is bound flat). s0 wraps (ground), s1 clamps (pages).
-inline constexpr const char* kTerrainMat = CM_WORLD_LIGHTS_HLSL R"(
+inline constexpr const char* kTerrainMat = CM_WORLD_LIGHTS_HLSL CM_WORLD_SHADOWS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -90,6 +91,7 @@ cbuffer ChunkCB : register(b1) {
     float uSpecPower;     // terrainSpecPower
     float uAlbedoOnly;    // capture_chunk_albedo: the linear albedo, no light, fog or gamma
     float uGroundRepeats0; // repeats of colour slot 0 and its normal (the third UV set on a few shaders)
+    float2 uGroundMove0; float2 _pad5;   // how far slot 0 has flowed (ground_scroll)
 };
 
 Texture2D tColor0 : register(t0);
@@ -128,7 +130,7 @@ VSOut VSMain(VSIn i) {
     o.page = uPickerOffset + uPickerScale * i.st;
     // ground_uv: the pattern is centred on the chunk; only frac(repeats / 2) shows with wrap.
     o.grnd = i.st * uGroundRepeats - frac(uGroundRepeats * 0.5);
-    o.grnd0 = i.st * uGroundRepeats0 - frac(uGroundRepeats0 * 0.5);
+    o.grnd0 = i.st * uGroundRepeats0 - frac(uGroundRepeats0 * 0.5) + uGroundMove0;
     o.ao   = i.nao.w;
     return o;
 }
@@ -188,11 +190,12 @@ float4 PSMain(VSOut i) : SV_Target {
     float ao = lerp(1.0, i.ao, uAoStrength);
     // L.rgb: the calibrated hemisphere + sun (up is -Z; ruling P6); L.a: the sun specular.
     float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));
-    float3 Lrgb = ((hemi + uMatSunCol * saturate(dot(N, uSunDir))) * ao + worldLights(i.pos, N)) * uExposure;
+    float3 sunCol = uMatSunCol * worldSun(i.wp);
+    float3 Lrgb = max((hemi + sunCol * saturate(dot(N, uSunDir))) * ao + worldLights(i.pos, N), 0.0) * uExposure;
     float  La   = pow(saturate(dot(N, H)), uSpecPower);
     float  fres = pow(1.0 - saturate(dot(N, V)), 8.0);
     // shSunColor.w taken as 1 (UNPROVEN).
-    float3 col = alb * Lrgb + nm.a * 0.854902 * uMatSunCol * La + saturate(2.0 * mx.b - 1.0) * 0.239216 * uMatSunCol * fres;
+    float3 col = alb * Lrgb + nm.a * 0.854902 * sunCol * La + saturate(2.0 * mx.b - 1.0) * 0.239216 * sunCol * fres;
     float f = saturate((distance(i.wp, uCamPos) - uFogStart) / max(1.0, uFogEnd - uFogStart));
     col = lerp(col, uFogCol, f);
     return float4(pow(saturate(col), 1.0 / 2.2), 1.0);
@@ -266,14 +269,14 @@ float4 PSMain(VSOut i) : SV_Target {
 /// detail/light_calib.h; the ground term and exposure as kInstanced), then
 /// fog. ModelMaterialCPU::tint is not applied (model_preview's guess). Slot t0
 /// is the diffuse, s0 wraps. MatCB (b1) per draw: uUvSet picks uv0 or uv1,
-/// uUvOffset is added to it (Task 11 scroll), uAlphaMode is the WorldAlpha:
+/// uUvTurn and uUvOffset move it (tex_transform_rows), uAlphaMode is the WorldAlpha:
 ///  0 opaque; 1 clip (discard below alpha 0.25); 2 blend (out alpha = diffuse
 ///  alpha); 3, 4 additive (rgb faded by fog toward black); 5 premultiplied
 ///  (fog toward fogCol x alpha); 6, 7 multiply / 2x (castlemist's choice: the
 ///  layer's own colour, unlit, gamma-encoded like the target, fogged toward the
 ///  neutral 1 or 0.5). uTextured is always 1: untextured sub-ranges draw with
 ///  kInstanced, so the AO look stays byte-identical to Geometry.
-inline constexpr const char* kPropMat = CM_WORLD_LIGHTS_HLSL R"(
+inline constexpr const char* kPropMat = CM_WORLD_LIGHTS_HLSL CM_WORLD_SHADOWS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -289,7 +292,9 @@ cbuffer WorldCB : register(b0) {
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
     float uTextured;  float3 uTint;   // uTextured: always 1, see above (2 on a plant that takes its colour); uTint: the placement's colour, linear
+    float4 uUvTurn;
 };
+float2 MoveUv(float2 uv) { return float2(dot(uUvTurn.xy, uv), dot(uUvTurn.zw, uv)) + uUvOffset; }
 
 Texture2D tDiffuse : register(t0);
 SamplerState sWrap : register(s0);
@@ -324,7 +329,7 @@ VSOut VSMain(VSIn i) {
     o.aod  = float2(i.nao.w, distance(wp, uCamPos));
     o.wp   = wp;
     o.tint = i.tint;
-    o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
+    o.uv   = MoveUv(uUvSet != 0 ? i.uv1 : i.uv0);
     return o;
 }
 
@@ -354,7 +359,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float ao = lerp(1.0, i.aod.x, uAoStrength);
     float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));   // up is -Z
     float  ndl  = saturate(dot(N, uSunDir));
-    float3 col  = d.rgb * ((hemi + uMatSunCol * ndl) * ao + worldLights(i.pos, N)) * uExposure;
+    float3 col  = d.rgb * max((hemi + uMatSunCol * worldSun(i.wp) * ndl) * ao + worldLights(i.pos, N), 0.0) * uExposure;
     if (uAlphaMode == 3 || uAlphaMode == 4) col *= 1.0 - f;
     else if (uAlphaMode == 5) col = lerp(col, uFogCol * d.a, f);
     else col = lerp(col, uFogCol, f);
@@ -364,7 +369,7 @@ float4 PSMain(VSOut i) : SV_Target {
 )";
 
 /// @brief Skinned props (spec SkinnedPropPass): kPropMat's streams plus the
-///        SkinVtx stream (slot 2: bone indices UINT8x4, weights UNORM8x4),
+///        SkinVtx stream (slot 2: bone indices UINT16x4, weights UNORM8x4),
 ///        posed by one palette per (model, clip).
 ///
 /// This is the vertex half only; prop_skinned_source() appends kPropMat's
@@ -375,11 +380,12 @@ float4 PSMain(VSOut i) : SV_Target {
 /// 16 floats per bone from granny::skinMatrix: row-major, row-vector
 /// (p' = p P, translation in the last row). A structured buffer's float4x4
 /// loads column-major, so the matrix read is P transposed and mul(M, p)
-/// is p P. SkinCB (b2) gives the bucket's base and bone count. Weights: an
+/// is p P. SkinCB (b2) gives the bucket's base and bone count, and for props
+/// that turn to the camera the step from one instance's palette to the next. Weights: an
 /// index >= the bone count drops its weight; a sum below 1e-3 is identity
 /// (an unskinned mesh); otherwise they are renormalised (Task 7 rounds each
 /// one to 1/255, so they sum to 254..256/255).
-inline constexpr const char* kPropSkinned = CM_WORLD_LIGHTS_HLSL R"(
+inline constexpr const char* kPropSkinned = CM_WORLD_LIGHTS_HLSL CM_WORLD_SHADOWS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -395,9 +401,11 @@ cbuffer WorldCB : register(b0) {
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
     float uTextured;  float3 uTint;
+    float4 uUvTurn;
 };
+float2 MoveUv(float2 uv) { return float2(dot(uUvTurn.xy, uv), dot(uUvTurn.zw, uv)) + uUvOffset; }
 cbuffer SkinCB : register(b2) {
-    uint uPaletteBase; uint uBoneCount; uint2 _spad;
+    uint uPaletteBase; uint uBoneCount; uint uInstanceStep; uint _spad;
 };
 
 StructuredBuffer<float4x4> uPalette : register(t1);
@@ -415,6 +423,7 @@ struct VSIn {
     float4 tint: TEXCOORD3;
     uint4  bone: BLENDINDICES;
     float4 wt  : BLENDWEIGHT;
+    uint   inst: SV_InstanceID;
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -427,6 +436,7 @@ struct VSOut {
 
 VSOut VSMain(VSIn i) {
     float4 w = i.wt;
+    uint first = uPaletteBase + i.inst * uInstanceStep;
     [unroll] for (int k = 0; k < 4; ++k)
         if (i.bone[k] >= uBoneCount) w[k] = 0;
     float s = w.x + w.y + w.z + w.w;
@@ -437,7 +447,7 @@ VSOut VSMain(VSIn i) {
         float3 ap = 0, an = 0;
         [unroll] for (int k2 = 0; k2 < 4; ++k2) {
             if (w[k2] == 0) continue;
-            float4x4 M = uPalette[uPaletteBase + i.bone[k2]];   // P transposed: mul(M, v) = v P
+            float4x4 M = uPalette[first + i.bone[k2]];   // P transposed: mul(M, v) = v P
             ap += w[k2] * mul(M, float4(sp, 1.0)).xyz;
             an += w[k2] * mul((float3x3)M, n);
         }
@@ -453,7 +463,7 @@ VSOut VSMain(VSIn i) {
     o.aod  = float2(i.nao.w, distance(wp, uCamPos));
     o.wp   = wp;
     o.tint = i.tint;
-    o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
+    o.uv   = MoveUv(uUvSet != 0 ? i.uv1 : i.uv0);
     return o;
 }
 )";
@@ -480,7 +490,7 @@ VSOut VSMain(VSIn i) {
 ///    the calibrated light uMatSunCol / uMatSkyCol of the other textured passes
 ///    (ruling P6, detail/light_calib.h); hemi and the ground term as kPropMat.
 ///    Then fog and gamma as every pass; alpha = lerp(0.45, 1, fresnel).
-inline constexpr const char* kWater = R"(
+inline constexpr const char* kWater = CM_WORLD_SHADOWS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -495,7 +505,7 @@ cbuffer WorldCB : register(b0) {
 };
 cbuffer WaterCB : register(b1) {
     float2 uHeightOrigin; float2 uHeightStep;   // map xy of texel (0,0) (west, north); map units per texel (x, -y)
-    float2 uHeightSize;   float uPlaneZ; float uDepthAtt;
+    float2 uHeightSize;   float uSoftEdge; float uDepthAtt;
     float4 uShallow;      // rgb, w = uSrgb
     float4 uDeep;         // rgb, w = surfaceFresnel
     float4 uBumpM0;       // uv0 = (dot(m.xy, xy), dot(m.zw, xy)) + off.xy
@@ -528,13 +538,14 @@ float3 srgb_to_linear(float3 c) {
 
 float4 PSMain(VSOut i) : SV_Target {
     float2 xy = i.wp.xy;
-    float terrainZ = uPlaneZ;
+    float z = i.wp.z, terrainZ = z;   // the water is flat: its height is the pixel's
     if (uHasHeight != 0) {
         float2 g = float2(xy.x - uHeightOrigin.x, uHeightOrigin.y - xy.y) / uHeightStep;
         if (all(g >= 0) && all(g <= uHeightSize - 1))
             terrainZ = tHeight.SampleLevel(sClamp, (g + 0.5) / uHeightSize, 0).r;
     }
-    float mixD = uDepthAtt > 0 ? saturate((terrainZ - uPlaneZ) / uDepthAtt) : 0;
+    float mixD = uDepthAtt > 0 ? saturate((terrainZ - z) / uDepthAtt) : 0;
+    float edge = uSoftEdge != 0 && uHasHeight != 0 ? saturate((terrainZ - z) / max(uDepthAtt, 1.0)) : 1.0;
     float3 sh = uShallow.rgb, dp = uDeep.rgb;
     if (uShallow.w != 0) { sh = srgb_to_linear(sh); dp = srgb_to_linear(dp); }
     float3 base = lerp(sh, dp, mixD);
@@ -552,11 +563,12 @@ float4 PSMain(VSOut i) : SV_Target {
     float3 H = normalize(L + V);
     float fresnel = pow(max(1.0 - saturate(dot(N, V)), 1e-6), max(uDeep.w, 0.0));   // max: no pow(0, 0) NaN
     float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));   // up is -Z
-    float3 sun  = uMatSunCol * saturate(dot(N, L));
-    float3 col  = base * (hemi + sun) * uExposure + uMatSunCol * pow(saturate(dot(N, H)), uSpecPower);
+    float3 sunCol = uMatSunCol * worldSun(i.wp);
+    float3 sun  = sunCol * saturate(dot(N, L));
+    float3 col  = base * (hemi + sun) * uExposure + sunCol * pow(saturate(dot(N, H)), uSpecPower);
     float f = saturate((distance(i.wp, uCamPos) - uFogStart) / max(1.0, uFogEnd - uFogStart));
     col = lerp(col, uFogCol, f);
-    return float4(pow(saturate(col), 1.0 / 2.2), lerp(0.45, 1.0, fresnel));
+    return float4(pow(saturate(col), 1.0 / 2.2), lerp(0.45, 1.0, fresnel) * edge);
 }
 )";
 
@@ -602,6 +614,12 @@ float PSLinearDepth(float4 pos : SV_POSITION) : SV_Target {
 ///        the upper half; render_equirect smears the horizon row down), so
 ///        castlemist's choice: it fades to the horizon's mean colour (the
 ///        fog colour) within ~7 degrees under the horizon.
+///
+///        PSPlace, on a map with zones: the picture changes with the place,
+///        so it comes as the map's picture sets alone and their stars
+///        (WorldSkyImage::sets) and gets the client's brightness, sun glow,
+///        haze and star formula here (docs/research/gw2-sky.md §5, §8.5; the
+///        same as sky_bake.cpp's approx_radiance).
 inline constexpr const char* kSky = R"(
 cbuffer SkyCB : register(b0) {
     row_major float4x4 uInvViewProj;
@@ -632,6 +650,51 @@ float4 PSMain(VSOut i) : SV_Target {
     float3 c = tSky.SampleLevel(sSky, uv, 0).rgb;
     return float4(lerp(c, uHorizon.rgb, saturate(-u.y * 8.0)), 1.0);
 }
+
+cbuffer PlaceCB : register(b1) {
+    float4 uSets;         // how much of picture set 0 to 3
+    float4 uFog;          // the haze's colour; w: its density
+    float4 uSun;          // the sun's colour; w: how strongly it glows
+    float4 uSunDir;       // the way its light travels, map axes; w: the sky's brightness
+    float4 uAmbient[3];   // the light from around, per colour
+    float4 uBand;         // where the haze ends over the horizon, and how softly; the stars' density
+};
+Texture2D tSet0 : register(t1);
+Texture2D tSet1 : register(t2);
+Texture2D tSet2 : register(t3);
+Texture2D tSet3 : register(t4);
+Texture2D tStars : register(t5);
+
+float HazeAt(float up) {
+    float f = saturate((up - uBand.x) / uBand.y);
+    return (1 - f * f * (3 - 2 * f)) * uFog.w;
+}
+float4 PSPlace(VSOut i) : SV_Target {
+    const float kPi = 3.14159265358979;
+    float4 w = mul(float4(i.ndc, 1.0, 1.0), uInvViewProj);
+    float3 m = normalize(w.xyz / w.w);
+    float3 u = float3(m.x, -m.z, m.y);
+    float2 uv = float2(0.5 - atan2(u.z, u.x) / (2.0 * kPi), acos(clamp(u.y, -1.0, 1.0)) / kPi);
+    float3 T = 0;
+    if (uSets.x > 0) T += uSets.x * tSet0.SampleLevel(sSky, uv, 0).rgb;
+    if (uSets.y > 0) T += uSets.y * tSet1.SampleLevel(sSky, uv, 0).rgb;
+    if (uSets.z > 0) T += uSets.z * tSet2.SampleLevel(sSky, uv, 0).rgb;
+    if (uSets.w > 0) T += uSets.w * tSet3.SampleLevel(sSky, uv, 0).rgb;
+    T *= uSunDir.w;
+    float3 n = -m;
+    float s = dot(uSunDir.xyz, n) * 0.25 + 0.75;
+    float g = ((1 - n.z) + uSunDir.z * n.z) * s * s;
+    float3 C = lerp(float3(dot(float4(m, 1), uAmbient[0]), dot(float4(m, 1), uAmbient[1]), dot(float4(m, 1), uAmbient[2])), uSun.rgb, g);
+    float l = dot(T, float3(0.3, 0.59, 0.11));
+    float3 X = C * T + l * l * (T + C - 2 * C * T);
+    float3 c = T + uSun.w * (lerp(0.5 * X + 0.5 * T, X, g) - T);
+    c = lerp(c, uFog.rgb, HazeAt(max(-m.z, 0)));
+    if (uBand.z > 0) {
+        float3 star = tStars.SampleLevel(sSky, uv, 0).rgb;
+        c += 2 * star * star * uBand.z * (1 - HazeAt(abs(m.z)));
+    }
+    return float4(lerp(saturate(c), uHorizon.rgb, saturate(-u.y * 8.0)), 1.0);
+}
 )";
 
 /// @brief The foliage pass's vertex half (spec D6 "Draw"): kInstanced's
@@ -641,7 +704,7 @@ float4 PSMain(VSOut i) : SV_Target {
 ///        from kInstanced (AO look) or kPropMat (textured) with the discard
 ///        as its first line. The AO look's albedo is the props' (kFoliageTint
 ///        = world_view.cpp's kPropTint). Depth writes stay on; no sorting.
-inline constexpr const char* kFoliageHead = CM_WORLD_LIGHTS_HLSL R"(
+inline constexpr const char* kFoliageHead = CM_WORLD_LIGHTS_HLSL CM_WORLD_SHADOWS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -657,7 +720,9 @@ cbuffer WorldCB : register(b0) {
 cbuffer MatCB : register(b1) {
     float2 uUvOffset; float uUvSet; float uAlphaMode;
     float uTextured;  float3 uTint;
+    float4 uUvTurn;
 };
+float2 MoveUv(float2 uv) { return float2(dot(uUvTurn.xy, uv), dot(uUvTurn.zw, uv)) + uUvOffset; }
 
 Texture2D tDiffuse : register(t0);
 SamplerState sWrap : register(s0);
@@ -706,7 +771,7 @@ VSOut VSMain(VSIn i) {
     bool all = i.inst.x > 1.5;
 #ifdef FOLIAGE_TEXTURED
     o.tint = float4(all || uTextured > 1.5 ? i.inst.yzw : float3(1, 1, 1), 1.0);
-    o.uv   = (uUvSet != 0 ? i.uv1 : i.uv0) + uUvOffset;
+    o.uv   = MoveUv(uUvSet != 0 ? i.uv1 : i.uv0);
 #else
     o.tint = float4(kFoliageTint, 1.0);
     o.uv   = float2(0, 0);
@@ -767,6 +832,42 @@ VOut VSNrmSkin(VIn i){
     o.wn  = normalize(wn + float3(0, 0, 1e-6));
     o.uv  = i.uv;
     return o;
+}
+)";
+
+/// @brief How many copies kNormalGBufferInst draws in one call.
+inline constexpr int kNormalInstances = 512;
+
+/// @brief Many copies of one submesh in the light pre-pass: kNormalGBuffer's VS (detail/shaders.h) with
+///        its two matrices from a list at b1, one pair per instance, worked out the same way.
+inline constexpr const char* kNormalGBufferInst = R"(
+cbuffer Copies : register(b1) { row_major float4x4 uCopy[1024]; };   // uMVP, uModel of each
+struct VIn  { float3 pos:POSITION; float3 nrm:NORMAL; float3 tan:TANGENT; float3 bit:BITANGENT; float2 uv:TEXCOORD0; uint id:SV_InstanceID; };
+struct VOut { float4 pos:SV_POSITION; float3 wn:TEXCOORD0; float2 uv:TEXCOORD1; };
+VOut VSNrmInst(VIn i){
+    VOut o;
+    o.pos = mul(float4(i.pos, 1.0), uCopy[i.id * 2]);
+    o.wn  = normalize(mul(float4(i.nrm, 0.0), uCopy[i.id * 2 + 1]).xyz);
+    o.uv  = i.uv;
+    return o;
+}
+)";
+
+/// @brief kNormalGBuffer's PSNrm for a surface whose own normal pass cannot be drawn, in a pre-pass where the
+///        alpha is the gloss: 32 of 128, a stand-in of ours, the game's most usual number.
+inline constexpr const char* kNormalStandIn = R"(
+cbuffer CB : register(b0) {
+    row_major float4x4 uMVP; row_major float4x4 uModel;
+    float3 uLightDir; float uHasTex;
+    float4 _cbTint; float4 _cbFlags;
+    float2 _cbUnused; float uCutout; float uCutoff;
+};
+Texture2D tDiffuse : register(t0);
+SamplerState sDiffuse : register(s0);
+struct VOut { float4 pos:SV_POSITION; float3 wn:TEXCOORD0; float2 uv:TEXCOORD1; };
+float4 PSNrmGloss(VOut i) : SV_Target {
+    if (uHasTex > 0.5 && uCutout > 0.5) clip(saturate(tDiffuse.Sample(sDiffuse, i.uv).a * 2.0) - 0.5);
+    return float4(normalize(i.wn) * 0.5 + 0.5, 32.0 / 128.0);
 }
 )";
 

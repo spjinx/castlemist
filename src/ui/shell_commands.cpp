@@ -3,6 +3,8 @@
 
 #include "castlemist/ui/shell_commands.h"
 
+#include "castlemist/ui/shell_windows.h"
+
 #include "detail/app_state.h"
 
 #include <algorithm>
@@ -13,14 +15,15 @@ namespace {
 
 constexpr UINT_PTR S(int n) { return kShellCommandBase + static_cast<UINT_PTR>(n); }
 
-// One table, in menu order. Titles are plain (no '&'): the classic menu keeps its
-// own mnemonics, and the palette lists these.
-const std::vector<Command>& table() {
+// Titles are plain (no '&'): the classic menu keeps its own letter keys, and the palette
+// lists these. The windows are not here but in shell_windows.cpp.
+const std::vector<Command>& before_windows() {
     static const std::vector<Command> t = {
         // File (the classic File menu, in its order)
         {"file.open", "Open .dat...", "File", ID_FILE_OPEN, 0, "Ctrl+O"},
         {"file.open-index", "Open Index DB...", "File", ID_FILE_OPEN_INDEX, 0, ""},
         {"file.open-loose", "Open File (outside a .dat)...", "File", ID_FILE_OPEN_LOOSE, 0, ""},
+        {"file.update-index", "Update the Index", "File", ID_FILE_UPDATE_INDEX, 0, ""},
         {"file.build-index", "Build Index DB from .dat...", "File", ID_FILE_BUILD_INDEX, 0, ""},
         {"file.load-template", "Load Struct JSON (gw2_packfile.json)...", "File", ID_FILE_LOAD_TEMPLATE, 0, ""},
         {"file.load-keys", "Load String Keys (textkeys.csv)...", "File", ID_FILE_LOAD_KEYS, 0, ""},
@@ -30,20 +33,23 @@ const std::vector<Command>& table() {
         {"export.gltf", "Export glTF (Model)...", "File", ID_FILE_EXPORT_GLTF_MODEL, 0, ""},
         {"export.gltf-atlas", "Export glTF (Model, Baked UV Atlas)...", "File", ID_FILE_EXPORT_GLTF_MODEL_ATLAS, 0, ""},
         {"export.vrchat", "Export for VRChat (Model)...", "File", ID_FILE_EXPORT_VRCHAT_MODEL, 0, ""},
+        {"export.print3d", "Export for 3D Printing (.stl)...", "File", ID_FILE_EXPORT_PRINT3D, 0, ""},
+        {"export.simple-obj", "Export Simple OBJ (for RefOBJ)...", "File", ID_FILE_EXPORT_SIMPLE_OBJ, 0, ""},
         {"export.world", "Export World (Map)...", "File", ID_FILE_EXPORT_WORLD_MAP, 0, ""},
         {"export.skybox", "Export Skybox (Map)...", "File", ID_FILE_EXPORT_SKYBOX_MAP, 0, ""},
         {"export.map-sounds", "Prop and Weather Sounds in Map Exports (on / off)", "File", ID_FILE_EXPORT_MAP_SOUNDS, 0, ""},
         {"export.stars-3d", "3D Stars in Map Exports, for Unity (on / off)", "File", ID_FILE_EXPORT_STARS_3D, 0, ""},
+        {"export.map-everything", "Everything at Once in Map Exports, not a Normal Day (on / off)", "File", ID_FILE_EXPORT_MAP_ALL, 0, ""},
+        {"export.far-copies", "Keep Far Copies in Model Exports (on / off)", "File", ID_FILE_EXPORT_FAR_COPIES, 0, ""},
         {"export.unity", "Export to Unity Project...", "File", ID_FILE_EXPORT_UNITY, 0, ""},
         {"file.unity-project", "Choose Unity Project...", "File", ID_FILE_UNITY_PROJECT, 0, ""},
         {"file.exit", "Exit", "File", ID_FILE_EXIT, 0, ""},
         // View
-        {"view.texture-gallery", "Texture Gallery...", "View", ID_VIEW_TEXTURE_GALLERY, 0, ""},
-        {"view.particle-browser", "Particle Browser...", "View", ID_VIEW_PARTICLE_BROWSER, 0, ""},
         {"view.theme-dark", "Theme: Dark", "View", ID_VIEW_THEME_DARK, 0, ""},
         {"view.theme-light", "Theme: Light", "View", ID_VIEW_THEME_LIGHT, 0, ""},
         {"view.theme-custom", "Theme: Custom", "View", ID_VIEW_THEME_CUSTOM, 0, ""},
-        {"view.theme-accent", "Theme: Choose Accent Colour...", "View", ID_VIEW_THEME_ACCENT, 0, ""},
+        {"view.theme-accent", "Theme: Choose Accent Color...", "View", ID_VIEW_THEME_ACCENT, 0, ""},
+        {"shell.hotbar", "Show the hotbar", "View", 0, S(23), ""},
         {"view.tab-preview", "Show the Preview tab", "", 0, S(10), "Ctrl+1"},
         {"view.tab-structure", "Show the Structure tab", "", 0, S(11), "Ctrl+2"},
         {"view.tab-hex", "Show the Hex (decompressed) tab", "", 0, S(12), "Ctrl+3"},
@@ -51,6 +57,7 @@ const std::vector<Command>& table() {
         {"go.back", "Go back", "", 0, S(14), "Alt+Left"},
         {"go.forward", "Go forward", "", 0, S(15), "Alt+Right"},
         {"go.search", "Search names and ids", "", 0, S(16), "Ctrl+F"},
+        {"go.star", "Add the selected file to Favorites, or take it out", "", 0, S(180), "Ctrl+D"},
         {"go.open-in-map-window", "Open the selected map in the Map Window", "", 0, S(17), ""},
         {"view.anim-graph", "Show the animation graph and 3D view (anic file)", "", 0, S(40), ""},
         {"view.anim-sequences", "Show the animation sequence cards (anic file)", "", 0, S(41), ""},
@@ -61,29 +68,46 @@ const std::vector<Command>& table() {
         {"shell.save-content-xml", "Save the content database as XML...", "", 0, S(45), ""},
         {"view.cinematic-movie", "Play the cinematic's movie", "", 0, S(160), ""},
         {"view.cinematic-timeline", "Show the cinematic's timeline", "", 0, S(161), ""},
-        // Tools
-        {"tools.chat-link", "Decode Chat Link...", "Tools", ID_TOOLS_DECODE_LINK, 0, ""},
-        {"tools.character", "Character Ripper (GW2 API)...", "Tools", ID_TOOLS_CHARACTER, 0, ""},
-        {"tools.npc", "NPC catalogue...", "Tools", ID_TOOLS_NPC_CATALOGUE, 0, ""},
-        {"tools.armor-sets", "Armor sets...", "Tools", ID_TOOLS_ARMOR_SETS, 0, ""},
-        {"tools.character-editor", "Character Creation (Game 1:1)...", "Tools", ID_TOOLS_CHARACTER_EDITOR, 0, ""},
-        {"tools.download-names", "Download all game names (GW2 API, optional)", "Tools", ID_TOOLS_DOWNLOAD_NAMES, 0, ""},
-        {"tools.token-decoder", "Decode Token / Filename Bytes...", "Tools", ID_TOOLS_DECODE_TOKEN, 0, ""},
-        {"tools.map-window", "Map Window (fly / walk a map)...", "Tools", ID_TOOLS_MAP_WINDOW, 0, "Ctrl+M"},
-        {"tools.homestead", "Open homestead layout...", "Tools", ID_TOOLS_HOMESTEAD, 0, ""},
-        {"tools.whats-new", "What's new in the last game update...", "Tools", ID_TOOLS_WHATS_NEW, 0, ""},
-        {"tools.manifests", "Manifests (the game's load lists)...", "Tools", ID_TOOLS_MANIFESTS, 0, ""},
-        {"tools.setup", "Set up castlemist (game folder, template, index)...", "Tools", ID_TOOLS_SETUP, 0, ""},
-        {"tools.data-status", "Data status (is everything current?)...", "Tools", ID_TOOLS_DATA_STATUS, 0, ""},
-        // Help (the shell's own menu)
+    };
+    return t;
+}
+
+// Help is the shell's own menu: these, then its windows, then help_end().
+const std::vector<Command>& help_start() {
+    static const std::vector<Command> t = {
+        {"shell.windows", "All windows", "Help", 0, S(22), "", "start page"},
         {"shell.palette", "Command palette...", "Help", 0, S(1), "Ctrl+K"},
         {"shell.command-bar", "Run a command (> in the search bar)", "Help", 0, S(18), "Ctrl+Shift+P"},
         {"shell.cli-reference", "Command-line reference", "Help", 0, S(19), ""},
         {"shell.output", "Command output", "Help", 0, S(20), ""},
         {"shell.shortcuts", "Keyboard shortcuts", "Help", 0, S(2), ""},
+        {"shell.tour", "Short tour of Castlemist", "Help", 0, S(1170), ""},
+    };
+    return t;
+}
+
+const std::vector<Command>& help_end() {
+    static const std::vector<Command> t = {
         {"shell.classic-next", "Use the classic window next time", "Help", 0, S(3), ""},
+        {"shell.problem-report", "Problem report...", "Help", 0, S(21), ""},
         {"shell.about", "About Castlemist", "Help", 0, S(4), "F1"},
     };
+    return t;
+}
+
+// All of them, in menu order.
+const std::vector<Command>& table() {
+    static const std::vector<Command> t = [] {
+        std::vector<Command> all = before_windows();
+        const auto add = [&](const std::vector<Command>& more) { all.insert(all.end(), more.begin(), more.end()); };
+        for (const Subject s : subjects()) {
+            if (s == Subject::Help) add(help_start());
+            for (const WindowRow& w : windows())
+                if (w.subject == s) all.push_back({w.id, w.name, subject_name(s), w.legacy_id, w.shell_id, w.shortcut, w.was, w.line});
+        }
+        add(help_end());
+        return all;
+    }();
     return t;
 }
 
@@ -119,6 +143,7 @@ const Command* find_command(std::string_view id) {
 
 const Command* command_for_menu_id(UINT_PTR menu_id) {
     if (menu_id == 0) return nullptr;
+    if (menu_id == kProblemReportMenuId) return find_command("shell.problem-report");
     for (const Command& c : table())
         if (c.legacy_id == menu_id || c.shell_id == menu_id) return &c;
     // The status bar's data badge is the Data status command by another id.
@@ -164,7 +189,7 @@ std::vector<const Command*> filter_commands(std::string_view query) {
     for (const Command& c : table()) {
         ++order;
         const std::string title = lower(c.title);
-        const std::string hay = title + " " + lower(c.id) + " " + lower(c.menu);
+        const std::string hay = title + " " + lower(c.id) + " " + lower(c.menu) + " " + lower(c.also) + " " + lower(c.line);
         bool all = true;
         for (const std::string& w : q)
             if (hay.find(w) == std::string::npos) {

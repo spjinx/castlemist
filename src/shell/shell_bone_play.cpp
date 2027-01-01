@@ -5,6 +5,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 
@@ -23,7 +24,7 @@ using std::chrono::milliseconds;
 
 constexpr int kBoneViewKind = 52;  ///< ui/shell.slint, PreviewPane.kind
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 /// A slider's whole steps over [low, high]: 0.01 a step, half a degree for a turn.
 struct Scale {

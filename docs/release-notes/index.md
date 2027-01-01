@@ -12,6 +12,7 @@ What changed in each version, newest first.
 
 | Version | Released | Highlights |
 | --- | --- | --- |
+| [0.7](v0.7.0.md) | 1 Jan 2027 | mounts, skills, builds, a closet, new lists, search by picture, living maps, music |
 | [0.6.3](v0.6.3.md) | 29 Dec 2026 | dress up, infusions, photo mode, better maps, faster loading |
 | [0.6.2](v0.6.2.md) | 22 Dec 2026 | armor sets, map prop list, sound tables, better Game 1:1 |
 | [0.6.1](v0.6.1.md) | 21 Dec 2026 | VCC/ALCOM install, Character Ripper armor fixed |

@@ -28,6 +28,9 @@ uniforms every material cbuffer expects; the component order is load-bearing.
   reciprocals. Passing `(w, h, 1/w, 1/h)` makes every pixel sample one clamped corner
   texel of the light buffer — the model renders dark and FLAT (no directional
   shading at all). This was a real bug in castlemist.
+  **z and w are (near, far)** in every pixel shader that reads them: they turn texture
+  role 35 into a distance with them ([[gw2-amat-draw-state]], "Texture role 35"). The pass
+  measured above reads x and y alone, as every shader without role 35 does.
 - **`TexelOffset` = 0** on D3D11 (pixel centres already at the half-texel; it is the
   D3D9-era half-pixel fixup).
 - **`LightBuffer` = (0.25, 4.0, 1/128, 128)** — a VECTOR, not a scalar to broadcast.
@@ -53,6 +56,17 @@ uniforms every material cbuffer expects; the component order is load-bearing.
   The value is the client's start value (2026-12-17 build, RVA 0xA6D424, constant at
   0x1C11E60). A map's character lighting replaces it (RVA 0xC71693, 0xC71DB7), by default
   with (0.5, 0.65, 1) or (0.62, 0.76, 1); cinematics start with (0, 0.5, 0.9) (RVA 0xA5A822).
+- **`Time` = (s, sin(2 pi s), sin(2 pi s / 3), sin(2 pi s / 10))**, engine global `grtime`: the
+  seconds, and waves of 1, 3 and 10 seconds. **PROVEN** in the client (2026-12-17 build):
+  the engine keeps a table from constant name to number (RVA 0x1C0FC20; `grtime` is 0x5C, `grscrnd`
+  0x5A), and the switch that fills a draw's constants makes the vector at RVA 0xAB8A23:
+  `t = fmod(s, 100000)`, `a = t * 6.2831855`, then `t, sin(a), sin(a / 3), sin(a / 10)`. `s` is the system
+  time in 100 ns steps, modulo 288,000,000,000 (8 hours), divided by 10,000,000 (RVA 0xAB5C16).
+  The shaders fit: over all 173,112 shaders of the archive's 2,865 AMATs (2026-12-29) every scroll
+  reads `x`; `y`, `z` and `w` are only read as `c + 1`, `c + 2`, `|c|`, or scaled and multiplied
+  together. No vertex shader reads them. A sylvari's glow breathes by `w`.
+  In castlemist: `game_time` (`src/render/detail/game_uniforms.h`), for Shader, Game 1:1 and the
+  Map Window. The Unity shaders still take sine and cosine of `_Time.y` for `z` and `w`.
 - **`LightCount` = 0** offline → no local point/spot lights, lit purely by the global
   env rig. **`WorldToShadowD` = 0** + a WHITE `gSs15` collapses the shadow chain to
   1.0 (fully lit), which is the right answer with no shadow-caster pass.

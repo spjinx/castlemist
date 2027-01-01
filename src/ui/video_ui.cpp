@@ -2,11 +2,17 @@
 /// @brief The Bink video transport, its subtitles and CINP cinematic clip list.
 
 #include "detail/app_state.h"
+#include "detail/film_music.h"
 #include "detail/latest_job.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/extract/cinematic_view.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/ui/cinematic_music.h"
+#include "castlemist/ui/shell_cinematic.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cwchar>
 #include <cstdio>
 
@@ -21,6 +27,26 @@ namespace {
 LatestJobRunner& subtitle_runner() {
     static LatestJobRunner runner;
     return runner;
+}
+
+/// What the scene plays beside the film: the film's own sound does not have it.
+shell::FilmMusic& film_music() {
+    static shell::FilmMusic music;
+    return music;
+}
+
+/// What the music's player was told last.
+std::vector<castlemist::snd::LoopVoice>& film_voices() {
+    static std::vector<castlemist::snd::LoopVoice> voices;
+    return voices;
+}
+
+/// Starts to read the music of the scene @p cinp (a CINP's bytes) that plays the film @p files.
+void open_film_music(const std::vector<uint8_t>& cinp, const std::vector<uint32_t>& files, int sequence) {
+    film_voices().clear();
+    film_music().music().heard = [](const std::vector<castlemist::snd::LoopVoice>& voices, float) { film_voices() = voices; };
+    film_music().open(std::make_shared<const castlemist::extract::CinematicView>(castlemist::extract::read_cinematic(cinp)), files, sequence,
+                      g_app->data_gw2.file_info.file_path);
 }
 
 /// Puts @p text on the band over the video; "" takes the band away.
@@ -43,7 +69,25 @@ void drop_video_subtitles() {
     show_video_subtitle({});
 }
 
+void film_music_step(bool playing) {
+    using castlemist::vid::position_seconds;
+    const double clock = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    film_music().step({playing, castlemist::vid::finished(), position_seconds(),
+                       castlemist::vid::muted() ? 0.0f : static_cast<float>(castlemist::vid::volume()) / 100.0f}, clock);
+}
+
 } // namespace
+
+void tick_film_music() { film_music_step(castlemist::vid::playing()); }
+void hush_film_music() { film_music_step(false); }
+
+std::string shell::film_music_text() {
+    if (film_voices().empty() || film_voices()[0].takes.empty() || !film_voices()[0].takes[0].pcm) return "none";
+    const castlemist::snd::LoopVoice& v = film_voices()[0];
+    char text[96];
+    std::snprintf(text, sizeof text, "%.1f s into a piece of %.1f s, volume %.2f", v.begin, v.takes[0].pcm->seconds(), v.gain);
+    return text;
+}
 
 // Refreshes the transport row: Play/Pause caption, seek position, "m:ss / m:ss
 // (frame N/M)" readout, and the toggle check states.
@@ -120,6 +164,7 @@ void stop_video_stream() {
     if (g_app == nullptr) return;
     KillTimer(g_app->hwnd_main, TIMER_VIDEO);
     g_app->video_seek_dragging = false;
+    film_music().close();
     drop_video_subtitles();
     castlemist::vid::close();
 }
@@ -130,6 +175,7 @@ void stop_video() {
     }
     KillTimer(g_app->hwnd_main, TIMER_VIDEO);
     g_app->video_seek_dragging = false;
+    film_music().close();
     // Close the player before freeing the movie bytes: Bink reads from that
     // buffer until vid::close() returns (see video_player.h).
     castlemist::vid::close();
@@ -224,8 +270,18 @@ void request_video_subtitles() {
 void on_video_subtitles_done(LPARAM lparam) {
     const std::unique_ptr<VideoSubtitlesResult> result(reinterpret_cast<VideoSubtitlesResult*>(lparam));
     if (g_app == nullptr || !result) return;
+    const uint32_t scene = result->found.cinp;
     if (!g_app->video_subs.settle(result->generation, std::move(result->found))) return;
     update_video_ui(false);
+    // A film opened by itself: the scene that has its lines has its music too.
+    Gw2Dat& dat = g_app->data_gw2;
+    if (!scene || g_app->current_entry().kind != PreviewKind::Video || scene - 1 >= dat.mft_data_list.size()) return;
+    try {
+        const MftData& e = dat.mft_data_list[scene - 1];
+        open_film_music(castlemist::cmp::decode_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag != 0),
+                        get_by_file_id(dat, g_app->current_mft_index + 1), -1);
+    } catch (const std::exception&) {   // it plays without
+    }
 }
 
 // Opens the entry's Bink stream in place and shows its first frame (paused).
@@ -322,6 +378,8 @@ std::wstring start_cinp_video(int index) {
     present_video_frame();
     update_video_ui(true);
     request_video_subtitles();
+    const std::vector<int>& sequences = g_app->current_entry().cinp_video_seq;
+    open_film_music(g_app->current_entry().decompressed, {ids[index]}, index < static_cast<int>(sequences.size()) ? sequences[index] : -1);
     SetTimer(g_app->hwnd_main, TIMER_VIDEO, 8, nullptr);
     return {};
 }

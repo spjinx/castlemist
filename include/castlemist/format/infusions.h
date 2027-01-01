@@ -11,7 +11,7 @@
 
 #include "castlemist/format/cntc_pack.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <array>
 #include <cstdint>

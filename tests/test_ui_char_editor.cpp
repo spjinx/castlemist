@@ -68,7 +68,8 @@ CM_TEST(char_editor, paste_checks_item_links_against_their_flags) {
     CHECK_EQ(p.item_skin, 10856u);
     CHECK_FALSE(ce::parse_pasted("[&AgGqtgCAaCo=]").ok());  // flag 0x80 but the skin id is cut short
     CHECK_FALSE(ce::parse_pasted("[&AgGqtgAAaCoAAA==]").ok());  // four bytes no flag announced
-    CHECK_FALSE(ce::parse_pasted("[&AgGqtgAB]").ok());      // unknown flag bit
+    CHECK(ce::parse_pasted("[&AgGqtgAB]").ok());            // a key's flag without the key: the item has no such text
+    CHECK_FALSE(ce::parse_pasted("[&AgGqtgABAAAA]").ok());  // a key that is cut short
     CHECK_FALSE(ce::parse_pasted("[&AgCqtgAA]").ok());      // quantity 0
     const std::string outfit = castlemist::chat::encode_id(0x0B, 12);
     p = ce::parse_pasted(outfit);

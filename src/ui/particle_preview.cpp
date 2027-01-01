@@ -11,9 +11,12 @@
 
 #include "castlemist/ui/particle_preview.h"
 
+#include "castlemist/extract/shader_recipe.h"
+
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -98,6 +101,8 @@ struct View {
     int w = 1, h = 1;
 };
 
+constexpr V3 kUp{0, 0, -1};   // the game's
+
 View make_view(const Scene& scene, const Camera& cam, int w, int h) {
     View v;
     v.w = w;
@@ -106,11 +111,16 @@ View make_view(const Scene& scene, const Camera& cam, int w, int h) {
     const float radius = std::max(scene.radius, 1e-4f);
     const float d = radius * std::max(cam.distance, 0.05f);
     const V3 target{scene.centre[0], scene.centre[1], scene.centre[2]};
-    // Yaw 0, pitch 0: the eye sits back along -Z, as the classic model view's camera.
-    const V3 back{-std::sin(cam.yaw) * std::cos(pitch), std::sin(pitch), -std::cos(cam.yaw) * std::cos(pitch)};
+    // Yaw 0, pitch 0: the eye sits back along -Y, as the model view's camera at home (home_view).
+    const V3 back{-std::sin(cam.yaw) * std::cos(pitch), -std::cos(cam.yaw) * std::cos(pitch), -std::sin(pitch)};
     v.eye = target + back * d;
     v.fwd = normalized(target - v.eye);
-    v.right = normalized(cross(V3{0, 1, 0}, v.fwd));   // left-handed: +X is screen right at yaw 0
+    v.right = normalized(cross(kUp, v.fwd));   // left-handed: +X is screen right at yaw 0
+    if (cam.shake[0] != 0 || cam.shake[1] != 0) {
+        v.eye = v.eye + v.right * cam.shake[0] + cross(v.fwd, v.right) * cam.shake[1];
+        v.fwd = normalized(target - v.eye);
+        v.right = normalized(cross(kUp, v.fwd));
+    }
     v.up = cross(v.fwd, v.right);
     v.tan_y = std::tan(0.5f * std::clamp(cam.fov_y, 0.1f, 2.5f));
     v.tan_x = v.tan_y * static_cast<float>(w) / static_cast<float>(std::max(1, h));
@@ -176,6 +186,8 @@ struct Sprite {
     float uv[4] = {0, 0, 1, 1};   ///< u0, v0, u1, v1
     const Texture* tex = nullptr;
     Blend blend;
+    float own[4] = {1, 1, 1, 1};  ///< the particle's colour as it is, and
+    float intensity = 1;          ///< how much of it shows: for a law
 };
 
 /// Rasterises @p s. Returns the pixels shaded, or -1 when it is behind the eye.
@@ -246,15 +258,20 @@ int64_t draw_sprite(Canvas& cv, const View& view, const Sprite& s) {
                     const float d = std::clamp(1.0f - r, 0.0f, 1.0f);
                     tex[3] = d * d;
                 }
-                const float alpha = tex[3] * s.col[3] * rim;
+                const castlemist::extract::SpriteLaw& law = s.blend.law;
+                std::array<float, 4> own{};
+                if (law.known) own = law.apply(tex, s.own);
+                const float shown = s.intensity * rim;
+                const float alpha = law.known ? own[3] * shown : tex[3] * s.col[3] * rim;
                 ++shaded;
-                if (!(alpha > 0.0005f)) continue;
+                if (!(alpha > 0.0005f) && !law.known) continue;
                 // A material that blends by SrcAlpha gets the colour as it is: the blend applies
                 // the alpha, so multiplying here too would count it twice (PSPartStraight).
                 // Every other blend gets it premultiplied, as PSPart writes it.
-                const float weight = (s.blend.from_material && s.blend.src == Factor::SrcAlpha ? 1.0f : alpha) * s.blend.colour_gain;
+                const bool straight = s.blend.from_material && s.blend.src == Factor::SrcAlpha;
+                const float weight = (straight ? 1.0f : alpha) * s.blend.colour_gain;
                 for (int k = 0; k < 3; ++k) {
-                    const float src = tex[k] * s.col[k] * weight;
+                    const float src = law.known ? own[static_cast<size_t>(k)] * (straight ? 1.0f : shown) : tex[k] * s.col[k] * weight;
                     const float dst = row[k];
                     const float out = src * factor_value(s.blend.src, src, alpha, dst) +
                                       dst * factor_value(s.blend.dst, src, alpha, dst);
@@ -316,13 +333,13 @@ Image scaled_copy(const uint8_t* src, int sw, int sh, int dw, int dh) {
 }
 
 /// A dark checker, the backdrop of the details' thumbnails.
-void checker(Image& img, int w, int h) {
+void checker(Image& img, int w, int h, int cell = 6) {
     img.w = w;
     img.h = h;
     img.rgba.resize(static_cast<size_t>(w) * h * 4);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
-            const uint8_t v = ((x / 6 + y / 6) & 1) ? 34 : 24;
+            const uint8_t v = ((x / cell + y / cell) & 1) ? 34 : 24;
             uint8_t* p = &img.rgba[(static_cast<size_t>(y) * w + x) * 4];
             p[0] = p[1] = p[2] = v;
             p[3] = 255;
@@ -420,11 +437,23 @@ std::shared_ptr<const Texture> make_texture(const ModelTextureCPU& t) {
 
 // ------------------------------------------------------------------ scene --
 
+fxsim::Sim preview_sim(const Scene& scene, uint32_t seed, bool stats) {
+    fxsim::Sim sim(scene.input, seed, stats);
+    sim.set_wind({});
+    sim.set_filled(true);
+    sim.set_luck(fxsim::Luck::UntilSeen, seed);
+    return sim;
+}
+
 std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file_id) {
     auto scene = std::make_shared<Scene>();
     Scene& s = *scene;
     s.file_id = file_id;
     s.input = fxsim::make_input(model, fxsim::Bones::AtRest);
+    // An effect that waits for a clip with all it has would leave the preview empty: then all of it runs.
+    const auto hidden = std::count_if(s.input.emitters.begin(), s.input.emitters.end(), [](const fxsim::EmitterIn& e) { return e.hidden; });
+    const bool all_hidden = hidden && static_cast<size_t>(hidden) == s.input.emitters.size();
+    if (all_hidden) s.input = fxsim::make_input(model);
     s.lights = model.effectLights;
     s.streaks = static_cast<int>(model.streaks.size());
     s.bolts = static_cast<int>(model.lightning.size());
@@ -449,10 +478,11 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
                 e.texture = by_material[m];
                 e.blend = blend_of_state(mat.hasRenderState, mat.renderState);
                 if (e.blend.from_material && mat.colourTimesTwo) e.blend.colour_gain = 2;
+                if (e.blend.from_material) e.blend.law = castlemist::extract::sprite_colour(mat).law;
             }
         }
         // ... or its material's shader reads the scene behind it (ModelMaterialCPU::sceneDistortion).
-        e.distortion = is_distortion(in.e) || (e.material >= 0 && model.materials[static_cast<size_t>(e.material)].sceneDistortion);
+        e.distortion = (is_distortion(in.e) && !e.blend.law.known) || (e.material >= 0 && model.materials[static_cast<size_t>(e.material)].sceneDistortion);
         if (e.distortion) ++s.distortion;
         else {
             if (!e.blend.from_material) ++no_state;
@@ -478,8 +508,10 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
         if (std::isfinite(size)) reach = std::max(reach, size);
     };
     std::vector<float> sizes;
+    std::vector<std::string> sim_notes;
+    bool filled = false;
     if (!s.input.emitters.empty()) {
-        fxsim::Sim sim(s.input, 1, false);
+        fxsim::Sim sim = preview_sim(s, 1);
         const size_t kSamples = 30000;
         for (int step = 0; step < 90; ++step) {
             sim.step(1.0f / 30.0f);
@@ -492,6 +524,12 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
                 const float sz = std::max(ps[i].size[0], ps[i].size[1]);
                 if (std::isfinite(sz)) sizes.push_back(sz);
             }
+        }
+        sim_notes = sim.approximations();
+        filled = sim.filled();
+        for (size_t i = 0; i < s.input.emitters.size(); ++i) {
+            const ParticleEmitterCPU& e = s.input.emitters[i].e;
+            if (!(sim.rate(i) > 0) && !(e.emitterFlags & 0x8) && e.spawnPeriod > 0 && e.spawnProbability > 0) ++s.silent;
         }
     }
     float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
@@ -527,7 +565,7 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
     }
     s.radius = 0.5f * std::sqrt(diag2) + reach;
     if (!(s.radius > 1e-3f) || !std::isfinite(s.radius)) s.radius = 1.0f;
-    s.ground = lo[1] - reach * 0.5f;
+    s.ground = hi[2] + reach * 0.5f;   // up is -Z
 
     // What is approximated, for this model.
     auto note = [&](const std::string& text) { s.notes.push_back("UNPROVEN: " + text); };
@@ -536,14 +574,21 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
                               ? "This model has no particle emitters."
                               : "This model has no particle emitters (it has lights, streaks or lightning only).");
     }
+    if (all_hidden)
+        s.notes.push_back("This effect shows only in the model's clips, often a part in each. Here all its parts run together.");
+    else if (hidden)
+        s.notes.push_back(std::to_string(hidden) + " of " + std::to_string(s.input.emitters.size()) +
+                          " emitters are hidden until a clip shows them. Open the model in the main window and play its clips to see them.");
+    if (filled)
+        s.notes.push_back("This effect shows only in the wind or while its model moves. The preview has neither, so it runs all the time here.");
+    else if (s.silent)
+        s.notes.push_back(std::to_string(s.silent) + " of " + std::to_string(s.input.emitters.size()) +
+                          " emitters are silent here: they wait for wind, or for the model to move.");
     {
-        size_t hidden = 0;
-        for (const fxsim::EmitterIn& e : s.input.emitters) hidden += e.hidden ? 1 : 0;
-        if (hidden)
-            s.notes.push_back(std::to_string(hidden) + " of " + std::to_string(s.input.emitters.size()) +
-                              " emitters are hidden at rest: the zeropose clip hides their bones until another clip shows them.");
+        const auto own = std::count_if(s.emitters.begin(), s.emitters.end(), [](const SceneEmitter& e) { return e.blend.law.known; });
+        if (static_cast<size_t>(own) < s.emitters.size())
+            note(std::to_string(s.emitters.size() - static_cast<size_t>(own)) + " emitter(s) are drawn as their texture times the particle color: the preview does not know their shader's own rule");
     }
-    note("sprites are their texture times the particle colour (twice that where the material's shader doubles it); the game shader (AMAT) itself is not run");
     note("every sprite gets a soft round edge (its outer 28 % fades), as the classic preview draws them");
     note("sprite alpha is scaled by 0.55 (the classic preview's moderation); the game's exposure is not read");
     note("no depth: the model's meshes are not drawn here, so nothing hides a particle");
@@ -562,8 +607,7 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
         note(std::to_string(s.lights.size()) + " effect light(s) are drawn as soft additive discs, half their far distance wide");
     if (s.bursts) note(std::to_string(s.bursts) + " burst emitter(s) fire once at the start; the preview replays the effect when it has run out");
     note("textures are reduced to " + std::to_string(kTextureSize) + " px on their longer side");
-    if (!s.input.emitters.empty())
-        for (const std::string& a : fxsim::Sim(s.input, 1, false).approximations()) note("sim: " + a);
+    for (const std::string& a : sim_notes) note("sim: " + a);
     for (const std::string& w : s.input.warnings) s.notes.push_back("Warning: " + w);
     return scene;
 }
@@ -599,8 +643,8 @@ void render(const Scene& scene, const std::vector<fxsim::Particle>& particles, c
         for (int i = -n; i <= n; ++i) {
             const float o = half * static_cast<float>(i) / static_cast<float>(n);
             const float a = i == 0 ? 0.34f : 0.16f;
-            draw_line(cv, view, V3{centre.x + o, scene.ground, centre.z - half}, V3{centre.x + o, scene.ground, centre.z + half}, kLine, a);
-            draw_line(cv, view, V3{centre.x - half, scene.ground, centre.z + o}, V3{centre.x + half, scene.ground, centre.z + o}, kLine, a);
+            draw_line(cv, view, V3{centre.x + o, centre.y - half, scene.ground}, V3{centre.x + o, centre.y + half, scene.ground}, kLine, a);
+            draw_line(cv, view, V3{centre.x - half, centre.y + o, scene.ground}, V3{centre.x + half, centre.y + o, scene.ground}, kLine, a);
         }
     }
 
@@ -651,7 +695,11 @@ void render(const Scene& scene, const std::vector<fxsim::Particle>& particles, c
         s.blend = se.blend;
         for (int c = 0; c < 3; ++c) s.col[c] = p.colour[c];
         s.col[3] = std::clamp(p.colour[3], 0.0f, 1.0f) * options.intensity;
-        for (int c = 0; c < 4; ++c) s.uv[c] = p.uv[c];
+        for (int c = 0; c < 3; ++c) s.own[c] = p.colour[c];
+        s.own[3] = std::clamp(p.colour[3], 0.0f, 1.0f);
+        s.intensity = options.intensity;
+        const std::array<float, 4> uv = se.blend.law.frame(p.uv, p.colour[0]);
+        std::copy(uv.begin(), uv.end(), s.uv);
         switch (fx::plane_alignment_case(em.alignmentType)) {
         case 5: {
             const fx::Axes3 a = fx::axis_sprite_axes(p.vel, to_eye_fx, p.size[0], p.size[1]);
@@ -753,7 +801,8 @@ struct Player::State {
     uint32_t seed = 1;
     float speed = 1, seek_to = -1;
     std::vector<bool> shown;
-    bool grid = true, markers = true;
+    bool grid = true, markers = true, shaking = false;
+    std::vector<std::pair<skillfx::CameraShake, float>> shakes;
     int w = 480, h = 320;
     Camera cam;
     // Made by the worker.
@@ -846,6 +895,22 @@ void Player::set_options(bool grid, bool markers) {
         std::lock_guard<std::mutex> l(s_->m);
         s_->grid = grid;
         s_->markers = markers;
+        s_->dirty = true;
+    }
+    s_->cv.notify_all();
+}
+void Player::set_shakes(std::vector<std::pair<skillfx::CameraShake, float>> shakes) {
+    {
+        std::lock_guard<std::mutex> l(s_->m);
+        s_->shakes = std::move(shakes);
+        s_->dirty = true;
+    }
+    s_->cv.notify_all();
+}
+void Player::set_shaking(bool on) {
+    {
+        std::lock_guard<std::mutex> l(s_->m);
+        s_->shaking = on;
         s_->dirty = true;
     }
     s_->cv.notify_all();
@@ -943,6 +1008,7 @@ void Player::run() {
         bool paused, restart, loop, dirty, grid, markers;
         float speed, seek_to;
         std::vector<bool> shown;
+        std::vector<std::pair<skillfx::CameraShake, float>> shakes;
         int w, h;
         Camera cam;
         uint64_t want_serial;
@@ -965,6 +1031,7 @@ void Player::run() {
             if (st.seed != seed) restart = true;
             seed = st.seed;
             shown = st.shown;
+            if (st.shaking) shakes = st.shakes;
             w = st.w;
             h = st.h;
             cam = st.cam;
@@ -979,7 +1046,7 @@ void Player::run() {
         }
         const bool playable = scene && !scene->input.emitters.empty();
         if (restart) {
-            sim = playable ? std::make_unique<fxsim::Sim>(scene->input, seed, false) : nullptr;
+            sim = playable ? std::make_unique<fxsim::Sim>(preview_sim(*scene, seed)) : nullptr;
             acc = idle = 0;
             dirty = true;
         }
@@ -988,7 +1055,7 @@ void Player::run() {
             // Exact: re-run from 0 at the fixed step (the sim is deterministic). A newer
             // request (another seek, a scene, quitting) ends this one early.
             const auto t0 = Clock::now();
-            sim = std::make_unique<fxsim::Sim>(scene->input, seed, false);
+            sim = std::make_unique<fxsim::Sim>(preview_sim(*scene, seed));
             const long steps = std::lround(seek_to / kStep);
             for (long i = 0; i < steps; ++i) {
                 sim->step(kStep);
@@ -1021,13 +1088,14 @@ void Player::run() {
                 dirty = true;
             }
             // A burst-only effect has run out: play it again after a short rest.
-            if (loop && scene->periodic == 0 && scene->bursts > 0 && sim->frame().particles.empty() &&
+            if (loop && scene->periodic == scene->silent && scene->bursts > 0 && sim->frame().particles.empty() &&
                 sim->frame().time > 0.2f) {
                 idle += dt;
                 if (idle > 0.5f) {
-                    sim = std::make_unique<fxsim::Sim>(scene->input, seed, false);
+                    sim = std::make_unique<fxsim::Sim>(preview_sim(*scene, seed));
                     acc = idle = 0;
                     ++loops;
+                    sim->set_luck(fxsim::Luck::UntilSeen, seed + static_cast<uint32_t>(loops));   // another throw each time round
                     dirty = true;
                 }
             }
@@ -1039,6 +1107,13 @@ void Player::run() {
             opt.grid = grid;
             opt.markers = markers;
             RenderStats rs;
+            if (sim && !shakes.empty()) {
+                skillfx::ShakeSum sum;
+                const float time = sim->frame().time;
+                for (size_t i = 0; i < shakes.size(); ++i)
+                    sum.add(shakes[i].first, time - shakes[i].second, 0, static_cast<uint32_t>(i + loops * 64));
+                cam.shake = sum.at(time, std::max(scene->radius, 1e-4f) * cam.distance);
+            }
             const auto t0 = Clock::now();
             render(scene ? *scene : kEmpty, sim ? sim->frame().particles : kNone, cam, shown, opt, w, h, frame, rs);
             const float render_ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
@@ -1129,7 +1204,7 @@ std::vector<EmitterCard> emitter_cards(const Scene& scene) {
         if (e.flipbook.present && e.flipbook.columns && e.flipbook.rows)
             c.texture += ", flipbook " + std::to_string(e.flipbook.columns) + " x " + std::to_string(e.flipbook.rows) + ", " +
                          std::to_string(e.flipbook.count) + " frames" +
-                         (e.flipbook.fps > 0 ? " at " + num(e.flipbook.fps) + " fps" : " over the life");
+                         (e.flipbook.fps > 0 ? " at " + num(e.flipbook.fps) + " fps" : (e.flags & 0x800) ? ", a random one each" : ", stands still");
         c.blend = blend_label(se.blend);
         c.lifetime = span_text(e.lifetime, "s");
         const float group = std::max(0.0f, mid(e.spawnGroupSize));
@@ -1187,24 +1262,15 @@ std::vector<EmitterCard> emitter_cards(const Scene& scene) {
         // The sprite's cell of the texture: texCoordRect, then the first flipbook frame.
         if (se.texture && !se.texture->mips.empty()) {
             const Image& img = se.texture->mips[0];
-            const float* rc = e.texCoordRect;
-            const bool rect = rc[2] > rc[0] && rc[3] > rc[1];
-            float u0 = rect ? rc[0] : 0, v0 = rect ? rc[1] : 0, u1 = rect ? rc[2] : 1, v1 = rect ? rc[3] : 1;
-            const auto& fb = e.flipbook;
-            if (fb.present && fb.columns && fb.rows && fb.count) {
-                const int frame = fb.start % (fb.columns * fb.rows);
-                const float cw = (u1 - u0) / fb.columns, ch = (v1 - v0) / fb.rows;
-                u0 += static_cast<float>(frame % fb.columns) * cw;
-                v0 += static_cast<float>(frame / fb.columns) * ch;
-                u1 = u0 + cw;
-                v1 = v0 + ch;
-            }
+            float uv[4];
+            fxsim::sprite_cell(e, fxsim::sprite_frame(e, 0, 0), uv);
+            const float u0 = uv[0], v0 = uv[1], u1 = uv[2], v1 = uv[3];
             const float cell_w = std::max(1.0f, (u1 - u0) * static_cast<float>(img.w));
             const float cell_h = std::max(1.0f, (v1 - v0) * static_cast<float>(img.h));
-            const float scale = 64.0f / std::max(cell_w, cell_h);
-            const int tw = std::clamp(static_cast<int>(std::lround(cell_w * scale)), 1, 64);
-            const int th = std::clamp(static_cast<int>(std::lround(cell_h * scale)), 1, 64);
-            checker(c.thumb, tw, th);
+            const float scale = static_cast<float>(kCardPicture) / std::max(cell_w, cell_h);
+            const int tw = std::clamp(static_cast<int>(std::lround(cell_w * scale)), 1, kCardPicture);
+            const int th = std::clamp(static_cast<int>(std::lround(cell_h * scale)), 1, kCardPicture);
+            checker(c.thumb, tw, th, 12);
             // Level whose cell is closest to the thumbnail's size.
             const Image* level = &img;
             for (size_t m = 1; m < se.texture->mips.size(); ++m) {
@@ -1220,11 +1286,12 @@ std::vector<EmitterCard> emitter_cards(const Scene& scene) {
                 }
         } else {
             // The soft round sprite that stands in.
-            checker(c.thumb, 48, 48);
+            checker(c.thumb, kCardPicture, kCardPicture, 12);
             const float white[3] = {1, 1, 1};
-            for (int y = 0; y < 48; ++y)
-                for (int x = 0; x < 48; ++x) {
-                    const float dx = (static_cast<float>(x) + 0.5f) / 24.0f - 1, dy = (static_cast<float>(y) + 0.5f) / 24.0f - 1;
+            constexpr float kHalf = kCardPicture / 2.0f;
+            for (int y = 0; y < kCardPicture; ++y)
+                for (int x = 0; x < kCardPicture; ++x) {
+                    const float dx = (static_cast<float>(x) + 0.5f) / kHalf - 1, dy = (static_cast<float>(y) + 0.5f) / kHalf - 1;
                     const float d = std::clamp(1.0f - std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
                     over(c.thumb, x, y, white, d * d);
                 }

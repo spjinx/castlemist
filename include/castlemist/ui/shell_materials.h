@@ -37,7 +37,7 @@ struct MatImage {
 /// One element of the "Mesh Renderer" list.
 struct MatSlot {
     uint32_t index = 0;     ///< GameMaterial::index
-    std::wstring label;     ///< "name  (AMAT 123)" or "name  (no game shader)"
+    std::wstring label;     ///< "name  (shader 123)" or "name  (no game shader)"
     bool ok = false;        ///< it has a usable game shader
     bool selected = false;  ///< the inspector shows it
     bool edited = false;    ///< the accent bar
@@ -68,7 +68,7 @@ struct MatProperty {
 
 /// One line of the Shader list.
 struct MatShaderChoice {
-    int kind = 0;           ///< 0 a caption, 1 Default effect, 2 Blended effect, 3 an AMAT
+    int kind = 0;           ///< 0 a caption, 1 Default effect, 2 Blended effect, 3 a shader file (AMAT)
     std::wstring label;
     uint32_t amat = 0;
     bool checked = false;
@@ -97,7 +97,9 @@ struct MaterialsView {
     uint32_t selected = 0;
     std::wstring title;               ///< "name  (Material)"
     MatImage preview;
-    std::wstring shader;              ///< "GW2 / AMAT 123  (blended)"
+    std::wstring shader;              ///< "Shader 123  (blended)"
+    uint32_t shader_file = 0;         ///< its file id
+    uint32_t model_file = 0;          ///< the model's
     std::vector<MatShaderChoice> shaders;
     std::wstring origin;              ///< "As authored", "Shader changed", "Material #3 of model 9"
     bool no_shader = false;           ///< "No usable game shader: drawn with the reconstruction."
@@ -132,7 +134,7 @@ void materials_select(uint32_t index);       ///< a click on an element
 void materials_pick_slot(uint32_t index);    ///< its target button: the browser assigns to it
 // The inspector
 void materials_shader_pick(int kind, uint32_t amat);  ///< a line of the Shader list (MatShaderChoice)
-void materials_use_amat(uint32_t amat);               ///< "AMAT file id" and Use
+void materials_use_amat(uint32_t amat);               ///< "Shader file id" and Use
 void materials_revert_shader();
 void materials_reset_material();
 void materials_pick_texture(int slot);       ///< a click on a texture slot: the browser assigns to it

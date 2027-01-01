@@ -51,9 +51,15 @@ GW2 bakes visual effects (fire/spark/smoke/infusion shimmer, glow lights, streak
 
 **TWO emitter layouts (2026-07-15, fixing sand-dog fileId 1822155 / idx 557542):** `ModelParticleEmitter` **V≤66** keeps plane/flipbook/scale/rotation/alignment + **wind** fields DIRECTLY on the emitter, and `colorBegin`/`colorEnd` = a **single float4** (no random span). **V≥67** moved them into a `planeEmitterSettings` sub-struct and made colorBegin/End `array[2] float4` ({base,span}). `parseEmitter` now handles both: detects the color field `kind` (array vs float4), and if there's no `planeEmitterSettings` field but the emitter has `scaleInitial`, calls `parsePlane(emitterType, emitterBase)` to read the inline plane fields. Model 200170 = V≥67, most creatures (1822155) = V≤66 — the old parser silently produced `hasPlane=false`/no scale/no flipbook.
 
-**WIND (sand/dust/leaves blown by wind):** emitters carry `spawnWindSpeed`/`spawnWindEmit`(float2 {base,span}) + `windInfluence`(byte, e.g. 25) + the model has `windData`(→`ModelEffectWind`). Also **`cloud.velocity`(float3) = constant drift** (was parsed but never applied!). Sim now: at spawn adds `cloud.velocity` + `windDir*sample(spawnWindSpeed)`; per frame adds a gusting `windDir*g_fxWindGust*g_radius*(0.55+0.45*sin(t*1.9+phase))*windInfluence/255*dt` for `windInfluence>0`. `g_fxWindDir` model-space (GW2 Z-up, default ~(0.94,0.33,0.10)); env `GW2_WIND` (gust scale), `GW2_WINDDIR="x,y,z"`.
+**WIND (sand/dust/leaves blown by wind):** emitters carry `spawnWindSpeed`/`spawnWindEmit`(float2 {base,span}) + `windInfluence`(byte, e.g. 25) + the model has `windData`(→`ModelEffectWind`). (Corrected 2026-12-30: `windData` plays no part. The client works those winds out and then uses them for nothing; particles read the **map's** wind, see [gw2-engine-model-parts.md](gw2-engine-model-parts.md) §1.) Also **`cloud.velocity`(float3) = constant drift** (was parsed but never applied!). Sim now: at spawn adds `cloud.velocity` + `windDir*sample(spawnWindSpeed)`; per frame adds a gusting `windDir*g_fxWindGust*g_radius*(0.55+0.45*sin(t*1.9+phase))*windInfluence/255*dt` for `windInfluence>0`. `g_fxWindDir` model-space (GW2 Z-up, default ~(0.94,0.33,0.10)); env `GW2_WIND` (gust scale), `GW2_WINDDIR="x,y,z"`.
 
 **DISTORTION/HEAT-HAZE emitters skipped:** GW2 refraction emitters (Branded shimmer, heat haze) store a **flat surface normal ~(0,0,1)→(1,0,0) as their "color"** (they perturb the framebuffer, not add light — invisible in-game). Additive rendering drew them as giant purple/blue streaks. `fxIsDistortion(e)` (begin b>0.8,r&g<0.2 AND end r>0.8,g<0.2) skips spawning them. Sand-dog 1822155: 20 emitters = 6 visible dust (grey 0.47, flipbook 2×2, scale 0.5-2, windInfluence 25) + 2 teal + **12 distortion** (blue, scale 30-80, wind speed 100) now suppressed.
+
+**Not when the shader is known.** These colours can also be data. The dust of mounts and of many skills (AMAT 1761997,
+in 1762064, 1762029 and others) has the same (0,0,1)→(1,0,1): its shader takes its colour from the material's own two and
+uses green and blue as the edges of its fade. So a sprite whose material's rule is known (`spriteLaw.known`) is drawn.
+The chunks of dirt beside it (AMAT 50686) have a render state without any blend: they are mixed by their alpha,
+not added as a glow. The dust's picture (957890) has a slight red and green noise from its compression.
 
 **"KEMBANG API" (fireworks) LOOK FIXED — texCoordRect UV (2026-07-25).** ROOT CAUSE: `render_particles` computed the billboard UV as the FULL texture `[0,1]` (only subdividing when a flipbook was present), **ignoring the emitter's `texCoordRect`**. GW2 particle textures are usually shared ATLASES and each emitter's `texCoordRect(u0,v0,u1,v1)` picks the ONE sprite it uses — so drawing full [0,1] showed the whole atlas (every flame/spark/glow sprite at once) per billboard, additively, on outward-moving particles = chaotic fireworks. FIX (model_renderer.cpp): base UV = `e.texCoordRect` (degenerate/empty → full [0,1]); flipbook cells now subdivide WITHIN that rect (`fw=(ru1-ru0)/columns`, etc.). **texCoordRect is (u0,v0,u1,v1) not (x,y,w,h)** — proven: Balthazar 556048 emitter0=(0.5,0.5,1,1) (bottom-right quarter; as x,y,w,h it'd overflow u>1), emitter2=(0.45,0,0.5,0.25) thin strip. `texCoordRect` was already parsed (gw2model em.texCoordRect line 1378) + copied to the CPU struct (entry_extractor.cpp:819) — only the draw ignored it. NB most Balthazar emitters have velocity mostly +Y (upward flame) + empty flipbook (static sub-rect sprite), so correct UV alone makes them read as fire, not sparks. Also earlier: particle PS got a soft-edge radial falloff (quad-local `luv` TEXCOORD1) to round hard billboard squares. Verify: parse a MODL via gw2mcp (extract by **`index=`**, its base_id is off-by-one vs mftIndex) and read emitters[].texCoordRect.
 
@@ -93,9 +99,12 @@ follows this.
   *not* multiplied by its scale; without it spawn position / velocity go to world space and every
   size is multiplied by |transform row|. 0x1000: random sign on the spin.
 - **emitterFlags** (file -> runtime, `FUN_140d51e90`): 0x8 burst: one group each time the emitter's
-  bone turns visible (`FUN_140acc370`), nothing else; 0x4 / 0x2: the rate scales with the wind,
-  remapped from spawnWindSpeed to spawnWindEmit (`FUN_140acf2e0`); 0x40 / 0x80: kept only below /
-  above a height; 0x100 / 0x200 / 0x20: the near / mid / far distance tiers it emits in.
+  bone turns visible (`FUN_140acc370`), nothing else; 0x2 / 0x4: the rate goes by the wind (0x2) and by the
+  emitter's own speed (0x4), from spawnWindSpeed to spawnWindEmit (made plain in 2026-12-31 (5): the loader swaps the two bits,
+  and earlier notes had them the wrong way round); 0x40 / 0x80: kept only over /
+  under the water's surface (made plain 2026-12-30: the test is against the water level, 0x140acb250 and 0x140acc3f0,
+  and the bubbles of the weapon streaks have 0x80); 0x100 / 0x200 / 0x20: the near / mid / far distance tiers it emits in; 0x400 alone: not at
+  night, 0x800 alone: only at night ([gw2-day-night.md](gw2-day-night.md)).
 - **Active** = the bone's visibility bit (model instance `FUN_140cd7240`). Each clip's
   `visTrackData` holds, per bone, the times it toggles at (seconds, frame-aligned at 30 fps);
   castlemist reads them as visible at the clip's start, each key toggling: fire 1727682's `on04`
@@ -346,9 +355,8 @@ models, 32.5 % of the emitters; counted since 2026-12-22, which changed the join
 - Measured: the Royal Flame Sword 2212721 hangs a spawn ball of radius 4 on a joint scaled
   (0.51, 3.93, 1.0), 3.93 along the blade; its second emitter's joint is turned so its X runs
   along the blade, x3.9. 84108's dust joints are scaled x5.2 to x32.6.
-- Assumed: the 3x3 the client uses includes the joint's (not re-read in the binary); sprite
-  sizes take the geometric mean of the three axis lengths of joint x transform (the read says
-  "|transform row|", which row is not known; they agree for an even scale).
+- Assumed then, settled since: the 3x3 the client uses includes the joint's (2026-12-31 (3)), and sprite sizes take the
+  length of its first row (2026-12-31 (4); this text had the geometric mean of the three axes).
 - fxsim: `EmitterIn::joint` / `jointScale` from the bind pose; shape offset, velocity and
   acceleration go through the emitter's transform, then the joint; sizes x `jointScale`
   unless flags 0x4. Without 0x4 the cloud's own velocity and acceleration stay in model axes.
@@ -356,7 +364,8 @@ models, 32.5 % of the emitters; counted since 2026-12-22, which changed the join
   after a video of Searing Spell). That divide is gone (2026-12-22, below): Unity now does
   what the sim does. Not checked in Unity or against the game.
 
-**2. "Local volume" emitters: taken, by another flag.**
+**2. "Local volume" emitters: taken, by another flag.** (WRONG about the cloud's pull, settled 2026-12-31 (3): the cloud pulls
+along the world. Up is -Z, so the bubbles below rise and the splash falls back.)
 - Upstream keys on emitterFlags 0x100 with spawnShape 4 / 5 and a joint. 0x100 is on 45 % of
   emitters (a distance tier, 2026-10-22) and shape 4 / 5 are the sphere and the cylinder here.
 - Measured on the aquarium shield 1601555: the bubbles spawn in a ball of radius 23 and the
@@ -403,7 +412,7 @@ same place: over 20 seeds the 0x4 pair's spawn centre is 0.39 from the other pai
 then the joint; under 0x4 the cloud's drift goes through both; 0x4 sizes stay unscaled.
 Inferred from the files.
 
-**Sizes** without 0x4 take the geometric mean scale of joint x transform (779344's plain
+**Sizes** without 0x4 take the scale of joint x transform (its first row, 2026-12-31 (4)) (779344's plain
 pair: stored 7, drawn 10.6 to 14.3). A finite zero scale gives size 0; only a scale that is
 not finite falls back to 1.
 
@@ -425,8 +434,9 @@ x2 only undoes that.
 from the start (the reading the Unity importer already uses). 84108's zeropose hides all
 nine dust bones. The previews now apply the zeropose keys (else zeropose04) while no clip
 plays: `make_input(model, Bones::AtRest)`, `fx-sim --rest-pose`. `_fxstats.json` still
-counts every bone as shown, so the Unity comparison numbers do not change. The previews
-do not play clips, so such emitters cannot be seen there yet.
+counts every bone as shown, so the Unity comparison numbers do not change. The model
+viewer plays the clips and shows such emitters with them. The Particle Browser plays no clip. Where
+a clip hides everything an effect has, it runs all of it at once and says so (2026-12-31).
 
 **`_particles.json`: new key `joint`** per emitter on a bone: the bone's 3x3 in the bind
 pose, row-major, model = joint x local. Nothing else changed. The Unity importer turns the
@@ -677,5 +687,469 @@ A bolt whose own bone (else its system's) is hidden does not strike, as for emit
 | emitted meshes | 17 | 9 | 132 |
 | clouds on zone plants | 234 | 60 | |
 
-Streaks are not drawn: a ribbon grows only behind an anchor that moves (2026-10-29), so two thirds of them never show
+Streaks are not drawn (they are now, see 2026-12-30): a ribbon grows only behind an anchor that moves (2026-10-29), so two thirds of them never show
 one, and how its points are spaced and cut is not fully read. Emitted meshes are too rare.
+
+## Amendment 2026-12-29: what the client writes to uv1..uv3
+
+Read in the quad writer (`0x140ad00a0`, GrCloud.cpp) and the flag conversion (`0x140d5cfa0`). This
+answers the two "not read" lines of 2026-10-22 above (frame blending and noise planes):
+
+- file `flags` 0x100000: uv1, uv2 and uv3 are random per particle, from one byte `b`:
+  `uvk = (rotate-left(b, k) / 255, rotate-right(b, k) / 255)`;
+- file `flags` 0x8: uv1 is the next frame of the flipbook and uv2 = (blend, 0);
+- neither: uv1, uv2 and uv3 are uv0.
+
+v grows down the sprite. The tangent is the sprite's right, the bitangent its down, the normal
+leans out at the corners like a dome (`x 0.7072`) unless flag 0x200000 is set. Mesh particles keep
+the mesh's own UVs. Counts: [gw2-proofs-materials.md](gw2-proofs-materials.md), section 6.
+
+## Amendment 2026-12-30: streaks in full
+
+Read in the point step (0x14155fc80), the strip build (0x141562eb0) and what they call. This closes the open lines of
+2026-10-28 and 2026-10-29. `fxsim/streak.h` does the same; the Skill preview draws with it.
+
+**Rows.** While it runs, a streak lays a row, one point for each anchor, every `spawnDist` x the model's size that its
+farthest moving anchor has gone. A row that is due inside a frame lies on a curve through the last three places of its
+anchor, so a fast swing stays round. More than 1,000 x size in one frame is a jump: the band ends and a new one starts.
+A hidden bone ends the band too. The steps are at most 0.1 s long.
+
+**Life.** Each point lives as long as its anchor's `lifetime`. It drifts with the streak's velocity and acceleration.
+
+**The band.** Neighbour rows are joined by a quad for each pair of anchors. A band ends in alpha 0 at its oldest row.
+
+| What | Rule |
+| --- | --- |
+| how much is left | (life left / lifetime) ^ `falloff` |
+| colour | the first colour; with anchor flag 4 from the second to the first by what is left |
+| alpha | the colour's x what is left x a fade at the head: 0 there, all after 2 x `spawnDist` of way |
+| picture along the band | the way gone / (`texScale` x size); with streak flag 2 the age of the row, and no fade at the head |
+| picture across | the anchor's `texV` |
+
+| Flag | Of | Meaning |
+| --- | --- | --- |
+| 0x1 | streak | a ring: the last anchor lies on the first |
+| 0x2 | streak | the picture goes with the age |
+| 0x10 | streak | the points of a group draw together as they age |
+| 0x1 | anchor | the last of its group: no quad to the next one |
+| 0x2 | anchor | the pair turns to the eye, as wide as it is |
+| 0x4 | anchor | two colours |
+
+The skills use 51 models with 89 streaks. Their streak flags are 4, 8, 0x10 and 0x80; 0x1 and 0x2 come up nowhere. What
+4, 8 and 0x80 change is OPEN. Not simulated: `jitter` with a velocity (6 of the 89) and `noise` (1).
+
+The Map Window draws them behind props whose clip moves the anchors: 774 placements that name a clip and 553 that play their
+rest clip. The others stand still and leave none.
+
+**Emitters and water in the Map Window.** 21,370 placements have an emitter with flag 0x40 (only over the water) or 0x80 (only under it).
+On 999 of them one is on the wrong side and is left out. The place of the emitter at rest decides, not that of each particle.
+
+## Amendment 2026-12-30 (2): the shader's own rule for a sprite, and trails under a walk
+
+**What a particle's pixel shader writes** is not always picture x colour x alpha. `extract/sprite_law.h` runs each material's
+shader on the CPU for a few values and reads the rule off what comes out. Over 9,395 models with particles (27,891 uses of a
+material): 3,454 bend the picture behind them and 1,188 do not blend, and are left as they were. Of the other 23,249, 16,971
+(73 %) follow a rule the fit knows. 6,280 do not (flow maps, gradients: AMAT 882183, 1761997, 1998428, 977200 and more), and
+stay picture x colour. Lightning and streaks follow since 2026-12-31 (next amendment).
+
+**Not changed: the round dark cloud on Earthshaker's hammer** (54711, clip `ImpactS`, emitters 7 and 11, from about 1.0 s).
+Its shader (AMAT 19255) reads no light: it writes twice picture x colour, fades within 17 units of the ground, and the
+preview already did both. The file asks for 2 sprites each 0.005 s that live up to 2 s, at two joints that stay in one place, at most
+1 unit a second fast. So up to 264 grey, half clear sprites (picture 0.18, colour 0.45) lie on each other and close to a ball. No
+number here is ours. What the preview leaves out is the wind: both emitters take 19 % of the map's wind and send more sprites
+in a strong one. Wind would pull the ball apart; how strong it is where the owner saw it is not known, so none is made up.
+
+| Rule | Example | What went wrong before |
+| --- | --- | --- |
+| the picture is multiplied by its alpha already, the colour counts twice (state 0x6262) | Earthshaker 52711, dust, AMAT 19116 | multiplied by alpha a second time and not doubled: dark, solid clouds |
+| no colour but the picture's; the particle's red is how solid it is | Maul 52699, AMAT 52696; 59040, AMAT 48767 | painted in the particle's colour, which is near black there |
+| alpha eats the picture away from its thin or dark parts (constants `stepmin`, `step`) | Maul 53141, AMAT 56023 | faded evenly, so it stayed solid too long |
+
+**Trails under a body that moves in place.** Our 3D views play a walk on the spot and let the floor pass. Particles and
+streaks started at the hand of the posed body, but what they left behind stood still while the floor went by, so no trail
+lay along the way. Now what is left behind goes with the ground (`extract/ground_pass.h`): on the round pad by the way the mix
+has come, for a clip alone by its stored speed, the way its name says (letter 11: `ugmrun    l`; the body looks along -y with its
+left at +x). Checked on a plant hound (830707) and a tank on eight legs (1759898): what stands goes back that way and that fast. The
+feet of people are not as easy to read, so they are not asked. A clip without such a name (turns, landings, scenes) moves
+nothing. What has file flag 0x4 stays with its bone, as in the game.
+
+Still open there: lightning does not go with the ground (a strike is over at once); a model's own streaks are drawn in the
+Skill preview, on worn parts and in the Map Window only; a hand that swings fast at few pictures a second starts its particles in clumps, one place
+each step; the Unity importer keeps all particles in the space of their bone (`tools/unity`, `ParticleEffects.cs`), so what has
+left the hand still follows it there; an exported character holds no particles at all.
+
+## Amendment 2026-12-31: beams and trails by the shader's own rule
+
+The materials of lightning and streaks are read like those of particles (`extract/sprite_law.h`), and the fit knows more
+rules. READ from the shaders, each law checked against the shader itself run on the CPU.
+
+| Rule | Constants | Example |
+| --- | --- | --- |
+| **Threshold.** x = saturate((p + alpha - 1) x c / (1 - c)), then smoothstep. p is the picture's alpha, its light (0.3, 0.59, 0.11), or light and alpha mixed by the picture's alpha | c = `step` or `stepmin`. The name does not say which p: AMAT 43014 has `step` and takes the alpha, 841306 has `stepmin` and takes the mix, 23538 has `stepmin` and takes the light alone | 25666 (Ice Beam 3331367), 23408, 841306 (Plasma Beam 1763920) |
+| **Trail.** The particle's colour is no colour. Green and blue are the two alphas of the picture between which it comes in: smoothstep(green, blue, picture alpha) x alpha. Red is how far the flow picture shifts it | none | 849209, 904569, 1762755 |
+| **Two colours.** The colour is 2 x picture x a mix of two of the material's colours, by the opacity that came out: smoothstep(`colorl`.a, `colorh`.a, opacity ^ `colorp`), or smoothstep(`stepcol`.x, `stepcol`.y, opacity) between `endcl` and `startcl` | as named | 849209 (279 uses with its like), 2759298 |
+| the same by the particle's red or alpha ^ `powclr` | `startcl`, `endcl`; which of them is the start differs by shader | 904569, 1009892 |
+| **Weaker.** `diffade` multiplies colour and opacity | `diffade`. 63 uses have it at 0, and a clip raises it | 217089 |
+
+Count over the player skills' effect models with lightning or streaks: 2,202 models, 3,872 uses of a material (1,043 of
+lightning, 2,835 of streaks; six are of both). Before, 0 of them had a law. **2,956 have one now (76 %).** The other 916: 211
+bend the picture behind them and are not drawn, 58 do not blend, and 647 have no law. Of those, 184 are AMAT 1493002 and 103 are
+831279: they multiply several moving pictures, so no rule on one picture can say what they show. 54 are 3121240, which
+is lit and shines. The rest is 65 more materials. They stay picture x colour. Beams alone: 159 of 214 uses, streak effects 78 of 110.
+
+Clips move `diffade`, and the Skill preview follows them. The other views draw such a material as strong as the strongest
+clip makes it, since at rest it would not show. A clip that moves `step` itself is not followed (5 uses have it at 0 at rest).
+
+Not every beam gets stronger. The wide blue bolt of Solar Beam (1111900, AMAT 25666, `step` 0.438) picks its alpha between 0.21
+and 0.54, so the threshold takes most of it away. A thin bright line with some wisps is left. That follows from the shader and the
+numbers in the file; whether the game shows it so is not checked.
+
+Still left out in all of these: the flow picture that bends a trail or a beam, and the `mask` of a second picture. Nobody
+compared these with the game side by side.
+
+## Amendment 2026-12-31 (2): particles that leave the cloud's motion out, and smoke in the material's own colour
+
+**File flag 0x2: the cloud's velocity and acceleration do not move the particles.** READ in the client, as a file (the build of
+December 2026). The spawn at 0x140ac9f10 takes the emitter's runtime flags (+0x80) and tests bit 0x4, which is file bit 0x2 by the
+table above. Set, it leaves the cloud's two vectors (cloud +0x60 and +0x6c) at 0, both for particles in the world (0x140aca7db)
+and for those that stay with their bone (0x140aca038). The particle's own velocity and acceleration stay.
+- The count agrees: over 11,325 models (one in eight), 28 % of the emitters under a cloud that moves have the flag (13,776 of 49,099,
+  in 2,351 models), and 3.5 % of those under one that does not (3,364 of 95,311).
+- Seen on Reaper's Shroud 1009838: the eyes share a cloud with the snow around the body, which falls. With the fall they lay in the
+  ground.
+- fxsim does it since today. The Unity importer (`ParticleEffects.cs`) does not yet.
+
+**The same code says more, and we do not follow it yet.** Without the flag the cloud's two vectors are multiplied by the length of
+the first row of the emitter's matrix. For particles that stay with their bone (file 0x4) they are then turned by the matrix at
++0x50, the one that also brings the wind from the world into the bone's space. So the cloud pulls along the axes of the world
+there, not along those of the joint. That speaks against point 2 of the amendment of 2026-12-21, which was inferred from the
+aquarium shield 1601555. About 22 % of the emitters under a moving cloud are of this kind (10,902 of 49,099, in 2,373 of the 11,325
+models). Settled below, 2026-12-31 (3).
+
+**Smoke in the material's own colour.** Some shaders ask nothing of the particle's colour. Harbinger Shroud 2478050, AMAT 2478033:
+- `frontb`, `frnta`, `backb`, `backa` are the colours. A channel of the picture says where between two of them it lies.
+- The particle's red runs from 0 to 1 over its life and picks the frame: `uvmvspd` holds the columns and rows of the picture (7 x 7).
+- The shape is in the alpha of a normal map. What counts as the picture of the material is opaque.
+
+As picture x colour that was a solid red ball. `fit_own_colour()` reads such a rule: the colour is the material's, times the picture
+or by one channel of it, and `picks_frames()` checks on the shader itself that red moves the place the picture is read at.
+
+The other pictures of such a shader stand in with their mean colour. That is only right where they are even, so the rule counts
+only if it still holds with each of them brighter by its standard deviation, and with what the engine fills in at 0.6 and not 0. Without
+that check two families were wrong, and stay picture x colour now: shaders that take their colour from the game's dye table
+(`dyedot`; AMAT 1171330, 2179206, 2161976: we would have drawn them black), and those that multiply moving pictures of a few bright
+spots (`scalep`, `scaleb`; 977200, 1171331: they would have been nearly gone).
+
+Count over the 23,264 models of the archive that have particles, beams or streaks: they use a material 68,611 times where it blends and
+does not bend what is behind it. 50,276 had a rule before and all of them keep it. **847 more have one now, in 623 models with 39
+shaders** (620 of particles, 226 of streaks, one beam). 433 of these are films, 336 take their shape from another picture than the
+one that counted as theirs. The biggest families: AMAT 2313833 (243 uses), 2198974 (177), 2592288 (128), 2127754 (47). 17,488 still
+have none.
+
+## Amendment 2026-12-31: a sprite's place on its picture
+
+Read in the loader (`0x140ac8e70`), the quad writer (`0x140ad00a0`) and the flipbook step (`0x140acc740`), GrCloud.cpp. PROVEN.
+
+- **`texCoordRect` counts v from the bottom.** The loader keeps `(u0, 1 - v1, u1, 1 - v0)`, and the quad writer puts the first v
+  at the sprite's top. The 2026-10-22 note above found the same with pictures. The Unity importer had it right; castlemist's own
+  views took v from the top, so every sprite whose cell is not in the middle of its picture showed another piece of it.
+- **Flipbook rows count from the top of that rect** (after the turn).
+- **The frame** is `(floor(age x fps) + first) mod count + start`, mod `columns x rows`. So a flipbook with `fps` 0 **stands
+  still**. It does not spread over the life (the 2026-07 reading was wrong).
+- **`first`** is one random byte of the particle when file flag 0x800 (runtime 0x100) is set, else 0. With `fps` 0 and that
+  flag, each sprite is a random one of the frames.
+
+Now one function for all views: `fxsim::sprite_cell` and `fxsim::sprite_frame`. The Unity importer still spreads an `fps` 0
+flipbook over the life (`ParticleEffects.cs`, `Sheet`).
+
+**Example: Twilight in a fight** (aura 218015, picture 339353). Emitter 9 asks for u 0 to 0.25, v 0.5 to 0.75: the star
+with eight rays. Counted from the top that is a piece of two light streaks, which looked like small pink bubbles. The pink
+is right: the file starts them at (0.88, 0.59, 0.59) and lets them go blue.
+
+## Amendment 2026-12-31 (3): a cloud pulls along the axes of the world
+
+Read in the client as a file (the build of December 2026), and followed by fxsim since today. It replaces point 2 of the amendment of
+2026-12-21, and "stay in model axes" in its point 1.
+
+**What the two matrices of an emitter hold. READ.** The record of a running emitter has two 3x4 matrices, a row for each axis of the
+world, the place in the last column.
+- `+0x20`: the bone x the emitter's own `transform`. The function at 0x140acc3f0 writes it every frame (product at 0x1409cc6b0, the
+  emitter's own first). The bone comes from the animation library's world pose, turned from its 4x4 (0x140d3e6e0); that pose is built
+  with the model's place in the world (instance `+0xd0`) at 0x140ce1970. Two more signs that it is the world: the same function
+  compares the matrix's height with the water level of the map, and the lights that are placed from the same pose are reported when
+  they are over 1,000,000 units away.
+- `+0x50`: its inverse (0x1409cbf40), for particles that stay with their bone (file flag 0x4) and in the frame in which an emitter
+  is on. Else no turn at all, as also for a matrix that has no inverse (determinant under 1e-16).
+
+**What that means. READ** (spawn 0x140ac9f10 and 0x140ace960, step 0x140acb250). The cloud's velocity and acceleration are
+multiplied by the length of the first **row** of `+0x20`.
+- Without file flag 0x4 they are added in the world.
+- With it they first go through the inverse, and the particle is drawn through `+0x20`. The two cancel: the same pull, along the axes
+  of the world. It is taken at birth. A bone that turns later takes its living particles along, and their pull with them.
+- So the pull is the same with the flag and without: along the world, and as strong as the emitter is large. The first row and not
+  the first axis: for an uneven scale the strength depends on how the model stands.
+- Up is -Z. A cloud with -Z rises, one with +Z falls, however the thing that carries it is turned.
+
+**The aquarium shield 1601555.** Bubbles: a ball of radius 23, a pull of (0, 0, -40), on joints scaled x0.103. That is 4.1 units/s
+upwards in a bowl of 12 units. The splash has an acceleration of (0, 0, 25): it falls back. The older amendment took Z for up and so
+needed the joint to turn the pull round. Nothing in the file speaks against the client's rule.
+
+**In fxsim.** `Sim::spawn` does it for both kinds. The simulation takes the space it runs in for the world. That holds wherever the
+joints are put where they are: model viewer, Skill preview, creature fights, worn effects, cutscenes, Particle Browser, the numbers of
+an export. The placements of a map share one run in the space of the model. There `Sim::turned` adds what a turned placement
+changes: a particle carries how far a push of 1 and a pull of 1 have taken it, so this is exact for a resting model and costs no
+second run. Where a clip turns a bone it uses the turn of now, not that at birth (not exact).
+
+**How much moves.** All 201,165 models, each run for 4 seconds as it stands in its file, old rule against new, the same seed.
+"Moved" is an emitter whose particles are on average more than 10 % of the cloud's longest side away from where they were.
+10,795 models have a cloud that pulls, with 68,893 emitters it pulls. **2,172 emitters in 933 models** moved, 1,658 of them with
+flag 0x4. 122 of the models stand on maps, 6,121 times. The ten most used there (times placed, share of the size):
+
+| model | what it is | placed | moved by |
+|---|---|---|---|
+| 71313 | Divinity barrel | 1,459 | 14 % |
+| 233262 | Krytan ground torch | 485 | 18 % |
+| 75837 | tinted torch fire | 298 | 11 % |
+| 75701 | charr fish cage | 258 | 14 % |
+| 76326 | charr scrap metal pile | 236 | 15 % |
+| 76370 | blue torch fire | 175 | 11 % |
+| 87794 | sylvari campfire | 161 | 26 % |
+| 227517 | green torch fire | 151 | 11 % |
+| 3399543 | a fire, no name | 150 | 27 % |
+| 75008 | charr crate | 137 | 11 % |
+
+All but 3399543 are without the flag: the pull was too strong, as they hang on bones scaled x0.04 to x0.81. The other 811 models
+are on no map (effects of skills, creatures and gear); how often those are seen is not counted. Turned placements come on top: on six
+maps (192711, 191265, 1842533, 2092435, 520479, 188591) 2,334 of the 9,257 placements with particles are turned so that the pull
+goes another way than in the shared run, by however little.
+
+**Read on the way.** The sprite sizes and a share of the emitter's own speed: done, 2026-12-31 (4). Not done:
+- The Unity importer (`ParticleEffects.cs`) still turns the pull with the joint under flag 0x4, and does not scale it without.
+- Nobody compared the new pictures with the running game.
+
+## Amendment 2026-12-31 (4): the size of a sprite, and the speed a particle starts with
+
+Read in the client of December 2026 (own words, addresses only). The two numbers left over from (3).
+
+**Size. READ** (birth 0x140ac9f10, drawing 0x140ad00a0).
+- Without file flag 0x4 a sprite's start size and its growth are multiplied at birth by the length of the first **row** of the
+  emitter's matrix (`+0x20`), the same number the pull takes. fxsim took the geometric mean of the three axes. For an even scale the
+  two agree.
+- With 0x4 nothing happens at birth. When drawn, the size is multiplied by the first row of a matrix handed to the drawing. Which
+  matrix that is stays OPEN: fxsim keeps the file's size there.
+- Mesh particles take no scale at all. Lights keep the distances of the file. Streaks take one number for the whole model
+  (0x140cf8c70), not a row of the bone: their code stays as it was.
+
+**Start speed. READ** (0x140ac9f10, per frame 0x140acc3f0, update 0x140ac9760, birth 0x140ace960).
+- The emitter's place is the translation of bone x own transform. Its speed is the way since the last frame over the time, in the
+  world. It is measured also while the emitter is off.
+- A new particle gets a share of it. The share is drawn once per emitter and frame between the two values of `velocityInherit`. No
+  flag turns it off. Without 0x4 it is added in the world, with 0x4 through the inverse matrix.
+- The client has no guard against jumps here.
+
+**In fxsim.**
+- `make_input` and `Sim::turned` use the first row. On a map the placement turns the row, so a turned placement has a size of its own.
+- `Sim::step(dt, came, over)` measures the speed of each emitter with a share. `came` says how the bones got where they are: moved,
+  a clip that began again (the last speed stays for that step), or put there (speed 0). `ClipWay` tells which from the playhead.
+- `over` is the ground a body covers while it walks in place, so a running creature in a viewer has the speed of its way.
+- Tested at 30, 60 and 144 pictures a second: the same speeds. An emitter without a share, or at rest, keeps its old random sequence.
+
+**OURS, not the client's:**
+- More than 1,000 units in one step counts as a jump.
+- A step more than three times as fast as the last (and at least 300 units/s) takes the last speed once.
+- In its very first frame the client measures from the bare bone, so the emitter's own offset counts as speed. That depends on the
+  picture rate. Left out.
+
+**How much changes.** All 201,165 models: 22,582 have emitters, 285,949 in all.
+- **Another size by more than 5 %: 5,271 emitters in 1,889 models.** 707 of the models stand on maps, 25,224 times.
+- **A share of the speed: 29,360 emitters in 5,774 models.** 274 stand on maps, 4,340 times. 1,070 of the models have clips that move
+  the emitters; the others need a body that moves.
+
+The ten most placed of each:
+
+| size: model | what it is | placed | emitters | new / old |
+|---|---|---|---|---|
+| 71313 | Krytan barrel | 1,459 | 1 of 6 | 1.28 |
+| 70593 | supply pile | 1,266 | 1 of 10 | 1.28 |
+| 74566 | crate | 849 | 1 of 12 | 1.28 |
+| 70241 | no name | 704 | 1 of 10 | 1.28 |
+| 90460 | no name | 601 | 3 of 5 | 1.10 |
+| 70480 | no name | 567 | 1 of 13 | 1.28 |
+| 70218 | no name | 417 | 1 of 5 | 1.28 |
+| 1011509 | no name | 367 | 5 of 5 | 3.09 |
+| 77439 | no name | 333 | 1 of 6 | 1.28 |
+| 76900 | no name | 290 | 1 of 8 | 1.28 |
+
+| speed: model | what it is | placed | emitters | share |
+|---|---|---|---|---|
+| 499631 | no name | 581 | 3 of 8 | 0.4 |
+| 75887 | no name | 251 | 2 of 8 | 0.22 |
+| 527533 | no name | 144 | 2 of 2 | 0.8 |
+| 1999504 | no name | 121 | 1 of 7 | 0.2 |
+| 89251 | no name | 119 | 1 of 7 | 0.5 |
+| 2601511 | laser wall | 96 | 2 of 4 | 1 |
+| 678927 | no name | 85 | 1 of 8 | 1 |
+| 648085 | candy corn node | 84 | 1 of 3 | 1 |
+| 3306514 | no name | 80 | 1 of 28 | 0.01 |
+| 888344 | rich candy corn vein | 74 | 1 of 3 | 1 |
+
+A count of emitters is not a count of visible changes. In the clips tried, the barrel, the supply pile and 77439 change by 1 % at
+most (while they are rebuilt). 499631, 75887, 648085, 678927, 1999504, 3306514 and the laser wall do not change: their emitters do
+not move. 1011509, 527533, 89251 and 90460 do. The clear changes are on weapons that swing and bodies that run: Rodgort, The Dreamer,
+Bolt, Exordium, the Primal Hare.
+
+**Up.** The game's up is -Z. The Particle Browser of the shell showed +Y up, so a flame lay on its side. The model view, the skill
+preview, the game view and the Map Window had it right.
+
+**Not done.**
+- The spawn rate goes by the wind and by the emitter's own speed: done in 2026-12-31 (5), which also has the two flags right.
+- The client adds one more speed to living particles (0x140ac8c80): see 2026-12-31 (5).
+- The Unity importer (`ParticleEffects.cs`) still takes a mean scale for sizes and has no start speed.
+- Nobody compared the new pictures with the running game.
+
+## Amendment 2026-12-31 (5): more and fewer particles in the wind and with speed
+
+Read in the client of December 2026, bit by bit in the machine code where it matters.
+
+**Which flag is which.** The loader (0x140d5ccd0) moves the bits of `emitterFlags` around, and swaps these two: 0x2 in the file is
+0x4 while the game runs, the **wind**; 0x4 in the file is 0x2, the emitter's **own speed**. The files agree: 87 % of the emitters
+with 0x2 are also pushed by the wind (`windInfluence`), of those with 0x4 only 13 %. With 0x2 the speeds go up to 1,000 or 2,000 and
+the numbers from 1 to 2, 3 or 4; with 0x4 the usual pairs are 1 to 0 (it shows only at rest) and 0 to 1 (only in motion).
+
+**The rule** (0x140ac9f10, 0x140acf340).
+- The speed: with 0x4 the way of the emitter's place in the world since the last frame, by the time of that frame; with 0x2 the
+  speed of the wind; with both, the two added. Units a second.
+- The factor goes in a straight line from `spawnWindEmit[0]` at `spawnWindSpeed[0]` to `spawnWindEmit[1]` at `spawnWindSpeed[1]` and is
+  held beyond both ends. The pairs are plain "from" and "to", not base and span. Two equal speeds are a step: the second number above
+  them, else the first.
+- The factor times the time of the frame goes on the emitter's clock. So it is the **rate**. The size of a group and the chance stay.
+- A burst (0x8) throws as many as ever. With a factor of 0 it waits and throws as soon as there is more.
+- The place of the last frame is taken anew each frame (0x140acc3f0), also while the emitter is off: no way adds up. There is no guard
+  against a body that is put elsewhere.
+- The room for particles is made larger by the larger of the two numbers, if above 1 (0x140acc1b0).
+- The wind is one for the whole picture: the length of the map's wind with its gust (0x142818e00, taken apart in 0x140ce2f70). A
+  cutscene can set it to 0.
+
+**What else the wind does** (done in fxsim since: amendment (6)).
+- `windInfluence` (0x140acb250): the wind pushes living particles. (Corrected the same day: they do not stop at the wind's speed, see
+  (6).) File `flags` 0x40 leaves out the upright part. 23,825 emitters in 5,290 models have it, 1,115 of the models stand on maps,
+  61,553 times.
+- File `flags` 0x2000: particles age faster by one plus the wind / 1,000. 9,159 emitters in 2,357 models.
+- `windData` still plays no part.
+
+**The added speed at 0x140ac8c80.** Each model has a vector that this function adds to the speed of all living particles of an
+emitter whose bone is visible, once a frame. A function of the model adds to the vector (0x140cf6c40, one of a table, so no caller is
+named), and the animation step sets it back to zero each frame (0x140ce1970). So it is a push from outside, frame by frame. Who gives
+it was not found, and no file holds it.
+
+**In fxsim.** `Sim::set_wind` tells a sim how fast the wind is, and from then on the rule runs. Without it an emitter keeps the rate
+of the file: the exports' `_fxstats.json` are as before. Ours, not the client's:
+- The own speed is the one measured for `velocityInherit`: a jump is no speed, a clip that begins anew goes on as before, and a walk
+  in place counts as a way.
+- Props that share a run have the speed in the model's space, times the mean size of its placements.
+- The Map Window runs effects in before they are first seen: in the map's strongest wind, to find what shows at all and how far it
+  goes, then four seconds in its usual one, so that nothing starts too thick.
+- A model on its own without a clip, whose every emitter would be silent, runs at the rate of the file (`Sim::set_filled`), so that a
+  preview is not empty. The Particle Browser says so.
+
+| view | wind |
+|---|---|
+| Map Window | the map's at the camera, with its gusts; none with the Wind switch off |
+| game view of a cutscene | the same |
+| a model or character on its own | the plants' light wind; none with the switch off |
+| Particle Browser, skill preview | none |
+
+**How much changes.** Of 22,582 models with emitters, 7,426 have 0x4 (45,510 emitters) and 3,131 have 0x2 (11,714). At rest in still
+air another number of particles comes from 2,858 models, but only 21 of them stand on maps (321 times): 11,896 emitters make fewer,
+185 more. In a light wind (180 units a second) it is 3,318 models, 212 on maps, 27,807 placements: what the wind adds is nearly always more, not less. 143 models would show
+nothing at rest in still air (9 on maps, 159 times), 120 of them have clips.
+
+The ten most placed with 0x2; "x" is how many times the file's rate in a light wind:
+
+| model | placed | emitters | x |
+|---|---|---|---|
+| 70986 | 5,806 | 7 of 9 | 1.4 for some |
+| 75130 | 3,561 | 9 of 11 | 1.4 for some |
+| 71947 | 1,645 | 2 of 2, hidden at rest | 1.2 |
+| 71313 | 1,459 | 2 of 6, hidden at rest | 1 |
+| 1999490 | 1,443 | 1 of 1, hidden at rest | 1.5 |
+| 70593 | 1,266 | 2 of 10, hidden at rest | 1 |
+| 740373 | 1,160 | 4 of 5 | 1.4 to 2 |
+| 285754 | 1,037 | 2 of 2, hidden at rest | 1.2 |
+| 74621 | 1,023 | 7 of 9 | 1.4 for some |
+| 60669 | 986 | 7 of 9 | 1.4 for some |
+
+The ten most placed with 0x4 (70986, 75130, 740373, 74621, 60669, 1836610, 72790, 740371, 70670, 48321; 693 to 5,806 times) all have one
+such emitter that goes from 1 to 2 between 1 and 15 units a second. It has 0x2 as well, so any wind makes it 2.
+
+**Not done.**
+- The Unity importer (`ParticleEffects.cs`) uses the rate of the file and calls both flags wind.
+- Nobody compared the new pictures with the running game.
+
+## Amendment 2026-12-31 (6): the wind carries what flies, and the chance of a burst
+
+Read in the decompiled client of December 2026, not in the running game.
+
+**The push** (0x140acb250, called for sprites and for meshes with the wind of the picture: a direction of length 1 and a speed).
+- Its strength k is the wind's speed with its gust, times `windInfluence` / 255. It is an **acceleration**, units a second squared.
+- What is added is k x the direction, less the part of the direction that lies along the particle's own way. That part is of the
+  direction, not of the wind, so it takes off one unit a second squared at most. A particle that stands gets all of it.
+- When that part is as large as k or larger, nothing is added. That only stops a very weak wind.
+- So there is no speed the particle comes to by itself. Only drag and its age end the push. In a wind of 200 a particle with 255
+  goes 100 units in the first second and 400 in two.
+- File `flags` 0x40 takes out the third part of the direction. Then comes the usual step with the velocity, the acceleration and drag.
+- No wind, or a byte of 0: nothing of this happens.
+
+**Which space.** Particles with file `flags` 0x4 are kept in the emitter's space. There the direction goes through the inverse of the
+emitter's matrix and is not made one long again, and drawing through the matrix undoes both. So these too drift with the wind of the
+world, however their bone is turned or sized. `flags` 0x40 then takes out the emitter's own third axis, not the world's. A matrix
+without an inverse leaves the direction as it is.
+
+**Ageing.** With file `flags` 0x2000 the life left goes down by the frame's time x (1 + the wind's speed / 1,000). Color, opacity, the size
+curve and the flipbook go by the life left, so they are faster too. Growth, spin and motion go by the plain time.
+
+**The noise field** around the step has its own numbers in the emitter. The loader clears them and no file value ever sets them, so for
+emitters from files it is always off.
+
+**The chance of a burst.** When the bone of a burst turns visible, it is thrown once: a number up to `spawnProbability` / 100 lets the
+group go, else nothing comes until the bone shows again. The client also waits until the emitter's earlier particles are gone.
+
+**How many.** Of 285,949 emitters (24,643 models with effects):
+
+| what | emitters |
+|---|---|
+| pushed by the wind | 23,825 |
+| of them kept in the bone's space (0x4) | 5,102 |
+| of them only level (0x40) | 1,978 in the world's axes, 913 in the emitter's |
+| age faster in the wind (0x2000) | 9,159 |
+| bursts | 59,272 |
+| bursts with a chance below 100 % | 1,013; none has 0, and no model has only such bursts |
+
+**In fxsim.** `Sim::set_wind` takes a vector now. Without it nothing blows and every burst fires: the exports' `_fxstats.json` are as before.
+- Props that share a run stand turned differently. The run keeps what the wind did apart, along the axes of the map
+  (`Sim::set_shared`, `Particle::blown`), and `Sim::turned` brings it into each placement's own space when it is drawn. What is taken off for
+  the particle's own way is that of a placement that is not turned: one unit a second squared at most.
+- A particle with `flags` 0x4 whose bone turns later: in the client its drift turns along, as in a run of its own here. In a shared run it
+  stays with the map's wind.
+- The sphere by which a placement is sorted and left out follows what was blown. How far away it shows goes by the sphere without wind.
+- Steps are as long as the pictures, as in the client. At 30, 60 and 144 pictures a second the way is the same within 4 %, with drag.
+- The client runs a new particle for the rest of the frame it was born in. Here it starts with the next one.
+- `Sim::set_luck`: exports always fire. The Map Window goes by the chance. Models on their own, the Particle Browser and the skill preview
+  do too, but throw again while nothing else of the effect shows, so that a preview is not empty.
+
+The views have the wind as in the table of (5).
+
+**What it costs.** Processor cycles of one picture's effects in the Map Window, median, on a PC that was busy with other work too:
+
+| place | particles | wind on / off | at most 9,000 / 6,000 at once |
+|---|---|---|---|
+| map 1957526, by model 242138 | 8,934 / 5,965 | 12.3 / 12.5 M | 12.0 / 8.6 M |
+| map 996202, by model 905487 | 5,108 | 7.6 / 7.6 M | the same, the limit is not reached |
+| map 909361, by model 905487 | 5,103 | 7.6 / 7.2 M | the same, the limit is not reached |
+
+3.4 M cycles are about 0.7 ms. So the Map Window shows up to 9,000 at once on every Picture choice; it was 6,000.
+
+**Not done.**
+- A burst does not wait here until its earlier particles are gone.
+- Streaks have a wind factor of their own (their file value `wind`): 1,734 of 12,021. They live for parts of a second.
+- Nobody compared the new pictures with the running game.

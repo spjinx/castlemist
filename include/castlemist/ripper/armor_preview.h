@@ -103,6 +103,10 @@ std::optional<ArmorPreviewTextures> build_armor_preview(Gw2Dat& dat, uint32_t mf
 struct PieceOf {
     std::string race;     ///< the Composite race's name
     uint64_t token = 0;
+    /// The wearer's skin colour, for the channel that takes it (composite::kSkinColorChannel); none: the first of the
+    /// race's.
+    std::optional<character::DyeShift> skin;
+    bool colours_only = false;   ///< a quick look at its colors: reduced textures, no normal map, no layer for the skin
 };
 
 /// As build_armor_preview(), for any Composite part: the bare body, face, hair

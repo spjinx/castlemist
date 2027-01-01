@@ -4,9 +4,11 @@
 /// CASTLEMIST_SHELL_TOUR_CINE=<dir>: once the archive and its index are open, opens each
 /// cinematic in turn and shows its timeline, a group's tracks, the timeline zoomed, its
 /// dialogue (playing the first voice with the samples silenced) and its resources. For
-/// one with a movie it also switches to the classic movie player and back. Writes a PNG
+/// one with a movie it also switches to the classic movie player and back. First it opens
+/// the second scene while the first loads, and the third while the second plays. Writes a PNG
 /// of each view into <dir> with tour.txt (what was opened and what the viewer listed),
-/// and closes the application. Driven from timers, as the other tours.
+/// and closes the application. With CASTLEMIST_SHELL_TOUR_SECOND it ends with that archive,
+/// opened while the first scene plays, and the first archive again. Driven from timers, as the other tours.
 ///
 /// CASTLEMIST_SHELL_TOUR_CINE_BASES=<baseId,...> names the cinematics; by default the
 /// one of gw2rustbrowser's shot 16 (its "ID 45782" is file id 45782, base 64935 here)
@@ -20,13 +22,16 @@
 #include "shell_win32.h"
 
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/theme.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
+#include <utility>
 
 namespace castlemist::shell {
 namespace {
@@ -46,7 +51,8 @@ public:
         log << "playback muted (the samples are zeroed before they reach the device)\n";
         // The tour switches to the movie and back: none of that is the user's choice.
         cm::set_cinematic_movie_store({});
-        log << "the Movie choice is kept in memory only (the saved one is not read or written)\n";
+        cm::set_cinematic_look_store({});
+        log << "the Movie and Look choices are kept in memory only (the saved ones are not read or written)\n";
         fit_on_screen();
         wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; },
                    [this] {
@@ -177,8 +183,119 @@ private:
         if (!s->lookup_error.empty()) log << "  lookup ERROR \"" << s->lookup_error << "\"\n";
     }
 
+    /// Jumps forth and back while it stands, then while it plays.
+    void jumps(std::function<void()> done) {
+        CinematicStage& stage = app.cinematic->stage();
+        stage.seek(8.0);
+        const double forth = stage.time();
+        stage.seek(2.0);
+        const double back = stage.time();
+        stage.toggle_play();
+        wait_ms(1500, [this, &stage, forth, back, done] {
+            const double on = stage.time();
+            stage.seek(5.0);
+            wait_ms(1500, [this, &stage, forth, back, on, done] {
+                log << "    jumps: to 8 s: " << forth << ", back to 2 s: " << back << ", 1.5 s later: " << on << ", to 5 s while it plays, 1.5 s later: "
+                    << stage.time() << "\n";
+                stage.pause();
+                done();
+            });
+        });
+    }
+
+    /// The next scene while one still loads, and while one plays; then a tab without one.
+    void switches(const std::vector<uint32_t>& list) {
+        for (size_t i = 0; i + 1 < list.size() && i < 2; ++i) {
+            const bool plays = i == 1;
+            steps.push_back([this, first = list[i], then = list[i + 1], plays](auto done) {
+                open(first, [this, then, plays, done] {
+                    app.cinematic->select_tab(3);
+                    CinematicStage& stage = app.cinematic->stage();
+                    wait_until([&stage, plays] { return stage.state() && (!plays || !stage.state()->loading); }, [this, &stage, then, plays, done] {
+                        if (plays) stage.toggle_play();
+                        wait_ms(plays ? 1500 : 200, [this, &stage, then, plays, done] {
+                            const bool loading = stage.state() && stage.state()->loading;
+                            open(then, [this, &stage, then, plays, loading, done] {
+                                app.cinematic->select_tab(3);
+                                wait_until([&stage] { return stage.state() && !stage.state()->loading; }, [this, &stage, then, plays, loading, done] {
+                                    log << "cinematic " << then << " while the one before " << (plays ? "plays" : loading ? "loads" : "had just loaded") << ": \""
+                                        << stage.state()->error << "\", at " << stage.time() << " s\n";
+                                    app.cinematic->select_tab(0);
+                                    done();
+                                }, 240000);
+                            });
+                        });
+                    }, 240000);
+                });
+            });
+        }
+    }
+
+    /// Another archive while a scene plays, then the first archive and the scene again.
+    void other_archive(uint32_t base, const std::filesystem::path& second) {
+        steps.push_back([this, base, second](auto done) {
+            CinematicStage& stage = app.cinematic->stage();
+            const auto played = [this, &stage, base](const char* name, std::function<void()> then) {
+                open(base, [this, &stage, base, name, then] {
+                    app.cinematic->select_tab(3);
+                    wait_until([&stage] { return stage.state() && !stage.state()->loading; }, [this, &stage, base, name, then] {
+                        stage.toggle_play();
+                        wait_ms(2000, [this, &stage, base, name, then] {
+                            log << name << ": cinematic " << base << " at " << stage.time() << " s \"" << (stage.state() ? stage.state()->error : "no scene") << "\"\n";
+                            shot(std::string("archive-") + name + ".png", then);
+                        });
+                    }, 240000);
+                });
+            };
+            played("before", [this, &stage, played, second, done] {
+                const std::wstring first = cm::archive_path();
+                log << (cm::open_archive(second.wstring()) ? "another archive opened\n" : "another archive NOT opened\n");
+                wait_ms(6000, [this, &stage, played, first, done] {
+                    log << "  " << (app.cat ? app.cat->rows() : 0) << " rows, scene " << (stage.state() ? "still there" : "gone") << ", at " << stage.time() << " s\n";
+                    shot("archive-other.png", [this, played, first, done] {
+                        log << (cm::open_archive(first) ? "the first one again\n" : "the first one NOT opened\n");
+                        wait_ms(1000, [this, played, done] {
+                            wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; }, [played, done] { played("again", done); });
+                        });
+                    });
+                });
+            });
+        });
+    }
+
+    /// The 3D tab in each other look, at the time where it stands.
+    void stage_looks(const std::string& tag, size_t i, std::function<void()> done) {
+        using Look = castlemist::render::WorldShading;
+        static constexpr std::pair<Look, const char*> kLooks[] = {
+            {Look::Geometry, "geometry"}, {Look::Shader, "shader"}, {Look::InGame, "ingame"}, {Look::Materials, "materials"}};
+        CinematicStage& stage = app.cinematic->stage();
+        if (i == std::size(kLooks)) {
+            app.cinematic->select_tab(0);
+            return done();
+        }
+        stage.set_look(kLooks[i].first);
+        const double at = stage.time();
+        wait_until([&stage] { return !stage.state() || !stage.state()->loading; }, [this, &stage, tag, i, done, at] {
+            wait_ms(4000, [this, &stage, tag, i, done, at] {
+                const auto* s = stage.state();
+                log << "    look " << kLooks[i].second << (s && s->look_ready ? ": ready" : ": NOT ready") << ", \"" << (s ? s->look_note : std::string())
+                    << "\"" << (stage.time() == at ? "" : ", the time MOVED") << "\n";
+                shot(tag + "-cine-3d-" + kLooks[i].second + ".png", [this, tag, i, done] {
+                    if (kLooks[i].first != Look::InGame) return stage_looks(tag, i + 1, done);
+                    // The same in the light theme, of this run only: nothing is saved.
+                    castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);
+                    shot(tag + "-cine-3d-ingame-light.png", [this, tag, i, done] {
+                        castlemist::ui::load_theme_preference();
+                        stage_looks(tag, i + 1, done);
+                    });
+                });
+            });
+        }, 240000);
+    }
+
     void build() {
         const std::vector<uint32_t> list = bases();
+        switches(list);
         int n = 0;
         for (uint32_t base : list) {
             const std::string tag = (n < 9 ? "0" : "") + std::to_string(n + 1);
@@ -274,10 +391,9 @@ private:
                         const cm::CinematicState* c = app.cinematic->state();
                         log << "    after 6 s: at " << stage.time() << " s, voice \"" << (c ? c->playback.label + c->playback.error : std::string())
                             << "\"\n";
-                        shot(tag + "-cine-3d.png", [this, &stage, done] {
+                        shot(tag + "-cine-3d.png", [this, &stage, tag, done] {
                             stage.pause();
-                            app.cinematic->select_tab(0);
-                            done();
+                            jumps([this, tag, done] { stage_looks(tag, 0, done); });
                         });
                     });
                 });
@@ -305,6 +421,7 @@ private:
                     app.refresh_controls();
                     wait_ms(1500, [this, tag, done, bar, was_muted] {
                         bar("after Play");
+                        log << "    its music: " << cm::film_music_text() << "\n";
                         shot(tag + "-cine-movie.png", [this, done, bar, was_muted] {
                             cm::control_click(cm::Control::VideoPlay);
                             app.refresh_controls();
@@ -313,6 +430,7 @@ private:
                             cm::control_set(cm::Control::VideoSeek, k.max / 2, true);
                             wait_ms(400, [this, done, bar, was_muted] {
                                 bar("after a seek to the middle");
+                                log << "    its music: " << cm::film_music_text() << "\n";
                                 if (!was_muted) cm::control_click(cm::Control::VideoMute);
                                 app.run_command("view.cinematic-timeline");
                                 wait_settled([this, done] {
@@ -325,6 +443,7 @@ private:
                 });
             });
         }
+        if (const char* second = std::getenv("CASTLEMIST_SHELL_TOUR_SECOND"); second && !list.empty()) other_archive(list.front(), second);
     }
 };
 

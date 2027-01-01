@@ -7,7 +7,7 @@ Text files are under **Texts** in the tree.
 The game's text, in each language: English, French, German, Spanish,
 Chinese and Korean.
 
-![An English string table. Encrypted strings are marked.](../../assets/v060/strs.png)
+![An English string table. Encrypted strings are marked.](../../assets/v064/strings.webp)
 
 Some strings are encrypted. Castlemist marks them, instead of showing them as
 junk. To read them you need string keys (advanced): see
@@ -20,7 +20,7 @@ HTML, CSS, JavaScript, JSON, XML, ActionScript, PHP, documentation, licences
 and plain text. The text viewer works out what a file is from what is in it, and
 shows the name at the top, next to **Highlight**.
 
-| File | What gets a colour |
+| File | What gets a color |
 |---|---|
 | ActionScript, JavaScript, PHP | keywords, strings, numbers, comments, calls |
 | CSS | selectors, properties, values, comments |
@@ -30,8 +30,8 @@ shows the name at the top, next to **Highlight**.
 | Licences | titles and links |
 | Plain text | links |
 
-- Turn **Highlight** off to see the text in one colour. It is greyed out when
-  the text has nothing to colour.
+- Turn **Highlight** off to see the text in one color. It is grayed out when
+  the text has nothing to color.
 - Turn **Wrap lines** on to read a file that is one very long line.
 - Drag to select, double-click for a word, **Ctrl+A** for all of it, **Ctrl+C**
   to copy.
@@ -52,6 +52,7 @@ Type a word, and every match is marked.
 
 The text manifest, voice table, variants and passwords. These tie text to
 voice lines. See [Command line: sound and text](../../cli/audio-text.md).
+To find a line by its words and hear it, open **[Spoken lines](../tools/spoken-lines.md)**.
 
 The voice table and the variants show who says each line:
 

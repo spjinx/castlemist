@@ -15,12 +15,18 @@
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/extract/audio_view.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/sound_code.h"
+#include "castlemist/extract/sound_mixes.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/media/audio_player.h"
+#include "castlemist/native/gw2model_types.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -217,10 +223,10 @@ CM_TEST(audio_view_dat, the_sail_script_reads_as_the_tool_shows_it) {
     CHECK_EQ(sails.boneLabel, std::string("ropes"));
     CHECK_EQ(fabric.files.size(), size_t(10));
     // "World Relative", "Normal Priority", one channel. The tool says "No Looping" here
-    // and "Looping" for "sails"; both store 0, so the name of 0 stays a guess.
+    // and "Looping" for "sails"; both store 0. The game does not loop a 0.
     CHECK_EQ(fabric.loopMode, 0);
     CHECK_EQ(sails.loopMode, 0);
-    CHECK(ex::script_loop_mode(sails.loopMode).guess);
+    CHECK_EQ(ex::script_loop_mode(sails.loopMode).text, std::string("No looping"));
     CHECK_EQ(fabric.positionMode, 0);
     CHECK_EQ(fabric.channelPriority, 2);
     CHECK_EQ(fabric.channelMax, 1u);
@@ -370,4 +376,154 @@ CM_TEST(audio_view_dat, a_creature_script_gives_its_steps_by_ground) {
     const int step = ex::script_step_for(f, "snd");
     CHECK(step >= 0);
     if (step >= 0) CHECK_EQ(v.sounds[static_cast<size_t>(f.steps[static_cast<size_t>(step)].sound)].label, std::string("lfootlgsnd"));
+}
+
+// ------------------------------------------------------- the handlers' code --
+
+namespace {
+
+/// The sounds the first reading of the code found, by two fixed byte patterns: a word that is
+/// pushed, and two words pushed and joined at once.
+std::vector<int> sounds_by_pattern(const std::vector<uint8_t>& c, const std::map<uint64_t, int>& sounds) {
+    std::vector<int> out;
+    const auto word = [&](size_t at) {
+        uint64_t t = 0;
+        for (int b = 0; b < 8; ++b) t |= uint64_t(c[at + b]) << (8 * b);
+        return t;
+    };
+    const auto pushes = [&](size_t at) { return at + 10 <= c.size() && c[at] == 0x04 && c[at + 1] == 0x02; };
+    const auto found = [&](uint64_t t) {
+        if (const auto it = sounds.find(t); it != sounds.end()) out.push_back(it->second);
+    };
+    for (size_t p = 0; p < c.size(); ++p) {
+        if (!pushes(p)) continue;
+        found(word(p + 2));
+        if (!pushes(p + 10) || p + 21 > c.size() || c[p + 20] != 0x06) continue;
+        const uint64_t a = word(p + 2), b = word(p + 12);
+        const std::string joined = ex::script_token_label(a) + ex::script_token_label(b);
+        if (a && b && joined.size() <= 12 && joined.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos)
+            found(castlemist::model::tokenizeBoneName(joined));
+    }
+    return out;
+}
+
+} // namespace
+
+// Every handler of a part of the archive with many scripts: its code decodes from the first byte
+// to the last, reads as lines, names at least the sounds the two byte patterns found, and runs
+// to an end.
+CM_TEST(audio_view_dat, the_handlers_code_decodes_and_runs) {
+    Gw2Dat& dat = shared_dat();
+    if (!gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    size_t scripts = 0, handlers = 0, plays = 0, before = 0, after = 0, odd = 0;
+    for (uint32_t row = 793000; row < 797000 && row < dat.mft_data_list.size(); ++row) {
+        std::vector<uint8_t> bytes;
+        try {
+            bytes = gw2::row_bytes(dat, row);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (bytes.size() < 12 || std::string(bytes.begin() + 8, bytes.begin() + 12) != "AMSP") continue;
+        const ex::SoundScriptView v = ex::read_sound_script(bytes, *castlemist::tpl::get());
+        if (!v.ok) continue;
+        ++scripts;
+        std::map<uint64_t, int> names;
+        for (size_t i = 0; i < v.sounds.size(); ++i)
+            if (v.sounds[i].name) names.emplace(v.sounds[i].name, int(i));
+        const ex::SoundRunSet set = ex::sound_run_set(v);
+        for (size_t i = 0; i < v.handlers.size(); ++i) {
+            const ex::ScriptHandler& h = v.handlers[i];
+            ++handlers;
+            const ex::SoundCode code = ex::decode_sound_code(h.code);
+            CHECK(code.ok);
+            odd += !ex::sound_code_text(code).structured;
+            const std::vector<int> old = sounds_by_pattern(h.code, names);
+            for (int s : old) CHECK(std::find(h.sounds.begin(), h.sounds.end(), s) != h.sounds.end());
+            before += std::set<int>(old.begin(), old.end()).size();
+            after += h.sounds.size();
+            const ex::SoundRunResult r = ex::run_sound_handler(set, int(i));
+            CHECK(r.found);
+            for (const ex::SoundRunPlay& p : r.plays) CHECK(p.sound >= 0 && size_t(p.sound) < v.sounds.size());
+            plays += !r.plays.empty();
+        }
+    }
+    std::printf("    %zu scripts, %zu handlers: %zu links by the patterns, %zu now; %zu play a sound; %zu with a jump in the text\n",
+                scripts, handlers, before, after, plays, odd);
+    CHECK(scripts > 0 && handlers > 0);
+    CHECK(after >= before);
+}
+
+// The shared footstep script: its handler "hwalkheel" picks the step by the ground and the foot.
+CM_TEST(audio_view_dat, the_footstep_script_picks_the_step_of_a_ground) {
+    Gw2Dat& dat = shared_dat();
+    if (!gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const ex::SoundScriptView v = ex::read_sound_script(gw2::row_bytes(dat, FIXTURE_ROW(dat, 13211, "AMSP")), *castlemist::tpl::get());
+    CHECK(v.ok);
+    const ex::SoundRunSet set = ex::sound_run_set(v);
+    const auto step = [&](const char* ground, const char* foot) {
+        ex::SoundRunOptions o;
+        o.properties = {{"chartype", "localplayer", 0.0f}, {"terraintype", ground, 0.0f}, {"foottype", foot, 0.0f}, {"race", "human", 0.0f}};
+        const ex::SoundRunResult r = ex::run_sound_cue(set, std::string("hwalkheel"), o);
+        CHECK_EQ(r.error, std::string());
+        return r.plays.empty() ? std::string() : ex::script_token_label(r.plays.front().name);
+    };
+    CHECK_EQ(step("drt", "sf"), std::string("drtsfwkhl"));
+    CHECK_EQ(step("snd", "hd"), std::string("sndhdwkhl"));
+    CHECK_EQ(step("sand01", "hd"), std::string("sndhdwkhl"));   // the map's own word for sand
+    CHECK_EQ(step("stone01", "hd"), std::string("rckhdwkhl"));
+    int handler = -1;
+    for (size_t i = 0; i < v.handlers.size(); ++i)
+        if (v.handlers[i].label == "hwalkheel") handler = int(i);
+    const std::vector<ex::SoundChoice> c = ex::sound_choices(set, handler);
+    CHECK_FALSE(c.empty());
+    if (!c.empty()) {
+        CHECK_EQ(c[0].label, std::string("Ground"));
+        CHECK(c[0].values.size() >= 8);
+    }
+}
+
+// The mixes of the settings script, and the scripts of docs/research/gw2-engine-sound.md that turn others down.
+CM_TEST(audio_view_dat, the_games_mixes_and_who_makes_others_quieter) {
+    Gw2Dat& dat = shared_dat();
+    if (!gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const auto tpl = castlemist::tpl::get_or_auto_load();
+    const auto read = [&](uint32_t id) {
+        const uint32_t base = get_by_base_id(dat, id);
+        return base ? read_entry(dat.file_info.file_path, dat.mft_data_list[base - 1], SIZE_MAX) : std::vector<uint8_t>();
+    };
+    const auto token = [](const char* word) { return castlemist::model::tokenizeBoneName(word); };
+    const auto db = [](float v) { return 20 * std::log10(v); };
+    const ex::SoundScriptView settings = ex::read_sound_script(read(184774), *tpl);
+    CHECK(settings.mixes != nullptr);
+    if (!settings.mixes) return;
+    const ex::SoundMixes& m = *settings.mixes;
+    CHECK(m.mixes.size() >= 70);
+    CHECK_EQ(std::count_if(m.mixes.begin(), m.mixes.end(), [](const ex::SoundMix& x) { return x.game; }), 12);
+    CHECK_EQ(m.mixes.front().label, std::string("default"));
+    CHECK_NEAR(db(m.of("default", token("propmed")).volume), -3, 0.05);
+    CHECK_NEAR(db(m.of("underwtr", token("propmed")).volume), -5, 0.05);
+    CHECK_NEAR(m.of("underwtr", token("propmed")).low, 0.6, 1e-4);
+    CHECK_NEAR(db(m.of("underwtr", token("ambient")).volume), -6, 0.05);
+    CHECK_EQ(m.of("underwtr", token("ambient")).low, 0.0f);
+    CHECK_NEAR(db(m.of("underwtr", token("music")).volume), -7, 0.05);   // the same as always
+    CHECK_EQ(m.of("plyrdowned", token("music")).volume, 0.0f);
+
+    const auto row = [&](uint32_t id, const char* kind) {
+        const ex::SoundDucks d = ex::sound_ducks(ex::read_sound_script(read(id), *tpl));
+        std::printf("  %u: %zu rows\n", id, d.rows.size());
+        CHECK(d.any);
+        for (const ex::SoundDuck& x : d.rows)
+            if (!*kind || x.kind == token(kind)) {
+                std::printf("    %s: %g dB up to %g m, %g dB from %g m, in %g s, out %g s\n", ex::script_token_label(x.kind).c_str(), x.near_db, x.near_m, x.far_db, x.far_m, x.in, x.out);
+                return x;
+            }
+        CHECK(false);
+        return ex::SoundDuck{};
+    };
+    const ex::SoundDuck voice = row(184692, "music");      // a spoken story line
+    CHECK(voice.near_db == -3 && voice.near_m == 15 && voice.far_m == 25 && voice.in == 0.25f && voice.out == 1);
+    const ex::SoundDuck boss = row(2270958, "music");
+    CHECK(boss.near_db == -3 && boss.near_m == 150 && boss.far_m == 350);
+    CHECK_EQ(row(2270958, "ambient").near_db, -8.0f);
+    CHECK(row(565022, "").near_db < 0);
 }

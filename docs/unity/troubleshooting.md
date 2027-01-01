@@ -56,7 +56,7 @@ on the Unity side. Check these in order:
    texture links, even when it says it worked. This is fixed in 0.6. Its images then sit beside the `.fbx` in `FBX_Images`.
 
 6. **Castlemist's setup data is old.** In Castlemist, open
-   **Tools > Data status (is everything current?)...**. Rebuild anything it
+   **Help > Data status**. Rebuild anything it
    flags, then export again.
 
 7. **The texture is broken in your game files.** Repair the game in its

@@ -179,6 +179,19 @@ CM_TEST(native_morphs, damaged_records_are_left_out) {
     CHECK_EQ(a.dropped, 4u);
 }
 
+CM_TEST(native_morphs, many_meshes_that_name_one_list_end_early) {
+    // 50000 mesh pointers to the same 200000 vertices: 10 billion vertices from a file of 3 MB.
+    constexpr uint32_t kVertices = 200000, kMeshes = 50000;
+    Built m(kVertices);
+    const size_t slots = m.f.alloc(kMeshes * 4);
+    for (uint32_t i = 0; i < kMeshes; ++i) m.f.ptr(slots + 4 * i, m.mesh);
+    m.f.arr(kHeader + kChunk, kMeshes, slots);
+    const auto model = Extractor(m.bytes(), geometry_template(false)).extract();
+    CHECK(!model.meshes.empty());
+    CHECK(model.meshes.size() < 10);
+    CHECK_EQ(model.meshes[0].vertices.size(), size_t{kVertices});
+}
+
 CM_TEST(native_morphs, damaged_counts_keep_the_mesh) {
     // A target count, then a record count, that run past the file; then a pointer outside it.
     for (int kind = 0; kind < 4; ++kind) {

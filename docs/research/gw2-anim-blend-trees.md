@@ -23,6 +23,10 @@ metadata:
 
 # Animation state machine and blend trees
 
+**Settled on 2026-12-29:** what picks a state, the parameter names, every blend step in use, the
+filling of clip names and the `fall` list are proven in [gw2-proofs-movement.md](gw2-proofs-movement.md).
+Where this note says "not read", "likely" or "not known", that one is right.
+
 Follows on from [[gw2-animation-banks]], which listed "clip blending and the
 state machine that picks a clip" as open. Static reads only: Gw2-64.exe
 (PE ts 1792519412) through a scratch Ghidra project imported with
@@ -44,7 +48,7 @@ used. The graph is ArenaNet's own, in `Gw2\Game\AnimationBlendTree\`:
 | state machines | `anic` packfile, base id **98781** (the only one), chunk `mach` v1 | 270 machines, 1481 model->machine bindings |
 | sequences | same file, chunk `seqn` v0 | 1853 `PackAnimSequenceV0 {qword sequence; animationData[]}` |
 | fallbacks | same file, chunk `fall` v0 | `{sourceAnim; targetAnims[]}` |
-| IK config | same file, chunk `cnfg` v0 | aim-IK and IK chains |
+| IK config | same file, chunk `cnfg` v0 | aim-IK and IK chains: [[gw2-aim-ik]] |
 | blend trees | content (cntc), **type 101** = `AnimBlendTreeDef` | 377 objects; GUID at +0 |
 
 ## `actionData` is a tagged variant (the old dump was wrong)
@@ -95,8 +99,8 @@ The first slot is the stance (`u`, `w`, `c`, `j`, `q`... seen filled in
 other ids: `ugmrun`, `wgmrun`, `uwhstunned`); the tail slots carry a
 direction (`f`/`b`/`l`/`r`) and modifiers (`s`). Only 135 of 622 machine
 sequence ids are keys of `seqn`, so `seqn` is not the general
-sequence-to-clip map. How the client fills the slots, and how `fall`
-resolves a missing clip, are still open.
+sequence-to-clip map (it holds the animations of skills). The client fills places 0
+and 1 only, and `fall` is tried in order when the exact name is not there: [gw2-proofs-movement.md](gw2-proofs-movement.md), section 4.
 
 ## Clip names say what belongs together (2026-12-22)
 
@@ -131,7 +135,7 @@ Native struct, pointers are offsets into the owning pack's `content`
 | +20 | uid |
 | +40 | ptr -> node records |
 | +48 | u32 node count |
-| +56 | u32, usually 200 (ms; 100/133/250 also seen) |
+| +56 | u32, the tree's own blend-in time in ms, usually 200 (100/133/250 also seen) |
 | +64 | ptr (-> a pointer to the root node record, in the one checked) |
 | +72 | u32 0..4, likely the layer (`Content::ANIM_BLEND_TREE_LAYERS`, `..._LAYER_TRANSITION`) |
 | +76 | u32 0/1 |
@@ -152,19 +156,19 @@ the builder reads (data-relative offsets):
 | 0 | 462 | - | leaf: qword @0 (clip/sequence token), ms @0x24 (-1 = none), ms @0x28/0x2c, u32 @8/0x20/0x40, priorityOverride (-1..9) |
 | 1 | 436 | - | leaf: like 0 plus `minLoops`/`maxLoops` (@0x10/@0x14, asserts min <= max) |
 | 4 | 243 | @0, @8 | none |
-| 19 | 226 | | (not yet read) |
+| 19 | 226 | - | tilts the body to the ground, within the stored angles |
 | 12 | 189 | @8, @0x10 | param id @0, ms @0x18, value @0x1c, u32 @0x20.. |
 | 10 | 129 | @8, @0x10 | param id @0, value @0x18 (*0.01), @0x1c.. |
 | 20 | 106 | @0x20 | param id @0, u32 @4 (2 = comparison op?), value @8, ms @0xc, ms @0x10 |
 | 16 | 61 | @8, @0x10 | qword @0, ms @0x18, u32 @0x1c |
 | 15 | 44 | 2 | **two** param ids @0/@4 (0x12/0x13, 0x39/0x3a, 0x37/0x38), ms @8/@0xc |
 | 6 | 39 | array @8 (n @0x10) of `{child, u32, ms, u32}` | weighted random options with cooldowns |
-| 21 | 36 | | (not yet read) |
+| 21 | 36 | - | plays nothing |
 | 5 | 0 | 8 slots @8..@0x40 | 8-way directional; unused in current data |
 
 The small leading integers (0x11, 0x13, 0x2b, 0x37, 0x5d...) look like
-**animation parameter ids** (the input that drives a blend or switch). Not
-yet mapped to names.
+**animation parameter ids** (the input that drives a blend or switch). Their
+names are in [gw2-proofs-movement.md](gw2-proofs-movement.md), section 2.
 
 Assert text in `AbtBlendOps.cpp` names op behaviour: `m_minLoops <=
 m_maxLoops`, `m_priorityOverride` in [-1, 10), `randSynch`, `aliasData`,
@@ -197,12 +201,11 @@ whether parameters are available.
 | 12 | same test as 10 but re-evaluated continuously (returns the branch each update) | `FUN_14118d1b0` |
 | 16 | continuous switch on a tag token | `FUN_14118d090` |
 | 17 | latched switch on a tag token | `FUN_14118cf40` |
-| 19 | passive gate: checks the owner for something (vfunc +0x38), plays nothing | `FUN_14118b830` |
+| 19 | tilts the body to the ground (needs vfunc +0x38 of the owner), plays nothing | `FUN_14118b830` |
 | 24 | latched switch on a token through a second provider (vfunc +0x58) | `FUN_14118caf0` |
 
-Still to read: 6, 7 (weighted random choice, see the cooldown asserts), 15
-(two parameter ids, probably a 2D blend), 20, 21, 2, 3, 5, 8, 9, 11, 13, 14,
-18, 22, 23, 25, 26. Note the builder switch's 0x17-0x1A cases map to ctors
+The rest is read now: [gw2-proofs-movement.md](gw2-proofs-movement.md), section 3. Kind 15 is not a 2D
+blend: the larger one of two parameters plays its child. Kinds 5, 9, 14 and 24 are used by no tree. Note the builder switch's 0x17-0x1A cases map to ctors
 `FUN_141188ca0` (0x17), `FUN_141188780` (0x18), `FUN_1411887d0` (0x19),
 `FUN_141188830` (0x1A).
 
@@ -229,7 +232,7 @@ Values live in 0x48-byte records indexed by id (`MvMovementEvaluator.cpp`,
 packages drive them through curves (types 0..5: linear, logistic, ...).
 
 No name table exists in the exe (no enum strings). Usage, from all 377
-trees (type 15 = two ids, likely an x/y pair):
+trees (type 15 = two ids, the two sides of one thing, such as left and right):
 
 | id | uses | notes |
 |---|---|---|
@@ -242,7 +245,7 @@ trees (type 15 = two ids, likely an x/y pair):
 | 0x2b | 25 | 0.01, 0.1; on player `Ground Run/Walk Forward` |
 | 0x19/0x1a, 0x2d/0x2e, 0x39/0x3a | few | type-15 pairs |
 
-Names are not known; do not label these without evidence.
+The meanings come from the code that writes them: [gw2-proofs-movement.md](gw2-proofs-movement.md), section 2.
 
 Content type ids from the exe's `{name, typeId}` table (0x142371d80):
 CraftingRecipeDef 12, GuildUpgradeDef 27, ItemDef 35, MapDef 45, SkillDef
@@ -292,8 +295,9 @@ variant suffix (`ugmrun    f `, `hamfall   f08`). The unarmed stance `u` covers
 35 of the 41 locomotion templates of machine 129, the most of any letter.
 
 `gw2dat_cli character-vrchat ... --animator [--stance u]`
-(src/ripper/animator.cpp) resolves the race's machine for one stance (stance,
-then `u`, then any; variant 0 first), keeps the ground/air locomotion states,
+(src/ripper/animator.cpp) resolves the race's machine for one stance (the clip
+of exactly that name, then the game's `fall` list in order, then a guess: `u`,
+then any; variant 0 first; see [Stand-ins in the export](#stand-ins-in-the-export)), keeps the ground/air locomotion states,
 carries only their clips (31 for Sylvari female) renamed clean, and writes
 `<name>.animator.json`. Unity: Castlemist > Character > Build GW2 Animator
 (tools/unity/Castlemist/Editor/GW2Animator.cs) builds a VRChat-parameter
@@ -306,13 +310,76 @@ walk forward at 270 deg; "Walk Left" = walk *backward* at 270 deg). Verified in
 the GW2Porting editor: a real Animator with root motion off reaches every state
 and the turned clips face -30 / +90 / +45 deg as planned.
 
+### The same tree in the app: the round pad
+
+The Move panel's round pad (include/castlemist/ripper/move_pad.h) shows this tree. The clips, turns and
+speeds come from the export's own plan (`plan_animator`, `clip_ground_speed`). `ground_tree()` puts them
+in place by the rules of `Tree()` in GW2Animator.cs; a test reads that script and fails when its rules change.
+
+The shares are those of Unity's "2D Freeform Directional" tree, by the method its author published:
+R. S. Johansen, "Automated Semi-Procedural Animation for Character Locomotion", 2009, section 6.3.1,
+equations 6.6, 6.7, 6.14 and 6.15. Not yet measured against a running Unity editor.
+
+### The speed in the feet
+
+Measured 2026-12-30 on all 1,481 rigs with a machine: 17,653 walk, run and sprint clips, 3,932 of them without
+a `moveSpeed`. Among those are walks of player characters, so 5 m/s for all of them was far off.
+
+A foot that stands goes back under the body as fast as the body goes ahead. `feet_speed()`
+(src/ripper/clip_feet.cpp) takes 60 poses of the clip and looks for two low bones that stand at different times,
+each at a steady speed, and that agree within a fifth. Else it says nothing.
+
+Tried on the 13,721 clips that do hold a speed:
+
+| | Feet | 5 m/s for all |
+|---|---:|---:|
+| It says something | 78% | 100% |
+| Within 5% of the stored speed | 79% | |
+| Within 10% | 86% | 39% |
+| Within 20% | 90% | 45% |
+| Mean miss | 9% | 61% |
+
+- Walks: 88% within 10%, 5 m/s none. Runs: 85%, 5 m/s 81%.
+- Many rigs carry the same clips. With each different clip counted once (992) it is 67% within 10%, 5 m/s 35%.
+- Where it is far off, both feet mostly agree with each other: the stored number is not the one the clip was made at.
+- The feet of 1,956 of the 3,932 clips without a speed tell one. The others stay at 5 m/s.
+  Example: a human woman's `agmwalk f` holds none and measures 80.0 inches a second; her `ugmwalk f` holds 80.
+
+Only the round pad uses it. The Unity export still writes 0 for such a clip, and `Tree()` takes 5 m/s.
+
+### Stand-ins in the export
+
+Since 2026-12-29 the export takes the stand-ins the game takes
+([gw2-proofs-movement.md](gw2-proofs-movement.md), section 4), with the same
+function as the viewer (`match_clip`). Before, it took the unarmed clip, then any.
+
+- `source` of a state or transition in `<name>.animator.json`: `own` (the clip
+  of that name), `game` (from the `fall` list) or `guess`. A guess is ours: the
+  game plays no clip there.
+- Each stance lists its `standIns` and its `guesses`: the clip asked for
+  (`wanted`), the clip that plays (`clip`), the states, and how many transitions.
+- `standInList` is the number of names in the `fall` list; 0 = none was found, so
+  every stand-in is a guess.
+- `draw` and `stow` take the list's draw or stow clip (`tgmdraw` -> `wgmdraw`).
+  Where the list gives a standing pose instead, the export names none: the
+  controller goes to that pose anyway. They are never guessed.
+- The `.fbx` holds every clip a plan names. `character-assemble --clips <names>`
+  adds the stand-in of a clip the race lacks and lists it under `stand_ins`.
+- The Unity builder plays the clip the plan names and looks for no stand-in of its
+  own. It builds the water states once, from the first stance of the plan, so what
+  the other stances have for water is in the plan and the `.fbx` but not in the controller.
+- The version stays 2: an older importer skips the new fields, and an older
+  export has none of them and builds as before.
+- Models, NPCs and creatures are exported with their clips by name and no list of
+  states, so nothing there needs a stand-in.
+
 **Stances, start/stop, water (same day, later).** `--stance u,w,g` plans
 several stances into one export (version-2 plan: one entry per stance, plus each
 stance's own `_gmdraw` / `_gmstow` clips). Stance letters, from the clips:
 `u` unarmed, `w` one-handed main hand (`wgaaxetoss`: axe is here, with sword,
 mace...), `g` greatsword (`ggaairscythe`, `ggaspin`). A weapon stance idles in
-"Ground Alert" (`ggmalert`, weapon ready); its relaxed "Ground Idle" falls back
-to unarmed. The kept states now include Ground Alert and the water states
+"Ground Alert" (`ggmalert`, weapon ready); its relaxed "Ground Idle" takes
+the stand-in of the `fall` list, the unarmed idle. The kept states now include Ground Alert and the water states
 (surface swim = one breaststroke clip turned in 8 directions; underwater =
 real f/b/l/r swim clips). Sylvari female, u+w+g: 117 clips.
 
@@ -373,21 +440,12 @@ masked layer per avatar in both controllers.
 
 PlayAnimation flag 0x10 sits on every one-shot clip (jumps, landings,
 transition clips, fidgets) and on no looping one; the Unity side treats it as
-"play once". Inferred from the data, not read from the client.
+"play once". The client agrees: with the flag it plays for the clip's length, without it until
+something ends it (`0x1411523f0`).
 
 ## Open
 
-- Semantics of the op types not listed above (the constructors
-  are `FUN_141189520` (0), `FUN_141189410` (1), `FUN_141188740` (4),
-  `FUN_1411888b0` (5), `FUN_141189610` (6), `FUN_141188b80` (10),
-  `FUN_141188d80` (12), `FUN_141188e10` (15), `FUN_141188c40` (16),
-  `FUN_141189720` (19), `FUN_141188940` (20), `FUN_141189200` (21)).
-  Vtables: 0 `0x142156b68`, 1 `0x142156ad8`, 2 `0x142156d18`,
-  3 `0x142156c88`, 4 `0x142156e28`, 5 `0x142156ea8`, 6 `0x142156fb8`,
-  7 `0x142157040`.
-- Parameter id -> meaning. Next lead: the writers of record+8 (who sets
-  each id), or the type-303 movement packages that drive them. Also the tag
-  tokens of types 16/17/24.
-- Template slot filling and `fall` resolution.
-- What decides which state is active (the machine's transitions are named
-  events like "Land", "Land Hard"; who fires them).
+- Parameters no tree uses (5c, 7c, 7e, 7f and others).
+- Who sends the quick turn ("Turn 180", "Turn 90 Left / Right").
+
+Everything else that stood here is settled in [gw2-proofs-movement.md](gw2-proofs-movement.md).

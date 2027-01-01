@@ -5,8 +5,8 @@
 // shader looks it up by world position (_MapRect), so there is no per-cell material and no seam.
 // Past the rect the texture clamps to its edge; texels no cell covers are the deep colour (open sea).
 // "GW2 Water Plane" spans the rect plus PlaneMargin map units at water.z; the cells' own Water
-// renderers are switched off (kept). The bump is textures[BumpTextureIndex]; units UNPROVEN: angles
-// in degrees as the Map Window (world_prep.h), tile unit, speed and strength castlemist's looks.
+// renderers are switched off (kept). The bump is textures[BumpTextureIndex]; angles in
+// degrees, tile unit and speed as the game's (gw2-proofs-maps.md §1), strength castlemist's look.
 // 2026-11-04: the shader refracts the scene behind and colours by the scene depth; this also sets
 // the preset's shallow / deep colours, depthAttenuation, distortAmount and pattern (textures[2]).
 using System.Collections.Generic;
@@ -39,13 +39,21 @@ namespace Castlemist
         public const float ShoreBandScale = 1f;
         public const float ShoreLineSpacing = 0.12f;   // metres of water depth between foam lines; UNPROVEN, a look
         public const float ShoreLineRate = 0.3f;       // lines per second; UNPROVEN, a look
-        public const float TileUnit = 4000f, SpeedScale = 0.02f;   // see GW2 Water's header
+        public const float SpeedScale = 0.02f;   // see GW2 Water's header
         public const int MaxSize = 4096;            // the stitched texture's longest side
         public const float PlaneMargin = 40000f;    // map units past the cells: the sea to the horizon
         public const string PlaneName = "GW2 Water Plane";
 
         /// Builds the plane, texture and material under @p mapRoot; returns 1, or 0 when not built.
         public static int Apply(GameObject mapRoot, WorldManifest m, string root, float unityScale, List<string> warnings)
+        {
+            int made = Build(mapRoot, m, root, unityScale, warnings);
+            string other = MochieWater.Keep(mapRoot, m, root);
+            if (other != null && !string.IsNullOrEmpty(mapRoot.scene.path)) warnings.Add(other);   // a new import reports it once its scene is saved
+            return made;
+        }
+
+        static int Build(GameObject mapRoot, WorldManifest m, string root, float unityScale, List<string> warnings)
         {
             if (m.Water == null || !m.Water.HasMaterial) return 0;
             Shader shader = Shader.Find("Castlemist/GW2 Water");
@@ -204,7 +212,7 @@ namespace Castlemist
             mat.SetVector("_PatternParams", new Vector4((float)m.Water.PatternTile, (float)m.Water.PatternSpeed, (float)m.Water.PatternAngle, Mathf.Clamp01((float)m.Water.PatternEdge)));
             Shore(mat, m, root, unityScale, warnings);
             mat.SetFloat("_UnityScale", unityScale);
-            mat.SetFloat("_TileUnit", TileUnit);
+            mat.SetFloat("_TileUnit", (float)m.Water.TileUnit);
             mat.SetFloat("_SpeedScale", SpeedScale);
             mat.SetFloat("_Fresnel", (float)m.Water.Fresnel);
             // castlemist's looks (2026-11-04), set every run so a refresh replaces the first version's
@@ -307,6 +315,7 @@ namespace Castlemist
             GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) return "water surfaces: no GW2_" + m.MapFileId + " root";
             string r = Surfaces(mapRoot, m, root);
+            MochieWater.Keep(mapRoot, m, root);
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
             return r;
         }

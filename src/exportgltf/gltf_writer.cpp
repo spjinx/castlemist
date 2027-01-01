@@ -257,10 +257,16 @@ std::string glb_size_error(uint64_t jsonBytes, uint64_t binBytes) {
 }
 
 std::vector<uint8_t> GltfWriter::finish() {
-    doc_["buffers"] = json::array({json{{"byteLength", bin_.size()}}});
+    // The format has no empty lists: a model that is only particles has no "meshes" at all.
+    if (!bin_.empty()) doc_["buffers"] = json::array({json{{"byteLength", bin_.size()}}});
+    for (const char* key : {"meshes", "nodes"})
+        if (doc_[key].empty()) doc_.erase(key);
+    if (json& scene = doc_["scenes"][0]; scene.contains("nodes") && scene["nodes"].empty()) scene.erase("nodes");
 
     // The lists kept as text go in at their place in the order of the keys.
-    std::map<std::string, const std::string*> lists{{"accessors", &accessors_}, {"bufferViews", &bufferViews_}};
+    std::map<std::string, const std::string*> lists;
+    if (!accessors_.empty()) lists["accessors"] = &accessors_;
+    if (!bufferViews_.empty()) lists["bufferViews"] = &bufferViews_;
     if (!animations_.empty()) lists["animations"] = &animations_;
     for (const auto& [key, text] : lists) doc_[key] = nullptr;
     std::string jsonText;

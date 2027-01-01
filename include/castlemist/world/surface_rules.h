@@ -19,9 +19,21 @@ bool dark_coverage(const std::vector<uint8_t>& rgba);
 
 /// @brief True when @p t is a plain scroll: columns == rows == count == 1,
 ///        scrollFreq == scale == scaleFreq == (0, 0), rotate == rotate2 == 0
-///        (every entry of the census, note section 4). Anything else (flipbook,
-///        scale, rotate) is not animated.
+///        (nearly every entry, note section 4). The exports carry only these;
+///        the views move the rest too (tex_transform_moves).
 bool tex_transform_animates(const ModelTexTransformCPU& t);
+
+/// @brief True when the game moves the UV set of @p t at all: a frame rate, a scroll, a scale or a turn
+///        (gw2-proofs-maps.md section 3).
+bool tex_transform_moves(const ModelTexTransformCPU& t);
+
+/// @brief The two rows of @p t's UV matrix @p seconds after its model came up, as the game's program
+///        works them out: u' = m[0] u + m[1] v + m[2], v' = m[3] u + m[4] v + m[5]. A picture book of
+///        columns x rows frames at fps, a scroll in texture lengths a second (or a swing: scroll x
+///        sin(scrollFreq t)), a scale and a turn about the texture's middle; flag 4 reads scaleFreq and
+///        scrollFreq as the ranges of the width and the height instead. The random first frame of
+///        flag 1 is not drawn. A steady scroll is wrapped to [0, 1) where nothing turns.
+void tex_transform_rows(const ModelTexTransformCPU& t, double seconds, float m[6]);
 
 /// @brief The map view's flat water, drawn when the map has a plane but no env
 ///        water preset (sub-project 2): linear RGB tint and alpha, castlemist's choice.

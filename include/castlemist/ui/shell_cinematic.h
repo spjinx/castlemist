@@ -26,6 +26,7 @@
 
 #include "castlemist/extract/cinematic_view.h"
 #include "castlemist/media/audio_player.h"
+#include "castlemist/render/world_view.h"
 
 namespace castlemist::ui::shell {
 
@@ -305,8 +306,23 @@ struct CineMovieStore {
 CineMovieStore set_cinematic_movie_store(CineMovieStore store);
 /// The application's store, as described above.
 CineMovieStore cinematic_movie_registry_store();
+/// The look of the 3D tab, remembered between runs on its own: the Map window keeps none.
+castlemist::render::WorldShading cinematic_look();
+void set_cinematic_look(castlemist::render::WorldShading look);
+/// The look saved or picked as number @p n; Materials for a number that names none.
+castlemist::render::WorldShading cinematic_look_from(int n);
+/// Where it is kept, as CineMovieStore. The application's own is "ShellCinematicLook".
+struct CineLookStore {
+    std::function<int()> read;         ///< the saved number; -1 when none is saved
+    std::function<void(int)> write;
+};
+/// As set_cinematic_movie_store().
+CineLookStore set_cinematic_look_store(CineLookStore store);
+CineLookStore cinematic_look_registry_store();
 /// Pauses the classic player's movie if it plays (the timeline is shown over it).
 void cinematic_pause_movie();
+/// What the scene's music does beside the film now ("3.2 s into a piece of 184 s, volume 0.71"), or "none".
+std::string film_music_text();
 
 struct CinematicDocEntry {
     bool ok = false;

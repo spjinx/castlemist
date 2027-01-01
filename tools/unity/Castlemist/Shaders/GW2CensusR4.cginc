@@ -31,8 +31,8 @@ static half3 cm_R4Emit = 0;
 half3 CM_R4Rows(half3 c, float4 r, float4 g, float4 b, half w) { return CM_DyeRowsW(c, r, g, b, w); }
 
 // The census dye forms on GW2's 0..1 gamma colour c with the mask weights k (already channel-selected): form 400 sequential (batch 17
-// S3 form 2: c1 = lerp(c, R1(c), m.r); c2 = lerp(c1, R2(c), m.g); c3 = lerp(c2, R3(c2), m.b); c4 = lerp(c3, R4(c2), m.a); whether R3 / R4
-// read c or c2 differs between the batch 17 and batch 26 wording, UNPROVEN, batch 17's is taken), 401 the weighted sum (CM_Dye's maths
+// S3 form 2: c1 = lerp(c, R1(c), m.r); c2 = lerp(c1, R2(c), m.g); c3 = lerp(c2, R3(c2), m.b); c4 = lerp(c3, R4(c2), m.a): so in every
+// shader of this form, gw2-proofs-materials.md), 401 the weighted sum (CM_Dye's maths
 // without its final saturate). = CM_DyeG with seq = (form 400).
 half3 CM_R4DyeG(half3 c, half4 k, float form, half w) { return CM_DyeG(c, k, form < 400.5, w); }
 
@@ -108,8 +108,7 @@ void CM_R4RippleSurface(v2f i, float3 viewDir, half baseAlpha)
     half nv = saturate(dot(N, viewDir));
     // census phase 3: _R4RipO.x < 0 is a rim of the constant -x with no N.V term (batch 48 f774 2056403 "rim = 1", `_RiseNoRim`)
     half rim = _R4RipO.x < 0 ? -_R4RipO.x : _R4RipO.x * (1 - pow(1 - nv, 4));
-    float3 ob = CM_ObjPos(i) * max(_R4RipC.y, 1e-6);
-    float3 P = float3(ob.x, ob.z, -ob.y);                       // GW2 model axes (z down), as the 3670906 port; object vs world UNPROVEN
+    float3 P = CM_ObjG(i);                                      // the object position (the mesh before its bones move it)
     float minscl = _R4RipA.x, maxscl = _R4RipA.y;
     float den = 512 * (maxscl + _R4RipO.z * minscl);
     float q0 = (512 * minscl - P.z) / (abs(den) > 1e-6 ? den : 1e-6);

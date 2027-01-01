@@ -8,7 +8,15 @@
 
 #include "shell_map_props.h"
 
+#include "drawn_side.h"
+
+#include "shell_tools.h"
+#include "shown_text.h"
+#include "tool_windows.h"
+
+#include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_map_props.h"
+#include "castlemist/ui/shell_map_states.h"
 #include "castlemist/ui/shell_map_window.h"
 
 #include <algorithm>
@@ -28,7 +36,7 @@ constexpr int kPicture = 96;          ///< a side, in pixels: sharp at 200 % too
 constexpr size_t kPicturesKept = 400; ///< about 15 MB
 constexpr size_t kWanted = 80;        ///< more than the rows a tall screen shows
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 /// 18332 -> "18,332".
 std::string grouped(size_t n) {
@@ -40,14 +48,9 @@ std::string models_text(size_t n) { return grouped(n) + (n == 1 ? " model" : " m
 
 struct Picture {
     bool ok = false;   ///< false: the model has nothing to draw
-    slint::Image image;
+    slint::Image image;    ///< of a row
+    slint::Image chosen;   ///< the same as large as the choice is drawn
 };
-
-slint::Image image_of(const cm::MapPropPicture& p) {
-    slint::SharedPixelBuffer<slint::Rgba8Pixel> buf(static_cast<uint32_t>(p.size), static_cast<uint32_t>(p.size));
-    std::memcpy(buf.begin(), p.rgba.data(), static_cast<size_t>(p.size) * static_cast<size_t>(p.size) * 4);
-    return slint::Image(buf);
-}
 
 class PropRowModel final : public slint::Model<mui::PropRow> {
 public:
@@ -55,6 +58,7 @@ public:
     cm::MapPropCache<Picture>& pictures;
     std::vector<uint32_t>& missed;   ///< scene models asked for and not kept, newest last
     int chosen = -1;                 ///< item of the tree
+    std::vector<size_t> there;       ///< by item: how many of its placements are on the map now
 
     PropRowModel(const cm::MapPropTree& t, cm::MapPropCache<Picture>& p, std::vector<uint32_t>& m)
         : tree(t), pictures(p), missed(m) {}
@@ -73,7 +77,10 @@ public:
             return out;
         }
         const cm::MapPropModel& m = tree.models()[static_cast<size_t>(r.item)];
-        out.detail = ss(grouped(r.placed) + " placed, file " + std::to_string(m.file_id));
+        const size_t now = static_cast<size_t>(r.item) < there.size() ? there[static_cast<size_t>(r.item)] : r.placed;
+        out.away = now == 0 && r.placed > 0;
+        out.detail = ss(grouped(r.placed) + " placed" + (out.away ? ", not there now" : now < r.placed ? ", " + grouped(now) + " there now" : "") +
+                        ", file " + std::to_string(m.file_id));
         out.chosen = r.item == chosen;
         if (const Picture* p = pictures.find(m.model)) {
             out.picture_state = p->ok ? 1 : 2;
@@ -94,6 +101,7 @@ public:
 struct MapPropsList::Impl {
     slint::ComponentHandle<mui::MapWindow> win;
     std::function<HWND()> hwnd;
+    std::function<void()> opening;
     cm::MapPropTree tree;
     cm::MapPropCache<Picture> pictures{kPicturesKept};
     std::vector<uint32_t> missed;    ///< since the last tick
@@ -101,11 +109,15 @@ struct MapPropsList::Impl {
     std::shared_ptr<PropRowModel> rows = std::make_shared<PropRowModel>(tree, pictures, missed);
     std::unique_ptr<cm::MapPropPictures> maker;
     uint64_t stamp = 0, window = 0;  ///< what the tree was made from
+    uint64_t states_stamp = 0;       ///< what rows->there was counted for
 
     std::optional<uint32_t> model;       ///< the choice: a model of the scene
     std::vector<uint32_t> placements;    ///< its placements, in the order Next takes them
     size_t at = 0;
     int scroll_row = -1, scroll_ticks = 0;   ///< bring this row into view
+    cm::MapPropStates states;                ///< of the chosen placement, as shown
+
+    std::shared_ptr<int> alive = std::make_shared<int>(0);
 
     explicit Impl(slint::ComponentHandle<mui::MapWindow> w) : win(std::move(w)) {}
 
@@ -132,24 +144,51 @@ struct MapPropsList::Impl {
     /// The box of the chosen prop.
     void show_choice() {
         const int item = model ? tree.item_of_model(*model) : -1;
+        show_states();
         win->set_prop_has_choice(item >= 0);
         if (item < 0) return;
         const cm::MapPropModel& m = tree.models()[static_cast<size_t>(item)];
         const size_t cut = m.path.find_last_of("\\/");
         const std::string id = std::to_string(m.file_id);
         win->set_prop_name(ss(m.path.empty() ? "File " + id : cut == std::string::npos ? m.path : m.path.substr(cut + 1)));
-        win->set_prop_detail(ss(cm::map_prop_hidden(m.model) ? "Hidden on this map: nothing turns green"
+        win->set_prop_detail(ss(at < placements.size() && !cm::map_prop_there(placements[at]) ? "Not there now (On the map). File " + id
+                                : cm::map_prop_hidden(m.model) ? "Hidden on this map: nothing turns green"
                                 : cm::map_prop_effect_only(m.model) ? "Effect only: nothing turns green"
                                 : m.path.empty() ? "No name known"
                                 : cut == std::string::npos ? "file " + id
                                                            : "file " + id + ", " + m.path.substr(0, cut)));
         win->set_prop_textures(ss(at < placements.size() ? cm::map_prop_textures_text(cm::map_prop_textures(placements[at]))
                                                          : std::string()));
+        std::shared_ptr<const castlemist::armor::StandLook> figure;
+        win->set_prop_holds(ss(at < placements.size() ? cm::map_prop_holds(placements[at], &figure) : std::string()));
+        win->set_prop_figure(figure != nullptr);
         win->set_prop_position(ss(cm::map_prop_position(at, placements.size())));
         win->set_prop_can_step(placements.size() > 1);
         const Picture* p = pictures.find(m.model);
-        win->set_prop_picture(p && p->ok ? p->image : slint::Image());
+        win->set_prop_picture(p && p->ok ? p->chosen : slint::Image());
         if (!p) missed.push_back(m.model);
+    }
+
+    /// The line that switches a lamp or a door. A click in the view and a model that came in change it too.
+    void show_states() {
+        cm::MapPropStates now;
+        if (model && at < placements.size()) now = cm::map_prop_states(placements[at]);
+        if (now == states) return;
+        states = std::move(now);
+        win->set_prop_state(ss(states.words));
+    }
+
+    void states_menu(float x, float y) {
+        const HWND h = hwnd ? hwnd() : nullptr;
+        if (!h || states.labels.empty() || at >= placements.size()) return;
+        const uint32_t prop = placements[at];
+        const std::vector<std::string> labels = states.labels;   // the menu runs its own message loop
+        std::vector<const char*> items{"As placed"};
+        for (const std::string& s : labels) items.push_back(s.c_str());
+        const int pick = pick_from_menu(h, items, states.state + 1, tool_to_screen(h, win->window().scale_factor(), x, y));
+        if (pick >= 0 && cm::map_is_open()) cm::map_prop_switch(prop, pick - 1);
+        show_states();
+        cm::map_focus_view();
     }
 
     void mark(int item) {
@@ -189,7 +228,12 @@ struct MapPropsList::Impl {
     }
 
     void step(int by) {
-        if (!open()) return;
+        if (!open()) {
+            // What Find a prop flew to has no row here.
+            if (by == 0) cm::map_prop_clear();
+            else prop_finder_step(by);
+            return;
+        }
         if (by == 0) return take_off();
         if (!model || placements.empty()) return;
         at = cm::map_prop_step(at, placements.size(), by);
@@ -260,7 +304,22 @@ struct MapPropsList::Impl {
             // Names that came late move the rows; the choice stays on its model.
             rows->chosen = model ? tree.item_of_model(*model) : -1;
         }
+        states_stamp = 0;
+        rows->there.clear();
         rows_changed();
+        if (model) show_choice();
+    }
+
+    /// Which of the props are on the map now ("What is on the map").
+    void count_there() {
+        const uint64_t now = cm::map_states_stamp();
+        if (now == states_stamp) return;
+        states_stamp = now;
+        rows->there.clear();
+        if (now)
+            for (const cm::MapPropModel& m : tree.models())
+                rows->there.push_back(static_cast<size_t>(std::count_if(m.props.begin(), m.props.end(), cm::map_prop_there)));
+        rows->changed();
         if (model) show_choice();
     }
 
@@ -280,7 +339,16 @@ struct MapPropsList::Impl {
         win->set_prop_scroll_y(0);
         win->set_prop_has_choice(false);
         win->set_prop_picture(slint::Image());
+        states = {};
+        win->set_prop_state("");
         rows_changed();
+    }
+
+    /// The pictures are made again as the rows ask for them.
+    void rescaled() {
+        pictures.clear();
+        rows->changed();
+        if (model) show_choice();
     }
 
     void make_pictures() {
@@ -288,7 +356,11 @@ struct MapPropsList::Impl {
         for (const cm::MapPropPicture& p : maker->take()) {
             Picture kept;
             kept.ok = p.size > 0 && p.rgba.size() == static_cast<size_t>(p.size) * static_cast<size_t>(p.size) * 4;
-            if (kept.ok) kept.image = image_of(p);
+            if (kept.ok) {
+                const auto& drawn = win->global<mui::MapDrawn>();
+                kept.image = fitted_image(win, drawn.get_prop(), drawn.get_prop(), p.size, p.size, p.rgba);
+                kept.chosen = fitted_image(win, drawn.get_chosen_prop(), drawn.get_chosen_prop(), p.size, p.size, p.rgba);
+            }
             pictures.put(p.model, kept);
             wanted.erase(std::remove(wanted.begin(), wanted.end(), p.model), wanted.end());
             const int item = tree.item_of_model(p.model);
@@ -320,13 +392,16 @@ struct MapPropsList::Impl {
         if (window && cm::map_props_window() != window) forget();   // hidden too: lets go of that map's archive
         if (!open()) return;
         load();
+        count_there();
         make_pictures();
         scroll();
+        show_states();
     }
 
     void show(bool on) {
         if (on == open()) return;
         if (!on) take_off();
+        else if (opening) opening();
         win->set_props_open(on);
         if (on) tick();
     }
@@ -335,9 +410,10 @@ struct MapPropsList::Impl {
 MapPropsList::MapPropsList(slint::ComponentHandle<mui::MapWindow> win) : i_(std::make_unique<Impl>(std::move(win))) {}
 MapPropsList::~MapPropsList() = default;
 
-void MapPropsList::wire(std::function<HWND()> hwnd) {
+void MapPropsList::wire(std::function<HWND()> hwnd, std::function<void()> opening) {
     Impl* i = i_.get();
     i->hwnd = std::move(hwnd);
+    i->opening = std::move(opening);
     i->win->set_prop_rows(i->rows);
     i->texts();
     i->win->on_props_toggled([i] {
@@ -373,6 +449,26 @@ void MapPropsList::wire(std::function<HWND()> hwnd) {
         i->take_off();
         cm::map_focus_view();
     });
+    i->win->on_prop_switch([i] {
+        if (i->at < i->placements.size()) cm::map_prop_switch_next(i->placements[i->at]);
+        i->show_states();
+        cm::map_focus_view();
+    });
+    // A menu runs its own message loop: open it from the event loop, not from the click.
+    i->win->on_prop_states_open([i, alive = std::weak_ptr<int>(i->alive)](float x, float y) {
+        slint::invoke_from_event_loop([i, alive, x, y] {
+            if (alive.lock()) i->states_menu(x, y);
+        });
+    });
+    i->win->on_prop_open_figure([i] {
+        if (i->at < i->placements.size()) cm::map_prop_open_figure(i->placements[i->at]);
+    });
+    // Not inside the click: it opens a window.
+    i->win->on_prop_find_elsewhere([i] {
+        const int item = i->model ? i->tree.item_of_model(*i->model) : -1;
+        const uint32_t base = item >= 0 ? cm::base_of_file_id(i->tree.models()[static_cast<size_t>(item)].file_id) : 0;
+        if (base) slint::invoke_from_event_loop([base, map = cm::map_file_id()] { open_prop_finder_window(base, map); });
+    });
     i->win->on_prop_open_model([i] {
         const int item = i->model ? i->tree.item_of_model(*i->model) : -1;
         if (item >= 0) cm::map_prop_open(i->tree.models()[static_cast<size_t>(item)].file_id);
@@ -383,6 +479,7 @@ bool MapPropsList::is_open() const { return i_->open(); }
 void MapPropsList::show(bool on) { i_->show(on); }
 void MapPropsList::tick() { i_->tick(); }
 void MapPropsList::forget() { i_->forget(); }
+void MapPropsList::rescaled() { i_->rescaled(); }
 bool MapPropsList::picked(uint32_t prop) { return i_->picked(prop); }
 void MapPropsList::step(int by) { i_->step(by); }
 

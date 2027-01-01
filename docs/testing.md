@@ -35,6 +35,19 @@ One executable per layer, so a failure names the layer immediately and a
 | `world` | `world_walk`: `CollisionIndex` raycasts and the `Walker` (settle, wall slide, step-up, ledge fall, jump, fall safety, ceiling, swept fall); `world_stream`: `model_load_order`, `rank_models`, `ModelQueue` (re-sorting around a new camera, never repeating a taken model) and `chunk_normals` |
 | `dat` | End-to-end extraction against a real `Gw2.dat`, and the Spirit Vale world export (see "World export") |
 
+### Tests at the same time
+
+`ctest --preset debug` runs 8 entries at once, the gate as many as `-Jobs` says. One entry is
+one process, so a large program is split into several: `castlemist_split_ctest()` in
+`tests/CMakeLists.txt`. `ui` and `render` run the groups that no other entry has.
+
+| Program | As one entry | Entries now | The longest |
+|---|---|---|---|
+| `cm_test_ui` | 125 s | `ui`, `ui_app`, `ui_photo`, `ui_timing`, `ui_windows` | 42 s |
+| `cm_test_render` | 86 s | `render`, `render_world`, `render_views` | 47 s |
+
+Release build without game data, at idle priority on 4 processors, December 2026.
+
 ### The framework
 
 `tests/framework/test_framework.h` -- about 200 lines, no dependencies beyond
@@ -223,6 +236,19 @@ Three more hooks steer the capture:
   default is `materials`.
 - `GW2_MAPWIN_TIME=<seconds>` freezes the material clock at that time (0 is
   honoured). Without it the clock runs and the capture is not repeatable.
+- `GW2_MAPWIN_RUN=<seconds>` lets the map run on that long, 60 pictures a
+  second, before the shot: particles only move while the clock does. With
+  `GW2_MAPWIN_TIME` the shot is at the two added. Two shots at the same place
+  with different seconds, `GW2_MAPWIN_EFFECTS=on` and
+  `GW2_MAPWIN_WIND=on` or `off` show what the wind carries. The stats line has
+  `wind=<x>,<y>,<z>`, the way it blew in the shot, units a second.
+- `GW2_MAPWIN_EFFECTS_MAX=<n>` times the shot's picture in turns with one that
+  has at most that many particles: `bench_most_ms`, `bench_fewer_ms`
+  (CPU/GPU/wall), `bench_most_mcycles` (millions of processor cycles of the UI
+  thread, with/fewer), `effects_mcycles` (the same of the effects alone, which
+  other programs disturb least) and `particles_most`. The shot itself is as
+  ever. With `GW2_MAPWIN_WIND=on` written out there is `effects_wind_mcycles`
+  too, with and without the wind.
 - `GW2_MAPWIN_FOCUS=animated` frames the nearest playing animated placement
   instead of the whole map, and `animRect` is that placement's screen rectangle
   `x0,y0,x1,y1` (conservative when a corner is behind the camera). Two runs
@@ -244,9 +270,37 @@ Three more hooks steer the capture:
   preference. The stats line adds `fog=0|1`, and for the animated props on
   their skinned game shaders `shaderSkinned`, `shaderSkinModelsFailed` and
   `shaderSkinModelsUnskinned`.
+- `GW2_MAPWIN_FILTER=on|off` sets the map window's Filter toggle (default on):
+  the game's colour filter over the In-game look. A headless run never reads
+  or writes the saved `MapWindowFilter` preference. The stats line has
+  `filter=<draw calls>`, 0 when nothing was filtered.
+- `GW2_MAPWIN_WIND=on|off` sets the Wind toggle (default on; the saved
+  `MapWindowWind` is not read or written). The stats line has
+  `plantsMoved=<n>`, the parts of plants drawn in the wind; 0 when all stand
+  still. Two shots at two `GW2_MAPWIN_TIME`s show what moves. With `on` written
+  out, `bench_wind_ms` and `bench_nowind_ms` (CPU/GPU/wall medians) time the
+  frame with and without the wind in short turns of one run, so other work on
+  the PC weighs on both alike.
+- `GW2_MAPWIN_EVENT=on|off` sets the Event weather toggle (default off; the
+  saved `MapWindowEventWeather` is not read or written). The stats line has
+  `eventWeather=0|1`, or -1 on a map without a second kind of weather, and
+  `skyMB=<MB>`, the graphics memory of the sky's pictures, cards and clouds.
+  `billboards=<n>` counts the placements in the frame with bones that turn to the camera or swing, `springs=<n>` those whose
+  bones moved on.
+- `GW2_MAPWIN_SHADOWS=on` draws the map's baked sun shadows; the picture is taken once
+  they are in. `mapwin.txt` then has `shadows=1`, `shadowMB=` and `shadow_s=` (the reading).
+  A headless run never reads or writes the saved `MapWindowShadows` choice.
+- `GW2_MAPWIN_MIRROR=off` draws shiny things with the plain grey they mirrored before the map's own pictures were
+  used, for a picture to compare with. `bench` times the frame with and without the pictures in short turns
+  (`bench_mirror_ms`, `bench_nomirror_ms`: CPU/GPU/wall medians). The stats line has `mirrorPoints=` (points of the
+  map with pictures), `mirrorPoint=` (the one used, -1 for none), `mirrorMaterials=`, `mirrorMB=` and `mirrorMs=`.
 - `GW2_MAPWIN_FOLIAGE=off|colliders|all` sets the Foliage layer (spec
   `2026-10-16-world-foliage-design.md` D6): off, or on with that sub-mode. The
-  default, as in the window, is on with `colliders`.
+  default, as in a new window, is `all` with `shader` and `ingame` and
+  `colliders` with the other looks. A headless run never reads or writes the
+  saved `MapWindowFoliage` preference.
+- `GW2_MAPWIN_SIZE=<w>x<h>` sets the frame's size (1280x720 otherwise; at most
+  8192 each way), to compare with a picture of the game pixel for pixel.
 - `GW2_MAPWIN_FOCUS=zonetree` frames the Collider zone instance nearest the
   start camera (the whole-map view) from 4x its world-sphere radius, turns the
   Collision layer on, and reports the sphere's screen rectangle as `treeRect`
@@ -292,6 +346,16 @@ its draw data),
 `bench_nofoliage_cpu_ms` / `bench_nofoliage_gpu_ms` (median/max of the same
 `GW2_MAPWIN_BENCH` frames with Foliage off; `bench_*_ms` minus these is the
 foliage's cost; 0 when Foliage is off).
+
+To see which part of a picture costs what, set `GW2_MAPWIN_PARTS=<file>` too:
+a table is added to that text file, with and without the plants. `cpu_ms` is
+the processor's time for the part, `gpu_work_ms` the graphics card's own work,
+and `gpu_seen_ms` the time from the card's first to last mark, waiting for the
+processor included. A part whose `gpu_seen_ms` is far above its `gpu_work_ms`
+waits for the processor. Then come draw calls, buffers written, materials set,
+triangles (thousands) and how many screens full of pixels were drawn. The times
+cost a little themselves, so `bench_cpu_ms` is the number to compare builds by.
+Use a release build and the same view, and run old and new in turns.
 
 The dump directory is not created for you; `dumps/mapwin` must already exist.
 

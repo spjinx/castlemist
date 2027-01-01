@@ -63,18 +63,17 @@ FoliageGrid build_foliage_grid(const castlemist::world::WorldScene& s, float til
 
     // An unresolved layer's fade: the map's largest type-3 fadeRange (by far
     // value; UNPROVEN `zoneFade`). With no type-3 layer, the largest of any
-    // layer (castlemist's choice); with no layer at all, [0, 0] (never drawn).
-    float fbN = 0, fbF = 0;
+    // layer (castlemist's choice); with no layer at all, 0 (never drawn).
+    float fbF = 0;
     bool fb = false;
     for (int pass = 0; pass < 2 && !fb; ++pass)
         for (const auto& L : layers) {
             if (pass == 0 && L.type != 3) continue;
-            if (!std::isfinite(L.fadeRange[1]) || !std::isfinite(L.fadeRange[0])) continue;
-            if (!fb || L.fadeRange[1] > fbF) { fbN = L.fadeRange[0]; fbF = L.fadeRange[1]; fb = true; }
+            if (!std::isfinite(L.fadeRange[1])) continue;
+            if (!fb || L.fadeRange[1] > fbF) { fbF = L.fadeRange[1]; fb = true; }
         }
 
     g.tileOf.resize(n);
-    g.fadeNear.resize(n);
     g.fadeFar.resize(n);
     g.sphere.assign(n * 4, 0.0f);
     g.collider.resize(n);
@@ -88,18 +87,12 @@ FoliageGrid build_foliage_grid(const castlemist::world::WorldScene& s, float til
         const int tx = cell(z.world[12], g.x0, g.tilesX), ty = cell(z.world[13], g.y0, g.tilesY);
         const uint32_t t = static_cast<uint32_t>(ty * g.tilesX + tx);
         g.tileOf[i] = t;
-        float fn = fbN, ff = fbF;
-        if (z.layer < layers.size()) {
-            fn = layers[z.layer].fadeRange[0];
-            ff = layers[z.layer].fadeRange[1];
-        }
-        g.fadeNear[i] = fn;
-        g.fadeFar[i] = ff;
+        g.fadeFar[i] = z.layer < layers.size() ? layers[z.layer].fadeRange[1] : fbF;
         g.sphere[i * 4 + 3] = -1.0f;
         g.collider[i] = z.source == castlemist::world::ZoneSource::Collider ? 1 : 0;
         FoliageTile& tile = g.tiles[t];
         tile.instances.push_back(static_cast<uint32_t>(i));
-        if (std::isfinite(ff)) tile.farMax = std::max(tile.farMax, ff);
+        if (std::isfinite(g.fadeFar[i])) tile.farMax = std::max(tile.farMax, g.fadeFar[i]);
     }
     // Indices were pushed in order, so a stable sort by model gives (model, index).
     for (FoliageTile& tile : g.tiles)
@@ -114,6 +107,7 @@ FoliageGrid build_foliage_grid(const castlemist::world::WorldScene& s, float til
     g.mesh.assign(n, UINT32_MAX);
     g.tint.resize(n);
     g.modelStart.assign(models + 1, 0);
+    g.lodPerRadius.assign(static_cast<size_t>(models) * 2, 0.0f);
     for (size_t i = 0; i < n; ++i) {
         const ZoneInstance& z = zi[i];
         if (g.collider[i]) ++g.colliders;
@@ -152,13 +146,18 @@ void foliage_set_sphere(FoliageGrid& g, uint32_t i, const float centre[3], float
     tile.hasAabb = true;
 }
 
+void foliage_set_lods(FoliageGrid& g, uint32_t m, const float at[2], float radius) {
+    if (static_cast<size_t>(m) * 2 + 1 >= g.lodPerRadius.size() || !(radius > 0) || !std::isfinite(radius)) return;
+    for (int k = 0; k < 2; ++k) g.lodPerRadius[static_cast<size_t>(m) * 2 + static_cast<size_t>(k)] = std::isfinite(at[k]) ? at[k] / radius : 0.0f;
+}
+
 void foliage_cull(const FoliageGrid& g, const float cam[3], const float planes[6][4], float distanceScale,
                   bool collidersOnly, uint32_t maxVisible, std::vector<FoliageVisible>& out, FoliageCullStats& st) {
     out.clear();
     st = FoliageCullStats{};
     const float scale = (distanceScale > 0 && std::isfinite(distanceScale)) ? distanceScale : 1.0f;
     const size_t n = g.tileOf.size();
-    if (g.fadeNear.size() < n || g.fadeFar.size() < n || g.sphere.size() < n * 4 || g.collider.size() < n) return;
+    if (g.fadeFar.size() < n || g.sphere.size() < n * 4 || g.collider.size() < n) return;
 
     // Step 1: tiles by AABB distance and the frustum (p-vertex test), nearest first.
     std::vector<std::pair<float, uint32_t>> kept;   // (distance to the AABB, tile)
@@ -194,7 +193,7 @@ void foliage_cull(const FoliageGrid& g, const float cam[3], const float planes[6
             if (!(sp[3] >= 0)) continue;   // its model has not arrived
             const float dx = sp[0] - cam[0], dy = sp[1] - cam[1], dz = sp[2] - cam[2];
             const float fade =
-                foliage_fade(std::sqrt(dx * dx + dy * dy + dz * dz), g.fadeNear[i] * scale, g.fadeFar[i] * scale);
+                foliage_fade(std::sqrt(dx * dx + dy * dy + dz * dz), g.fadeFar[i] * scale);
             if (!(fade > 0)) continue;
             bool outside = false;
             for (int p = 0; p < 6 && !outside; ++p)

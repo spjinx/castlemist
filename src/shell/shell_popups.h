@@ -27,10 +27,12 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "shell.h"  // generated from ui/shell.slint, which exports the popups
@@ -87,6 +89,8 @@ public:
     int materials_thumbs_wanted() const { return mat_wanted_; }
     /// How many windows were shown since the start (the tour's log).
     int presented = 0;
+    /// Window @p w, null when it was never made.
+    slint::Window* slint_window(int w);
 
 private:
     struct Notice {
@@ -108,7 +112,6 @@ private:
     /// Once the window has its HWND: its owner, icon, title bar and place.
     void dress(int w);
     slint::CloseRequestResponse close_requested(int w);
-    slint::Window* slint_window(int w);
     /// Calls @p f with window @p w's component, if it exists.
     template <typename F>
     void with(int w, F&& f);
@@ -135,7 +138,8 @@ private:
     // shell_popups_materials.cpp
     void create_materials();
     void refresh_materials();
-    slint::Image material_image(const cm::MatImage& img, bool& has);
+    enum class MatPlace { Slot, Preview, Texture, Cell };   ///< each draws the pictures at a size of its own
+    slint::Image material_image(const cm::MatImage& img, MatPlace place, float points, bool& has);
 
     App& app_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
@@ -174,6 +178,7 @@ private:
     struct Thumb {
         slint::Image image;
         uint64_t used = 0;
+        int side = 0;   ///< the box it was made for, in pixels
     };
     std::unordered_map<uint32_t, Thumb> gallery_thumbs_;
     uint64_t gallery_clock_ = 0;
@@ -190,8 +195,9 @@ private:
     struct MatThumb {
         slint::Image image;
         uint32_t mark = 0;
+        int side = 0;   ///< the box it was made for, px
     };
-    std::unordered_map<const void*, MatThumb> mat_images_;
+    std::map<std::pair<const void*, MatPlace>, MatThumb> mat_images_;
     uint64_t mat_generation_ = 0;
     int mat_ready_ = 0, mat_wanted_ = 0;
 };

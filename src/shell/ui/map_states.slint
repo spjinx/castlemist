@@ -1,0 +1,152 @@
+// "What is on the map" beside the Map window's view (shell_map_states.cpp): a normal day, everything, and
+// the festivals, building versions, things and lights to pick.
+//
+// Like the prop list it sits beside the native view, never over it: a row's tip shows inside the panel.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { ToolButton, ChoiceButton } from "viewer.slint";
+
+export struct MapStateItem {
+    head: bool,
+    name: string,        // "Festivals", "Halloween"
+    note: string,        // "2,204 props, 12 lamp groups"
+    tip: string,         // the code
+    state: string,       // "On", "Version 2"; "All": every state at once
+    two: bool,           // it has two states: a click takes the other one
+    on: bool,            // it is "On", or all at once
+}
+
+export component MapStatesPanel inherits Rectangle {
+    in property <[MapStateItem]> rows;
+    in property <string> summary;
+    in property <bool> normal-day;
+    in property <bool> everything;
+    in-out property <length> scroll-y <=> list.content-y;
+    callback pick-normal-day;
+    callback pick-everything;
+    callback next-state(int);                    // the row's other state
+    callback states-open(int, length, length);   // the row's states as a native menu there
+    callback look-at(int);
+    property <int> tip-row: -1;
+    property <length> tip-y;
+
+    background: Theme.panel;
+    clip: true;
+
+    VerticalLayout {
+        VerticalLayout {
+            padding: 8px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                ToolButton {
+                    text: "Normal day";
+                    checked: root.normal-day;
+                    tip: "The map as it looks when no festival is on";
+                    clicked => { root.pick-normal-day(); }
+                }
+                ToolButton {
+                    text: "Everything";
+                    checked: root.everything;
+                    tip: "All that the map file holds, at once";
+                    clicked => { root.pick-everything(); }
+                }
+            }
+            Text { text: root.summary; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        area := Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "What is on the map";
+                for r[i] in root.rows : line := Rectangle {
+                    height: r.head ? 34px : 44px;
+                    background: !r.head && touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.head ? r.name : r.name + ", " + r.state + ", " + r.note;
+                    accessible-item-index: i;
+                    touch := TouchArea {
+                        enabled: !r.head;
+                        clicked => { root.look-at(i); }
+                        changed has-hover => {
+                            if self.has-hover {
+                                root.tip-row = i;
+                                root.tip-y = line.absolute-position.y - area.absolute-position.y + line.height;
+                            } else if root.tip-row == i {
+                                root.tip-row = -1;
+                            }
+                        }
+                    }
+                    if r.head : Text {
+                        x: 10px;
+                        y: 10px;
+                        text: r.name;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        font-weight: 600;
+                    }
+                    if !r.head : HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text { text: r.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                            Text { text: r.note; color: Theme.muted; font-size: 11px; overflow: elide; }
+                        }
+                        if r.two : ToolButton {
+                            text: r.state;
+                            checked: r.on;
+                            tip: r.name + ": " + r.state;
+                            clicked => { root.next-state(i); }
+                        }
+                        if !r.two : ChoiceButton {
+                            width: 122px;
+                            text: r.state;
+                            tip: r.name;
+                            open(x, y) => { root.states-open(i, x, y); }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.height;
+            }
+            if root.tip-row >= 0 && root.tip-row < root.rows.length : Rectangle {
+                x: 10px;
+                // Under its row, or above it at the end of the panel.
+                y: root.tip-y + self.height > parent.height ? root.tip-y - 44px - self.height : root.tip-y;
+                width: min(parent.width - 24px, words.preferred-width + 16px);
+                height: 24px;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                background: Theme.raised;
+                words := Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    text: root.rows[root.tip-row].tip;
+                    color: Theme.text;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

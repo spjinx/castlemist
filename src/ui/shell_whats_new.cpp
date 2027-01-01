@@ -2,10 +2,12 @@
 /// @brief Tools > What's new (castlemist/ui/shell_whats_new.h).
 
 #include "castlemist/ui/shell_whats_new.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include "detail/app_state.h"
 #include "detail/content_history.h"
 #include "detail/entry_picture.h"
+#include "detail/map_notes_job.h"
 #include "detail/tool_worker.h"
 
 #include <algorithm>
@@ -14,9 +16,11 @@
 #include <tuple>
 #include <utility>
 
+#include "castlemist/db/map_note_store.h"
 #include "castlemist/extract/old_file.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_map_changes.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -129,6 +133,11 @@ WhatsNewTool::Host WhatsNewTool::app_host() {
         open_entry(base - 1);
         return true;
     };
+    h.map_notes = [] {
+        return db::is_open() && db::usable_for_archive() ? db::MapNoteStore::default_path(db::path()) : std::filesystem::path();
+    };
+    h.maps_line = [] { return map_notes_line(); };
+    h.show_map = [](uint32_t file_id, const std::string& revision) { map_changes_open(file_id, revision); };
     return h;
 }
 
@@ -180,8 +189,7 @@ void WhatsNewTool::start() {
     if (history.empty() || source != source_) clear_list();
     source_ = std::move(source);
     if (history.empty()) {
-        empty_ = host_.dat_path().empty() ? "Open Gw2.dat first (File > Open)."
-                                          : "Open or build the index of this Gw2.dat first (File menu).";
+        empty_ = host_.dat_path().empty() ? needs_dat() : needs_index();
         return emit(Updates | List | Status | Detail);
     }
     emit(Updates | List | Detail);
@@ -321,6 +329,8 @@ void WhatsNewTool::fill() {
                   db::utc_day(news_.before_utc) + ".";
         const std::string note = map_note_.empty() ? db::content_note(news_) : map_note_;
         if (!note.empty()) status_ += " " + note;
+        if (const std::string maps = category_ == static_cast<int>(NewsCategory::Maps) && host_.maps_line ? host_.maps_line() : ""; !maps.empty())
+            status_ += " " + maps;
         empty_ = "Nothing here for this update.";
     }
     emit(List | Status);
@@ -352,7 +362,11 @@ WhatsNewTool::Row WhatsNewTool::row(size_t at) const {
     return r;
 }
 
-const ImageRgba* WhatsNewTool::picture(size_t at) {
+const ImageRgba* WhatsNewTool::picture(size_t at, int side) {
+    if (std::exchange(side_, side) != side) {
+        pictures_.clear();
+        wanted_.clear();
+    }
     const size_t i = rows_[at];
     if (const auto it = pictures_.find(i); it != pictures_.end()) return it->second.px.empty() ? nullptr : &it->second;
     if (!has_picture(news_.entries[i]) || host_.dat_path().empty()) return nullptr;
@@ -368,18 +382,18 @@ void WhatsNewTool::next_picture() {
     const size_t i = wanted_.back();
     wanted_.pop_back();
     drawing_ = true;
-    impl_->worker.post(0, host_.dat_path(), [this, i, n = news_.entries[i], list = list_](Gw2Dat* dat) -> ToolWorker::Done {
+    impl_->worker.post(0, host_.dat_path(), [this, i, side = side_, n = news_.entries[i], list = list_](Gw2Dat* dat) -> ToolWorker::Done {
         auto drawn = std::make_shared<Drawn>();
         if (dat) *drawn = guarded([&] {
             const bool model = n.category == NewsCategory::Models;
             bool there = false;
-            if (n.is_content()) return draw_content(*dat, n.change == Change::Gone ? n.old_files : n.files, kSmall);
-            if (n.change == Change::Gone) return draw_old(*dat, n, model, kSmall, there);
-            return draw_file_picture(*dat, n.file_id, model, kSmall);
+            if (n.is_content()) return draw_content(*dat, n.change == Change::Gone ? n.old_files : n.files, side);
+            if (n.change == Change::Gone) return draw_old(*dat, n, model, side, there);
+            return draw_file_picture(*dat, n.file_id, model, side);
         });
-        return [this, i, list, drawn] {
+        return [this, i, side, list, drawn] {
             drawing_ = false;
-            if (list == list_) {
+            if (list == list_ && side == side_) {
                 if (pictures_.size() >= kPicturesKept) pictures_.clear();
                 pictures_[i] = std::move(drawn->picture);
                 if (const auto it = std::ranges::find(rows_, i); it != rows_.end() && on_picture)
@@ -408,6 +422,7 @@ void WhatsNewTool::pick(int row) {
         picked_.note = n.is_content() ? "The game no longer has this." : "This file is no longer in the game.";
     else if (then && !n.is_content() && n.old_size == 0)
         picked_.note = "The old size and type were not written down for this update.";
+    if (then && now && n.kind == "Map" && host_.map_notes && !host_.dat_path().empty()) return tell_map(n);
     if (!has_picture(n) || host_.dat_path().empty()) return emit(Detail);
 
     if (then) picked_.before.state = PictureState::Loading;
@@ -439,6 +454,35 @@ void WhatsNewTool::pick(int row) {
             emit(Detail);
         };
     });
+}
+
+// What the update changed on it, in place of pictures.
+void WhatsNewTool::tell_map(const NewsEntry& n) {
+    const auto at = static_cast<size_t>(news_.revision);
+    if (at < 1 || at >= revisions_.size()) return emit(Detail);
+    const std::string file = std::exchange(picked_.note, "Comparing the map...");
+    emit(Detail);
+    impl_->worker.post(kDetailJob, host_.dat_path(), [this, n, file, notes = host_.map_notes(), before = revisions_[at - 1].revision, now = revisions_[at].revision,
+                                                      generation = pick_generation_](Gw2Dat* dat) -> ToolWorker::Done {
+        MapNews news;
+        try {
+            if (dat) news = map_news(*dat, notes, n, before, now);
+        } catch (const std::exception&) {
+            news = {"This map could not be compared.", false};
+        }
+        return [this, file, news, generation] {
+            if (generation != pick_generation_) return;
+            picked_.note = file + (file.empty() || news.words.empty() ? "" : " ") + news.words;
+            picked_.can_show = news.can_show && host_.show_map;
+            emit(Detail);
+        };
+    });
+}
+
+void WhatsNewTool::show_picked() {
+    const auto at = static_cast<size_t>(news_.revision);
+    if (picked_row_ < 0 || !picked_.can_show || at < 1 || at >= revisions_.size()) return;
+    host_.show_map(entry(static_cast<size_t>(picked_row_)).file_id, revisions_[at - 1].revision);
 }
 
 void WhatsNewTool::open_picked() {

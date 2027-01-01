@@ -4,7 +4,7 @@
 // Conventions as GW2Particle.cginc: g = GW2 UVs (v down), GW2 maths in gamma (CM_VdG / CM_VdL), coverage kept linear
 // (CM_PtcCov), vc read as a parameter in gamma (vcG). Constants: _R8A.._R8C (new, r8) and _CxA.._CxH (per family).
 // On a billboard GW2's uv1 / second UV sets are per-particle randoms here (GW2Particle.cginc's header): every family that
-// the spec reads at "uv1" reads uv0 instead and says so (UNPROVEN).
+// the spec reads at "uv1" reads uv0 instead and says so (the emitter's flag decides, see gw2-proofs-materials.md).
 //   800 r8 sprite variants (_R8Sub): 1 2155923 band fade; 2 728762 palette texel; 3-6 the three-octave noise (905467,
 //       1823840, 1767248, 1195109); 7 1201684 distance window; 8 1998538 glow map; 9 665509 unlit flow ramp; 10 the lum4
 //       sprites 2083334 / 2083333 / 2190884 / 2140535 / 1862117 (their SEQ2 dye: shared:dye forms (owner r4)); 11 1823021
@@ -119,7 +119,7 @@ half4 CensusR8Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
         else if (sub == 8)
         {
             // 1998538 (batch 50 bf47; One / One, fog black): rgb = band 2 T vc G glowcol glowint (no T.a), o.w = glowcol.w; band = the
-            // deptest / depthe band (soft, _PtcEdge). GW2 reads T at uv1 (uv0 here, UNPROVEN), G = t1 (_LayerTex) at uv0.
+            // deptest / depthe band (soft, _PtcEdge). GW2 reads T at uv1 (uv0 here), G = t1 (_LayerTex) at uv0.
             // _R8A glowcol (gamma), _R8B.x glowint
             half3 T = CM_VdG(CM_FIRE_TEX(_MainTex, g0)).rgb;
             half3 G = CM_VdG(CM_FIRE_TEX(_LayerTex, g0)).rgb;
@@ -175,8 +175,8 @@ half4 CensusR8Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
         }
         else if (sub == 12)
         {
-            // 1009033 (batch 51 4f0a; One / One, rs bit 32 UNPROVEN): C = T(uv0 + perturb(uv1).rg difptrb) vc, raw rg (not x 2 - 1);
-            // rgb = 2 C C.a, alpha 0, no depth fade. The perturb is read at uv0 (uv1 UNPROVEN). _R8A.x difptrb
+            // 1009033 (batch 51 4f0a; stored blend One / One, reverse subtract: it darkens): C = T(uv0 + perturb(uv1).rg difptrb) vc, raw rg (not x 2 - 1);
+            // rgb = 2 C C.a, alpha 0, no depth fade. The perturb is read at uv0 (GW2: uv1). _R8A.x difptrb
             half2 P = CM_FIRE_TEX(_PerturbTex, g0).rg;
             half4 C = CM_FIRE_TEX(_MainTex, g0 + P * _R8A.x) * vc;
             o = half4(C.rgb * x2 * CM_PtcCov(C.a), 0);
@@ -202,7 +202,7 @@ half4 CensusR8Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
         else if (sub == 15)
         {
             // 58330 (batch 54 5fad; SrcAlpha / InvSrcAlpha, fog to colour): family 4 (x 2 vc, AlphaRef) at uv0 + 2 (perturb(uv1).rg - 0.5)
-            // perturb mask(uv0).rg sat(1 - v); the perturb (t1) at uv0 (uv1 UNPROVEN), the mask t2 (_MaskTex). _R8A.x perturb
+            // perturb mask(uv0).rg sat(1 - v); the perturb (t1) at uv0 (GW2: uv1), the mask t2 (_MaskTex). _R8A.x perturb
             float2 P = CM_FIRE_TEX(_PerturbTex, g0).rg;
             float2 M = CM_FIRE_TEX(_MaskTex, g0).rg;
             float2 g = g0 + 2 * (P - 0.5) * _R8A.x * M * saturate(1 - g0.y);
@@ -217,7 +217,7 @@ half4 CensusR8Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
             if (sub == 16)
             {
                 // 2038769 (batch 52 dfb0; One / InvSrcColor): T = B lerp(C, 1, K.r), B = t0, C = t1 (_LayerTex), K = t2 (_MaskTex .r) (B and K at
-                // uv1: read at uv0, UNPROVEN); A = smooth01(sat((s T.a + s vc.a - s) / (1 - s))) vc.r fadedif; out (T A, A), no soft, no x 2.
+                // uv1: read at uv0); A = smooth01(sat((s T.a + s vc.a - s) / (1 - s))) vc.r fadedif; out (T A, A), no soft, no x 2.
                 // _R8A (step, fadedif)
                 half4 T = CM_FIRE_TEX(_MainTex, g0) * lerp(CM_FIRE_TEX(_LayerTex, g0), 1, CM_FIRE_TEX(_MaskTex, g0).r);
                 half A = CM_Smooth01(saturate(k * (s * T.a + s * vcG.a - s))) * vcG.r * _R8A.y;
@@ -367,7 +367,7 @@ half4 CensusR8Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
         // (CM_PtcNearFade: depdis, depthpo); P = perturb (t2 _PerturbTex) at uv0 distscl perttil.xy + t perttil.zw; uM = uv0 + mskptrb P;
         // m = dissolve (t4 _AddTex .r), E = edge mask (t3 _MaskTex .rgb) at uM; e3 / e2 = smooth steps of E over maskedg.zw / .xy;
         // A = smooth01(sat((e3 - m) / (vc.a - m))) e3, a = A.r soft; k = sstep(noise (t0 _MainTex .r) x 2 - 1; normsmt); S = colour (t1
-        // _LayerTex) at uv1 seertil.xy + t seertil.zw + P prtbamt (uv0 here, UNPROVEN); C = lerp(S, normcol, k) -> edge e2 -> dissolve edge.
+        // _LayerTex) at uv1 seertil.xy + t seertil.zw + P prtbamt (uv0 here); C = lerp(S, normcol, k) -> edge e2 -> dissolve edge.
         // _CxA perttil, _CxB seertil, _CxC normuv, _CxD maskedg, _CxE edgecol, _CxF (distscl.xy, mskptrb, prtbamt), _CxG (normsmt.xy,
         // dissmin, dissmax), _CxH normcol (gamma)
         float2 P = CM_FIRE_TEX(_PerturbTex, g0 * _CxF.xy * _CxA.xy + t * _CxA.zw).rg * 2 - 1;

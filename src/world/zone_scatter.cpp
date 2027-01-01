@@ -379,7 +379,9 @@ void exact_cell(const Ctx& c, uint32_t pi, const std::vector<uint32_t>& collideI
     const uint32_t rt = zone_runtime_flags(M.flags);
     const int quality = c.r.graphicsQuality;
 
-    if (!(p.flag & 1u)) {   // single-instance path, 0x140cc1f50 (type 3; reproduces 4750 / 4750)
+    // Single-instance path, 0x140cc1f50 (type 3; reproduces 4750 / 4750). A painted page takes the
+    // tiling path whatever its bit 0 (0x140cd38d0); every page of the archive has it set.
+    if (!(p.flag & 1u) && !Z.painted) {
         const float zoff = zone_z_offset(g, M);
         float pos[3], rot[3];
         zone_place(c, g, P, rt, zoff, cd, pos);

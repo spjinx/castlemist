@@ -14,12 +14,20 @@
 
 #include "shell_tools.h"
 
+#include "drawn_side.h"
 #include "shell_app.h"
+#include "shell_ticker.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "particle_viewer_ui.h"  // generated from ui/particle_viewer_ui.slint
 
+#include "castlemist/ui/frame_pacer.h"
+#include "castlemist/ui/frame_meter.h"
 #include "castlemist/ui/shell_particles.h"
+#include "castlemist/ui/shell_windows.h"
+#include "castlemist/ui/theme.h"
+#include "shell_swap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace castlemist::shell {
@@ -37,7 +46,7 @@ namespace fui = castlemist_fx_ui;
 using std::chrono::milliseconds;
 using PC = cm::ParticleControl;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 slint::Image to_image(const cm::ParticleImage& p) {
     if (p.w <= 0 || p.h <= 0 || p.rgba.size() < static_cast<size_t>(p.w) * p.h * 4) return {};
@@ -78,7 +87,10 @@ struct FxTool {
     std::shared_ptr<slint::VectorModel<fui::FxEmitter>> emitters = std::make_shared<slint::VectorModel<fui::FxEmitter>>();
     std::shared_ptr<slint::VectorModel<fui::FxNote>> notes = std::make_shared<slint::VectorModel<fui::FxNote>>();
     bool ids_ok = false;
-    bool open_now = false;       ///< the session runs and the window is shown
+    bool open_now = false;       ///< the window is shown
+    bool waiting = false;        ///< the open archive has no index to read
+    cm::ParticleQuery kept_query;
+    uint32_t kept_model = 0;     ///< the model that played, for the next session
     HWND hwnd = nullptr;         ///< the Slint window's, while it is shown
     HWND placed = nullptr;       ///< the native window already put in its place once
     cm::Palette palette{};
@@ -90,7 +102,8 @@ struct FxTool {
     int view_w = 0, view_h = 0;
     cm::ParticleImage frame;
     uint64_t frames_shown = 0;
-    slint::Timer open_timer, poll_timer, frame_timer, search_timer;
+    slint::Timer open_timer, poll_timer, search_timer;
+    ShellTicker frame_ticker{[this] { take_frame(); }};
 
     explicit FxTool(App& a) : app(a) {}
 
@@ -114,7 +127,7 @@ struct FxTool {
                  ids.get_status() == static_cast<int>(PC::Status) && ids.get_preview() == static_cast<int>(PC::Preview) &&
                  ids.get_loop() == static_cast<int>(PC::Loop) && ids.get_grid() == static_cast<int>(PC::Grid) &&
                  ids.get_markers() == static_cast<int>(PC::Markers) && ids.get_reset_view() == static_cast<int>(PC::ResetView) &&
-                 ids.get_show_in_browser() == static_cast<int>(PC::ShowInBrowser);
+                 ids.get_show_in_browser() == static_cast<int>(PC::ShowInBrowser) && ids.get_shake() == static_cast<int>(PC::Shake);
 
         win->set_columns(columns);
         win->set_rows(rows);
@@ -123,6 +136,7 @@ struct FxTool {
         win->set_search_hint(cm::particle_search_hint());
         win->set_time_max(cm::kParticleTimeSteps);
 
+        win->global<fui::Theme>().on_rescaled([this] { slint::invoke_from_event_loop([this] { rescaled(); }); });
         win->on_tab_selected([this](int tab) {
             if (!open_now) return;
             cm::ParticleQuery q = cm::particles_query();
@@ -197,6 +211,8 @@ struct FxTool {
         }
         if (!cm::particles_begin()) return;
         open_now = true;
+        waiting = false;
+        kept_model = 0;
         theme();
         scene_serial = ~0ull;
         seed_shown = 0;
@@ -208,6 +224,7 @@ struct FxTool {
         show_rows();
         show_scene();
         show_transport();
+        (void)win->window().set_rendering_notifier([](slint::RenderingState state, slint::GraphicsAPI) { swap_without_waiting(state); });
         win->show();
         // The native window exists once the event loop has made it.
         open_timer.start(slint::TimerMode::Repeated, milliseconds(10), [this] {
@@ -215,19 +232,20 @@ struct FxTool {
             if (!h) return;
             open_timer.stop();
             hwnd = h;
+            castlemist::ui::pace_paints(h);
             dress_tool_window(hwnd, app.top, hwnd != placed);
             placed = hwnd;
             raise_tool_window(hwnd);
+            frame_ticker.run(hwnd);
         });
         poll_timer.start(slint::TimerMode::Repeated, milliseconds(100), [this] { poll(); });
-        frame_timer.start(slint::TimerMode::Repeated, milliseconds(16), [this] { take_frame(); });
     }
 
     /// Ends the session; the window is hidden by whoever asked.
     void end() {
         open_timer.stop();
         poll_timer.stop();
-        frame_timer.stop();
+        frame_ticker.stop();
         search_timer.stop();
         if (open_now) cm::particles_end();
         open_now = false;
@@ -241,9 +259,39 @@ struct FxTool {
 
     // ---- what the session says ----
 
+    /// The session reads the archive and the index it began with. For others it ends, and begins again
+    /// as soon as it can: with the same search and filters, and the model that played.
+    bool follow() {
+        if (cm::particles_running()) {
+            if (!cm::particles_outdated()) return true;
+            kept_query = cm::particles_query();
+            if (cm::particles_scene().file_id) kept_model = cm::particles_scene().file_id;
+            cm::particles_end();
+        }
+        const bool begun = cm::particles_begin();
+        if (begun) {
+            cm::particles_set_query(kept_query);
+            if (kept_model) cm::particles_select_model(std::exchange(kept_model, 0));
+            view_w = view_h = 0;
+        } else if (waiting) {
+            return false;
+        }
+        waiting = !begun;
+        show_query();
+        show_rows();
+        show_scene();
+        show_transport();
+        if (waiting) {
+            win->set_empty_text(ss(cm::archive_loaded() ? cm::needs_index() : cm::needs_dat()));
+            win->set_status("");
+        }
+        return begun;
+    }
+
     void poll() {
         if (!open_now || app.quitting) return;
         theme();
+        if (!follow()) return;
         const cm::ParticlePulse pulse = cm::particles_pulse();
         if (pulse.rows) show_rows();
         if (pulse.scene || cm::particles_scene().serial != scene_serial) show_scene();
@@ -264,6 +312,7 @@ struct FxTool {
     void take_frame() {
         if (!open_now) return;
         if (!cm::particles_take_frame(frame)) return;
+        castlemist::ui::FrameMeter meter(castlemist::ui::MeteredView::Particles);
         win->set_frame(to_image(frame));
         ++frames_shown;
     }
@@ -315,10 +364,26 @@ struct FxTool {
             const bool filtered = !q.search.empty() || q.streaks || q.lightning || q.mesh || q.bursts || q.tracks ||
                                   q.alignment > 0 || q.effect_class > 0;
             if (filtered) empty = "Nothing matches the search and the filters.";
-            else if (q.tab == cm::ParticleTab::Effects) empty = "Reading the effects from the content packs…";
-            else empty = "Scanning the archive's models for particle effects…";
+            else if (q.tab == cm::ParticleTab::Effects) empty = "Reading the effects…";
+            else empty = "Looking for models with effects…";
         }
         win->set_empty_text(empty);
+    }
+
+    slint::Image card_picture(const cm::ParticleImage& p) const {
+        const float side = win->global<fui::Drawn>().get_emitter();
+        return fitted_image(win, side, side, p.w, p.h, p.rgba);
+    }
+
+    /// The window went to a screen of another scale.
+    void rescaled() {
+        const auto& sc = cm::particles_scene();
+        if (!open_now || sc.emitters.size() != emitters->row_count()) return;
+        for (size_t i = 0; i < sc.emitters.size(); ++i) {
+            fui::FxEmitter e = *emitters->row_data(i);
+            e.thumb = card_picture(sc.emitters[i].thumb);
+            emitters->set_row_data(i, e);
+        }
     }
 
     /// The picked model: its heading, cards, notes and statistics.
@@ -331,7 +396,7 @@ struct FxTool {
         win->set_model_title(sc.file_id ? ss("Model " + std::to_string(sc.file_id)) : slint::SharedString());
         win->set_model_summary(ss(sc.summary));
         std::string message;
-        if (!sc.file_id) message = "Pick a row to play its effects here.";
+        if (!sc.file_id) message = sc.error.empty() ? "Pick a row to play its effects here." : sc.error;
         else if (sc.loading) message = "Loading model " + std::to_string(sc.file_id) + "…";
         else if (!sc.error.empty()) message = sc.error;
         else if (sc.emitters.empty() && !sc.notes.empty()) message = sc.notes.front();
@@ -358,7 +423,7 @@ struct FxTool {
             c.colour = ss(e.colour);
             c.size = ss(e.size);
             c.note = ss(e.note);
-            c.thumb = to_image(e.thumb);
+            c.thumb = card_picture(e.thumb);
             c.colour_strip = to_image(e.colour_strip);
             c.size_plot = to_image(e.size_plot);
             c.drawable = e.drawable;
@@ -381,12 +446,13 @@ struct FxTool {
 
         // Each note says what it is by how it starts (particle_preview.h).
         std::vector<fui::FxNote> ns;
+        bool close = false;
         for (const std::string& n : sc.notes) {
             fui::FxNote note{};
             static constexpr std::string_view kUnproven = "UNPROVEN: ", kWarning = "Warning: ";
-            if (n.rfind(kUnproven, 0) == 0) {
-                note.tag = "UNPROVEN";
-                note.text = ss(n.substr(kUnproven.size()));
+            if (n.rfind(kUnproven, 0) == 0) {   // for our own notes: one plain line stands for all of them
+                if (std::exchange(close, true)) continue;
+                note.text = "This is close to the game, but not the same in every detail.";
             } else if (n.rfind(kWarning, 0) == 0) {
                 note.tag = "WARNING";
                 note.text = ss(n.substr(kWarning.size()));
@@ -420,6 +486,8 @@ struct FxTool {
         if (win->get_replays() != t.replays) win->set_replays(t.replays);
         if (win->get_grid() != t.grid) win->set_grid(t.grid);
         if (win->get_markers() != t.markers) win->set_markers(t.markers);
+        if (win->get_has_shake() != t.shakes) win->set_has_shake(t.shakes);
+        if (win->get_shaking() != t.shaking) win->set_shaking(t.shaking);
         const slint::SharedString cost = ss(t.cost);
         if (win->get_cost() != cost) win->set_cost(cost);
     }
@@ -462,6 +530,7 @@ struct FxTool {
         case PC::Grid: cm::particles_set_view_options(!t.grid, t.markers); break;
         case PC::Markers: cm::particles_set_view_options(t.grid, !t.markers); break;
         case PC::ResetView: cm::particles_reset_view(); break;
+        case PC::Shake: cm::particles_set_shaking(!t.shaking); break;
         case PC::CopyId: cm::particles_copy_id(hwnd); break;
         case PC::SaveStats:
             // On the next turn: the file dialog runs its own message loop.
@@ -541,6 +610,7 @@ struct FxTour : std::enable_shared_from_this<FxTour> {
     slint::Timer timer;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     uint32_t model = 0;
+    std::vector<uint32_t> more;   // shown after it, two pictures of each
     static constexpr uint32_t kTourModel = 81603;
     bool reopened = false;
 
@@ -591,6 +661,27 @@ struct FxTour : std::enable_shared_from_this<FxTour> {
         }
         if (best < 0 && n) best = 0;
         return best;
+    }
+    void next_model() {
+        if (more.empty()) return finish();
+        model = more.front();
+        more.erase(more.begin());
+        if (more.empty()) castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light, 0);   // not saved
+        start = std::chrono::steady_clock::now();
+        cm::particles_select_model(model);
+        g_fx->show_rows();
+        auto self = shared_from_this();
+        until([self] { const cm::ParticleScene& sc = cm::particles_scene();
+                       return sc.file_id == self->model && !sc.loading && (!sc.error.empty() || cm::particles_transport().time_step >= 30); },
+              60000, [self](bool) {
+                  const cm::ParticleScene& sc = cm::particles_scene();
+                  self->log << "  model " << self->model << " after " << self->waited_s() << " s: " << sc.summary << " " << sc.error << "\n";
+                  self->shot(("05-fx-" + std::to_string(self->model) + "-a.png").c_str());
+                  self->after(1700, [self] {
+                      self->shot(("05-fx-" + std::to_string(self->model) + "-b.png").c_str());
+                      self->next_model();
+                  });
+              });
     }
     /// Closes the viewer; the first time round, opens it once more and closes that too.
     void finish() {
@@ -654,7 +745,7 @@ struct FxTour : std::enable_shared_from_this<FxTour> {
                                       << " (t " << step_before << " steps before, " << t.time_step << " after 0.7 s)\n";
                             const cm::ParticleScene& sc2 = cm::particles_scene();
                             self->log << "  statistics " << (sc2.stats_ready ? "ready" : "not ready yet") << "\n";
-                            self->finish();
+                            self->next_model();
                         });
                     });
                 });
@@ -675,7 +766,13 @@ struct FxTour : std::enable_shared_from_this<FxTour> {
             // The model: named, or one known to show well (five emitters, a few percent of the
             // frame lit); if that one is not in this archive, a row of the scan.
             const char* named = std::getenv("CASTLEMIST_SHELL_TOUR_FX");
-            self->model = named ? static_cast<uint32_t>(std::strtoul(named, nullptr, 10)) : kTourModel;
+            for (const char* p = named ? named : ""; *p;) {
+                char* end = nullptr;
+                if (const unsigned long id = std::strtoul(p, &end, 10)) self->more.push_back(static_cast<uint32_t>(id));
+                p = *end ? end + 1 : end;
+            }
+            self->model = self->more.empty() ? kTourModel : self->more.front();
+            if (!self->more.empty()) self->more.erase(self->more.begin());
             self->log << "  model " << self->model << (named ? " (CASTLEMIST_SHELL_TOUR_FX)" : " (the tour's own)") << "\n";
             cm::particles_select_model(self->model);
             g_fx->show_rows();

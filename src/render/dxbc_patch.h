@@ -1,6 +1,7 @@
 /// @file
-/// @brief Small edits to a game pixel shader's bytecode, for the Shader view's debug tools:
-///        a movable alpha-cutout value, and the normal map as the shader itself reads it.
+/// @brief Small edits to a game shader's bytecode. For the Shader view's debug tools: a movable
+///        alpha-cutout value, and the normal map as the shader itself reads it. For the Map
+///        Window: a vertex shader that draws many copies in one call (with_instances).
 ///
 /// The game's shader stays the one that draws: its own vertex shader, UV sets, scrolling and
 /// textures. Each edit repeats one of the shader's own texture samples (same coordinates, same
@@ -12,9 +13,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "castlemist/native/dxbc_ir.hpp"
@@ -277,6 +280,152 @@ inline std::vector<uint8_t> with_sample_output(const std::vector<uint8_t>& dxbc,
         }
     });
     return wrote ? out : std::vector<uint8_t>();
+}
+
+// ---- a skinned vertex shader fed with floats ----
+
+/// @p dxbc (a vertex shader) reading its normal, tangent and bitangent as plain floats. The game's skinned shaders
+/// unpack four bytes, 2 * v.zyx - 1; the edited one takes v.xyz as it is. Empty when it does not unpack them, or reads
+/// one of them in any other way.
+inline std::vector<uint8_t> with_float_frame(const std::vector<uint8_t>& dxbc) {
+    using detail::Words;
+    const dxbc::Program p = dxbc::decode(dxbc);
+    if (!p.ok || !p.complete || p.programType != 1 || (p.major == 5 && p.minor > 0)) return {};
+    uint32_t frame = 0;   // the input registers of the three
+    for (const dxbc::SigElement& e : p.isgn)
+        if (e.reg < 32 && (e.semantic == "NORMAL" || e.semantic == "TANGENT" || e.semantic == "BITANGENT" || e.semantic == "BINORMAL"))
+            frame |= 1u << e.reg;
+    const auto reads = [&](const dxbc::Operand& o) { return o.type == dxbc::kOpInput && o.dims == 1 && o.reg() < 32 && (frame >> o.reg() & 1); };
+    bool found = false, bad = false;
+    std::vector<uint8_t> out = detail::rebuild(dxbc, p, [&](size_t i, Words&, Words& own) {
+        const dxbc::Instruction& c = p.code[i];
+        if (c.decl || std::none_of(c.ops.begin(), c.ops.end(), reads)) return;
+        // mad rN.xyz, vN.zyxz, l(2, 2, 2, 0), l(-1, -1, -1, 0), into any three of the four
+        const auto four = [](const dxbc::Operand& o) { return o.type == dxbc::kOpImm32 && o.numComponents == 4; };
+        bool plain = c.opcode == dxbc::kMad && c.ops.size() == 4 && reads(c.ops[1]) && !c.ops[1].modifier && !c.ops[1].extended &&
+                     c.ops[1].numComponents == 4 && c.ops[1].selMode == 1 && four(c.ops[2]) && four(c.ops[3]);
+        for (int k = 0; plain && k < 4; ++k)
+            if (c.ops[0].mask >> k & 1) plain = c.ops[1].swz[static_cast<size_t>(k)] < 3 && c.ops[2].immf(k) == 2 && c.ops[3].immf(k) == -1;
+        const size_t v = 1 + c.extended.size() + (c.ops.empty() ? 0 : c.ops[0].tokenWords);
+        if (!plain || v + c.ops[1].tokenWords + 10 != own.size()) {
+            bad = true;
+            return;
+        }
+        const size_t two = v + c.ops[1].tokenWords + 1, less = two + 5;
+        for (size_t k = 0; k < 4; ++k) {
+            if (!(c.ops[0].mask >> k & 1)) continue;
+            const size_t at = 4 + 2 * k;   // the swizzle's bits: x for z, z for x
+            own[v] = (own[v] & ~(3u << at)) | static_cast<uint32_t>(2 - c.ops[1].swz[k]) << at;
+            own[two + k] = 0x3F800000u, own[less + k] = 0;   // times 1, plus 0
+        }
+        found = true;
+    });
+    return found && !bad ? out : std::vector<uint8_t>();
+}
+
+// ---- many copies in one draw ----
+
+/// How many instances a shader edited by with_instances can hold at most when its constants fill
+/// @p vec4s registers: a constant buffer has 4096.
+inline uint32_t instances_per_draw(size_t vec4s) { return vec4s ? static_cast<uint32_t>(4096 / vec4s) : 0; }
+
+/// The constant buffer an edited shader reads each copy's own values from (the game's shaders use b0 only).
+inline constexpr uint32_t kCopiesRegister = 1;
+
+/// @p dxbc (a vertex shader) drawing many copies in one call: the registers of its b0 that are in @p own
+/// (first the register, then its place among a copy's own values) come from b1 at SV_InstanceID x @p vec4s
+/// + place, all others stay in b0 for all copies. So a single instanced draw does what one draw per
+/// instance did, with the same arithmetic. Empty when it cannot be edited: not decoded whole, no temps or
+/// b0, a b0 already indexed by a register, a b1, an instance id of its own, or no free input.
+inline std::vector<uint8_t> with_instances(const std::vector<uint8_t>& dxbc, const std::vector<std::pair<uint32_t, uint32_t>>& own_values,
+                                           uint32_t vec4s) {
+    using detail::put, detail::u32, detail::Words;
+    const dxbc::Program p = dxbc::decode(dxbc);
+    const uint32_t copies = instances_per_draw(vec4s);
+    if (!p.ok || !p.complete || p.programType != 1 || !p.temps || (p.major == 5 && p.minor > 0) || copies < 2) return {};
+    bool b0 = false;
+    for (const dxbc::CbDecl& c : p.cbuffers) {
+        if (c.reg == kCopiesRegister) return {};
+        if (c.reg != 0) continue;
+        b0 = true;
+        if (c.dynamicIndexed) return {};
+    }
+    if (!b0) return {};
+    for (const auto& [reg, place] : own_values)
+        if (place >= vec4s) return {};
+    uint32_t input = 0;
+    for (const dxbc::SigElement& e : p.isgn) {
+        input = std::max(input, e.reg + 1);
+        if (e.systemValue) return {};
+    }
+    for (const dxbc::IoDecl& d : p.inputs) input = std::max(input, d.reg + 1);
+    if (input >= 32) return {};
+
+    // The input signature: one more element, its name after the others.
+    std::vector<uint8_t> in = dxbc;
+    {
+        size_t at = 0;
+        for (uint32_t i = 0; i < u32(in, 28) && !at; ++i)
+            if (const uint32_t o = u32(in, 32 + size_t(i) * 4); size_t(o) + 16 <= in.size() && std::memcmp(in.data() + o, "ISGN", 4) == 0) at = o;
+        if (!at) return {};
+        const uint32_t bytes = u32(in, at + 4), n = u32(in, at + 8);
+        const size_t body = at + 8, names = body + 8 + size_t(n) * 24;
+        if (body + bytes > in.size() || names > body + bytes) return {};
+        for (uint32_t i = 0; i < n; ++i) put(in, body + 8 + size_t(i) * 24, u32(in, body + 8 + size_t(i) * 24) + 24);
+        const uint32_t element[6] = {bytes + 24, 0, 8 /* D3D_NAME_INSTANCE_ID */, 1 /* uint */, input, 0x0101u};
+        const char name[16] = "SV_InstanceID";
+        in.insert(in.begin() + static_cast<std::ptrdiff_t>(body + bytes), name, name + sizeof name);
+        const auto* e = reinterpret_cast<const uint8_t*>(element);
+        in.insert(in.begin() + static_cast<std::ptrdiff_t>(names), e, e + sizeof element);
+        constexpr uint32_t kMore = sizeof element + sizeof name;
+        put(in, body, n + 1);
+        put(in, at + 4, bytes + kMore);
+        put(in, 24, static_cast<uint32_t>(in.size()));
+        for (uint32_t i = 0; i < u32(in, 28); ++i)
+            if (const uint32_t o = u32(in, 32 + size_t(i) * 4); o > at) put(in, 32 + size_t(i) * 4, o + kMore);
+    }
+
+    size_t first = p.code.size();   // the first instruction after the declarations
+    for (size_t i = 0; i < p.code.size() && first == p.code.size(); ++i)
+        if (!dxbc::isDeclaration(p.code[i].opcode)) first = i;
+    bool declared = false, bad = first == p.code.size();
+    const uint32_t temp = p.temps;
+    std::vector<uint8_t> out = detail::rebuild(in, p, [&](size_t i, Words& before, Words& own) {
+        const dxbc::Instruction& c = p.code[i];
+        if (c.opcode == dxbc::kDclConstantBuffer) {
+            if (own.size() != 4) bad = true;
+            else if (own[2] == 0) before = {own[0] | 1u << 11 /* dynamicIndexed */, own[1], kCopiesRegister, vec4s * copies};
+            return;
+        }
+        if (c.opcode == dxbc::kDclTemps) {
+            before = {dxbc::kDclInputSgv | 4u << 24, 0x00101012u, input, 8};   // dcl_input_sgv vN.x, instance_id
+            detail::more_temps(c, own, 1);
+            declared = true;
+        }
+        if (i < first) return;
+        if (i == first)   // imul null, rT.x, vN.x, l(vec4s)
+            before = {38u | 8u << 24, 0x0000D000u, 0x00100012u, temp, 0x0010100Au, input, 0x00004001u, vec4s};
+        size_t at = 1 + c.extended.size();
+        for (const dxbc::Operand& o : c.ops) {
+            const size_t end = at + o.tokenWords;
+            if (end > own.size()) { bad = true; return; }
+            for (const dxbc::Operand& r : o.relative) bad = bad || r.type == dxbc::kOpConstantBuffer;
+            at = end;
+            if (o.type != dxbc::kOpConstantBuffer || o.reg() != 0) continue;
+            if (o.dims != 2 || o.rep[0] != 0 || o.rep[1] != 0) { bad = true; return; }
+            const auto it = std::find_if(own_values.begin(), own_values.end(), [&](const auto& v) { return v.first == o.idx[1]; });
+            if (it == own_values.end()) continue;
+            own[end - 2] = kCopiesRegister;
+            own[end - 1] = it->second;
+            own[end - o.tokenWords] |= 3u << 25;   // the register: an immediate plus rT.x
+            own.insert(own.begin() + static_cast<std::ptrdiff_t>(end), {0x0010000Au, temp});
+            at += 2;
+        }
+        if (own.size() > 127) bad = true;
+        else if (c.opcode != dxbc::kCustomData) own[0] = (own[0] & ~(0x7Fu << 24)) | static_cast<uint32_t>(own.size()) << 24;
+    });
+    if (bad || !declared) return {};
+    return out;
 }
 
 }  // namespace castlemist::render::dxbc_patch

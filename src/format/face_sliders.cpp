@@ -96,18 +96,22 @@ struct Data {
     }
 };
 
-// The race and sex of the characters a record comes with: strings "appearanceV0='5,0,4,...'",
-// whose number 27 is the race and 29 the sex.
-std::string race_of(const std::wstring& look) {
-    static constexpr const char* kRaces[] = {"Asura", "Charr", "Human", "Norn", "Sylvari"};
+// The numbers of a look a record comes with: a string "appearanceV0='5,0,4,...'". Empty when it is none.
+std::vector<unsigned> look_numbers(const std::wstring& look) {
     const size_t at = look.find(L"appearanceV0='");
     if (at == std::wstring::npos) return {};
     std::vector<unsigned> n{0};
-    for (size_t i = at + 14; i < look.size() && n.size() < 31; ++i) {
+    for (size_t i = at + 14; i < look.size() && n.size() < 46; ++i) {
         if (look[i] == L',') n.push_back(0);
         else if (look[i] >= L'0' && look[i] <= L'9' && n.back() < 1000) n.back() = n.back() * 10 + static_cast<unsigned>(look[i] - L'0');
         else break;
     }
+    return n;
+}
+
+// Number 27 is the race and 29 the sex.
+std::string race_of(const std::vector<unsigned>& n) {
+    static constexpr const char* kRaces[] = {"Asura", "Charr", "Human", "Norn", "Sylvari"};
     if (n.size() < 30 || n[27] > 4 || n[29] > 1) return {};
     return std::string(kRaces[n[27]]) + (n[29] ? "Female" : "Male");
 }
@@ -118,6 +122,7 @@ std::optional<Slider> read_slider(const Data& c, size_t option, const std::strin
     if (!p || p > c.d.size() || c.d.size() - p < 48) return std::nullopt;
     Slider s;
     s.steps = c.u32(p);
+    s.option = c.u32(option);
     s.low = c.at<float>(p + 12);
     s.high = c.at<float>(p + 16);
     s.region = c.u64(p + 24);
@@ -168,11 +173,29 @@ std::vector<SliderSet> parse_slider_sets(std::span<const uint8_t> bytes) {
         if (e.type != kSliderContentType || e.offset > c.d.size() || c.d.size() - e.offset < 0x98) continue;
         SliderSet set;
         const auto [looks, n_looks] = c.list(e.offset + 0x78, 24, 256);
-        for (size_t i = 0; i < n_looks && set.race.empty(); ++i)
-            if (const uint32_t s = c.u32(looks + 24 * i); s < pack->strings.size()) set.race = race_of(pack->strings[s]);
+        for (size_t i = 0; i < n_looks; ++i) {
+            const uint32_t s = c.u32(looks + 24 * i);
+            if (s >= pack->strings.size()) continue;
+            const std::vector<unsigned> n = look_numbers(pack->strings[s]);
+            if (set.race.empty()) set.race = race_of(n);
+            std::array<uint8_t, 45> look{};
+            if (n.size() != look.size() || *std::max_element(n.begin(), n.end()) > 255) continue;
+            std::copy(n.begin(), n.end(), look.begin());
+            set.looks.push_back(look);
+        }
         if (set.race.empty()) continue;
         const auto [faces, n_faces] = c.list(e.offset + 0x38, 32, 1024);
         for (size_t i = 0; i < n_faces; ++i) set.faces.push_back(c.u64(faces + 32 * i + 8));
+        const auto [bodies, n_bodies] = c.list(e.offset + 0x28, 48, 256);
+        for (size_t i = 0; i < n_bodies; ++i) {
+            const size_t row = bodies + 48 * i;
+            Body b;
+            if (const uint32_t s = c.u32(row); s < pack->strings.size())
+                for (const wchar_t w : pack->strings[s]) b.name += w < 128 ? static_cast<char>(w) : '?';
+            b.number = c.u32(row + 16);
+            b.skin_style = c.u32(row + 40);
+            set.bodies.push_back(std::move(b));
+        }
         int left = 1024;
         read_groups(c, e.offset + 0x68, 0, left, set);
         if (!set.sliders.empty()) out.push_back(std::move(set));

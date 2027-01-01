@@ -16,8 +16,9 @@
 ///     <mode>/baked/{px,nx,py,ny,pz,nz}.png  Skybox/6 Sided, baked
 ///     <mode>/skybox/{px,...,nz}.png         the map's own cube, as stored
 ///
-/// `<mode>` is "day" (mode 0), "night" (mode 1), "mode2", "mode3"
-/// (docs/research/gw2-sky.md §3).
+/// `<mode>` is "day" and "night" for the two picture sets the map shows: sets 0
+/// and 1, or 2 and 3 when the sky's flag is set. The other sets are "mode<n>".
+/// sky.json's "set" has the number (docs/research/gw2-sky.md §3).
 
 #pragma once
 
@@ -42,7 +43,7 @@ struct SkyInputs {
     /// when the map has no star file or it could not be read.
     castlemist::model::Extractor::MapStars stars;
     std::vector<std::string> decodeWarnings;      ///< "fileId N: not a decodable texture"
-    /// parseMapEnv() with the auto (brightest) preset. Only the "day" mode
+    /// parseMapEnv() with the auto (day) preset. Only the "day" mode
     /// gets it: no proven link ties the 3 lighting presets to the sky modes.
     /// sky.json's sun.direction is its sunDir in Unity axes: the direction the
     /// light travels (a Directional Light's forward), not toward the sun.
@@ -72,6 +73,11 @@ EnvBlockChoice choose_env_block(const castlemist::model::Extractor::MapSky& s);
 /// dataGlobal lighting[slot], the camera height, the fades, Time and AlphaRef.
 ApproxInputs approx_inputs(const SkyInputs& in, size_t mode);
 
+/// The part of approx_inputs that comes from one haze and from one light: their numbers, without labels. For a
+/// view whose haze and light change with the place.
+void approx_haze(ApproxInputs& a, const castlemist::model::Extractor::MapHaze& haze);
+void approx_light(ApproxInputs& a, const castlemist::model::Extractor::MapEnvLight& light);
+
 /// Parse the sky of map packfile @p mapBytes and decode every texture it names.
 /// Only safe on the thread that owns @p dat.
 /// @p approx also decodes what only the approximate sky reads (the flow-fire
@@ -83,8 +89,10 @@ SkyInputs load_sky_inputs(Gw2Dat& dat, const std::vector<uint8_t>& mapBytes,
 /// parsed sky (e.g. WorldScene::environment.sky): decodes every fileId
 /// `in.sky` names, and the star file and its atlas, into `in.textures` /
 /// `in.stars`, appending to `in.decodeWarnings`. Nothing when !in.sky.present.
-/// Read-only lookups on @p dat, as load_sky_inputs.
-void load_sky_textures(Gw2Dat& dat, const nlohmann::json& tpl, SkyInputs& in, bool approx = false);
+/// Read-only lookups on @p dat, as load_sky_inputs. @p live also takes the textures
+/// of every material card and lens flare, of the map's zones too (a view that draws them itself).
+void load_sky_textures(Gw2Dat& dat, const nlohmann::json& tpl, SkyInputs& in, bool approx = false,
+                       bool live = false);
 
 struct SkyExportOptions {
     int faceSize = 1024;        ///< baked cube faces, pixels per side
@@ -168,8 +176,9 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir,
 /// False when either index is out of range.
 bool same_sky_mode(const castlemist::model::Extractor::MapSky& s, size_t i, size_t j);
 
-/// Folder name of sky mode @p index: "day", "night", "mode2", ...
-std::string mode_name(size_t index);
+/// Folder name of picture set @p index of @p s: "day" and "night" for the two the map shows
+/// (MapSky::setFor), "mode<index>" for the others.
+std::string mode_name(const castlemist::model::Extractor::MapSky& s, size_t index);
 
 /// The report as JSON, for the CLI.
 nlohmann::json report_json(const SkyExportReport& r);

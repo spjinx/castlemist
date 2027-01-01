@@ -10,6 +10,7 @@
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/world/ground_kinds.h"
 #include "castlemist/world/load_world.h"
 #include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/world_scene.h"
@@ -89,19 +90,9 @@ CM_TEST(world_dat, dat_opens) {
 #include "castlemist/world/terrain.h"
 
 #include <cmath>
-#include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace {
-
-/// @brief A committed T3D reference, tests/world_ref/<fileId>.json. The
-///        references are in the repo, so a missing one fails the test.
-nlohmann::json world_ref(uint32_t file_id) {
-    std::string path = std::string(CM_WORLD_REF_DIR) + "/" + std::to_string(file_id) + ".json";
-    std::ifstream f(path);
-    if (!f) ::castlemist::test::fail(__FILE__, __LINE__, "committed reference missing: " + path);
-    return nlohmann::json::parse(f);
-}
 
 struct MapUnderTest {
     castlemist::model::Extractor::MapTerrain raw;
@@ -126,43 +117,70 @@ constexpr uint32_t kTestMaps[] = {192711, 191000, 1151420};   // Queensdale, Lio
 
 } // namespace
 
-// §3.2: the chunk grid equals T3D's on every test map.
-CM_TEST(world_dat, terrain_chunk_grid_matches_reference) {
-    for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
-        MapUnderTest m = load_map_terrain(id);
-        CHECK(m.terrain.present);
+// §3.2: the grid of every test map, and the counts the game's map loader insists on: dims are whole
+// chunks of `verticesPerChunkSide` quads (0 or no field: 32), a chunk stores (side + 3)^2 heights, there
+// is one dword of tile codes per 16 quads, and a chunk is a square of 3072 map units.
+CM_TEST(world_dat, terrain_grid_follows_the_loaders_rule) {
+    struct Want { uint32_t id; int across, down; };
+    for (const Want& want : {Want{192711, 28, 19}, Want{191000, 19, 12}, Want{1151420, 10, 25}}) {
+        MapUnderTest m = load_map_terrain(want.id);
+        const auto& T = m.terrain;
+        CHECK(T.present);
         CHECK(m.warnings.empty());
-        CHECK_EQ(m.terrain.chunksX, ref["chunks"][0].get<int>());
-        CHECK_EQ(m.terrain.chunksY, ref["chunks"][1].get<int>());
-        CHECK_EQ((int)m.terrain.chunks.size(), m.terrain.chunksX * m.terrain.chunksY);
-        if (!m.terrain.chunks.empty()) CHECK_EQ(m.terrain.chunks[0].samples, ref["segments"].get<int>() + 1);
+        const size_t side = m.raw.vertsPerChunkSide ? m.raw.vertsPerChunkSide : 32;
+        const size_t chunks = size_t(want.across) * size_t(want.down);
+        CHECK_EQ(size_t(m.raw.dimX), size_t(want.across) * side);
+        CHECK_EQ(size_t(m.raw.dimY), size_t(want.down) * side);
+        CHECK_EQ(m.raw.heights.size(), chunks * (side + 3) * (side + 3));
+        CHECK_EQ(m.raw.tileFlags.size(), size_t(m.raw.dimX) * m.raw.dimY / 16);
+        CHECK_EQ(T.chunksX, want.across);
+        CHECK_EQ(T.chunksY, want.down);
+        CHECK_EQ(T.chunks.size(), chunks);
+        for (const auto& c : T.chunks) {
+            CHECK_EQ(size_t(c.samples), side + 1);
+            CHECK_EQ(c.rect[2] - c.rect[0], 3072.0f);
+            CHECK_EQ(c.rect[3] - c.rect[1], 3072.0f);
+        }
     }
 }
 
-// §3.3/§3.4: terrain_height_at agrees with T3D's sampled heights at all 256
-// reference positions, within 0.01, on every test map. T3D's chunk placement
-// (TerrainRenderer.ts:490-502) coincides with §3.3's rule on all three maps
-// (Spirit Vale included), so the comparison holds everywhere.
-CM_TEST(world_dat, terrain_heights_match_reference) {
+// §3.1/§3.3/§3.4: at every height a chunk owns, terrain_height_at gives the number the file stores: chunk
+// cy * across + cx, one stored row and one sample in, rows from the north edge, columns from the west edge.
+// In the middle of a quad it gives the mean of the four around it. Every sample of the three maps.
+CM_TEST(world_dat, terrain_heights_are_the_stored_samples) {
     for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
         MapUnderTest m = load_map_terrain(id);
-        int compared = 0, off = 0;
-        for (const auto& row : ref["heights"]) {
-            float x = row[0].get<float>(), y = row[1].get<float>();
-            bool inside = false;
-            float h = castlemist::world::terrain_height_at(m.terrain, x, y, &inside);
-            if (row[2].is_null()) { CHECK_FALSE(inside); continue; }
-            ++compared;
-            CHECK(inside);
-            float want = row[2].get<float>();
-            if (!(std::fabs(h - want) <= 0.01f)) {
-                if (off++ < 3) CHECK_NEAR(h, want, 0.01);   // show the first few
+        const auto& T = m.terrain;
+        CHECK(T.present);
+        if (!T.present) continue;
+        const int side = T.chunks[0].samples - 1;
+        const size_t row = size_t(side) + 3;
+        const float step = 3072.0f / float(side), west = m.raw.rect[0], north = m.raw.rect[3];
+        size_t samples = 0, wrong = 0, quads = 0, wrongMiddle = 0;
+        for (int cy = 0; cy < T.chunksY; ++cy)
+            for (int cx = 0; cx < T.chunksX; ++cx) {
+                const float* first = &m.raw.heights[(size_t(cy) * size_t(T.chunksX) + size_t(cx)) * row * row] + row + 1;
+                const float x0 = west + 3072.0f * float(cx), y0 = north - 3072.0f * float(cy);
+                for (int j = 0; j <= side; ++j)
+                    for (int i = 0; i <= side; ++i) {
+                        const float* at = first + size_t(j) * row + i;
+                        const float x = x0 + float(i) * step, y = y0 - float(j) * step;
+                        bool inside = false;
+                        ++samples;
+                        wrong += castlemist::world::terrain_height_at(T, x, y, &inside) != *at || !inside;
+                        if (i == side || j == side) continue;
+                        const double mean = (double(at[0]) + at[1] + at[row] + at[row + 1]) / 4;
+                        ++quads;
+                        wrongMiddle += !(std::fabs(castlemist::world::terrain_height_at(T, x + step / 2, y - step / 2) - mean) <= 0.01);
+                    }
             }
-        }
-        CHECK_EQ(compared, 256);
-        CHECK_EQ(off, 0);
+        std::printf("    map %u: %zu stored heights, %zu wrong; %zu quads, %zu wrong in the middle\n", id, samples, wrong, quads, wrongMiddle);
+        CHECK(samples > 100000);
+        CHECK_EQ(wrong, size_t(0));
+        CHECK_EQ(wrongMiddle, size_t(0));
+        bool inside = true;
+        CHECK(std::isnan(castlemist::world::terrain_height_at(T, west - 1, north, &inside)));
+        CHECK_FALSE(inside);
     }
 }
 
@@ -194,8 +212,8 @@ CM_TEST(world_dat, terrain_adjacent_chunks_share_edges) {
 }
 
 // §3.3: props sit on the terrain where §3.3 places it better than where the
-// alternatives would: T3D's other odd/even branch (the whole grid one chunk
-// north or south), the grid flipped north-south, or mirrored east-west. "On"
+// alternatives would: the whole grid one chunk north or south, the grid
+// flipped north-south, or mirrored east-west. "On"
 // means |z - h| < 16 units. The bound "at least twice as many" is stated, not
 // fitted: measured, the rule wins by 7.6x to 27x on every map (note §3.3),
 // Spirit Vale included -- its median gap is large because most of its props
@@ -266,18 +284,31 @@ CM_TEST(world_dat, terrain_pages_tie_takes_measured_four) {
     }
 }
 
-// §4: every chunk resolves; the first 16 chunks' colour textures equal
-// T3D's; every chunk's blend pages are the PIMG pages the reference's
-// pickerPage names.
-//
-// The reference `textures` is T3D's first half of loResMaterial.texIndexArray
-// (TerrainRenderer.ts:362-363): the four colour textures, then the "blend"
-// page reference, which has no filename (T3D records 0). §4.1 binds by token,
-// so textureFileIds is the four colour textures; the test checks the fifth
-// reference entry is that page reference (0) rather than dropping it unseen.
-CM_TEST(world_dat, terrain_materials_match_reference) {
+// A map smaller than one page (2x2 chunks, page (0, 0) alone) lies in the page's first quarter: a chunk
+// takes 128 of its 512 pixels, as everywhere. The rest of that page is black.
+CM_TEST(world_dat, a_map_smaller_than_a_page_reads_its_corner) {
+    constexpr uint32_t kStandIn = 184799;
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(kStandIn);
+    castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
+    std::vector<std::string> warnings;
+    castlemist::world::Terrain T = castlemist::world::build_terrain(ex.parseTerrain(), warnings);
+    CHECK_EQ(T.chunks.size(), size_t(4));
+    castlemist::world::resolve_terrain_materials(T, ex.parseTerrainMaterials(), shared_dat(),
+                                                 *castlemist::tpl::get(), warnings);
+    for (const auto& ch : T.chunks) {
+        CHECK(ch.material.resolved);
+        CHECK_EQ(ch.material.pickerFileId, 184789u);
+        CHECK_EQ(ch.material.pickerScale, 0.25f);
+        CHECK_EQ(ch.material.pickerOffset[0], 0.25f * static_cast<float>(ch.cx));
+        CHECK_EQ(ch.material.pickerOffset[1], 0.25f * static_cast<float>(ch.cy));
+    }
+}
+
+// §4: every chunk resolves, its colour textures are the files its own texture list names, and its
+// blend pages are the PIMG pages at its place.
+CM_TEST(world_dat, terrain_materials_follow_the_chunks_lists) {
     for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
         if (!ensure_template()) SKIP_NO_DATA("no struct template");
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
@@ -300,7 +331,7 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
             if (sv) {
                 want.push_back("terrain materials: 25 chunk texture bindings not kept (tokens: ramp)");
                 want.push_back("terrain materials: 128 chunk blend pages are solid-colour");
-                want.push_back("terrain materials: 36 chunks have a uvData");
+                want.push_back("terrain materials: 36 chunks have a moving ground texture");
             }
             CHECK_EQ(warnings.size(), want.size());
             for (const auto& p : want) {
@@ -309,7 +340,9 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
                 CHECK_EQ(hits, size_t(1));
             }
             for (const auto& w : warnings)
-                if (w.find("ramp") == std::string::npos && w.find("solid-colour") == std::string::npos) CHECK(w.find("UNPROVEN") != std::string::npos);
+                if (w.find("ramp") == std::string::npos && w.find("solid-colour") == std::string::npos &&
+                    w.find("moving ground") == std::string::npos)
+                    CHECK(w.find("UNPROVEN") != std::string::npos);
         }
 
         // The terrain's paged image, read independently of resolve_terrain_materials.
@@ -348,23 +381,19 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
         CHECK_EQ(unresolved, size_t(0));
         CHECK_EQ(noPage, size_t(0));
 
-        const auto& rm = ref["terrainMaterials"];
-        CHECK_EQ(rm.size(), size_t(16));
-        for (const auto& r : rm) {
-            const size_t k = r["chunk"].get<size_t>();
-            if (k >= T.chunks.size()) { CHECK(k < T.chunks.size()); continue; }
-            const auto& c = T.chunks[k];
-            std::vector<uint32_t> want = r["textures"].get<std::vector<uint32_t>>();
-            CHECK_EQ(want.size(), size_t(5));
-            if (want.size() != 5) continue;
-            CHECK_EQ(want[4], uint32_t(0));   // the "blend" page reference
-            want.pop_back();
-            CHECK(c.material.textureFileIds == want);
-            // The reference page is T3D's [floor(cx/4), floor(cy/4)] for chunk k.
-            const auto* p0 = page(0, r["pickerPage"][0].get<uint32_t>(), r["pickerPage"][1].get<uint32_t>());
-            CHECK(p0 != nullptr);
-            if (p0 && p0->fileId) CHECK_EQ(c.material.pickerFileId, p0->fileId);
+        // As stored: the low-detail list of a chunk starts with its four ground colours, each a texture
+        // file, and then the page reference "blend", which has no file of its own.
+        size_t wrongTextures = 0;
+        for (size_t k = 0; k < T.chunks.size() && k < mats.chunks.size(); ++k) {
+            const std::vector<uint32_t>& list = mats.chunks[k].texIndices;
+            std::vector<uint32_t> ground;
+            for (size_t i = 0; i < 4 && i < list.size() && list[i] < mats.texFiles.size(); ++i)
+                ground.push_back(mats.texFiles[list[i]].fileId);
+            const bool page5 = list.size() > 4 && list[4] < mats.texFiles.size() && mats.texFiles[list[4]].fileId == 0 &&
+                               castlemist::model::decodeToken23(mats.texFiles[list[4]].token) == "blend";
+            wrongTextures += ground.size() != 4 || !page5 || T.chunks[k].material.textureFileIds != ground;
         }
+        CHECK_EQ(wrongTextures, size_t(0));
     }
 }
 
@@ -375,57 +404,60 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
 #include <algorithm>
 #include <map>
 
-// §5: per group, the first 50 props equal T3D's (fileId, pos within 0.01,
-// world within 1e-4). Compared per group because castlemist concatenates the
-// groups as propArray, propAnimArray, propMetaArray, propInstanceArray and
-// T3D as propArray, propAnimArray, propInstanceArray, propMetaArray.
-CM_TEST(world_dat, props_match_reference) {
+namespace {
+
+/// A turn by @p a about axis @p k (0 = X, 1 = Y, 2 = Z), for column vectors.
+using Rot = std::array<std::array<double, 3>, 3>;
+Rot turn(int k, double a) {
+    Rot r{};
+    const int i = (k + 1) % 3, j = (k + 2) % 3;
+    r[k][k] = 1;
+    r[i][i] = r[j][j] = std::cos(a);
+    r[i][j] = -std::sin(a);
+    r[j][i] = std::sin(a);
+    return r;
+}
+Rot after(const Rot& a, const Rot& b) {
+    Rot r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) r[i][j] += a[i][k] * b[k][j];
+    return r;
+}
+/// How far @p world (column-major) is from the client's placement (§5.1): about Z, then X, then Y, each by
+/// the negative stored angle, times @p scale; the third column times @p zSign.
+double placement_error(const float world[16], const float pos[3], const float rot[3], double scale, double zSign) {
+    const Rot r = after(turn(1, -double(rot[1])), after(turn(0, -double(rot[0])), turn(2, -double(rot[2]))));
+    double most = 0;
+    for (int col = 0; col < 3; ++col)
+        for (int row = 0; row < 3; ++row)
+            most = std::max(most, std::fabs(world[col * 4 + row] - r[row][col] * scale * (col == 2 ? zSign : 1)));
+    for (int row = 0; row < 3; ++row) most = std::max(most, std::fabs(double(world[12 + row]) - pos[row]));
+    return most / std::max(1.0, std::fabs(scale));
+}
+
+} // namespace
+
+// §5: every prop of the file is placed, in file order, with its own model and the client's matrix.
+CM_TEST(world_dat, props_have_the_clients_matrix) {
     for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
         MapUnderTest m = load_map_terrain(id);
         castlemist::world::WorldScene scene;
         castlemist::world::build_props(m.props, scene);
         CHECK_EQ(scene.props.size(), m.props.size());
-
-        std::map<std::string, std::vector<const castlemist::world::PropInstance*>> mine;
-        for (const auto& p : scene.props) mine[p.group].push_back(&p);
-        std::map<std::string, std::vector<const nlohmann::json*>> theirs;
-        for (const auto& r : ref["props"]) theirs[r["group"].get<std::string>()].push_back(&r);
-
-        size_t compared = 0, bad = 0;
-        double maxWorld = 0, maxPos = 0;
-        for (const auto& [group, rows] : theirs) {
-            CHECK(mine.count(group) == 1);
-            if (!mine.count(group)) continue;
-            const auto& mp = mine[group];
-            // By value: std::min returns a reference to its temporaries, which CHECK_EQ
-            // would bind past their lifetime.
-            const size_t wantRows = std::min<size_t>(50, ref["propCounts"][group].get<size_t>());
-            CHECK_EQ(rows.size(), wantRows);
-            CHECK(mp.size() >= rows.size());
-            for (size_t k = 0; k < rows.size() && k < mp.size(); ++k) {
-                const auto& r = *rows[k];
-                const auto& p = *mp[k];
-                ++compared;
-                bool ok = scene.models[p.model].fileId == r["fileId"].get<uint32_t>();
-                for (int i = 0; i < 3; ++i) ok = ok && std::fabs(p.pos[i] - r["pos"][i].get<float>()) <= 0.01f;
-                for (int i = 0; i < 16; ++i) {
-                    double d = std::fabs(p.world[i] - r["world"][i].get<float>());
-                    maxWorld = std::max(maxWorld, d);
-                    ok = ok && d <= 1e-4;
-                }
-                for (int i = 0; i < 3; ++i)
-                    maxPos = std::max(maxPos, (double)std::fabs(p.pos[i] - r["pos"][i].get<float>()));
-                if (!ok && bad++ < 3) {
-                    std::printf("    map %u %s[%zu] disagrees\n", id, group.c_str(), k);
-                    for (int i = 0; i < 16; ++i)
-                        std::printf("      world[%d] mine %.6f ref %.6f\n", i, p.world[i], r["world"][i].get<float>());
-                }
-            }
+        size_t otherModel = 0, bad = 0;
+        double most = 0;
+        for (size_t k = 0; k < scene.props.size() && k < m.props.size(); ++k) {
+            const auto& stored = m.props[k];
+            const auto& p = scene.props[k];
+            otherModel += scene.models[p.model].fileId != stored.fileId || p.group != stored.group;
+            const double off = placement_error(p.world, stored.pos, stored.rot, stored.scale, 1);
+            bad += !(off <= 1e-5);
+            most = std::max(most, off);
         }
-        std::printf("    map %u: %zu props compared with T3D, %zu disagree (max |dworld| %.3g, max |dpos| %.3g)\n",
-                    id, compared, bad, maxWorld, maxPos);
-        CHECK(compared > 0);
+        std::printf("    map %u: %zu props, %zu with another matrix (largest difference %.3g)\n", id, scene.props.size(), bad, most);
+        CHECK(scene.props.size() > 1000);
+        CHECK_EQ(otherModel, size_t(0));
         CHECK_EQ(bad, size_t(0));
     }
 }
@@ -505,70 +537,69 @@ castlemist::world::WorldScene load_map_collision(uint32_t file_id,
 
 } // namespace
 
-// §7.4: the instance count equals T3D's, per group and in total, and every
-// reference row (`sample`, the first 20 overall, and `sampleByGroup`, the
-// first 20 of each group) has an instance with the same (group, placement
-// index, collision index) whose world matrix equals T3D's within 1e-4.
-// The reference's `world` maps a hull vertex as stored to where T3D draws it,
-// z flip included (tools/world/README.md); §7.3 proves that flip, so the two
-// are compared as they are.
-CM_TEST(world_dat, collision_matches_reference) {
+// The numbers were counted apart from this code, straight from the map file: hull triangles placed by the prop
+// and zone lists, by the name of their row in `surf`.
+CM_TEST(world_dat, ground_kinds_match_an_own_count) {
+    castlemist::world::WorldScene s = load_map_collision(635960);   // Super Adventure Box
+    std::vector<uint8_t> bytes = packfile_by_file_id(635960);
+    castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
+    s.extras.surfaces = ex.parseMapSurfaces();
+    const castlemist::world::GroundTable t = castlemist::world::ground_table(s);
+    const std::vector<uint64_t> n = castlemist::world::count_ground(s, t);
+    const std::pair<const char*, uint64_t> want[] = {{"icesliding", 13264}, {"rock", 402929}, {"none", 237238}, {"woodsolid", 98800},
+                                                     {"snow", 71716},       {"ice", 1100},    {"mud", 96},      {"wading", 72}};
+    for (const auto& w : want) {
+        uint64_t got = 0;
+        for (size_t k = 0; k < t.kinds.size(); ++k)
+            if (t.kinds[k].code == w.first) got = n[k];
+        CHECK_EQ(got, w.second);
+    }
+    CHECK_EQ(castlemist::world::count_unseen_walls(s).walls, 22u);
+    CHECK_EQ(castlemist::world::count_unseen_walls(s).triangles, uint64_t(236));
+}
+
+// §7: what is placed is what the file's own numbers ask for: each placement, in file order, gets every hull
+// of the one animation of its geometry that has the sequence the placement names (0 = "zeropose", a zone
+// plant "zoneprop"), with the client's matrix at 32 times its scale and the hull's z turned.
+CM_TEST(world_dat, collision_follows_the_placements) {
     for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
-        castlemist::world::WorldScene scene = load_map_collision(id);
-        // Exactly one warning: the UNPROVEN animations[last] rule, with the
-        // per-map count of §7.1 (havk_sequences.mjs: placements on a 2+
-        // animation geometry whose own sequence is not the last animation's).
-        const std::map<uint32_t, size_t> kOtherSequence = {{192711, 1188}, {191000, 658}, {1151420, 108}};
-        const std::string expected = "collision: " + std::to_string(kOtherSequence.at(id)) +
-                                     " placements use animations[last] (T3D's rule, UNPROVEN";
+        castlemist::model::Extractor::MapHavok h;
+        castlemist::world::WorldScene scene = load_map_collision(id, &h);
         for (const auto& w : scene.warnings) std::printf("    map %u warning: %s\n", id, w.c_str());
-        CHECK_EQ(scene.warnings.size(), size_t(1));
-        CHECK(!scene.warnings.empty() && scene.warnings[0].rfind(expected, 0) == 0);
+        CHECK(scene.warnings.size() <= 1);   // only "name a sequence their geometry has no hulls for"
+        CHECK(!h.animationSequences.empty());
+
         const auto& inst = scene.collision.instances;
-        CHECK_EQ(inst.size(), ref["collision"]["instances"].get<size_t>());
-        std::map<std::string, size_t> byGroup;
-        for (const auto& c : inst) ++byGroup[c.group];
-        for (const char* g : {"obs", "prop", "zone"})
-            CHECK_EQ(byGroup[g], ref["collision"]["instancesByGroup"][g].get<size_t>());
-
-        std::vector<const nlohmann::json*> rows;
-        for (const auto& r : ref["collision"]["sample"]) rows.push_back(&r);
-        for (const char* g : {"obs", "prop", "zone"})
-            for (const auto& r : ref["collision"]["sampleByGroup"][g]) rows.push_back(&r);
-        CHECK(rows.size() >= 20);
-
-        size_t compared = 0, bad = 0;
-        double maxWorld = 0;
-        for (const nlohmann::json* rp : rows) {
-            const auto& r = *rp;
-            const castlemist::world::CollisionInstance* mine = nullptr;
-            for (const auto& c : inst)
-                if (c.group == r["group"].get<std::string>() && c.placement == r["index"].get<uint32_t>() &&
-                    c.mesh == r["collisionIndex"].get<uint32_t>()) {
-                    mine = &c;
-                    break;
+        std::map<std::string, uint32_t> inGroup;
+        size_t next = 0, other = 0, bad = 0;
+        double most = 0;
+        for (const auto& p : h.placements) {
+            const uint32_t place = inGroup[p.group]++;
+            const std::string name = p.group == "zone" ? "zoneprop" : p.group == "prop" && p.sequence ? "" : "zeropose";
+            for (uint32_t a : h.geometryAnimations.at(p.geometryIndex)) {
+                const uint64_t has = h.animationSequences.at(a);
+                if (name.empty() ? has != p.sequence : castlemist::model::detokenizeName64(has) != name) continue;
+                for (uint32_t hull : h.animationCollisions.at(a)) {
+                    if (next >= inst.size()) { ++other; continue; }
+                    const auto& got = inst[next++];
+                    other += got.mesh != hull || got.group != p.group || got.placement != place || got.token != p.token;
+                    const double off = placement_error(got.world, p.translate, p.rotate, 32.0 * p.scale, -1);
+                    bad += !(off <= 1e-5);
+                    most = std::max(most, off);
                 }
-            CHECK(mine != nullptr);
-            if (!mine) continue;
-            ++compared;
-            bool ok = true;
-            for (int i = 0; i < 16; ++i) {
-                const double d = std::fabs(mine->world[i] - r["world"][i].get<double>());
-                maxWorld = std::max(maxWorld, d);
-                ok = ok && d <= 1e-4;
-            }
-            if (!ok && bad++ < 3) {
-                std::printf("    map %u %s[%u] collision %u disagrees\n", id, mine->group.c_str(), mine->placement,
-                            mine->mesh);
-                for (int i = 0; i < 16; ++i)
-                    std::printf("      world[%d] mine %.6f ref %.6f\n", i, mine->world[i], r["world"][i].get<float>());
+                break;
             }
         }
-        std::printf("    map %u: %zu instances, %zu reference rows compared, %zu disagree (max |dworld| %.3g)\n",
-                    id, inst.size(), compared, bad, maxWorld);
-        CHECK_EQ(compared, rows.size());
+        size_t otherHull = scene.collision.meshes.size() != h.hulls.size();
+        for (size_t k = 0; k < h.hulls.size() && k < scene.collision.meshes.size(); ++k)
+            otherHull += scene.collision.meshes[k].verts != h.hulls[k].verts || scene.collision.meshes[k].indices != h.hulls[k].indices;
+        std::printf("    map %u: %zu placements, %zu hulls placed, %zu other, %zu with another matrix (largest difference %.3g), %zu of %zu hulls changed\n",
+                    id, h.placements.size(), inst.size(), other, bad, most, otherHull, h.hulls.size());
+        CHECK(inst.size() > 1000);
+        CHECK_EQ(next, inst.size());
+        CHECK_EQ(other, size_t(0));
         CHECK_EQ(bad, size_t(0));
+        CHECK_EQ(otherHull, size_t(0));
     }
 }
 
@@ -760,30 +791,7 @@ const std::string* warning_starting(const castlemist::world::WorldScene& s, cons
 
 } // namespace
 
-// §6: the watr surfaces (count and each z), the watr plane and the havk water
-// height equal T3D's reading. The references are nearly empty -- 0 surfaces
-// on every map, planeZ 0 and havk 0 on Queensdale and Lion's Arch, no watr on
-// Spirit Vale -- so this checks the fields are read, not where the water is;
-// the next tests do that.
-CM_TEST(world_dat, water_matches_reference) {
-    for (uint32_t id : kTestMaps) {
-        nlohmann::json ref = world_ref(id);
-        castlemist::world::WorldScene scene = load_map_water(id);
-        const auto& rw = ref["water"];
-        const auto& w = scene.water;
-        CHECK_EQ(w.surfaces.size(), rw["surfaces"].get<size_t>());
-        CHECK_EQ(w.surfaces.size(), rw["z"].size());
-        for (size_t i = 0; i < w.surfaces.size() && i < rw["z"].size(); ++i)
-            CHECK_NEAR(w.surfaces[i].z, rw["z"][i].get<float>(), 0.01);
-        CHECK_EQ(w.hasPlane, rw.contains("planeZ"));
-        if (w.hasPlane && rw.contains("planeZ")) CHECK_NEAR(w.planeZ, rw["planeZ"].get<float>(), 0.01);
-        CHECK_EQ(w.hasHavkSurfaceZ, rw.contains("havkWaterSurfaceZ"));
-        if (w.hasHavkSurfaceZ && rw.contains("havkWaterSurfaceZ"))
-            CHECK_NEAR(w.havkSurfaceZ, rw["havkWaterSurfaceZ"].get<float>(), 0.01);
-    }
-}
-
-// §6.1: what the dat holds about each map's water, beyond the reference
+// §6.1: what the dat holds about each map's water
 // (counts from `gw2dat_cli parse`, note §6). Queensdale and Lion's Arch: a
 // watr V1 plane at z = 0 with waterFlags 1, the havk water height equal to
 // it, no surfaces, no rivers, no shore chunk. Spirit Vale: no watr, a havk
@@ -795,10 +803,10 @@ CM_TEST(world_dat, water_sources_per_map) {
         castlemist::world::WorldScene scene = load_map_water(want.id);
         for (const auto& w : scene.warnings) std::printf("    map %u warning: %s\n", want.id, w.c_str());
         const auto& w = scene.water;
-        CHECK_EQ(w.hasPlane, want.plane);
+        CHECK(w.hasPlane);   // Spirit Vale: the game's default plane at 0
         CHECK_EQ(w.hasHavkSurfaceZ, want.plane);
+        CHECK_EQ(w.planeZ, 0.0f);
         if (want.plane) {
-            CHECK_EQ(w.planeZ, 0.0f);
             CHECK_EQ(w.planeFlags, uint32_t(1));
             CHECK_EQ(w.havkSurfaceZ, w.planeZ);
         }
@@ -806,11 +814,9 @@ CM_TEST(world_dat, water_sources_per_map) {
         CHECK(!w.shore.present);
         CHECK_EQ(w.rivers.size(), want.rivers);
         CHECK(warning_starting(scene, "env: " + std::to_string(want.envPresets) + " water presets") != nullptr);
-        // The plane is a height with no outline: its coverage is named UNPROVEN.
-        CHECK_EQ(warning_starting(scene, "watr: waterPlaneZ has no outline") != nullptr, want.plane);
-        CHECK_EQ(warning_starting(scene, "watr: waterFlags 1 kept as stored; meaning UNPROVEN") != nullptr, want.plane);
+        CHECK(warning_starting(scene, "watr: waterFlags") == nullptr);   // only a map without a plane says so
         CHECK(warning_starting(scene, "watr: no template") == nullptr);
-        CHECK_EQ(warning_starting(scene, "rive: ") != nullptr, want.rivers > 0);
+        CHECK(warning_starting(scene, "rive: ") == nullptr);
         CHECK(warning_starting(scene, "watr: V0 not read") == nullptr);
     }
 }
@@ -1062,6 +1068,24 @@ CM_TEST(world_dat, environment_sky_present) {
         const std::string* w = warning_starting(scene, "environment: " + std::to_string(want.presets - 1) + " other");
         if (w) std::printf("    map %u warning: %s\n", want.id, w->c_str());
         CHECK(warning_starting(scene, expected) != nullptr);
+        if (want.id != 192711) continue;
+        // The cemetery of Shaemoor names a second block, and that one has the ground mist: three layers for day and night.
+        const auto& zones = scene.environment.sky.zones;
+        const auto by = [&](uint64_t guid) { return std::find_if(zones.begin(), zones.end(), [&](const auto& z) { return z.guid == guid; }); };
+        const auto cemetery = by(1264262924709528586ull);
+        CHECK(cemetery != zones.end());
+        if (cemetery == zones.end()) continue;
+        const auto mist = by(cemetery->bindTarget);
+        CHECK(mist != zones.end() && mist->type == 3);
+        if (mist == zones.end()) continue;
+        size_t layers = 0;
+        for (const auto& f : mist->particleFields) {
+            if (f.flags != 0x56) continue;   // its bubbles and light rays are only under water
+            ++layers;
+            CHECK_EQ(f.texFile, 187549u);
+            CHECK(f.depth > 17 && f.depth < 18 && f.altitude > 1900 && f.altitude < 2300);
+        }
+        CHECK_EQ(layers, size_t(3));
     }
 }
 
@@ -1121,12 +1145,11 @@ CM_TEST(world_dat, load_world_three_maps) {
         CHECK_EQ(s["map"].get<uint32_t>(), id);
         CHECK_EQ(s["warnings"].size(), w.warnings.size());
         CHECK_EQ(s["terrain"]["resolvedMaterials"].get<size_t>(), w.terrain.chunks.size());
-        // Water: Queensdale and Lion's Arch have the watr plane at 0, Spirit
-        // Vale none and seven rivers (water_sources_per_map).
+        // Water: Queensdale and Lion's Arch store a plane at 0, Spirit Vale has
+        // the game's default one and seven rivers (water_sources_per_map).
         const bool plane = id != 1151420;
-        CHECK_EQ(s["water"]["plane"].get<bool>(), plane);
-        CHECK_EQ(s["water"]["planeZ"].is_null(), !plane);
-        if (plane) CHECK_EQ(s["water"]["planeZ"].get<float>(), 0.0f);
+        CHECK(s["water"]["plane"].get<bool>());
+        CHECK_EQ(s["water"]["planeZ"].get<float>(), 0.0f);
         CHECK_EQ(s["water"]["rivers"].get<size_t>(), w.water.rivers.size());
         CHECK_EQ(s["water"]["rivers"].get<size_t>(), size_t(plane ? 0 : 7));
         CHECK_EQ(s["water"]["surfaces"].get<size_t>(), size_t(0));
@@ -1149,8 +1172,48 @@ CM_TEST(world_dat, not_a_map_throws) {
     CHECK(threw);
 }
 
+// The ground read from the start of the file is the ground load_world gives.
+CM_TEST(world_dat, ground_alone_is_the_maps_ground) {
+    Gw2Dat& dat = shared_dat();
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    namespace cw = castlemist::world;
+    for (const uint32_t id : kTestMaps) {
+        const cw::WorldScene whole = LOAD_MAP(dat, id);
+        const auto ground = cw::load_world_ground(dat, id, *castlemist::tpl::get());
+        CHECK(ground.has_value());
+        if (!ground) continue;
+        CHECK_EQ(ground->mapFileId, id);
+        CHECK_EQ(ground->hasBounds, whole.hasBounds);
+        for (int k = 0; k < 4; ++k) CHECK_EQ(ground->bounds[k], whole.bounds[k]);
+        const cw::Terrain &a = ground->terrain, &b = whole.terrain;
+        CHECK_EQ(a.chunksX, b.chunksX);
+        CHECK_EQ(a.chunksY, b.chunksY);
+        CHECK_EQ(a.chunks.size(), b.chunks.size());
+        size_t same = 0, resolved = 0;
+        for (size_t i = 0; i < std::min(a.chunks.size(), b.chunks.size()); ++i) {
+            const cw::TerrainChunk &x = a.chunks[i], &y = b.chunks[i];
+            same += x.samples == y.samples && x.heights == y.heights && x.holes == y.holes &&
+                    std::equal(x.rect, x.rect + 4, y.rect) && x.material.resolved == y.material.resolved &&
+                    x.material.textureFileIds == y.material.textureFileIds &&
+                    x.material.normalFileIds == y.material.normalFileIds &&
+                    x.material.pickerFileId == y.material.pickerFileId &&
+                    x.material.picker2FileId == y.material.picker2FileId && x.material.uvScale == y.material.uvScale &&
+                    x.material.materialFileId == y.material.materialFileId;
+            resolved += x.material.resolved;
+        }
+        CHECK_EQ(same, b.chunks.size());
+        CHECK(resolved > 0);
+        CHECK(ground->props.empty() && ground->models.empty());
+    }
+    // No map, and no such file: none, without an exception.
+    FIXTURE_ROW(dat, 2163020, "MODL");
+    CHECK_FALSE(cw::load_world_ground(dat, 2163020, *castlemist::tpl::get()).has_value());
+    CHECK_FALSE(cw::load_world_ground(dat, 0xFFFFFFF0u, *castlemist::tpl::get()).has_value());
+}
+
 // ---- walking (map window) ----
 
+#include "castlemist/world/map_walker.h"
 #include "castlemist/world/walk.h"
 
 // A walker dropped at the middle of Queensdale's bounds finds the highest
@@ -1176,18 +1239,93 @@ CM_TEST(world_dat, queensdale_walker_lands) {
                 w.bounds[0], w.bounds[1], w.bounds[2], w.bounds[3], lo[0], lo[1], lo[2], hi[0], hi[1], hi[2],
                 collisionTris, allTris);
 
-    castlemist::world::Walker walker(&idx);
-    walker.reset(pos);
-    CHECK(walker.snap_to_ground(pos));
-    std::printf("    landed at eye [%g %g %g]\n", pos[0], pos[1], pos[2]);
+    castlemist::world::MapWalker walker(&idx);
+    CHECK(walker.stand(pos));
+    walker.feet(pos);
+    std::printf("    landed at [%g %g %g]\n", pos[0], pos[1], pos[2]);
 
-    const float none[2] = {0, 0};
-    for (int i = 0; i < 300; ++i) walker.step(pos, none, 1.0f / 60.0f);
-    std::printf("    after 300 steps eye [%g %g %g]\n", pos[0], pos[1], pos[2]);
+    for (int i = 0; i < 300; ++i) walker.step({}, 1.0f / 60.0f);
+    walker.feet(pos);
+    std::printf("    after 300 steps at [%g %g %g]\n", pos[0], pos[1], pos[2]);
     CHECK(walker.grounded());
     CHECK(pos[0] >= w.bounds[0] && pos[0] <= w.bounds[2]);
     CHECK(pos[1] >= w.bounds[1] && pos[1] <= w.bounds[3]);
     CHECK(pos[2] >= lo[2] && pos[2] <= hi[2]);
+
+    // Under a roof of any kind, land or rock or house, with room to fly: Walk ends on the floor there, never on the roof.
+    int rooms = 0, through = 0;
+    for (int sx = 0; sx < 96; ++sx)
+        for (int sy = 0; sy < 96; ++sy) {
+            float at[3] = {w.bounds[0] + (w.bounds[2] - w.bounds[0]) * (static_cast<float>(sx) + 0.5f) / 96.0f,
+                           w.bounds[1] + (w.bounds[3] - w.bounds[1]) * (static_cast<float>(sy) + 0.5f) / 96.0f, lo[2] - 1.0f};
+            const float down[3] = {0, 0, 1};
+            auto roof_at = idx.raycast(at, down, 1e6f);
+            for (int deep = 0; roof_at && deep < 8; ++deep) {
+                at[2] = roof_at->point[2] + 1.0f;
+                const auto floor = idx.raycast(at, down, 1e6f);
+                if (!floor) break;
+                if (floor->t > 200) {
+                    const float middle[3] = {at[0], at[1], at[2] + floor->t * 0.5f};
+                    float feet[3] = {0, 0, -1e9f};
+                    if (walker.stand(middle)) walker.feet(feet);
+                    ++rooms;
+                    if (feet[2] < roof_at->point[2]) {
+                        if (++through <= 5) std::printf("    through the roof at [%g %g %g], roof %g, floor %g, feet %g\n", middle[0], middle[1], middle[2], roof_at->point[2], floor->point[2], feet[2]);
+                    } else if (deep == 0 && rooms % 40 == 1) std::printf("    a room at [%g %g %g], roof %g, floor %g, feet %g\n", middle[0], middle[1], middle[2], roof_at->point[2], floor->point[2], feet[2]);
+                }
+                roof_at = floor;
+            }
+        }
+    std::printf("    %d places with room under a roof, %d of them ended over it\n", rooms, through);
+    CHECK(rooms > 0);
+    CHECK_EQ(through, 0);
+
+    // Walks from places all over the map, true and fast: never faster than it should, never through the ground.
+    const auto roof = [&](const float at[3]) {
+        const float up[3] = {0, 0, -1};
+        return idx.raycast(at, up, 100000.0f, castlemist::world::kHitTerrain).has_value();
+    };
+    int walks = 0, short_ones = 0, put_back = 0, under = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int sx = 1; sx < 9; ++sx)
+        for (int sy = 1; sy < 9; ++sy)
+            for (const float boost : {1.0f, 6.0f}) {
+                const float from[3] = {w.bounds[0] + (w.bounds[2] - w.bounds[0]) * static_cast<float>(sx) / 9.0f,
+                                       w.bounds[1] + (w.bounds[3] - w.bounds[1]) * static_cast<float>(sy) / 9.0f, lo[2] - 1.0f};
+                if (!walker.stand(from)) continue;
+                castlemist::world::FootInput in;
+                in.forward = true;
+                in.boost = boost;
+                const float way = static_cast<float>(sx * 5 + sy) * 0.7f;
+                in.look[0] = std::cos(way);
+                in.look[1] = std::sin(way);
+                float a[3], b[3], last[3];
+                walker.feet(a);
+                std::copy(a, a + 3, last);
+                bool below = roof(a);
+                int back = 0;
+                for (int i = 0; i < 480; ++i) {
+                    const auto r = walker.step(in, 1.0f / 60.0f);
+                    back += r.recovered;
+                    walker.feet(b);
+                    const float knees[3] = {b[0], b[1], b[2] - 10};
+                    if (!below && roof(knees)) {
+                        below = true;
+                        ++under;
+                        std::printf("    under the ground at [%.1f %.1f %.1f] from [%.1f %.1f %.1f] x%g grounded %d\n", b[0], b[1], b[2], last[0],
+                                    last[1], last[2], boost, r.grounded);
+                    }
+                    std::copy(b, b + 3, last);
+                }
+                const float gone = std::hypot(b[0] - a[0], b[1] - a[1]);
+                CHECK(gone <= std::max(294 * boost, 1024.0f) * 8 + 1);   // 1024: down a steep slope
+                ++walks;
+                short_ones += gone < 50;
+                put_back += back;
+                if (back || gone < 50) std::printf("    from [%.0f %.0f %.0f] x%g way %.2f: %.0f in, put back %d\n", a[0], a[1], a[2], boost, way, gone, back);
+            }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::printf("    %d walks: %d short, %d put back, %d under the ground, %.4f ms a picture\n", walks, short_ones, put_back, under, ms / walks / 480);
 }
 
 // ---- world materials and motion (docs/research/gw2-world-materials.md) ----
@@ -1428,6 +1566,40 @@ CM_TEST(world_dat, zon2_reads_three_maps) {
     }
 }
 
+// The painted pages of a zone def: every one is 32 x 32 cells inside the map, no def holds two for the
+// same chunk, and each cell names a type-1 or type-2 layer and a model slot of its own def with bit 0
+// set. Read any other way (another stride, zones first) at least one of these breaks.
+CM_TEST(world_dat, zones_painted_pages) {
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    using Ex = castlemist::model::Extractor;
+    const std::map<uint32_t, std::pair<size_t, size_t>> kPages = {{192711, {1436, 42658}}, {191000, {310, 11514}}, {1151420, {0, 0}}};
+    for (uint32_t id : kTestMaps) {
+        std::vector<uint8_t> bytes = packfile_by_file_id(id);
+        Ex ex(bytes, *castlemist::tpl::get());
+        const Ex::MapZon2 z = ex.parseZon2();
+        size_t pages = 0, cells = 0, bad = 0;
+        for (const auto& d : z.defs) {
+            std::set<std::pair<uint32_t, uint32_t>> seen;
+            for (const auto& p : d.pages) {
+                ++pages;
+                const bool inside = z.rect[0] + 1536.0f * float(p.chunk[0]) < z.rect[2] && z.rect[1] + 1536.0f * float(p.chunk[1]) < z.rect[3];
+                bad += p.flags.size() != 1024 || !inside || !seen.insert({p.chunk[0], p.chunk[1]}).second;
+                for (uint8_t f : p.flags) {
+                    if (!f) continue;
+                    ++cells;
+                    const uint32_t li = (f >> 4) - 1u;
+                    bad += !(f & 1) || li >= d.layers.size() || ((f >> 1) & 7u) >= d.layers[li].models.size() ||
+                           (d.layers[li].type != 1 && d.layers[li].type != 2);
+                }
+            }
+        }
+        std::printf("    map %u: %zu painted pages, %zu cells, %zu bad\n", id, pages, cells, bad);
+        CHECK_EQ(pages, kPages.at(id).first);
+        CHECK_EQ(cells, kPages.at(id).second);
+        CHECK_EQ(bad, size_t(0));
+    }
+}
+
 // M3's prop cross-check: propModels `token` is a prp2 `guid`.
 CM_TEST(world_dat, havk_prop_tokens_read) {
     if (!ensure_template()) SKIP_NO_DATA("no struct template");
@@ -1471,7 +1643,7 @@ struct ZoneAccept {
 };
 // UNVALIDATED, like kVisits above: placement counts from castlemist's own decode,
 // rough figures never checked against the game. The collider counts are the
-// havk zoneModels T3D's parser also reads (tools/world/havk_sequences.mjs).
+// havk zoneModels.
 // Lion's Arch type 1 re-pinned 2026-12-04 (36939 -> 36936) after the patch
 // rewrote the map; see kVisits.
 const std::map<uint32_t, ZoneAccept> kZoneAccept = {
@@ -1493,7 +1665,7 @@ CM_TEST(world_dat, zones_phase1_acceptance) {
         CHECK(z.present);
         size_t byType[3] = {0, 0, 0};
         for (const auto& p : z.placements)
-            if (p.layer != UINT32_MAX) {
+            if (p.layer != UINT32_MAX && !z.zones[p.zone].painted) {   // the painted ones: zones_painted_pages
                 const int t = z.layers[p.layer].type;
                 if (t >= 1 && t <= 3) ++byType[t - 1];
             }

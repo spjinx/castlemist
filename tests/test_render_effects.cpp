@@ -7,6 +7,8 @@
 #include "detail/effect_alpha.h"
 #include "detail/particle_sprites.h"
 #include "detail/state.h"
+#include "detail/trail_sprites.h"
+#include "world_fx.h"
 
 #include "castlemist/extract/shader_recipe.h"
 
@@ -69,6 +71,37 @@ CM_TEST(render, a_scene_distortion_material_draws_no_sprites) {
         if (span.material == 5) CHECK_EQ(size_t(span.count), some.vtx.size());
 }
 
+// Colours that go from (0, 0, 1) to (1, 0, 1) look like a surface that bends the scene. The dust of a mount has them, too:
+// its shader picks one of two browns by the red.
+CM_TEST(render, dust_with_the_colours_of_a_bent_surface_is_drawn) {
+    ModelPreview m = one_emitter();
+    ParticleEmitterCPU& e = m.emitters[0];
+    for (int k = 0; k < 2; ++k) {
+        e.colorBegin[k][0] = e.colorBegin[k][1] = 0, e.colorBegin[k][2] = 1;
+        e.colorEnd[k][0] = e.colorEnd[k][2] = 1, e.colorEnd[k][1] = 0;
+    }
+    castlemist::fxsim::Sim sim(castlemist::fxsim::make_input(m), 1, false);
+    for (int i = 0; i < 30; ++i) sim.step(1.0f / 60.0f);
+    SpriteInk ink;
+    const auto drawn = [&] { return build_sprites(&sim, {}, {1, 0, 0}, {0, 1, 0}, [&](int) { return ink; }, {}, 1.0f).vtx.size(); };
+    CHECK_EQ(drawn(), size_t(0));
+    ink.law.known = true;
+    CHECK(drawn() > 0);
+}
+
+// A chunk of dirt has a material that mixes with nothing: solid where its picture is, no glow.
+CM_TEST(render, a_sprite_that_mixes_with_nothing_is_no_glow) {
+    ModelPreview m;
+    m.materials.resize(2);
+    for (auto& mat : m.materials) mat.hasRenderState = true;
+    m.materials[1].renderState = 0x6262000;
+    const auto made = fx_materials(m);
+    CHECK(made[0].straight);
+    CHECK_EQ(made[0].renderState, uint64_t(0x6565) << 12);
+    CHECK(!made[1].straight);
+    CHECK_EQ(made[1].renderState, uint64_t(0x6262000));
+}
+
 CM_TEST(render, samples_scene_is_the_colour_of_texture_role_36) {
     castlemist::extract::ShaderRecipe r;
     castlemist::extract::RecipeSampler s;
@@ -110,4 +143,64 @@ CM_TEST(render, effect_alpha_follows_the_materials_shader) {
     CHECK_EQ(effect_alpha_mode(m), 1.0f);
     m.materialFile = 1709900;   // holographic trims: gold came out nearly white
     CHECK_EQ(effect_alpha_mode(m), 4.0f);
+}
+
+namespace {
+
+SpriteSet upright_sprite(float low, float high) {   // units over the ground
+    SpriteSet s;
+    for (const float over : {low, high, low, high, high, low}) {
+        PartVtx v{};
+        v.x = 40;
+        v.z = -over;
+        v.a = 1;
+        s.vtx.push_back(v);
+    }
+    return s;
+}
+
+}  // namespace
+
+// Dust falls back to the ground, which hides it in the game. Here nobody draws that ground.
+CM_TEST(render, what_falls_under_the_ground_goes) {
+    const auto shows = [](SpriteSet s, const castlemist::extract::SlopedGround& ground, float down) {
+        hide_below_ground(s, ground, {0, 0, down});
+        for (const PartVtx& v : s.vtx) CHECK_EQ(v.a, s.vtx[0].a);
+        return s.vtx[0].a;
+    };
+    const castlemist::extract::SlopedGround flat;
+    CHECK_EQ(shows(upright_sprite(2, 8), flat, 0), 1.0f);
+    CHECK_EQ(shows(upright_sprite(-4, 4), flat, 0), 1.0f);    // half of it is over the ground
+    CHECK(std::abs(shows(upright_sprite(-6, 2), flat, 0) - 0.5f) < 1e-4f);
+    CHECK_EQ(shows(upright_sprite(-9, -1), flat, 0), 0.0f);
+    CHECK_EQ(shows(upright_sprite(2, 8), flat, 20), 0.0f);    // drawn lower than it stands
+    CHECK_EQ(shows(upright_sprite(-0.2f, 0), flat, 0), 1.0f); // it lies on it
+    castlemist::extract::SlopedGround hill;
+    hill.on = true;
+    hill.slope = 30;
+    hill.turn = 90;   // to the left, where x is larger
+    CHECK_EQ(shows(upright_sprite(2, 8), hill, 0), 0.0f);
+}
+
+// The ground nobody draws, laid into the scene's depth: at every place of the picture as deep as it would be there.
+CM_TEST(render, the_ground_in_the_depth) {
+    castlemist::extract::SlopedGround hill;
+    hill.on = true;
+    hill.slope = 20;
+    hill.turn = 30;
+    const Mat4 proj = perspective(1.0f, 0.75f, 5, 900);
+    for (const castlemist::extract::SlopedGround& ground : {castlemist::extract::SlopedGround{}, hill}) {
+        const Mat4 mvp = mul(lookAt({60, -150, -90}, {0, 0, -30}, {0, 0, -1}), proj);
+        float g[4];
+        CHECK(ground_in_depth(ground, mvp, g));
+        CHECK_EQ(g[3], 1.0f);
+        for (const auto& [x, y] : {std::pair{0.0f, 0.0f}, {20.0f, -30.0f}, {-50.0f, 40.0f}}) {
+            const float p[4] = {x, y, ground.on ? -ground.height(x, y) : 0, 1};
+            float c[4]{};
+            for (int k = 0; k < 4; ++k)
+                for (int i = 0; i < 4; ++i) c[k] += p[i] * mvp.m[i * 4 + k];
+            CHECK(std::abs((c[0] * g[0] + c[1] * g[1]) / c[3] + g[2] - c[2] / c[3]) < 1e-4f);
+        }
+        CHECK_FALSE(ground_in_depth(ground, mul(lookAt({60, -150, 90}, {0, 0, -30}, {0, 0, -1}), proj), g));   // from below
+    }
 }

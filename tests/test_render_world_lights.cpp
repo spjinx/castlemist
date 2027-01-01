@@ -1,6 +1,6 @@
 /// @file
-/// @brief The lights of a map (src/render/world_lights.h, world/map_light.h): strength, flicker, reach and cones, which
-///        ones are chosen, and that the shader gives a surface what the C++ sum says.
+/// @brief The lights of a map (src/render/world_lights.h, world/map_light.h): strength, flicker, the mix by the hour,
+///        reach and cones, which ones are chosen, and that the shader gives a surface what the C++ sum says.
 
 #include "test_framework.h"
 
@@ -8,14 +8,17 @@
 #include "detail/mesh_bake.h"
 #include "world_camera.h"
 #include "world_lights.h"
+#include "world_materials.h"
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <vector>
 
 using namespace castlemist::render;
 using castlemist::world::light_curve;
 using castlemist::world::light_curve_index;
+using castlemist::world::light_mean_signed;
 using castlemist::world::light_mean_strength;
 using Microsoft::WRL::ComPtr;
 using MapLights = castlemist::model::Extractor::MapLights;
@@ -68,9 +71,10 @@ Device warp() {
 
 constexpr int kW = 64, kH = 32;
 
-/// The light buffer (rgba floats) over a wall that fills the picture, @p depth ahead of @p cam and facing it.
-std::vector<float> light_buffer(const Device& d, WorldLights& lights, const WorldCamera& cam, float depth, bool on = true,
-                                bool night = false) {
+/// The light buffer (rgba floats) over a wall that fills the picture, @p depth ahead of @p cam and facing it. @p set
+/// changes the frame; @p gloss: the wall's, below 0 when the normals do not hold it.
+std::vector<float> light_buffer(const Device& d, WorldLights& lights, const WorldCamera& cam, float depth,
+                                const std::function<void(WorldLights::Frame&)>& set = {}, float gloss = -1) {
     const auto texture = [&](DXGI_FORMAT f, UINT bind, const void* px, UINT pitch) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = kW; td.Height = kH; td.MipLevels = td.ArraySize = 1;
@@ -84,7 +88,7 @@ std::vector<float> light_buffer(const Device& d, WorldLights& lights, const Worl
     std::vector<float> normals, zs(kW * kH, z);
     for (int i = 0; i < kW * kH; ++i) {
         for (int k = 0; k < 3; ++k) normals.push_back(-cam.fwd[k] * 0.5f + 0.5f);
-        normals.push_back(1);
+        normals.push_back(gloss);
     }
     const auto nt = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_SHADER_RESOURCE, normals.data(), kW * 16);
     const auto zt = texture(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, zs.data(), kW * 4);
@@ -103,9 +107,11 @@ std::vector<float> light_buffer(const Device& d, WorldLights& lights, const Worl
     frustum_planes(world_camera_viewproj(cam, static_cast<float>(kW) / kH), planes);
     WorldLights::Frame f;
     f.dev = d.dev.Get(); f.ctx = d.ctx.Get(); f.cam = &cam; f.planes = planes; f.w = kW; f.h = kH;
-    f.on = on; f.night = night;
+    f.on = true;
+    if (set) set(f);
     lights.begin(f);
-    lights.add_to_light_buffer(d.ctx.Get(), rt.Get(), ns.Get(), zv.Get(), 1.0f);
+    d.ctx->RSSetViewports(1, &vp);
+    lights.add_to_light_buffer(d.ctx.Get(), rt.Get(), ns.Get(), zv.Get(), 1.0f, gloss >= 0);
 
     D3D11_TEXTURE2D_DESC td{};
     target->GetDesc(&td);
@@ -122,6 +128,44 @@ std::vector<float> light_buffer(const Device& d, WorldLights& lights, const Worl
     }
     d.ctx->Unmap(read.Get(), 0);
     return out;
+}
+
+/// Where pixel (@p x, @p y) of light_buffer's wall is.
+void wall_at(const WorldCamera& cam, float depth, int x, int y, float p[3]) {
+    float o[3], way[3];
+    world_camera_ray(cam, kW, kH, x, y, o, way);
+    const float t = depth / (way[0] * cam.fwd[0] + way[1] * cam.fwd[1] + way[2] * cam.fwd[2]);
+    for (int k = 0; k < 3; ++k) p[k] = o[k] + way[k] * t;
+}
+
+/// Frames of @p lights without a picture, @p seconds from the last one.
+struct Clock {
+    const Device& d;
+    WorldLights& lights;
+    WorldCamera cam;
+    double now = 100;
+    void frame(double seconds, const std::function<void(WorldLights::Frame&)>& set = {}) {
+        now += seconds;
+        float planes[6][4];
+        frustum_planes(world_camera_viewproj(cam, 2.0f), planes);
+        WorldLights::Frame f;
+        f.dev = d.dev.Get(); f.ctx = d.ctx.Get(); f.cam = &cam; f.planes = planes; f.w = kW; f.h = kH;
+        f.on = true; f.now = now;
+        if (set) set(f);
+        lights.begin(f);
+    }
+};
+
+std::vector<uint32_t> ids(const LightList& l) {
+    std::vector<uint32_t> out;
+    for (const LightPick& p : l.on()) out.push_back(p.light);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+float how_much(const LightList& l, uint32_t light) {
+    for (const LightPick& p : l.on())
+        if (p.light == light) return p.fade;
+    return -1;
 }
 
 } // namespace
@@ -154,6 +198,8 @@ CM_TEST(world_lights, stored_strength_is_one_below_and_curves_are_a_bit) {
     CHECK_NEAR(light_mean_strength(0, false, &wave), 0.5, 0.01);
     CHECK_EQ(light_mean_strength(NAN, false, &still), 0.0f);
     CHECK_EQ(light_mean_strength(-26592, false, &still), 0.0f);
+    CHECK_EQ(light_mean_signed(-1.5f, false, &still), -0.5f);        // it takes light away
+    CHECK_EQ(light_mean_signed(-26592, false, &still), -50.0f);
 }
 
 CM_TEST(world_lights, flicker_follows_its_curve) {
@@ -272,10 +318,8 @@ CM_TEST(world_lights, the_shader_gives_what_the_sum_says) {
     float red = 0, green = 0;
     for (int y = 0; y < kH; y += 5)
         for (int x = 0; x < kW; x += 7) {
-            float o[3], way[3];
-            world_camera_ray(cam, kW, kH, x, y, o, way);
-            const float t = depth / (way[0] * cam.fwd[0] + way[1] * cam.fwd[1] + way[2] * cam.fwd[2]);
-            const float p[3] = {o[0] + way[0] * t, o[1] + way[1] * t, o[2] + way[2] * t};
+            float p[3];
+            wall_at(cam, depth, x, y, p);
             const float n[3] = {-cam.fwd[0], -cam.fwd[1], -cam.fwd[2]};
             float ra[3], rb[3];
             light_at(a, p, n, ra);
@@ -291,13 +335,37 @@ CM_TEST(world_lights, the_shader_gives_what_the_sum_says) {
     CHECK(red > 0.05f);
     CHECK(green > 0.1f);
 
+    // One that its prop's clip dims and brightens, 0 to 1 in two seconds: the picture goes on.
+    auto run = std::make_shared<LightRun>();
+    run->play = {{0}, false};
+    run->durations = {2};
+    run->in = {{.clip = 0, .told = true, .hasTrack = true}};
+    run->in[0].curve.fmt = 1;
+    run->in[0].curve.degree = 1;
+    run->in[0].curve.dim = 1;
+    run->in[0].curve.knots = {0, 2};
+    run->in[0].curve.controls = {0, 1};
+    const auto greenest = [&](double clock) {
+        const std::vector<float> p = light_buffer(d, lights, cam, depth, [clock](WorldLights::Frame& f) { f.clock = clock; });
+        float most = 0;
+        for (size_t i = 1; i < p.size(); i += 4) most = std::max(most, p[i]);
+        return most;
+    };
+    const float steady = greenest(0);
+    lights.add(3, {{e, run}}, {at});
+    CHECK_NEAR(greenest(4), 0, 1e-4);
+    CHECK_NEAR(greenest(1), steady, 2e-3);   // half way: as strong as the steady one
+    CHECK_NEAR(greenest(3.8), steady * 1.8f, 4e-3);
+    CHECK(lights.flickers());
+    lights.add(3, {e}, {at});
+
     // Night: the other state, blue. Off: nothing.
-    const std::vector<float> night = light_buffer(d, lights, cam, depth, true, true);
+    const std::vector<float> night = light_buffer(d, lights, cam, depth, [](WorldLights::Frame& f) { f.day = 0; });
     float blue = 0;
     for (size_t i = 2; i < night.size(); i += 4) blue = std::max(blue, night[i]);
     CHECK(blue > 0.1f);
     for (size_t i = 0; i < night.size(); i += 4) CHECK_EQ(night[i], 0.25f);
-    const std::vector<float> off = light_buffer(d, lights, cam, depth, false);
+    const std::vector<float> off = light_buffer(d, lights, cam, depth, [](WorldLights::Frame& f) { f.on = false; });
     CHECK_EQ(lights.shown(), 0);
     for (size_t i = 0; i < off.size(); i += 4) CHECK_EQ(off[i], 0.25f);
 
@@ -308,4 +376,321 @@ CM_TEST(world_lights, the_shader_gives_what_the_sum_says) {
     lights.set_placed(m);
     light_buffer(again, lights, cam, depth);
     CHECK_EQ(lights.shown(), 1);
+}
+
+CM_TEST(world_lights, the_hour_mixes_the_two_states) {
+    LightState day, night;
+    day.color[0] = 1; night.color[2] = 0.5f;
+    day.intensity = -1; night.intensity = 1;
+    day.nearDistance = 100; night.nearDistance = 200;
+    day.farDistance = 1000; night.farDistance = 500;
+    day.pos[1] = 10; night.pos[1] = 20;
+    day.dir[0] = 1; day.dir[2] = 0;            // night: along +z
+    day.inner = 0.2f; night.inner = 0.4f;
+    day.outer = 0.5f; night.outer = 0.9f;
+    day.picture = 7; night.picture = 9;
+    const LightState dusk = mix_light(day, night, 0.5f), late = mix_light(day, night, 0.25f);
+    CHECK_NEAR(dusk.color[0], 0.5, 1e-6);
+    CHECK_NEAR(dusk.color[2], 0.25, 1e-6);
+    CHECK_NEAR(dusk.intensity, 0, 1e-6);
+    CHECK_NEAR(dusk.nearDistance, 150, 1e-4);
+    CHECK_NEAR(dusk.farDistance, 750, 1e-4);
+    CHECK_NEAR(dusk.pos[1], 15, 1e-5);
+    CHECK_NEAR(dusk.dir[0], std::sqrt(0.5), 1e-6);
+    CHECK_NEAR(dusk.dir[2], std::sqrt(0.5), 1e-6);
+    CHECK_NEAR(dusk.inner, 0.3, 1e-6);
+    CHECK_NEAR(dusk.outer, 0.7, 1e-6);
+    CHECK_EQ(dusk.picture, 7u);                // the picture jumps half way
+    CHECK_EQ(late.picture, 9u);
+    CHECK_NEAR(late.farDistance, 625, 1e-4);
+    CHECK_EQ(mix_light(day, night, 1).intensity, -1.0f);
+    CHECK_EQ(mix_light(day, night, 0).farDistance, 500.0f);
+
+    // In the picture: off by day, half as strong at dusk as at night.
+    const Device d = warp();
+    MapLights m;
+    place(m, 150, -1, 1);
+    WorldLights lights;
+    lights.set_placed(m);
+    const auto at = [&](float hour) {
+        light_buffer(d, lights, WorldCamera{}, 100, [&](WorldLights::Frame& f) { f.day = hour; });
+        return lights.shown() ? lights.lamp(0) : ShownLight{};
+    };
+    CHECK_EQ(at(1).farDistance, 0.0f);
+    CHECK_NEAR(at(0.5f).color[0], 0.5, 1e-5);  // red by day, blue by night: half of each, at strength 1
+    CHECK_NEAR(at(0.5f).color[2], 0.5, 1e-5);
+    CHECK_NEAR(at(0).color[2], 2, 1e-5);
+}
+
+CM_TEST(world_lights, a_light_must_be_ten_percent_better_to_push_one_out) {
+    LightList l(3, 0.25f);
+    const std::vector<LightWish> four = {{0, 1}, {1, 2}, {2, 3}, {5, 2.9f}};
+    l.step({{0, 1}, {1, 2}, {2, 3}}, 0.1f, true);
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 2}));
+    l.step(four, 0.1f, false);                                   // 3 is not above 1.1 x 2.9
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 2}));
+    CHECK_FALSE(l.moving());
+    l.step(four, 0.1f, true);                                    // but a fresh choice takes the three best
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 5}));
+    CHECK_EQ(how_much(l, 5), 1.0f);
+
+    // 10 % better: the old one goes in a quarter of a second, then the new one comes.
+    l.step({{0, 1}, {1, 2}, {2, 3}, {5, 2.9f}}, 0, true);
+    const std::vector<LightWish> better = {{0, 1}, {1, 2}, {5, 3}, {2, 2.7f}};
+    l.step(better, 0.1f, false);
+    CHECK(l.moving());
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 5}));
+    CHECK_NEAR(how_much(l, 5), 0.6, 1e-5);
+    l.step(better, 0.1f, false);
+    CHECK_NEAR(how_much(l, 5), 0.2, 1e-5);
+    l.step(better, 0.1f, false);
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 2}));
+    CHECK_EQ(how_much(l, 2), 0.0f);
+    l.step(better, 0.1f, false);
+    CHECK_NEAR(how_much(l, 2), 0.4, 1e-5);
+    CHECK_EQ(how_much(l, 0), 1.0f);
+    l.step(better, 1, false);
+    CHECK_EQ(how_much(l, 2), 1.0f);
+    CHECK_FALSE(l.moving());
+
+    // One that is gone is off at once, and one that was not there a moment ago is on at once.
+    l.step({{0, 1}, {1, 2}, {9, 50}}, 0.01f, false);
+    CHECK(ids(l) == (std::vector<uint32_t>{0, 1, 9}));
+    CHECK_EQ(how_much(l, 9), 1.0f);
+    l.step({}, 0.01f, false);
+    CHECK(l.on().empty());
+}
+
+CM_TEST(world_lights, a_lamp_ranks_by_its_distance_in_its_own_reach) {
+    const float eye[3] = {0, 0, 0};
+    CHECK_NEAR(light_rank(lamp(300, 1, 100), eye), 9, 1e-5);
+    CHECK_NEAR(light_rank(lamp(300, 9, 600), eye), 0.25, 1e-5);   // how strong it is does not count
+    ShownLight s = lamp(300, 1, 200);
+    s.spot = true;
+    s.dir[0] = -1; s.dir[2] = 0;
+    CHECK_NEAR(light_rank(s, eye), 4, 1e-5);                      // from the middle of its light: 200, over 100
+}
+
+CM_TEST(world_lights, sixty_three_placed_lamps_and_the_props_own_places) {
+    const Device d = warp();
+    MapLights m;
+    for (int i = 0; i < 80; ++i) {
+        place(m, 120.0f + 10 * static_cast<float>(i), 0, 0);
+        m.lights[m.lights.size() - 2].flags = m.lights.back().flags = i == 3 ? 2u : 0u;
+    }
+    WorldLights lights;
+    lights.set_placed(m);
+    CHECK_EQ(lights.known(), 80);
+    Clock c{d, lights, WorldCamera{}};
+    c.frame(0);
+    CHECK_EQ(lights.shown(), 63);
+    EffectLightCPU e;
+    e.farDistance = 100;
+    std::vector<Mat4> at(40, identity());
+    for (size_t i = 0; i < at.size(); ++i) at[i].m[12] = 100 + 10 * static_cast<float>(i);
+    lights.add(0, {e}, at);
+    c.frame(0.1);
+    CHECK_EQ(lights.shown(), 63 + 27);
+    c.frame(0.1, [](WorldLights::Frame& f) { f.props = false; });
+    CHECK_EQ(lights.shown(), 63);
+    // Without the lamps the volume lights hold there is one less to choose from.
+    lights.set_placed([&] { MapLights few = m; few.lights.resize(20); return few; }());
+    c.frame(0.1, [](WorldLights::Frame& f) { f.props = false; });
+    CHECK_EQ(lights.shown(), 10);
+    c.frame(0.1, [](WorldLights::Frame& f) { f.props = false; f.baked = false; });
+    CHECK_EQ(lights.shown(), 9);
+}
+
+CM_TEST(world_lights, lamps_far_from_the_place_looked_at_come_and_go_in_a_second) {
+    const Device d = warp();
+    MapLights m;
+    place(m, 16500, 0, 0);
+    WorldLights lights;
+    lights.set_placed(m);
+    Clock c{d, lights, WorldCamera{}};
+    c.frame(0);
+    CHECK_EQ(lights.shown(), 0);             // 750 ahead: the square ends at 16,110
+    c.cam.pos[0] = 600;
+    c.frame(0.1);
+    CHECK(lights.fading());
+    const auto strength = [&] {              // on a wall right in front of the lamp, to its 100 of falloff
+        WorldCamera there = c.cam;
+        there.fovY = 0.01f;
+        const std::vector<float> px = light_buffer(d, lights, there, 16560 - there.pos[0], [&](WorldLights::Frame& f) { f.now = c.now; });
+        return px[static_cast<size_t>(kH / 2 * kW + kW / 2) * 4] - 0.25f;
+    };
+    c.frame(0.5);
+    const float half = strength();
+    c.frame(0.6);
+    const float full = strength();
+    CHECK_FALSE(lights.fading());
+    CHECK(full > 0.1f);
+    CHECK_NEAR(half / full, 0.6, 0.02);
+    // Its group is switched off: a second again, or at once.
+    lights.set_lit({0}, true);
+    CHECK(lights.fading());
+    c.frame(5);                              // the first frame after a rest starts it
+    CHECK_EQ(lights.shown(), 1);
+    c.frame(1.1);
+    CHECK_EQ(lights.shown(), 0);
+    CHECK_FALSE(lights.fading());
+    lights.set_lit({1}, false);
+    c.frame(0.01);
+    CHECK_NEAR(strength(), full, 1e-4);
+}
+
+CM_TEST(world_lights, a_kept_picture_does_not_hang_on_what_was_before) {
+    const Device d = warp();
+    MapLights m;
+    for (int i = 0; i < 100; ++i) place(m, 120.0f + 10 * static_cast<float>(i), 0, 0);
+    LightCurve w = curve(0x40001, 1, 1);     // it wanders
+    w.gust = 5;
+    m.curves.push_back(w);
+    for (auto& l : m.lights) l.curve = 0;
+    const auto kept = [](WorldLights::Frame& f) { f.still = true; f.clock = 3; };
+    WorldLights fresh, old;
+    fresh.set_placed(m);
+    old.set_placed(m);
+    WorldCamera cam;
+    cam.pos[0] = 700;
+    const std::vector<float> want = light_buffer(d, fresh, cam, 200, kept);
+
+    Clock c{d, old, WorldCamera{}};
+    for (int i = 0; i < 40; ++i) c.frame(0.05, [&](WorldLights::Frame& f) { f.clock = c.now; });
+    old.set_lit({0, 0, 1}, true);
+    c.cam.pos[0] = 700;
+    c.frame(0.01);
+    old.set_lit({}, true);
+    CHECK(old.fading());
+    CHECK(light_buffer(d, old, cam, 200, kept) == want);
+    CHECK(old.fading());                     // and the screen goes on where it was
+    c.frame(0.01);
+    CHECK(old.fading());
+}
+
+CM_TEST(world_lights, spots_against_numbers_worked_out_by_hand) {
+    ShownLight l = lamp(0, 2, 200);          // from (0, 0, 0) along +x
+    l.spot = true;
+    l.nearDistance = 100;
+    l.dir[0] = 1; l.dir[2] = 0;
+    l.inner = std::acos(0.9f);
+    l.outer = std::acos(0.8f);
+    const float n[3] = {-1, 0, 0};
+    float rgb[3], uv[2];
+    // On the axis at 150: half of the falloff.
+    const float mid[3] = {150, 0, 0};
+    light_at(l, mid, n, rgb);
+    CHECK_NEAR(rgb[0], 1, 1e-5);
+    light_picture_at(l, mid, uv);
+    CHECK_NEAR(uv[0], 0.5, 1e-6);
+    CHECK_NEAR(uv[1], 0.5, 1e-6);
+    // At an angle whose cosine is 0.85, 100 away: half of the cone's edge, and 0.85 for the slope.
+    const float side = std::sqrt(1 - 0.85f * 0.85f), edge[3] = {85, 100 * side, 0};
+    light_at(l, edge, n, rgb);
+    CHECK_NEAR(rgb[0], 2 * 0.5 * 0.85, 1e-4);
+    // right = (0, 1, 0) x (1, 0, 0) = (0, 0, -1), up = (1, 0, 0) x (0, 0, -1) = (0, 1, 0); tan(outer) = 0.75.
+    light_picture_at(l, edge, uv);
+    CHECK_NEAR(uv[0], 0.5, 1e-5);
+    CHECK_NEAR(uv[1], 0.5 - 0.5 * side / 0.85 / 0.75, 1e-5);
+    // Straight north the other rule: right = (0, 0, -1) x (0, 1, 0) = (1, 0, 0).
+    l.dir[0] = 0; l.dir[1] = 1;
+    const float north[3] = {30, 100, 0};
+    light_picture_at(l, north, uv);
+    CHECK_NEAR(uv[0], 0.5 + 0.5 * 0.3 / 0.75, 1e-5);
+    CHECK_NEAR(uv[1], 0.5, 1e-5);
+    // The shine of the first spot, seen from the lamp itself: 0.5 at its brightest, whatever its colour is.
+    l.dir[0] = 1; l.dir[1] = 0;
+    const float eye[3] = {0, 0, 0}, aside[3] = {0, 150, 0};
+    CHECK_NEAR(light_shine_at(l, mid, n, eye, 0.5f), 0.5 * 0.5, 1e-5);
+    // 45 degrees between the two ways: the half way is 22.5 off, to the power of 0.125 x 128.
+    CHECK_NEAR(light_shine_at(l, mid, n, aside, 0.125f), 0.5 * 0.5 * std::pow(std::cos(0.3926991), 16), 1e-4);
+    CHECK_EQ(light_shine_at(lamp(0, 2, 200), mid, n, eye, 0.5f), 0.0f);   // a lamp all around has none
+}
+
+CM_TEST(world_lights, the_shader_draws_spots_with_their_picture_and_shine) {
+    const Device d = warp();
+    MapLights m;
+    place(m, 0, 0, 0);
+    for (auto& r : m.lights) {
+        r.position[1] = 40;
+        r.spot = true;
+        r.direction[0] = 2; r.direction[1] = -0.6f; r.direction[2] = 0.3f;
+        r.innerAngle = 0.4f;
+        r.outerAngle = 0.8f;
+        r.farDistance = 400;
+        r.textureFile = 55;
+        r.color[0] = r.color[1] = r.color[2] = 255;
+        r.flags = 0x20;
+    }
+    WorldLights lights;
+    lights.set_placed(m);
+    CHECK(lights.pictures() == std::vector<uint32_t>{55});
+    WorldCamera cam;
+    const float depth = 150, gloss = 0.05f;
+    const auto check = [&](const std::vector<float>& px, bool picture) {
+        ShownLight l = lights.lamp(0);
+        float most = 0, bright = 0;
+        for (int y = 1; y < kH; y += 3)
+            for (int x = 1; x < kW; x += 3) {
+                const float n[3] = {-1, 0, 0};
+                float p[3], rgb[3], uv[2];
+                wall_at(cam, depth, x, y, p);
+                light_at(l, p, n, rgb);
+                light_picture_at(l, p, uv);
+                const float u = std::clamp(uv[0], 0.0f, 1.0f), v = std::clamp(uv[1], 0.0f, 1.0f);
+                const float* got = &px[static_cast<size_t>(y * kW + x) * 4];
+                const float shine = light_shine_at(l, p, n, cam.pos, gloss);
+                CHECK_NEAR(got[1], rgb[1] * (picture ? u : 1), 0.012);
+                CHECK_NEAR(got[2], rgb[2] * (picture ? v : 1), 0.012);
+                CHECK_NEAR(got[3], 0.5 + shine * (picture ? 0.5 : 1), 0.006);
+                most = std::max(most, shine);
+                bright = std::max(bright, rgb[0]);
+            }
+        CHECK(most > 0.05f);
+        CHECK(bright > 0.3f);
+    };
+    const std::vector<float> plain = light_buffer(d, lights, cam, depth, {}, gloss);
+    CHECK_EQ(lights.lamp(0).picture, -1);     // not decoded yet: an even light
+    check(plain, false);
+    CHECK_EQ(lights.shadow_lamps().size(), size_t(1));
+
+    // Red 1, green from the left, blue from the top, half as much shine.
+    CappedTexture t;
+    t.fileId = 55;
+    t.width = t.height = 128;
+    std::vector<uint8_t> px;
+    for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 128; ++x)
+            for (const int v : {255, x * 2, y * 2, 128}) px.push_back(static_cast<uint8_t>(v));
+    t.mips.push_back(px);
+    TextureCache textures;
+    textures.add(d.dev.Get(), t);
+    const std::vector<float> with = light_buffer(d, lights, cam, depth, [&](WorldLights::Frame& f) { f.textures = &textures; }, gloss);
+    CHECK_EQ(lights.lamp(0).picture, 0);
+    check(with, true);
+    // Without the gloss in the normals there is no shine.
+    CHECK_EQ(light_buffer(d, lights, cam, depth)[3], 0.5f);
+}
+
+CM_TEST(world_lights, a_lamp_below_zero_takes_light_away) {
+    const Device d = warp();
+    MapLights m;
+    place(m, 100, -1.1f, -1);                // -0.1, red
+    WorldLights lights;
+    lights.set_placed(m);
+    const size_t mid = static_cast<size_t>(kH / 2 * kW + kW / 2) * 4;
+    const WorldCamera cam;
+    std::vector<float> px = light_buffer(d, lights, cam, 95);
+    CHECK_EQ(px[mid], 0.25f);                // it is behind the wall
+    MapLights strong;
+    place(strong, 60, -1.1f, -3);
+    lights.set_placed(strong);
+    px = light_buffer(d, lights, cam, 90);
+    CHECK_NEAR(px[mid], 0.25 - 0.1 * 0.8, 2e-3);
+    CHECK_EQ(px[mid + 1], 0.0f);
+    place(strong, 60, -3, -3);               // more than there is: black, not less
+    lights.set_placed(strong);
+    px = light_buffer(d, lights, cam, 90);
+    CHECK_EQ(px[mid], 0.0f);
+    CHECK_EQ(px[mid + 3], 0.5f);
 }

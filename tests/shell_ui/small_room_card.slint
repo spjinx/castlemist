@@ -1,0 +1,44 @@
+// The skill bar's names and a search box's words in little room, for tests/test_shell_ui_small_room.cpp.
+import { GameBar, GameBarStrip } from "../../src/shell/ui/game_bar.slint";
+import { SearchBox } from "../../src/shell/ui/widgets.slint";
+import { SwitchTip, SwitchTipBox } from "../../src/shell/ui/switch_tip.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+import { ControlItem, Ctl, ModelToolbar } from "../../src/shell/ui/viewer.slint";
+export { GameBar, GbButton } from "../../src/shell/ui/game_bar.slint";
+export { ControlItem, ModelPhotoView, ModelPortraitView } from "../../src/shell/ui/viewer.slint";
+
+export component ToolbarWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in property <[ControlItem]> controls;
+    in property <length> room: 300px;
+    out property <length> bar-height: bar.height;
+    callback reset();
+    bar := ModelToolbar {
+        x: 0; y: 0;
+        width: root.room;
+        room: root.room;
+        controls: root.controls;
+        click(id) => { if id == Ctl.view-reset { root.reset(); } }
+    }
+}
+
+export component BarWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    out property <length> cell: strip.cell;
+    out property <length> left: strip.left;
+    out property <length> right: strip.right;
+    out property <length> names-y: strip.top + strip.side + 1px;
+    strip := GameBarStrip { x: 0; y: 0; width: root.width; }
+}
+
+export component SearchWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in property <length> room: 300px;
+    in-out property <string> typed;
+    out property <length> least: box.min-width;
+    box := SearchBox { x: 10px; y: 41px; width: root.room; text <=> root.typed; placeholder: "Name, number or chat link"; }
+    if SwitchTip.text != "" : SwitchTipBox { room: root.width; }
+}

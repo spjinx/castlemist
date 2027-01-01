@@ -101,7 +101,7 @@ namespace Castlemist
                             mi.importAnimation = true;
                             ModelImporterClipAnimation[] clips = mi.clipAnimations;
                             if (clips == null || clips.Length == 0) clips = mi.defaultClipAnimations;
-                            foreach (ModelImporterClipAnimation ca in clips) ca.loopTime = true;  // clipPhase: looping (UNPROVEN)
+                            foreach (ModelImporterClipAnimation ca in clips) ca.loopTime = true;  // clipPhase: a map prop's clip loops unless its instance says "once"
                             mi.clipAnimations = clips;
                         }
                         mi.SaveAndReimport();

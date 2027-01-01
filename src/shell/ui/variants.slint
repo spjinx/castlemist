@@ -1,0 +1,103 @@
+// The Variants section of the Inspect panel: the looks one model file holds, one to a line.
+// Filled by src/shell/shell_variants.cpp; a click puts the look on in the 3D view.
+
+import { Theme } from "theme.slint";
+
+export struct VariantItem {
+    head: bool,         // a heading ("Parts", "Materials"), no choice
+    more: bool,         // "Show all 22"
+    text: string,       // "Red"
+    name: string,       // the file's own name when the words say something else
+    tip: string,
+    chosen: bool,
+    at: int,            // the row it stands for
+}
+
+export global VariantsView {
+    in property <[VariantItem]> rows;   // empty: the model has one look
+    in property <string> note;          // "Loading the materials..."
+    callback picked(int);
+    callback show-all();
+}
+
+component VariantLine inherits Rectangle {
+    in property <VariantItem> look;
+    callback clicked;
+    height: 24px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-label: root.look.tip;
+    accessible-checked: root.look.chosen;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: root.look.chosen ? Theme.accent : Theme.muted;
+                background: Theme.bg;
+                if root.look.chosen : Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.look.text;
+            color: root.look.chosen ? Theme.accent : Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.look.name;
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MoreLine inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    height: 24px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text { x: 28px; height: 100%; text: root.text; color: Theme.accent; font-size: Theme.small; vertical-alignment: center; }
+}
+
+export component VariantsBox inherits VerticalLayout {
+    padding-left: 14px;
+    padding-right: 12px;
+    padding-bottom: 8px;
+    for r in VariantsView.rows : VerticalLayout {
+        if r.head : Text { height: 20px; text: r.text; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+        if r.more : MoreLine { text: r.text; clicked => { VariantsView.show-all(); } }
+        if !r.head && !r.more : VariantLine { look: r; clicked => { VariantsView.picked(r.at); } }
+    }
+    if VariantsView.note != "" : Text {
+        text: VariantsView.note;
+        color: Theme.muted;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+}

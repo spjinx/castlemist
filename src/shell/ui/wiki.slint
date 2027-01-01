@@ -1,0 +1,80 @@
+// The Wiki button: one look in every window's details. It shows once the thing picked is known to
+// have a page on wiki.guildwars2.com. It keeps its room before that, so nothing moves when it comes.
+// C++ (src/shell/wiki_hook.h) fills the global and opens the page.
+
+import { Theme } from "theme.slint";
+import { TabStop } from "widgets.slint";
+
+export global Wiki {
+    in property <string> page;          // what the page is called; "" for no button
+    callback open();
+    // The switch in Settings: the main window's.
+    in property <bool> on: true;
+    callback switch-asked();
+    // Where the button under the pointer is, for the window's WikiTip.
+    in-out property <bool> pointed;
+    in-out property <length> at-x;
+    in-out property <length> at-y;
+    out property <bool> tip: self.pointed && self.page != "";
+}
+
+export component WikiButton inherits Rectangle {
+    in property <bool> wanted: true;    // false: another button of the window has the page
+    property <bool> there: root.wanted && Wiki.page != "";
+    property <bool> on-it: root.there && touch.has-hover;
+    width: 62px;
+    height: 30px;
+    visible: root.there;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: touch.pressed ? Theme.raised.brighter(14%) : touch.has-hover ? Theme.raised.brighter(6%) : Theme.raised;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: "Wiki";
+    accessible-description: Wiki.page;
+    accessible-enabled: root.there;
+    accessible-action-default => { if root.there { Wiki.open(); } }
+    changed on-it => {
+        if root.on-it {
+            Wiki.at-x = root.absolute-position.x;
+            Wiki.at-y = root.absolute-position.y;
+        }
+        Wiki.pointed = root.on-it;
+    }
+    Text {
+        text: "Wiki";
+        color: Theme.text;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.there;
+        clicked => { Wiki.open(); }
+    }
+    TabStop { enabled: root.there; pressed => { Wiki.open(); } }
+}
+
+// What the page is called. A window has it as its last child: if Wiki.tip : WikiTip { room: root.width; }
+export component WikiTip inherits Rectangle {
+    in property <length> room;          // the window's width
+    x: clamp(Wiki.at-x, 8px, max(8px, root.room - self.width - 8px));
+    // Over the button; for one at the window's top, under it.
+    y: Wiki.at-y < 40px ? Wiki.at-y + 32px : Wiki.at-y - 30px;
+    width: min(words.preferred-width + 16px, root.room - 16px);
+    height: 26px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.raised;
+    words := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: "Wiki page: " + Wiki.page;
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

@@ -1,0 +1,56 @@
+// The buttons and lists of the shell reached with the keyboard, for tests/test_shell_ui_keys.cpp.
+import { IconButton, StarButton, TabStop, SideStop, RowStop, SearchBox } from "../../src/shell/ui/widgets.slint";
+import { PButton, PCheck, PCombo } from "../../src/shell/ui/popup_widgets.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+
+export component KeysWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in-out property <string> said;      // what was pressed, in order
+    in-out property <string> passed;    // the keys no button took
+    out property <bool> view-has-keys: view.has-focus;
+    out property <bool> list-has-keys: list.has-focus;
+    public function to-list() { list.focus(); }
+    in-out property <int> choice;
+    in-out property <int> kind;
+    in property <int> tile: -1;         // the picked picture of the wall
+    in property <bool> with-hidden;
+    in property <int> kinds: 4;
+    public function to-view() { view.focus(); }
+    view := FocusScope {
+        width: root.width;
+        height: root.height;
+        key-pressed(e) => {
+            if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
+            root.passed += e.text == Key.Escape ? "esc " : e.text == Key.UpArrow ? "up " : e.text == Key.DownArrow ? "down " : e.text == " " ? "space " : e.text == Key.Return ? "enter " : e.text + " ";
+            return accept;
+        }
+        list := FocusScope { x: 280px; y: 90px; width: 80px; height: 80px; focus-on-tab-navigation: false; }
+        first := PButton { x: 10px; y: 10px; width: 80px; text: "First"; clicked => { root.said += "first "; } }
+        PButton { x: 100px; y: 10px; width: 80px; text: "Off"; enabled: false; clicked => { root.said += "off "; } }
+        PButton { x: 190px; y: 10px; width: 80px; text: "Hidden"; visible: root.with-hidden; clicked => { root.said += "hidden "; } }
+        IconButton { x: 280px; y: 10px; glyph: "x"; clicked => { root.said += "icon "; } }
+        StarButton { x: 320px; y: 10px; state: 0; clicked => { root.said += "no-star "; } }
+        PCheck { x: 10px; y: 50px; text: "Check"; toggled => { root.said += "check "; } }
+        PCombo { x: 100px; y: 50px; width: 120px; items: ["one", "two", "three"]; current: root.choice; selected(i) => { root.choice = i; root.said += "chose "; } }
+        for i in root.kinds : Rectangle {
+            x: 10px;
+            y: 90px + i * 24px;
+            width: 80px;
+            height: 24px;
+            SideStop {
+                current: root.kind == i;
+                step(d) => { if i + d < 0 || i + d >= root.kinds { return false; } root.kind = i + d; return true; }
+            }
+        }
+        property <int> at;
+        for i in 6 : Rectangle {
+            x: 120px + mod(i, 3) * 40px;
+            y: 90px + floor(i / 3) * 40px;
+            width: 36px;
+            height: 36px;
+            RowStop { index: i; picked: root.tile == i; count: 6; across: 3; at <=> view.at; pressed => { root.said += "tile" + i + " "; } }
+        }
+        PButton { x: 10px; y: 200px; width: 80px; text: "Last"; clicked => { root.said += "last "; } }
+    }
+}

@@ -8,11 +8,14 @@
 #include "name_guess_fixture.h"
 
 #include "castlemist/db/index_builder.h"
+#include "castlemist/extract/model_materials.h"
 #include "castlemist/extract/name_guess.h"
 #include "castlemist/native/gw2model.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -755,7 +758,157 @@ CM_TEST(name_guess_reader, material_slots_keep_null_gaps_and_textureless_referen
     CHECK_EQ(e.materials[1].texture_count, 0u);
 }
 
+/// clue_template() with what tells two materials apart: slot tokens and settings.
+const nlohmann::json& material_template() {
+    static const nlohmann::json t = [] {
+        nlohmann::json j = clue_template();
+        auto& types = j["types"];
+        types["TMat"]["fields"].push_back(
+            {{"name", "constants"}, {"kind", "array_ptr"}, {"element", {{"struct", "TConst"}}}});
+        types["TTex"]["fields"].push_back({{"name", "token"}, {"kind", "qword"}});
+        types["TConst"] = nlohmann::json::parse(
+            R"({"fields": [{"name": "name", "kind": "dword"}, {"name": "value", "kind": "float4"}]})");
+        return j;
+    }();
+    return t;
+}
+
+struct MaterialSpec {
+    uint32_t shader = 0;
+    std::vector<ex::ModelMaterialTexture> textures;
+    std::vector<ex::ModelMaterialSetting> settings;
+    uint32_t declared_settings = 0;   ///< more than there are
+};
+
+std::vector<uint8_t> dressed_model(const std::vector<MaterialSpec>& mats) {
+    ModlBuilder w;
+    pf_header(w, "MODL");
+    const size_t c = w.begin_chunk("MODL", 1);
+    const size_t root = w.zeros(16);
+    w.put32(root + 4, 1);
+    const size_t perm = w.zeros(20);
+    w.ptr(root + 8, perm);
+    w.put32(perm + 8, static_cast<uint32_t>(mats.size()));
+    const size_t list = w.zeros(8 * mats.size());
+    w.ptr(perm + 12, list);
+    for (size_t m = 0; m < mats.size(); ++m) {
+        const MaterialSpec& s = mats[m];
+        const size_t mat = w.zeros(36);  // x, textures {count, ptr}, shader, settings {count, ptr}
+        w.ptr(list + 8 * m, mat);
+        if (s.shader) w.ptr(mat + 16, filename(w, s.shader));
+        w.put32(mat + 4, static_cast<uint32_t>(s.textures.size()));
+        if (!s.textures.empty()) {
+            const size_t at = w.zeros(20 * s.textures.size());  // filename, flags, token
+            w.ptr(mat + 8, at);
+            for (size_t i = 0; i < s.textures.size(); ++i) {
+                if (s.textures[i].file_id) w.ptr(at + 20 * i, filename(w, s.textures[i].file_id));
+                w.put32(at + 20 * i + 12, static_cast<uint32_t>(s.textures[i].token));
+                w.put32(at + 20 * i + 16, static_cast<uint32_t>(s.textures[i].token >> 32));
+            }
+        }
+        w.put32(mat + 24, s.declared_settings ? s.declared_settings : static_cast<uint32_t>(s.settings.size()));
+        if (!s.settings.empty()) {
+            const size_t at = w.zeros(20 * s.settings.size());
+            w.ptr(mat + 28, at);
+            for (size_t i = 0; i < s.settings.size(); ++i) {
+                w.put32(at + 20 * i, s.settings[i].token);
+                for (size_t k = 0; k < 4; ++k) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &s.settings[i].value[k], 4);
+                    w.put32(at + 20 * i + 4 + 4 * k, bits);
+                }
+            }
+        }
+    }
+    w.end_chunk(c);
+    return w.b;
+}
+
+// One row per different material: what is the same material, and what is not.
+CM_TEST(name_guess_reader, a_material_is_its_shader_textures_and_settings_in_any_order) {
+    const MaterialSpec base{500, {{11, 9001}, {12, 9002}}, {{21, {1, 0, 0, 0}}, {22, {2, 3, 4, 5}}}};
+    MaterialSpec turned = base, other_shader = base, other_texture = base, other_value = base, swapped = base,
+                 no_settings = base, broken = base, no_shader = base;
+    std::reverse(turned.textures.begin(), turned.textures.end());
+    std::reverse(turned.settings.begin(), turned.settings.end());
+    turned.settings[1].value[1] = -0.0f;
+    other_shader.shader = 501;
+    other_texture.textures[1].file_id = 9003;
+    other_value.settings[0].value[3] = 0.5f;
+    std::swap(swapped.textures[0].file_id, swapped.textures[1].file_id);
+    no_settings.settings.clear();
+    broken.declared_settings = 100000;   // runs past the file
+    no_shader.shader = 0;
+    const auto bytes = dressed_model({base, turned, other_shader, other_texture, other_value, swapped, no_settings,
+                                      broken, no_shader});
+    GuardedBytes g(bytes);
+    std::vector<ex::ModelMaterial> m;
+    CHECK(ex::read_model_materials({g.data(), g.size()}, material_template(), m) == ex::GuessRead::Ok);
+    CHECK_EQ(m.size(), size_t{8});   // the one without a shader is no material
+    if (m.size() != 8) return;
+    CHECK_EQ(m[0].shader_file_id, 500u);
+    CHECK_EQ(m[0].textures.size(), size_t{2});
+    CHECK_EQ(m[0].settings.size(), size_t{2});
+    CHECK_EQ(m[0].settings[1].value[3], 5.0f);
+    CHECK_EQ(m[0].main_texture(), 9001u);
+    CHECK_EQ(m[0].look(), m[1].look());
+    std::set<uint64_t> looks;
+    for (size_t i = 1; i < m.size(); ++i) looks.insert(m[i].look());
+    CHECK_EQ(looks.size(), size_t{7});
+    CHECK_FALSE(looks.contains(0));
+    CHECK(m[6].settings_read && m[6].settings.empty());
+    CHECK(!m[7].settings_read && m[7].settings.empty() && m[7].textures.size() == 2);
+
+    // What the index keeps is the whole material.
+    for (const ex::ModelMaterial& x : m) {
+        ex::ModelMaterial back;
+        back.shader_file_id = x.shader_file_id;
+        const std::vector<uint8_t> packed = ex::pack_material(x);
+        CHECK(ex::unpack_material(packed, back));
+        CHECK_EQ(back.look(), x.look());
+        CHECK(back.settings_read == x.settings_read);
+        for (size_t n = 0; n < packed.size(); ++n) CHECK_FALSE(ex::unpack_material({packed.data(), n}, back));
+        CHECK(back.textures.empty() && back.settings.empty());
+    }
+    castlemist::db::EntryClues e;
+    ex::read_index_clues("packfile", "MODL", bytes, material_template(), e);
+    CHECK_EQ(e.materials.size(), size_t{8});
+    if (e.materials.size() != 8) return;
+    CHECK_EQ(e.materials[0].look, m[0].look());
+    CHECK_EQ(e.materials[0].file_count, 2u);
+    CHECK_EQ(e.materials[0].setting_count, 2);
+    CHECK_EQ(e.materials[0].main_texture, 9001u);
+    CHECK_EQ(e.materials[7].setting_count, -1);
+}
+
 // The builder's entry point: statuses as ClueRead, garbage as Failed, never a throw.
+// An index update keeps the rows of the kinds index_clue_kinds() lists. With a new
+// kIndexClueRevision, look at that list: a kind whose clues are read differently now goes, or
+// gets the new number as its `since`. Then set kClueKindsSeen. Until then updates are slow.
+CM_TEST(name_guess_reader, the_kinds_an_update_keeps_were_looked_at_for_this_revision) {
+    CHECK(ex::kClueKindsSeen == ex::kIndexClueRevision);
+    for (const castlemist::db::ClueKind& k : ex::index_clue_kinds()) {
+        CHECK(k.container.empty() != k.type.empty());
+        CHECK(k.container.empty() || castlemist::db::is_clue_container(k.container));
+        CHECK(k.since > 0 && k.since <= std::stoi(ex::kIndexClueRevision));
+    }
+}
+
+// Only the bytes and the template decide what a kept kind answers, and the ones said to need no
+// template do not look at it.
+CM_TEST(name_guess_reader, the_kept_kinds_that_need_no_template_answer_the_same_without_it) {
+    const auto bytes = textured_model({{{5}}});   // any bytes will do
+    for (const castlemist::db::ClueKind& k : ex::index_clue_kinds()) {
+        if (k.uses_template) continue;
+        castlemist::db::EntryClues with, without;
+        const std::string type = k.type.empty() ? "packfile" : k.type;
+        ex::read_index_clues(type, k.container, bytes, clue_template(), with);
+        ex::read_index_clues(type, k.container, bytes, nlohmann::json::object(), without);
+        CHECK(with.status == without.status);
+        CHECK_EQ(with.width, without.width);
+    }
+}
+
 CM_TEST(name_guess_reader, index_clue_reader_maps_statuses) {
     castlemist::db::EntryClues e;
     ex::read_index_clues("packfile", "MODL", textured_model({{{5, 4}}}), clue_template(), e);

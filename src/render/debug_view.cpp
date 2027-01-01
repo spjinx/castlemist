@@ -47,7 +47,7 @@ bool ensure_shaders() {
         SUCCEEDED(g_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_cbyVs)) &&
         SUCCEEDED(g_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g_cbyPs)))
         return true;
-    std::fprintf(stderr, "colour-by shader: %s\n", err ? static_cast<const char*>(err->GetBufferPointer()) : "not created");
+    std::fprintf(stderr, "color-by shader: %s\n", err ? static_cast<const char*>(err->GetBufferPointer()) : "not created");
     g_cbyVs.Reset();
     g_cbyPs.Reset();
     return false;
@@ -77,7 +77,7 @@ bool read_indices(std::vector<uint32_t>& out) {
 void build_islands_now() {
     std::vector<uint32_t> indices;
     if (g_cloth_rest.empty() || !read_indices(indices)) {
-        std::fprintf(stderr, "colour by UV island: no CPU copy of the mesh, islands not built\n");
+        std::fprintf(stderr, "color by UV island: no CPU copy of the mesh, islands not built\n");
         return;
     }
     std::vector<dc::Corner> corners;
@@ -269,7 +269,7 @@ std::vector<ColorByRow> color_by_legend(size_t max_rows) {
         // "Unavailable" first: the Inspect panel elides a long row at its end.
         out.push_back(note(normal_mode(g_color_by) ? "Unavailable: the normal view's shaders could not be made; showing shading"
                            : g_cbyVs ? "Unavailable: the UV islands could not be built; showing shading"
-                                   : "Unavailable: the colour-by shaders could not be made; showing shading"));
+                                   : "Unavailable: the color-by shaders could not be made; showing shading"));
         return out;
     }
     if (normal_mode(g_color_by)) return normal_view_legend(max_rows);

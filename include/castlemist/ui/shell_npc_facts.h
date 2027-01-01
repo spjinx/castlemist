@@ -16,6 +16,7 @@
 
 #include "castlemist/extract/cinematic_view.h"
 #include "castlemist/format/cntc_pack.h"
+#include "castlemist/npc/creature_book.h"
 #include "castlemist/ui/shell_textpack.h"
 
 #include <array>
@@ -66,9 +67,11 @@ private:
 
 using NpcFileReader = std::function<std::vector<uint8_t>(uint32_t file_id)>;   ///< empty: not there
 /// Reads the content packs and the scenes @p scene_files. Slow (seconds): off the UI thread.
-/// @p progress(done, total) is told now and then. nullopt when cancelled.
+/// @p progress(done, total) is told now and then. nullopt when cancelled. @p book gets every pack
+/// too, so one reading serves both.
 std::optional<NpcFacts> scan_npc_facts(const NpcFileReader& read, const std::vector<uint32_t>& scene_files,
-                                       const PackCancel& cancel, const std::function<void(size_t, size_t)>& progress = {});
+                                       const PackCancel& cancel, const std::function<void(size_t, size_t)>& progress = {},
+                                       npc::CreatureBookScan* book = nullptr);
 
 bool save_npc_facts(const NpcFacts& facts, const std::filesystem::path& file);
 /// nullopt for a missing or damaged file, or one of another game version.

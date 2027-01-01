@@ -79,6 +79,7 @@ struct MaterialMaps {
     std::vector<LayerConstant> layerConstants;
     /// Where each packed channel came from, e.g. "mask.R", "diffuseAlpha",
     /// "specular.A", "conduct", "mtlness", "specstr", "envcr", "none".
+    // smoothSource starts with "Blinn power" where the packed G is a power made a smoothness: nothing scales it again.
     std::string metalSource, smoothSource, reflectionSource, specularSource;
     /// The emission colour, peak 1: the glow map's average colour (or a placeholder
     /// glow's constant), x a uniform glowmask; for a decal glow, `glowcol x 2`

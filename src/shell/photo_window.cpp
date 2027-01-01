@@ -7,11 +7,15 @@
 
 #include "photo_window.h"
 
+#include "pose_window.h"
 #include "photo.h"  // generated from ui/photo.slint, in namespace cmphoto
 #include "shell_win32.h"
+#include "shown_text.h"
 
+#include "castlemist/ui/frame_pacer.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/theme.h"
+#include "shell_swap.h"
 
 #include <commctrl.h>
 
@@ -31,7 +35,7 @@ using Tool = cm::PhotoTool;
 constexpr UINT_PTR kSubclassId = 0x5048;  // 'PH'
 constexpr UINT_PTR kSyncTimer = 0x5048;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 slint::Color rgb(uint32_t c) {
     return slint::Color::from_rgb_uint8(static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c));
@@ -113,6 +117,7 @@ struct PhotoWin {
 
     void changed(unsigned c) {
         if (!tool) return;
+        if (c & Tool::Name) ui->set_subject(ss(tool->name()));
         if (c & Tool::Poses) {
             poses->reset();
             ui->set_poses_loading(tool->loading_poses());
@@ -124,6 +129,8 @@ struct PhotoWin {
             ui->set_playing(tool->playing());
             ui->set_frame_count(tool->frame_count());
             ui->set_frame(tool->frame());
+            ui->set_by_hand(tool->by_hand());
+            ui->set_pose_ok(tool->pose_ok());
         }
         if (c & Tool::Background) {
             ui->set_background_kind(static_cast<int>(tool->background()));
@@ -143,12 +150,21 @@ struct PhotoWin {
         if (c & (Tool::Look | Tool::Poses)) {
             ui->set_look_ok(tool->in_game_look_available());
             ui->set_in_game_look(tool->in_game_look());
+            ui->set_at_camera_ok(tool->at_camera_available());
+            ui->set_at_camera(tool->at_camera());
         }
         if (c & Tool::Size) {
             ui->set_size(tool->size_row());
             ui->set_photo_width(ss(std::to_string(tool->width())));
             ui->set_photo_height(ss(std::to_string(tool->height())));
             sync();
+        }
+        if (c & Tool::Soft) {
+            ui->set_soft(tool->soft());
+            ui->set_floor_shadow(tool->floor_shadow());
+            ui->set_soft_quality(tool->soft_quality());
+            ui->set_soft_status(ss(tool->soft_status()));
+            ui->set_soft_progress(tool->soft_progress());
         }
         if (c & Tool::Status) {
             ui->set_status(ss(tool->status()));
@@ -172,7 +188,6 @@ struct PhotoWin {
         tool = std::make_unique<Tool>(top, std::move(source));
         tool->on_change = [this](unsigned c) { changed(c); };
         tool->on_leave = [] { slint::invoke_from_event_loop([] { close_photo_window(); }); };
-        ui->set_subject(ss(tool->name()));
         changed(~0u);
         sync();   // its size first: the model is framed for it
         tool->start();
@@ -196,6 +211,14 @@ struct PhotoWin {
         for (const cm::PhotoSize& s : cm::photo_sizes())
             sizes->push_back(ss(std::string(s.label) + "  " + std::to_string(s.width) + " x " + std::to_string(s.height)));
         ui->set_size_names(sizes);
+        const auto softs = std::make_shared<slint::VectorModel<slint::SharedString>>();
+        const auto hints = std::make_shared<slint::VectorModel<slint::SharedString>>();
+        for (const cm::PhotoSoft& q : cm::photo_soft()) {
+            softs->push_back(q.label);
+            hints->push_back(q.hint);
+        }
+        ui->set_soft_names(softs);
+        ui->set_soft_hints(hints);
 
         const auto act = [this](std::function<void(Tool&)> fn) {
             later([this, fn = std::move(fn)] {
@@ -206,6 +229,7 @@ struct PhotoWin {
         ui->on_filter_edited([act](slint::SharedString t) { act([text = str(t)](Tool& p) { p.set_filter(text); }); });
         ui->on_pose_picked([act](int row) { act([row](Tool& p) { p.pick_pose(row); }); });
         ui->on_play_toggled([act] { act([](Tool& p) { p.toggle_playing(); }); });
+        ui->on_pose_open([this, act] { act([this](Tool& p) { open_pose_window(top, p.pose_view()); }); });
         ui->on_frame_moved([this](int f) {
             if (tool) tool->set_frame(f);
         });
@@ -242,6 +266,10 @@ struct PhotoWin {
             tool->set_light(l);
         });
         ui->on_look_toggled([act] { act([](Tool& p) { p.set_in_game_look(!p.in_game_look()); }); });
+        ui->on_at_camera_toggled([act] { act([](Tool& p) { p.set_at_camera(!p.at_camera()); }); });
+        ui->on_soft_toggled([act] { act([](Tool& p) { p.set_soft(!p.soft()); }); });
+        ui->on_floor_shadow_toggled([act] { act([](Tool& p) { p.set_floor_shadow(!p.floor_shadow()); }); });
+        ui->on_soft_quality_picked([act](int i) { act([i](Tool& p) { p.set_soft_quality(i); }); });
         ui->on_size_picked([act](int i) {
             act([i](Tool& p) {
                 const auto& all = cm::photo_sizes();
@@ -262,6 +290,7 @@ struct PhotoWin {
         apply_theme();
         on_sync = [this] { sync(); };
         const auto error = ui->window().set_rendering_notifier([this](slint::RenderingState state, slint::GraphicsAPI) {
+            swap_without_waiting(state);
             if (state == slint::RenderingState::BeforeRendering) sync();
         });
         const bool notifier = !error.has_value();
@@ -273,6 +302,7 @@ struct PhotoWin {
             top = h;
             SetWindowLongPtrW(top, GWL_STYLE, GetWindowLongPtrW(top, GWL_STYLE) | WS_CLIPCHILDREN);
             make_window_opaque(top);
+            castlemist::ui::pace_paints(top);
             if (owner && owner != top) SetWindowLongPtrW(top, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
             set_window_icon(top);
             cm::apply_titlebar(top);
@@ -290,6 +320,7 @@ struct PhotoWin {
             KillTimer(top, kSyncTimer);
             SetWindowSubclass(top, photo_proc, kSubclassId, 0);
         }
+        close_pose_of(top);
         tool.reset();   // the native picture goes before its window
         ui->hide();
     }
@@ -324,6 +355,7 @@ void close_photo_of(HWND owner) {
 }
 
 HWND photo_top() { return g_photo ? g_photo->top : nullptr; }
+const slint::Window* photo_ui() { return g_photo ? &g_photo->ui->window() : nullptr; }
 cm::PhotoTool* photo_tool() { return g_photo ? g_photo->tool.get() : nullptr; }
 
 void place_photo_window(int x, int y, int w, int h) {

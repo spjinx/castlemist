@@ -4,6 +4,7 @@
 #include "shell_emote_play.h"
 
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,7 +20,7 @@ namespace {
 constexpr int kEmoteViewKind = 51;  ///< ui/shell.slint, PreviewPane.kind
 constexpr float kLongestTick = 0.1f;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 } // namespace
 
@@ -182,7 +183,7 @@ void EmotePlayer::start_clock() {
     last_tick_ = Clock::now();
     push_clock();
     if (clock_.playing && on_show())
-        clock_timer_.start(slint::TimerMode::Repeated, std::chrono::milliseconds(16), [this] { tick(); });
+        clock_timer_.run(app_.top);
     else
         clock_timer_.stop();
 }

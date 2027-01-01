@@ -60,7 +60,8 @@ std::array<uint8_t, 3> apply_dye(const ColorMatrix& m, std::array<uint8_t, 3> rg
 }
 
 void bake_dyes(std::vector<uint8_t>& rgba, int w, int h, const std::array<const std::vector<uint8_t>*, 4>& masks,
-               const std::array<std::optional<ColorMatrix>, 4>& dyes, const std::optional<ColorMatrix>& rest) {
+               const std::array<std::optional<ColorMatrix>, 4>& dyes, const std::optional<ColorMatrix>& rest,
+               const std::vector<uint8_t>* cut) {
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (rgba.size() < n * 4) return;
     for (size_t p = 0; p < n; ++p) {
@@ -79,8 +80,36 @@ void bake_dyes(std::vector<uint8_t>& rgba, int w, int h, const std::array<const 
             const std::array<uint8_t, 3> dyed = apply_dye(*dyes[i], base);
             for (int c = 0; c < 3; ++c) out[c] += (dyed[c] - out[c]) * wgt;
         }
+        if (cut && cut->size() >= n * 4) {
+            const double wgt = (*cut)[p * 4] / 255.0;
+            for (int c = 0; c < 3; ++c) out[c] += (base[c] - out[c]) * wgt;
+        }
         for (int c = 0; c < 3; ++c) px[c] = clamp_byte(out[c] + 0.5);
     }
+}
+
+std::vector<uint8_t> paint_on_skin(const std::vector<uint8_t>& rgba, const std::array<const std::vector<uint8_t>*, 4>& masks,
+                                   const std::array<std::optional<ColorMatrix>, 4>& dyes, const std::vector<uint8_t>* cut) {
+    std::vector<uint8_t> out = rgba;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const std::array<uint8_t, 3> base = {rgba[i], rgba[i + 1], rgba[i + 2]};
+        // The colour laid on so far, times how much of the skin it covers.
+        double covers = cut && cut->size() >= rgba.size() ? (*cut)[i] / 255.0 : 0.0;
+        double paint[3] = {base[0] * covers, base[1] * covers, base[2] * covers};
+        for (size_t k = 0; k < 4; ++k) {
+            if (!masks[k] || !dyes[k] || masks[k]->size() < rgba.size()) continue;
+            const uint8_t* mk = masks[k]->data() + i;
+            const double wgt = (mk[0] + mk[1] + mk[2]) / (3.0 * 255.0);
+            if (wgt <= 0) continue;
+            const std::array<uint8_t, 3> dyed = apply_dye(*dyes[k], base);
+            covers += (1 - covers) * wgt;
+            for (int c = 0; c < 3; ++c) paint[c] += (dyed[static_cast<size_t>(c)] - paint[c]) * wgt;
+        }
+        out[i + 3] = clamp_byte(covers * 255 + 0.5);
+        if (covers > 0)
+            for (size_t c = 0; c < 3; ++c) out[i + c] = clamp_byte(paint[c] / covers + 0.5);
+    }
+    return out;
 }
 
 } // namespace castlemist::ripper

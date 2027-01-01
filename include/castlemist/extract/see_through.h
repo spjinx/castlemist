@@ -91,6 +91,11 @@ struct Surface {
 std::vector<Surface> make_surfaces(const ModelPreview& model, const std::vector<ModelMaterialCPU>& materials,
                                    const std::vector<uint32_t>& which, const ModelTextureCPU* atlasDiffuse,
                                    const ModelTextureCPU* atlasNormal, const StopFn& stop = {});
+/// Whether time or a clip changes the surface of @p mat: its constants, or how its textures lie.
+bool surface_moves(const ModelPreview& model, const ModelMaterialCPU& mat);
+/// The surface of material @p at @p seconds into clip @p clip (-1: at rest), also where a clip animates
+/// its constants. Not ok as with bake_surface(), and for a material that reads the runtime atlas.
+Surface surface_at(const ModelPreview& model, size_t at, int clip, float seconds, const StopFn& stop = {});
 /// Gives a material its surface: in place of the one it has, or as a new texture.
 void put_surface(ModelPreview& model, Surface&& s);
 

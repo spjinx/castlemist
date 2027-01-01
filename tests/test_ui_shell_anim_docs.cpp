@@ -135,7 +135,7 @@ CM_TEST(shell_anim_docs, a_card_shows_steps_triggers_and_blend) {
         CHECK_EQ(a.steps[0].duration, std::string("1.00 s"));
         CHECK_EQ(a.steps[0].speed, std::string("0.5"));
         CHECK(a.steps[0].flags.empty());
-        CHECK_EQ(a.steps[2].flags, std::string("48"));
+        CHECK_EQ(a.steps[2].flags, std::string("48 (this step repeats)"));
         CHECK(a.steps[2].velocity.empty());
     }
     CHECK_EQ(a.markers.size(), size_t(1));

@@ -8,9 +8,12 @@
 /// @ingroup render
 #pragma once
 
+#include <array>
 #include <windows.h>
 
 #include <cstdint>
+#include <map>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -18,13 +21,30 @@
 
 #include "castlemist/render/world_decals.h"
 #include "castlemist/render/world_foliage_grid.h"
+#include "castlemist/render/world_changes.h"
+#include "castlemist/render/world_markers.h"
+#include "castlemist/render/world_shadow_map.h"
 #include "castlemist/render/world_prep.h"
+#include "castlemist/world/map_states.h"
 #include "castlemist/world/world_scene.h"
 
 struct ModelPreview;    // castlemist/extract/model_types.h
 struct CappedTexture;   // castlemist/extract/model_types.h
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11Texture2D;
 
 namespace castlemist::render {
+
+struct WorldSkyLive;    // castlemist/render/world_sky_live.h
+class WorldActors;      // src/render/world_actors.h (internal)
+struct ActorPart;
+struct CineActorDraw;     // castlemist/render/cine_view.h
+struct CineLamp;
+struct WorldBodyModel;    // castlemist/render/world_bodies.h
+struct WorldFootsteps;    // castlemist/render/world_footsteps.h
+struct WorldRoundShadow;
+class TextureCache;     // src/render/world_materials.h (internal)
 
 /// @brief What the view can draw; each can be toggled with WorldView::set_layer.
 ///        Collision is off after create(); the rest are on. Foliage is the
@@ -57,6 +77,10 @@ enum class WorldShading { Geometry, Materials, Shader, InGame };
 inline bool world_shading_uses_game(WorldShading s) {
     return s == WorldShading::Shader || s == WorldShading::InGame;
 }
+
+/// @brief How far a baked shadow picture is: none given (or shadows are off), on its way to the graphics card, there, or
+///        too large for it.
+enum class WorldShadowState { None, Sending, Ready, Failed };
 
 /// @brief A free camera in map space (up = -Z). `fwd` and `up` need not be
 ///        unit or exactly perpendicular; the view orthonormalizes them.
@@ -101,9 +125,14 @@ struct WorldViewStats {
     /// Loaded placements that play their clip (spec SkinnedPropPass): a
     /// non-zero animSequence naming a clip of a model prepared with skin.
     int animated = 0;
+    /// Placements drawn last frame with bones that turn to the camera or swing (world_billboards.h).
+    int billboards = 0;
+    int springs = 0;   ///< of those, the ones whose bones swung on
+    /// Parts of plants drawn last frame in the wind (set_wind); 0 while they all stand still.
+    int plantsMoved = 0;
     /// Loaded placements with a non-zero animSequence left in bind pose: it
     /// names no clip of their model (the fallback rule is UNPROVEN, note
-    /// section 5), or the model has no skin stream (more than 256 joints, or
+    /// section 5), or the model has no skin stream (no joints, or
     /// prepared without skin).
     int unresolvedClips = 0;
     /// Of unresolvedClips: the placement's clip exists (animationTokens) but failed to decode.
@@ -115,6 +144,9 @@ struct WorldViewStats {
     bool waterPreset = false;
     /// The sky mode drawn last frame (sky_mode()), -1 for none.
     int skyMode = -1;
+    float skyMB = 0;   ///< the sky's pictures and the textures of its cards and clouds, on the card
+    /// Moving sky layers and lens flares drawn last frame.
+    int skyLayers = 0, skyFlares = 0;
     /// Shader shading, last frame: prop instances drawn with game shaders,
     /// their draw calls, and the instances in range (and frustum) that fell
     /// back to the Materials look: their model's game materials are not in
@@ -144,6 +176,27 @@ struct WorldViewStats {
     int gameFog = -1;
     /// The Fog toggle (WorldMaterialSettings::fog) last frame drew with.
     bool fog = true;
+    /// The Filter toggle (WorldMaterialSettings::colourFilter), and the filter's draw calls in the last frame:
+    /// 0 when it is off, in the other looks, and where the map's numbers change nothing.
+    bool colourFilter = true;
+    int filterDraws = 0;
+    /// The last picture steps (PictureStep bits) that changed the last frame, and the draw calls of the normals the
+    /// shine step reads: with the materials' own normal passes, and with vertex normals in their stead.
+    uint32_t pictureSteps = 0;
+    int ownNormalDraws = 0, standInNormalDraws = 0;
+    /// What those steps cost on the graphics card, the normals and the filter with them: the quickest of the last
+    /// `stepsGpuFrames` frames with the same steps, in ms.
+    float stepsGpuMs = 0;
+    int stepsGpuFrames = 0;
+    /// The live shadows' pictures in the last frame: what was put in them, the draw calls and the processor's time in ms.
+    int liveCasters = 0, liveDraws = 0;
+    float liveMs = 0;
+    /// The lamps' shadows in the last frame: how many lamps have one, what was put in their pictures, how many pictures
+    /// were drawn again, and the draw calls. Their time is in liveMs.
+    int lampShadows = 0, lampCasters = 0, lampPictures = 0, lampDraws = 0;
+    /// In-game with the water shown: the camera of the last frame was under it, so the map's under-water light, haze,
+    /// filter and water drew.
+    bool underWater = false;
     /// Models whose game materials are built on the GPU / failed to build
     /// (cumulative since set_world); built submeshes whose shader samples the
     /// light buffer (served by the Shader pass's light pre-pass).
@@ -162,7 +215,7 @@ struct WorldViewStats {
     /// shaderFoliage: under Shader and In-game shading, the foliage instances
     /// drawn in the Materials look (Shader: all of them; 0 otherwise);
     /// shaderFoliageGame: In-game, those drawn with their game shader; of the
-    /// rest, shaderFoliageFading are in their fade band (castlemist's dither),
+    /// rest, shaderFoliageFading are past the middle of their fade band and not drawn at all,
     /// shaderFoliagePending wait for their game material, shaderFoliageNoShader have none. The foliage counts are
     /// included in visible, draws and ktris above.
     int foliageInstances = 0, foliagePlaced = 0, foliageVisible = 0, foliageDraws = 0, foliageKtris = 0,
@@ -189,16 +242,35 @@ struct WorldViewStats {
     /// waterMB: the water mesh and its targets on the GPU.
     int waterGame = 0, waterGameState = 0, waterReflDraws = 0;
     float waterMB = 0;
+    /// Rivers (world/water_shape.h): those with a shape, last frame's in view, and of them those with the game's shaders.
+    int rivers = 0, riversShown = 0, riversGame = 0;
     /// The props' particles (set_effects): whether they are on, the models given that have any and their
     /// placements; last frame's placements and particles shown, and its CPU ms for them.
     bool effects = false;
     int effectModels = 0, effectPlacements = 0, effectsShown = 0, particles = 0;
+    bool shadows = false;         ///< the last frame drew the map's baked shadow
+    float shadowMB = 0;           ///< its pictures on the graphics card
+    /// The map's points with a mirror picture, the one shown (-1: none, all is plain), the materials that mirror it, the
+    /// last frame's CPU ms for it and the memory of the pictures.
+    int mirrorPoints = 0, mirrorPoint = -1, mirrorMaterials = 0;
+    float mirrorMs = 0, mirrorMB = 0;
     int lights = 0, lightsShown = 0;      ///< the lights known (the map's own and its props'), and shining in the last frame
-    int weather = 0, weatherShown = 0;    ///< the map's rain and snow fields, and those drawn in the last frame
+    /// The map's boxes of light worked out ahead (In-game), those in the last frame and their pictures; its lit doorways.
+    int volumeLights = 0, volumeLightsShown = 0, portalLights = 0;
+    float volumeMB = 0;
+    int weather = 0, weatherShown = 0;    ///< the map's own particle fields (rain, snow, mist, dust), and those drawn in the last frame
     float effectMs = 0, effectFill = 0;   ///< effectFill: how many times over their sprites cover the screen
+    float effectMcycles = 0;              ///< as effectMs, in millions of processor cycles
     int sharpTextures = 0;   ///< full-size textures in use near the camera (sharpen), and their MB
     float sharpMB = 0;
     int highlighted = 0;   ///< Last frame's placements drawn in green (set_highlight).
+};
+
+/// @brief What a placement shows of its model's states (WorldView::prop_shows), by WorldPropState::token.
+struct WorldPropShows {
+    uint64_t state = 0;   ///< the state it was given; 0: as it was placed
+    uint64_t looks = 0;   ///< the state it looks like now; 0: none of them, or we cannot tell
+    bool operator==(const WorldPropShows&) const = default;
 };
 
 /// @brief WorldView::bench's frame times, ms: median and max of each.
@@ -206,6 +278,7 @@ struct WorldViewBench {
     float cpuMedian = 0, cpuMax = 0;    ///< the UI thread's draw (culling, uploads, submits)
     float gpuMedian = 0, gpuMax = 0;    ///< GPU timestamps around the frame's commands
     float wallMedian = 0, wallMax = 0;  ///< submit to GPU idle (includes any wait for the GPU to be scheduled)
+    float cyclesMedian = 0, cyclesMax = 0;   ///< the UI thread's draw in millions of processor cycles: other programs weigh less on it
 };
 
 /// @brief Draws one WorldScene into one window.
@@ -220,6 +293,34 @@ public:
     ///        fallback) and the pipeline. False when any of it fails. Resets
     ///        everything (world, layers, stats), so call it first.
     bool create(HWND surface);
+
+    /// @brief create() for a picture without a window: on the caller's @p dev and @p ctx, into target().
+    ///        render() then presents nothing. For the cinematic view, which also has actors().
+    bool create_offscreen(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h);
+    /// @brief Starts compiling what create_offscreen() needs, on other threads. Any thread.
+    static void prepare_offscreen();
+    /// @brief The picture of the last render() (R8G8B8A8, w x h); null for a view with a window.
+    ID3D11Texture2D* target() const;
+    /// @brief A cinematic's actors, drawn in Shader and In-game (create_offscreen() views only).
+    WorldActors& actors();
+    /// @brief Gives actor @p actor the game's shaders (WorldActors::add), lit as this view's map is.
+    void add_actor(int actor, const std::vector<ActorPart>& parts, std::shared_ptr<const ModelPreview> game);
+    int actor_state(int actor);   ///< WorldActors::state
+    /// @brief A body that is not the map's (who walks on it). Its number for show_bodies, -1 when the card refuses it.
+    ///        create() drops them; set_world() does not, but it drops their textures.
+    int add_body(const WorldBodyModel& body);
+    /// @brief Drops them, and the textures made for them: the ids from @p ownFrom up to, not including, @p ownTo.
+    void clear_bodies(uint32_t ownFrom, uint32_t ownTo);
+    /// @brief The bodies on show from now on, and the shadow under them. With none the picture is as without this.
+    void show_bodies(std::vector<CineActorDraw> bodies, const WorldRoundShadow& shadow);
+    /// @brief The same for others beside them, from add_body too: the creatures on their paths.
+    void show_creatures(std::vector<CineActorDraw> bodies, std::vector<WorldRoundShadow> shadows);
+    /// @brief Another number after each clear_bodies(): the numbers add_body gave before are no good then.
+    int bodies_round() const;
+    /// @brief What the walker's feet left, from now on: drawn while the effects are on (set_effects).
+    void show_steps(WorldFootsteps steps);
+    /// @brief Uses the textures of a view on the same device too. After set_world(), which drops all.
+    void share_textures(const TextureCache& from);
 
     /// @brief Where the last create() stopped, so a caller can tell a machine without a
     ///        D3D11 device from a renderer that failed to initialise on one.
@@ -257,8 +358,10 @@ public:
     ///        they draw once add_models brings their model. A null @p grid,
     ///        or one not sized for @p s.zones.instances, is built here on
     ///        the calling thread instead. The same goes for @p groundDecals (terrain_decal_parts of @p s).
+    ///        @p afterGround: @p s is the whole of the map whose ground alone (world::load_world_ground) was set
+    ///        last, so its uploaded chunks and the textures added since then stay.
     void set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid = nullptr,
-                   std::unique_ptr<std::vector<DecalPart>> groundDecals = nullptr);
+                   std::unique_ptr<std::vector<DecalPart>> groundDecals = nullptr, bool afterGround = false);
     /// @brief Uploads streamed, already prepared prop models
     ///        (prepare_world_model_shared, typically on a load worker): GPU
     ///        buffers and instance placement only, no CPU prep. Instances of a
@@ -290,12 +393,38 @@ public:
     ///        hits, or -1 (none, or the Props layer is hidden). Terrain does
     ///        not block it. CPU only; works while device_lost().
     int pick(int sx, int sy, const WorldCamera& cam) const;
+    /// @brief The ray through that pixel: from the camera, @p dir of length 1.
+    void ray(int sx, int sy, const WorldCamera& cam, float origin[3], float dir[3]) const;
     /// @brief Paints every placement of prop model @p model (index into the scene's
     ///        `models`) green over the frame, whatever the shading, and placement @p prop
     ///        (index into `props`, -1 for none) in a brighter green. It is drawn with the
     ///        Props layer off too. A @p model < 0 takes it off, as do set_world() and
     ///        create(). View state only: the scene is not touched. Foliage is not painted.
     void set_highlight(int model, int prop = -1);
+    /// @brief The states a decoration of a layout has (a lamp: on and off), once its model is in. Empty for one with a
+    ///        single look and for the map's own props. @p prop: index into the scene's `props`, as pick() returns it.
+    std::vector<WorldPropState> prop_states(uint32_t prop) const;
+    WorldPropShows prop_shows(uint32_t prop) const;
+    /// @brief Puts decoration @p prop in state @p token (WorldPropState::token; 0: as it was placed). Its model's clips
+    ///        play on the way there, with set_time's clock. View state only: set_world() and create() forget it. False
+    ///        when it has no such state.
+    bool set_prop_state(uint32_t prop, uint64_t token);
+    /// @brief The clip placement @p prop plays now, by its token, and where in it. No clip: 0.
+    struct PropClip { uint64_t clip = 0; float seconds = 0, duration = 0; };
+    PropClip prop_clip(uint32_t prop) const;
+    /// @brief By model: the clips set_shown can tell its props to play (world::state_clips). Said before set_world,
+    ///        which makes room for the parts they show; kept until said again.
+    void set_told_clips(std::map<uint32_t, std::vector<uint64_t>> clips);
+    /// @brief What of the scene is on the map now (world/map_states.h): the props and lamps that are not are drawn,
+    ///        picked and heard of nowhere, and props play the clip they were told to. Nothing is loaded again.
+    ///        @p fade: as the game does it, props over half a second, lamps over one, clips from their beginning;
+    ///        else at once. set_world() and create() show everything again.
+    void set_shown(const castlemist::world::MapShown& shown, bool fade);
+    /// @brief The collision instances of the scene that stop nobody now (world::open_collision): the Collision layer
+    ///        leaves them out.
+    void set_open_collision(std::vector<uint8_t> open);
+    /// @brief Whether a change of set_shown is still on its way: the owner draws again.
+    bool fading() const;
     /// @brief The world sphere of placement @p prop (index into the scene's `props`).
     ///        False, outputs untouched, until its model has loaded.
     bool prop_sphere(uint32_t prop, float centre[3], float& radius) const;
@@ -305,6 +434,46 @@ public:
     ///        needed. Give the decoded ones to add_sharp_textures. None under Geometry.
     std::vector<uint32_t> sharpen(const float from[3]);
     void add_sharp_textures(const std::vector<std::shared_ptr<const CappedTexture>>& batch);
+    /// @brief The signs drawn over the world (world_markers.h). create() leaves none.
+    WorldMarkers& markers();
+    /// @brief How to read a file of the archive, for the pictures that shiny things mirror under Shader and InGame, and
+    ///        for the map's boxes of light. Called on threads of their own while the camera moves about. Without it things
+    ///        mirror a plain grey and those boxes give no light.
+    void set_mirror_files(std::function<std::vector<uint8_t>(uint32_t)> read);
+    void show_mirror(bool on);   ///< off: the plain grey
+    /// @brief The mirror picture and the boxes of light for @p cam now, without waiting and without a slow change.
+    void settle_mirror(const WorldCamera& cam);
+    /// @brief A picture that does not go on from the last one (a camera cut): settle_mirror(), and every lamp near @p cam
+    ///        is on at once.
+    void begin_shot(const WorldCamera& cam);
+    bool mirror_changing() const;   ///< the next picture is being read, or fades in
+    /// @brief The map's baked sun shadow (world_shadow_map.h), or null; set_world() forgets it, unless it only adds to the
+    ///        ground alone. Drawn while set_shadows(true), in every look but Geometry, where the sun shines. It goes to
+    ///        the graphics card over the next frames.
+    void set_shadow_map(std::shared_ptr<const WorldShadowMap> map);
+    void set_shadows(bool on);
+    WorldShadowState shadow_state() const;
+    /// @brief One more set of signs, over those: the player's own place, which moves (map_window_live.h).
+    WorldMarkers& live_signs();
+    /// @brief And one more, over the map's: what a tool of the Map window shows, such as a measured way.
+    WorldMarkers& tool_signs();
+    /// @brief And the paths creatures walk on, under a tool's.
+    WorldMarkers& path_signs();
+    /// @brief Shapes painted over the world (world_changes.h): what is another since a game update. Null: none. create()
+    ///        and set_world() leave none.
+    void set_changes(std::shared_ptr<const std::vector<WorldChangeShape>> shapes);
+    /// @brief The signs that belong to them, under all the others.
+    WorldMarkers& change_signs();
+    /// @brief The Collision layer with a colour for each kind of ground, as in world::known_ground_kinds(), or plain.
+    ///        @p only: a place in world::ground_table(scene).kinds, to leave the others out; -1 = all. create()
+    ///        goes back to plain, set_world() keeps the choice.
+    void set_ground_kinds(bool on, int only = -1);
+    /// @brief The walls you can not see, see-through with edges (off after create()). The Collision layer never has
+    ///        them: solid, they would hide the map behind them.
+    void set_unseen_walls(bool on);
+    /// @brief One colour over the finished picture, signs and all: red, green, blue and how much of it (0: none).
+    ///        True: it changed.
+    bool set_curtain(const std::array<float, 4>& color);
     /// @brief Shows or hides one layer (all but Collision are on after create()).
     void set_layer(WorldLayer l, bool on);
     /// @brief Shows or hides the props' particles (off after create()): the nearest placements in view, up to a
@@ -312,6 +481,14 @@ public:
     ///        set_time's clock.
     void set_effects(bool on);
     bool effects() const;
+    /// @brief At most @p particles of them at once; 0: as many as the view shows by itself.
+    void set_effects_most(size_t particles);
+    /// @brief The lights of set_effects without its particles, rain and snow: the map's lamps, boxes of light and
+    ///        doorways, and the lamps its props carry. Off after create().
+    void set_lamps(bool on);
+    /// @brief Lamps that move, for the next frames: those of a cinematic's actors. With set_lamps() or set_effects().
+    void show_lamps(const std::vector<CineLamp>& lamps);
+    bool lamps_changing() const;   ///< one comes or goes: the next picture differs
     /// @brief Takes models' particles (prepare_world_effects) for set_effects. Their textures come through
     ///        add_textures (world_effect_texture_ids). The view steps them: give them to one view only.
     void add_effects(const std::vector<WorldEffectLoad>& batch);
@@ -330,6 +507,8 @@ public:
     /// @brief Writes the last frame (re-drawn with the last camera) as a
     ///        24-bit BMP. False with no device, no frame yet, or on I/O failure.
     bool save_screenshot(const char* bmpPath);
+    /// @brief The same frame as pixels: RGBA rows from the top, as wide and high as resize() last said.
+    bool read_pixels(std::vector<uint8_t>& rgba);
     /// @brief A camera that frames the whole map (terrain, bounds and prop
     ///        positions) from above, and a fly speed
     ///        hint (map units per second) when @p speedHint is non-null.
@@ -338,11 +517,20 @@ public:
     /// @brief Replaces the baked sky modes (bake_world_sky, world_sky.h):
     ///        one texture per mode, uploaded once. Empty clears the sky.
     ///        Does nothing before create() or while device_lost().
-    void set_sky(const std::vector<WorldSkyImage>& modes);
+    /// @param live what moves in that sky (make_world_sky_live), drawn over the
+    ///        pictures baked without it and, for the lens flares, over the scene.
+    void set_sky(const std::vector<WorldSkyImage>& modes, std::shared_ptr<const WorldSkyLive> live = nullptr);
     /// @brief The time of day the sky shows (Day after create()); takes
     ///        effect next frame.
     void set_sky_time(WorldSkyTime t);
     WorldSkyTime sky_time() const;
+    /// @brief The second kind of weather some zones have (MapEnvZone::bindTarget): on, every zone with one shows it, in
+    ///        light, haze, filter, sky and particles. Off after create(). The game shows it while something is going on
+    ///        there; its files do not say when.
+    void set_event_weather(bool on);
+    bool event_weather() const;
+    /// @brief Whether the map has a zone with one.
+    bool has_event_weather() const;
     /// @brief The mode the next frame draws: world_sky_mode(the baked modes,
     ///        sky_time()), and -1 under Geometry or with no sky.
     int sky_mode() const;
@@ -417,13 +605,19 @@ public:
     /// @brief The Motion toggle (on after create()). Off freezes the material clock.
     void set_motion(bool on);
     bool motion() const;
+    /// @brief The map's wind where the camera is (on after create()): it moves the plants of the textured looks and the
+    ///        bones that hang in it, feeds the effects that go by it and carries their particles. Off: the air is still. It blows with set_time's clock.
+    void set_wind(bool on);
+    bool wind() const;
+    /// @brief The wind of the last picture.
+    castlemist::world::WindNow wind_now() const;
     /// @brief The material clock, seconds; the window drives it.
     void set_time(double seconds);
     /// @brief The clock set by set_time; Motion off freezes it (animating() is false), it does not reset it.
     double time() const;
     /// @brief Materials shading && motion && (a scrolling prop material, a
-    ///        water preset or a playing animated placement is loaded); the
-    ///        owner repaints on a timer while true.
+    ///        water preset, a sky that moves by itself or a playing animated
+    ///        placement is loaded); the owner repaints on a timer while true.
     bool animating() const;
     /// @brief Verification hook: moves @p cam to frame the playing animated
     ///        placement (stats().animated) whose world sphere centre is
@@ -470,6 +664,7 @@ public:
     std::vector<std::string> warnings() const;
 
 private:
+    bool start();
     struct Impl;
     std::unique_ptr<Impl> d;
     CreateFailure createFailure_;

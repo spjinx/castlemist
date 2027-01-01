@@ -376,6 +376,7 @@ inline std::vector<uint8_t> full_script(int version = 33) {
     }
     s.u8(0, "loopMode", 1);
     s.u32(0, "loopCount", 4);
+    s.u32(0, "flags", 0x4000);
     s.f32(0, "fadeInTime", 0.1f);
     s.f32(0, "fadeOutTime", 0.5f);
     s.range(0, "startTimeOffset", 0.5f, 2.0f, 4);

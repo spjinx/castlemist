@@ -10,8 +10,10 @@
 /// only ever touched on the UI thread.
 
 #include "castlemist/ui/shell_audio.h"
+#include "castlemist/ui/sound_programs.h"
 
 #include "castlemist/media/audio_tune.h"
+#include "castlemist/media/reverb.h"
 
 #include <windows.h>
 
@@ -162,6 +164,8 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
     uint32_t bankFile = 0;                         // the bank on show and its bytes
     Bytes bankBytes;
     std::shared_ptr<const ex::BankView> bankView;
+    bool echoAsked = false;                          // the game's echoes were looked for (once)
+    std::shared_ptr<const ex::EchoSettings> echo;
 
     // ------------------------------------------------------------ plumbing --
 
@@ -356,7 +360,7 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         });
     }
 
-    /// The shared scripts @p own refers to. Only what was read is shown: a file that is
+    /// The scripts @p own uses, the shared ones apart, and all their handlers ready to run. Only what was read is shown: a file that is
     /// missing, is the script itself or does not read is left out.
     void job_shared(uint64_t g, const ex::SoundScriptView& own, const std::vector<uint8_t>& ownBytes, const nlohmann::json& tpl) {
         if (stale(g)) return;
@@ -367,11 +371,33 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         std::vector<SharedScript> found;
         for (ex::SharedSoundScript& s : ex::read_shared_scripts(own, ownBytes, read, tpl))
             found.push_back({s.from.label, s.from.fileId, std::make_shared<ex::SoundScriptView>(std::move(s.view))});
-        if (found.empty()) return;
-        post(g, [found = std::move(found)](AudioState& s) {
+        std::vector<SharedScript> uses = found;
+        for (ex::SharedSoundScript& s : ex::read_shared_scripts(own, ownBytes, read, tpl, true))
+            if (std::none_of(found.begin(), found.end(), [&](const SharedScript& f) { return f.fileId == s.from.fileId; }))
+                uses.push_back({s.from.label, s.from.fileId, std::make_shared<ex::SoundScriptView>(std::move(s.view))});
+        if (stale(g) || (uses.empty() && own.handlers.empty())) return;
+        auto programs = std::make_shared<const ScriptPrograms>(script_programs(own, uses));
+        post(g, [found = std::move(found), uses = std::move(uses), programs](AudioState& s) {
             s.shared = found;
+            s.uses = uses;
+            s.programs = programs;
             ++s.shared_serial;
         });
+    }
+
+    /// The game's echoes, from its one settings script: read with the first script, then kept.
+    void job_echo(uint64_t g, const nlohmann::json& tpl) {
+        if (stale(g)) return;
+        if (!echoAsked && ensure_source()) {
+            echoAsked = true;
+            // An archive without them, or one that does not answer, only leaves the switch out.
+            try {
+                const std::vector<uint8_t> bytes = source->read_file(ex::kAudioSettingsFile);
+                auto got = std::make_shared<ex::EchoSettings>(bytes.empty() ? ex::EchoSettings{} : ex::read_echo_settings(bytes, tpl));
+                if (got->ok) echo = std::move(got);
+            } catch (const std::exception&) {}
+        }
+        if (echo) post(g, [echo = echo](AudioState& s) { s.echo = echo; });
     }
 
     /// The encoded audio file of what is asked: a bank's sound, or a sound file.
@@ -455,6 +481,7 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
                 castlemist::snd::trim_start(*pcm, std::fmod(static_cast<double>(tuning.start), pass) / rate);
             castlemist::snd::apply_fades(*pcm, tuning.fadeIn, tuning.fadeOut);
             castlemist::snd::apply_gain(*pcm, tuning.volume);
+            castlemist::snd::apply_reverb(*pcm, tuning.echo, tuning.echoSend);
         }
         if (ok && muted.load()) std::fill(pcm->samples.begin(), pcm->samples.end(), int16_t{0});
         const uint64_t bytes = audio.size();
@@ -623,7 +650,10 @@ void AudioSession::open_script(uint32_t base, Bytes bytes) {
             s.loading = false;
             if (!view->ok) s.error = "This sound script did not read: " + view->error;
         });
-        if (view->ok) impl->job_shared(g, *view, *bytes, *tpl);
+        if (view->ok) {
+            impl->job_shared(g, *view, *bytes, *tpl);
+            impl->job_echo(g, *tpl);
+        }
     }, [impl = impl_, g](const std::string& why) {
         impl->post(g, [why](AudioState& s) {
             s.loading = false;

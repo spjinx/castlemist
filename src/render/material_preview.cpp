@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <utility>
 
 namespace castlemist::render {
 namespace {
@@ -166,7 +167,11 @@ bool render_material_preview(const GameMaterial& mat, const ModelPreview& textur
     if (!mesh) return false;
     PreviewTargets* t = targets(size);
     if (!t) return false;
-    setup_game_uniforms();
+    {
+        const PortraitLight portrait = std::exchange(g_portrait, {});   // the view's own business
+        setup_game_uniforms();
+        g_portrait = portrait;
+    }
     GameMatGPU g;
     if (!build_one_game_mat(mat, textures, g, nullptr, nullptr)) return false;
 
@@ -250,9 +255,7 @@ bool render_material_preview(const GameMaterial& mat, const ModelPreview& textur
     ID3D11Buffer* pcb[] = {g.pcb.Get()};
     g_ctx->VSSetConstantBuffers(0, 1, vcb);
     g_ctx->PSSetConstantBuffers(0, 1, pcb);
-    ID3D11SamplerState* samps[16];
-    for (auto& s : samps) s = g_samp.Get();
-    g_ctx->PSSetSamplers(0, 16, samps);
+    bind_game_samplers(&g);
     ID3D11ShaderResourceView* srvs[16];
     for (int i = 0; i < 16; i++) srvs[i] = (light && (g.lightSlots & (1u << i))) ? light.Get() : g.srv[i].Get();
     // Behind the shape there is only the background (alpha 0, as copy_scene_behind).

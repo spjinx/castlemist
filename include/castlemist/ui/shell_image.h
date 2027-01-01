@@ -35,6 +35,7 @@ struct ImagePixels {
     int height = 0;
     std::shared_ptr<const std::vector<uint8_t>> rgba;  ///< width * height * 4 bytes
     std::string format;  ///< "DXT5", "JPEG", "DDS BC7": shown beside the size
+    bool water = false;  ///< the alpha is the depth of water (ImageRaw::water)
     bool valid() const {
         return width > 0 && height > 0 && rgba && rgba->size() >= static_cast<size_t>(width) * height * 4;
     }
@@ -49,6 +50,7 @@ struct ImageRaw {
     uint32_t pitch = 0;          ///< bytes per row (per row of blocks for BCn); 0: tight
     std::vector<uint8_t> data;
     std::string format;          ///< the label, as ImagePixels::format
+    bool water = false;          ///< a world map picture as stored: its alpha is the depth of water (format/map_pictures.h)
 };
 
 /// Whether image_decode() reads @p dxgi_format: RGBA8 and BGRA8 (and their sRGB and
@@ -70,7 +72,16 @@ enum ImageChannel : unsigned {
     kImageB = 4,
     kImageA = 8,
     kImageAll = 15,
+    /// Not buttons, but what the image is: its alpha is the depth of water, never see-through...
+    kImageDepth = 16,
+    /// ...and the water is painted over the ground as the game does it.
+    kImageGameWater = 32,
 };
+/// The two bits above for an image whose alpha is water, or 0.
+unsigned image_water_bits(bool water);
+/// Pixels of such an image as they are saved: painted, or solid in their stored colours
+/// (map_game_water()).
+void image_apply_water(uint8_t* rgba, size_t pixels);
 
 /// What the viewer draws of @p src for the channel buttons @p channels, turned
 /// @p quarter_turns times clockwise (any integer; taken modulo 4):
@@ -80,7 +91,9 @@ enum ImageChannel : unsigned {
 ///   - no colour channel on, alpha on: alpha as grey, opaque;
 ///   - alpha on (with colour): the image keeps its alpha, so the background shows
 ///     through; alpha off: opaque;
-///   - nothing on: black.
+///   - nothing on: black;
+///   - with kImageDepth the image is always solid. With kImageGameWater too, the colour
+///     channels are those of the painted picture; alpha alone is still the stored depth.
 /// @p out receives image_turned_width() x image_turned_height() RGBA8 pixels.
 void image_compose(const ImagePixels& src, unsigned channels, int quarter_turns, uint8_t* out);
 int image_turned_width(const ImagePixels& src, int quarter_turns);

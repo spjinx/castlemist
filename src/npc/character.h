@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,5 +35,8 @@ struct CharacterFields {
 
 /// @brief Extracts weapons (item type 35 with u32 @+44 == 24), skills (type 64), race, modifier and codename.
 CharacterFields read_character(const PackSet& set, size_t pack_index, const Object& obj);
+
+/// @brief The race token and the looks in a character object's bytes.
+void read_looks(std::span<const uint8_t> object, std::string& race, std::vector<std::pair<std::string, uint64_t>>& looks);
 
 }  // namespace castlemist::npc::detail

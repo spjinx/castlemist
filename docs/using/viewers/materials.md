@@ -1,50 +1,43 @@
 # Materials
 
-Two things share this page: the viewer for **material files** (AMAT), and the
-**Materials window** for a model.
+A **material** is what sits on a model. It names one [shader](shaders.md) and
+fills in the textures and settings that shader asks for.
 
-## Material files (AMAT)
+## The list
 
-Click a file under **Materials** in the tree. The viewer has three parts:
+Click **Materials** in the tree. The list shows every material the game's models
+wear. When two models wear the very same one, it is one row.
+
+![The list of materials, and one material open](../../assets/v064/materials.webp)
+
+- Those with a picture come first, the most worn ones on top. Click a column's title to sort.
+- Search by the name of a model, or by the number of a model, shader or texture.
+- A material has no name in the game. The list names it after a model that wears
+  it. `+12` means 12 more models wear it.
+
+No list? An older index does not have the materials yet. Click
+**Update the index**. It takes a few minutes. Everything else works without it.
+
+## One material
+
+Click a row to open it.
 
 | Part | Shows |
 | --- | --- |
-| **Overview** | the material's main facts, texture slots and models that use it |
-| **Techniques and effects** | which shaders the game picks, and when |
-| **Shaders** | each shader's inputs, textures and settings, and its code |
+| **Shader** | the shader it uses. **Materials with this shader** lists the others. |
+| **Picture** | the material on its model, or on a **Sphere**, **Box** or **Flat** |
+| **Textures** | the texture in each slot. Click one to open it. |
+| **Settings** | each value the material sets |
+| **Models** | the models that wear it. Click one to open it. |
 
-![A material file: its texture slots and the shaders each effect uses](../../assets/v060/materials.png)
+**Back** (Alt+Left) brings you back.
 
-**Used by** lists each model once. Click a model number to open the full model,
-or **Preview** to see just the parts that use this material.
-
-Pick what the preview shows:
-
-| Choice | Shows |
-| --- | --- |
-| **Model** | the model's parts that use the material |
-| **Sphere**, **Box**, **Flat** | the material on a plain shape |
-
-Castlemist keeps your choice until you close it. The line under the picture says
-how it was drawn:
+The line under the picture says how it was drawn:
 
 - **Drawn with the game shader**: the game's own shader drew it.
 - **Simple look: color texture only**: just the main texture, with plain light.
   **Model** always looks like this. Open the model in **Shader** mode to see it
   with the game shader.
-
-The textures come from the model, so the picture can change when you pick
-another one. If no model uses the material, you see a picture only when the
-material needs no textures.
-
-If the list asks for an index, choose **Build index** with the struct template
-loaded. The list checks each model's default set of materials.
-
-Pick a shader and click **Open shader** to read its disassembly (the shader
-code, made readable).
-
-Values marked **UNPROVEN** are Castlemist's best reading. The game data
-doesn't settle them.
 
 ## The Materials window
 
@@ -52,16 +45,19 @@ Click a model, then **Materials...** in its toolbar. You can change how its
 materials look in **Shader** mode, using only the game's own shaders and
 textures.
 
+![The Materials window of a model](../../assets/v064/materials-window.webp)
+
 | Part | Does |
 | --- | --- |
 | **Mesh Renderer** | one slot per material. Drag a material onto a slot. |
-| **Shader** | pick the shader |
+| **Shader** | pick another shader. **Open shader** shows its file. |
 | **Textures** | click a slot, or drop a texture on it |
-| **Properties** | the shader's numbers. Drag to change, double-click to type, right-click for more. |
+| **Properties** | the material's settings. Drag to change, double-click to type, right-click for more. |
 | **Browser** | every material and texture seen so far. **Add model** and **Add texture** bring in more. |
 
+- **Open material** shows the slot's material as the game has it.
 - Your edits last for this session. **Save...** and **Load...** keep them as a file.
 - **Revert** or **Reset all** undo them.
 - Full, Plain and Wire modes are not changed.
 
-**See also:** [Models](models.md), [Command line: amat](../../cli/models.md#materials).
+**See also:** [Shaders](shaders.md), [Models](models.md).

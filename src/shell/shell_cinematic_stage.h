@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "shell.h"  // generated from ui/shell.slint (CineView)
+#include "shell_ticker.h"
 
+#include "castlemist/ui/cinematic_music.h"
 #include "castlemist/ui/cinematic_player.h"
 
 namespace castlemist::shell {
@@ -42,6 +44,8 @@ public:
     void pause();
     void seek(double seconds);
     void set_free(bool free);
+    /// The time and the camera stay; the next runs open with it.
+    void set_look(castlemist::render::WorldShading look);
 
     // ---- for the tour ----
     double time() const { return time_; }
@@ -61,6 +65,7 @@ private:
     void tick();
     void push_time();
     void stop_voice();
+    void stop_music(bool ended);
     void take_free_camera();
     castlemist::render::WorldCamera camera() const;
 
@@ -72,6 +77,7 @@ private:
     std::shared_ptr<const castlemist::extract::CinematicView> view_;
     int sequence_ = -1;
     std::vector<Cue> cues_;
+    castlemist::ui::shell::CinematicMusic music_;
     bool shown_ = false, loaded_ = false;
 
     double time_ = 0.0;
@@ -83,8 +89,7 @@ private:
     bool dirty_ = true, drawing_ = false;
     uint64_t content_ = 0;
     int width_ = 0, height_ = 0;
-    slint::Timer timer_;
-    bool slow_ = false;                   ///< the timer only waits for the window to come back
+    ShellTicker timer_{[this] { tick(); }};
     Clock::time_point last_{};
 };
 

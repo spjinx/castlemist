@@ -42,11 +42,16 @@ functions it calls).
 
 | flag | meaning |
 | --- | --- |
+| `0x2` | the picture moves (below) |
 | `0x8` | not on the terrain |
 | `0x10` | not on props |
+| `0x20` | drawn even when decals are off in the settings |
 | `0x80` | hidden until the game turns it on |
 | `0x100` | the surface's normals |
 | `0x2000` | a height grid of `gridSize` in place of the cut-out: drawn here as a cut-out |
+| `0x1000` | the size changes differently in both directions |
+
+Counts, limits and reach: [gw2-engine-map-drawing.md](gw2-engine-map-drawing.md) §4.
 
 No record has vertices of its own, and none uses another projection.
 
@@ -58,6 +63,17 @@ Nothing is a list of file ids. The order is the AMAT's `sortOrder`.
 
 glTF has no additive blend. An additive decal's brightness is baked into the opacity of its picture, so its
 black parts are clear.
+
+## Pictures that move
+
+2026-12-31, `0x14156c0d0` and `0x1415771f0`. With flag `0x2` the game gives the material a matrix each frame, in this order:
+
+- **size** about the middle, per axis: d = |second - first of the range|, size = sin(speed / d x t) x d + second (1 when d is 0)
+- **turn** about the middle: `animRotation` x t, radians
+- **slide**: `animTranslation` x t, in pictures
+
+Only the pictures whose material has a `TexTransform` for them move, so the mask often stays. 95 decals have the flag, 84 of
+them a speed. The rule for flag `0x1000` (up and down in a straight line) is never used.
 
 ## Counts
 
@@ -78,6 +94,6 @@ The other 855 print on nothing (both `0x8` and `0x10`) or start hidden.
 
 ## Not done
 
-- 104 decals move their picture (animated UVs or constants). They stand still.
+- glTF shows a picture that moves as it lies at the start, at its full size.
 - Relief decals (157432: light and shade only) are left out of glTF, which has no such blend.
 - What turns a hidden decal on is game script, not in the map file.

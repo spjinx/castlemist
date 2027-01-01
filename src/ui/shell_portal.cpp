@@ -290,7 +290,7 @@ std::wstring index_attr(const wchar_t* name, uint32_t v) {
     return v == 0xFFFFFFFFu ? std::wstring(L" ") + name + L"=\"none\"" : attr(name, v);
 }
 std::wstring type_name(uint32_t type) {
-    const std::string label = castlemist::cschema::content_type_label(type);
+    const std::string label = castlemist::cschema::content_type_text(type);
     return std::wstring(label.begin(), label.end());   // ASCII
 }
 

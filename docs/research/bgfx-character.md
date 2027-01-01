@@ -27,12 +27,14 @@ samples:
 > record offsets, blit-group order and the `CharLightCurve` / `TimeOfDay.x` notes are
 > the parts that cross-check [gw2-armor-skins-and-dyes.md](gw2-armor-skins-and-dyes.md).
 > The `CASTLEMIST_BGFX_TRACE` variable it mentions is in this repository's Game 1:1.
+> Here a Sylvari `glowmask` is the chosen pattern's own mask, not the first one:
+> [gw2-armor-atlas.md](gw2-armor-atlas.md), "The Sylvari glow mask".
 
 # Character assembly in Game 1:1
 
 ## Using the editor
 
-Open **Tools > Character Creation...**. Choose the local `Gw2.dat` if prompted.
+Open **Characters > Character Creation**. Choose the local `Gw2.dat` if prompted.
 The preview starts with HumanFemale. Pick one of the ten playable rigs under
 **Character and animation** and use **Build / reset** to change it. This
 loads the skeleton, face and a matching set of chain armor. Select an

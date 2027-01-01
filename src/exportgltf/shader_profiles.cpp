@@ -156,7 +156,10 @@ std::vector<Entry> build_table() {
         p.specLayer = SpecLayer::ExponentInAlpha;
         // 2069557 / 2503591 (AMAT census batch 08): 1749692 transparent (fresnel fade, soft, opacity: not mapped) / 13831 + a dissolve edge
         // 2069376 (AMAT census batch 14): 2069557 + a ripple reveal (rim, triplanar ripple band: not mapped)
-        t.push_back({{13822, 13831, 1749692, 2069382, 2069557, 2503591, 2069376}, p});
+        t.push_back({{13822, 13831, 2069382, 2503591}, p});
+        ShaderProfile power = p;
+        power.specLayer = SpecLayer::ExponentConstant;
+        t.push_back({{1749692, 2069557, 2069376}, power});
 
         ShaderProfile clip = p;
         clip.clips = true;
@@ -1021,6 +1024,7 @@ const char* spec_name(SpecLayer s) {
         case SpecLayer::None: return "None";
         case SpecLayer::GlossInAlpha: return "GlossInAlpha";
         case SpecLayer::ExponentInAlpha: return "ExponentInAlpha";
+        case SpecLayer::ExponentConstant: return "ExponentConstant";
     }
     return "?";
 }

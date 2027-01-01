@@ -1,6 +1,6 @@
 # Set up Castlemist
 
-**Tools > Set up castlemist (game folder, template, index)...**
+**Help > Set up castlemist**
 
 The setup window gets Castlemist ready for your game. It opens by itself
 while nothing is set up. Tick **Don't open this at startup** to stop that.
@@ -17,11 +17,11 @@ while nothing is set up. Tick **Don't open this at startup** to stop that.
 Each step has its own button and shows **Done**, **Missing**, **Stale**,
 **Running...** or **Failed**.
 
-![The setup window. Steps 1 to 3 are done; game names are Optional.](../../assets/v060/setup-names.png)
+![The setup window with all four steps done](../../assets/v064/setup.webp)
 
 - **Do everything** runs the steps that are still needed, in order.
 - **Stop** cancels what **Do everything** started.
-- Game names show a grey **Optional** when only they are missing.
+- Game names show a gray **Optional** when only they are missing.
 - If the struct template can't be made, the window says why. Make it with
   Ghidra ([struct-template.md](https://github.com/spjinx/castlemist/blob/master/docs/struct-template.md))
   and click **Load JSON...**.

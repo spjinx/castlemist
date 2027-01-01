@@ -55,13 +55,7 @@ AvatarExportReport export_vrchat_avatar(const character::CharacterManifest& mani
         return r;
     }
     r.animator = path;
-    if (plan.contains("stances") && plan["stances"].is_array())
-        for (const nlohmann::json& s : plan["stances"])
-            r.animator_stances.push_back({{"stance", s.value("stance", nlohmann::json())},
-                                          {"states", s.contains("states") ? s["states"].size() : 0},
-                                          {"clips", s.contains("clips") ? s["clips"].size() : 0},
-                                          {"missing", s.value("missing", nlohmann::json())},
-                                          {"extras", s.value("extras", nlohmann::json())}});
+    r.animator_stances = animator_stance_report(plan);
     return r;
 }
 

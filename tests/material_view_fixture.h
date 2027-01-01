@@ -259,7 +259,7 @@ inline std::vector<uint8_t> bgfx() {
             p.arr(s + 12, 1, c);
             const size_t smp = p.alloc(20);
             p.u64(smp, tok("diffuse"));
-            p.u32(smp + 8, 0);
+            p.u32(smp + 8, 1);   // the second sampler state
             p.u32(smp + 12, 0);
             p.u32(smp + 16, 0);
             p.arr(s + 20, 1, smp);

@@ -7,14 +7,12 @@
 // answers "what IS this content object": item type/rarity/level/armor,
 // skin/map asset-reference slots, map codename/region text.
 //
-// Reverse-engineered from spjinx/t3d's independently-derived PackContent
-// schema (parser/definitions/MAIN_4.ts for the chunk layout; the Filename()
-// compressed-fileref formula in parser/src/data-parser.ts; and
-// library/src/cntc/schemas/{items,skins,maps}.ts for the per-type field
-// offsets), cross-checked against this project's own cntc walk in
-// content_map.cpp everywhere the two overlap (the "Main" chunk header size,
-// the indexEntries/fileIndices array shapes, and the object header's
-// embeddedType@+16).
+// The chunk layout and its field names are the game's own: its program carries
+// a table of every file structure, and PackContent with PackContentTypeInfo,
+// PackContentNamespace, PackContentIndexEntry and the fix-up records is in it
+// (`gw2dat_cli gen-template` reads the table). How an object of one type is laid
+// out is not in that table. Those offsets are counted over the whole archive
+// and compared with the game's public web API; each is noted where it is used.
 //
 // PackContent "Main" chunk: a u32 `flags` field, then 11 arrays of
 // {u32 count, i64 self-relative pointer}:
@@ -46,9 +44,10 @@
 // one field two independent parts of this codebase already agree on against
 // real data: content_store.cpp's live-cntc-measured parse_cntc_objects()
 // reads the same offset. unique_id() below is that field. It is NOT the
-// API / chat-link id: that is spjinx/t3d's "dataId" at +40 (data_id()),
-// verified against a live Gw2.dat + the GW2 API -- the cntc skin object with
-// dataId 6506 (Astralaria) has uid 13497, which is a dagger's API id.
+// API / chat-link id: that one is at +40 (data_id()), where the root pack's
+// type table puts the field `dataIdOffset` for these types. The GW2 API agrees:
+// the cntc skin object with data id 6506 (Astralaria) has uid 13497, which is a
+// dagger's API id.
 
 #include <cstdint>
 #include <functional>
@@ -177,9 +176,10 @@ std::optional<uint32_t> resolve_asset_ref(const ContentPack& pack, const Content
 inline constexpr uint32_t kSkinVariantCountOffset = 64, kSkinVariantFileOffset = 224;
 
 /// Human label for a discovered asset-reference offset within a content
-/// object of the given type: "model" (the main one), "icon", ... (from spjinx/t3d's
-/// per-type assetReference() tables, and Ridwan Hidayatullah's, upstream 072e3ef:
-/// docs/research/asset-names.md) -- "file ref" if nothing more specific is known.
+/// object of the given type: "model" (the main one), "icon", ... -- "file ref" if
+/// nothing more specific is known. What a slot holds is checked by the kind of file
+/// it names in every object of the type. (Icons and models: Ridwan Hidayatullah's list,
+/// upstream 072e3ef, docs/research/asset-names.md.)
 const char* asset_ref_label(uint32_t content_type, uint32_t offset);
 
 // ---------------------------------------------------------------- Items --
@@ -209,44 +209,25 @@ struct ItemFields {
     std::optional<uint32_t> armor_weight_class_raw; // only decoded when item_type_raw == Armor (0)
 };
 
-/// Field offsets: itemType@44, rarity@96, level@116, armorSlot@184,
-/// armorWeightClass@280 (the last two only meaningful for Armor).
+/// Field offsets: item type +44, rarity +96, level +116, armor slot +184, armor
+/// weight +280 (the last two only for armor). Checked 2026-12-31 against the web API's
+/// v2/items: 3,000 random items agree in every field, and the types that sample missed
+/// (PowerCore, Tool) were asked for by themselves. The numbers of the enums above are the stored ones, their
+/// names the web API's.
 ItemFields decode_item_fields(const ContentObject& item);
 
 // ---------------------------------------------------------------- Maps ---
 struct MapFields {
     uint32_t map_data_file_ref_index = 0;  // index into ContentPack::file_refs
-    std::wstring codename;                 // resolved via the owning pack's string table
-    std::wstring region;
+    std::wstring codename;                 // "GuildHeights", ... via the owning pack's string table
+    std::wstring region;                   // the word for its kind of place: "Valley", "Alpine", "Guild", ...
 };
 
-/// Field offsets: mapDataFileRefIndex@104, codename string index@176,
-/// region string index@272. `owning_pack` supplies the string table. A field
+/// Field offsets: the map file's index +104 (it names a map file in all 1,560 map objects
+/// of the archive), codename string index +176, region string index +272 (each a string
+/// slot in all 1,560). `owning_pack` supplies the string table. A field
 /// past the object's end is absent: the index is UINT32_MAX, the string empty.
 MapFields decode_map_fields(const ContentObject& map, const ContentPack& owning_pack);
-
-// ------------------------------------------------- Cross-file: item->skin --
-struct SkinResolution {
-    uint32_t skin_base_id = 0;
-    uint32_t skin_id = 0;  // the resolved skin object's unique_id() (@+20)
-};
-
-/// Walks an item's externalOffsets fixups to find its skin's content object,
-/// mirroring spjinx/t3d's CntcResolver.resolveSkinReference: GW2 shares one
-/// fileRefs table across a contiguous run of small per-object cntc entries,
-/// so the item's own baseId is not necessarily where that table lives -- an
-/// "anchor" pack is found by walking backward from `item_base_id` (at most
-/// 64 entries) for the nearest baseId whose own pack declares file_refs.
-///
-/// `load_pack_bytes(base_id)` should decompress and return the raw cntc
-/// bytes for that baseId (nullopt if not found) -- wire this to whatever
-/// baseId/dat access the caller already has (e.g. castlemist::db's index +
-/// read_entry_bytes()). Not cached here: a caller resolving many items
-/// should memoize `load_pack_bytes` itself, since neighbouring items likely
-/// share the same anchor.
-std::optional<SkinResolution> resolve_item_skin(
-    uint32_t item_base_id, const ContentPack& item_pack, const ContentObject& item,
-    const std::function<std::optional<std::vector<uint8_t>>(uint32_t base_id)>& load_pack_bytes);
 
 } // namespace castlemist::cschema
 

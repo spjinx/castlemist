@@ -14,13 +14,27 @@
 // note sit under the view, and every choice list is a native popup menu.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, SearchBox, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
-import { VGlyph, ToolButton, ToolSep, ChoiceButton, Slider } from "viewer.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, TabStop, KeysAt, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
+import { VGlyph, ToolButton, ToolSep, ChoiceButton, Slider, SoundRow, GroundSliders } from "viewer.slint";
 import { PScroll } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+import { Closet, ClosetCell, ClosetLine, ClosetPage, ClosetNames } from "closet.slint";
+import { MovePadView, MovePadDot, MovePadRing, RoundPad } from "move_pad.slint";
 
-export { Theme }
+export { Theme, Closet, ClosetCell, ClosetLine }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> skin: 36px;   // also of a skill and of a piece of news
+    out property <length> piece: 34px;
+    out property <length> emblem: 24px;
+    out property <length> look-h: 112px;
+}
+export { MovePadView, MovePadDot, MovePadRing }
 export { ExportJobRow }
+export { Wiki, Star }
 
 // ------------------------------------------------------------- primitives --
 
@@ -35,6 +49,12 @@ export struct TableRow {
     cells: [string],
     dim: bool,
     dots: [color],     // colour dots before the text of the table's dots-col
+}
+
+// Parts of a back item the game hides while it is worn.
+export struct BackPart {
+    name: string,
+    shown: bool,
 }
 
 export struct LookOption {
@@ -70,6 +90,7 @@ component ActionButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in property <bool> primary;
+    out property <bool> hovered: touch.has-hover;
     callback clicked;
     height: 28px;
     width: label.preferred-width + 26px;
@@ -94,6 +115,46 @@ component ActionButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
+    }
+    TabStop { enabled: root.enabled; pressed => { root.clicked(); } }
+}
+
+// One with a tip, which the window shows over it. A greyed one has it too.
+component TippedButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    callback clicked;
+    callback pointed(string, length, length);   // the tip ("" when the pointer is gone), and where the button is
+    property <bool> on-it: under.has-hover || button.hovered;
+    width: button.width;
+    height: button.height;
+    changed on-it => { root.pointed(root.on-it ? root.tip : "", root.absolute-position.x, root.absolute-position.y); }
+    changed tip => { if root.on-it { root.pointed(root.tip, root.absolute-position.x, root.absolute-position.y); } }
+    under := TouchArea { }   // a greyed button lets the pointer through to this one
+    button := ActionButton {
+        text: root.text;
+        enabled: root.enabled;
+        accessible-description: root.tip;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The tip of a TippedButton, placed by its window.
+component TipBox inherits Rectangle {
+    in property <string> text;
+    width: tip-text.preferred-width + 16px;
+    height: 26px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.raised;
+    tip-text := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
@@ -222,6 +283,7 @@ component Check inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.toggled(!root.checked); }
     }
+    TabStop { enabled: root.enabled; pressed => { root.toggled(!root.checked); } }
 }
 
 component TextField inherits Rectangle {
@@ -257,6 +319,10 @@ component TextField inherits Rectangle {
         selection-background-color: Theme.accent.with-alpha(0.35);
         selection-foreground-color: Theme.text;
         edited => { root.edited(self.text); }
+        key-pressed(e) => {   // no redo here, and none of the window's while somebody types
+            if e.modifiers.control && e.modifiers.shift && (e.text == "Z" || e.text == "z") { return accept; }
+            reject
+        }
     }
 }
 
@@ -330,6 +396,8 @@ component Table inherits Rectangle {
         root.activated(root.current, false);
     }
 
+    // Down in the search box.
+    public function from-box() { keys.focus(); root.move-to(root.current + 1); }
     background: Theme.bg;
 
     VerticalLayout {
@@ -360,6 +428,8 @@ component Table inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             keys := FocusScope {
+                focus-gained(r) => { KeysAt.button = true; }
+                focus-lost(r) => { KeysAt.button = false; }
                 key-pressed(e) => {
                     if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
                     if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
@@ -474,7 +544,7 @@ component PreviewViewButtons inherits HorizontalLayout {
         clicked => { root.weapons-toggled(); }
     }
     if root.photo-shown : ToolButton {
-        glyph: "\u{E722}";
+        glyph: VGlyph.photo;
         text: "Photo";
         enabled: root.photo-ok;
         tip: "Photo mode: pose, light and save a picture";
@@ -502,6 +572,9 @@ component PreviewPane inherits Rectangle {
     in property <bool> grid-ok: true;   // no grid in Game 1:1
     in property <bool> photo-shown;     // the character windows: photo mode
     in property <bool> photo-ok;
+    in property <bool> camera-shown;    // the character windows: where the camera stands
+    in property <int> camera;           // 0 free, 1 game preview, 2 face
+    callback camera-picked(int);
     callback photo();
     callback mode-picked(int);
     callback grid-toggled();
@@ -537,7 +610,7 @@ component PreviewPane inherits Rectangle {
                     ToolButton { text: "Full"; checked: root.mode == 0; tip: "Full shading"; clicked => { root.mode-picked(0); } }
                     ToolButton { text: "Plain"; checked: root.mode == 1; tip: "Plain shading"; clicked => { root.mode-picked(1); } }
                     ToolButton { text: "Wire"; checked: root.mode == 2; tip: "Wireframe"; clicked => { root.mode-picked(2); } }
-                    ToolButton { text: "Shader"; checked: root.mode == 3; enabled: root.shader-ok; tip: "The game's own materials"; clicked => { root.mode-picked(3); } }
+                    ToolButton { text: "Shader"; checked: root.mode == 3; enabled: root.shader-ok; tip: "The materials with the game's own shaders"; clicked => { root.mode-picked(3); } }
                     if root.game11-shown : ToolButton { text: "Game 1:1"; checked: root.mode == 4; tip: "The game's own shaders"; clicked => { root.mode-picked(4); } }
                     if root.two-rows : Rectangle { horizontal-stretch: 1; }
                     if !root.two-rows : ToolSep { height: 28px; }
@@ -576,10 +649,31 @@ component PreviewPane inherits Rectangle {
                 }
             }
         }
+        if root.camera-shown : Rectangle {
+            height: 34px;
+            background: Theme.panel;
+            HLine { y: parent.height - 1px; }
+            HorizontalLayout {
+                x: 0px;
+                width: parent.width;
+                padding-left: 10px;
+                padding-right: 8px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 2px;
+                Caption { text: "CAMERA"; }
+                Rectangle { width: 8px; }
+                ToolButton { text: "Free"; checked: root.camera == 0; tip: "Drag turns the view every way"; clicked => { root.camera-picked(0); } }
+                ToolButton { text: "Game preview"; checked: root.camera == 1; tip: "The whole body, as the game's preview window shows it"; clicked => { root.camera-picked(1); } }
+                ToolButton { text: "Face"; checked: root.camera == 2; tip: "The face, as the game shows it"; clicked => { root.camera-picked(2); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
         host := Rectangle {
             vertical-stretch: 1;
             background: Theme.bg;
             Text {
+                visible: !Closet.comparing;   // between the two views it would show
                 x: 24px;
                 width: parent.width - 48px;
                 text: "Drag to orbit \u{00B7} wheel to zoom \u{00B7} double-click to reset";
@@ -652,10 +746,11 @@ component StatusLine inherits HorizontalLayout {
 
 component PageTab inherits Rectangle {
     in property <string> text;
+    in property <length> side: 12px;
     in property <bool> active;
     callback clicked;
     height: 34px;
-    width: label.preferred-width + 24px;
+    width: label.preferred-width + 2 * root.side;
     accessible-role: tab;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
@@ -668,12 +763,198 @@ component PageTab inherits Rectangle {
     }
     Rectangle {
         y: parent.height - 2px;
-        x: 8px;
-        width: parent.width - 16px;
+        x: root.side - 4px;
+        width: parent.width - 2 * self.x;
         height: 2px;
         background: root.active ? Theme.accent : transparent;
     }
     touch := TouchArea { clicked => { root.clicked(); } }
+    TabStop { pressed => { KeysAt.tab-pressed = !root.active; root.clicked(); } }
+}
+
+export struct SkinRow {
+    picture: image,
+    name: string,
+    detail: string,
+    dim: bool,         // the race cannot wear it
+    worn: bool,
+    head: bool,        // no skin: the line over a group
+}
+
+// An icon, a name and a line under it: the wardrobe's list, where a click wears it, and an NPC's skills.
+component SkinList inherits Rectangle {
+    in property <[SkinRow]> rows;
+    in property <string> empty-text;
+    in property <string> label: "Skins";
+    in-out property <length> scroll-y <=> list.content-y;
+    callback picked(int);
+    property <length> row-h: 44px;
+    property <int> at: -1;             // where the keys are
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; root.at = -1; }
+    // Down in the search box.
+    public function from-box() { keys.focus(); root.move-to(root.at + 1); }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.at = clamp(row, 0, root.rows.length - 1);
+        if root.at * root.row-h < -list.content-y {
+            list.content-y = -root.at * root.row-h;
+        } else if (root.at + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((root.at + 1) * root.row-h - list.visible-height);
+        }
+    }
+
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    clip: true;
+    keys := FocusScope {
+        focus-gained(r) => { KeysAt.button = true; }
+        focus-lost(r) => { KeysAt.button = false; }
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.at - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.at + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.at - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.at + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            if e.text == Key.Return || e.text == " " {
+                if root.at >= 0 && root.at < root.rows.length && !root.rows[root.at].head { root.picked(root.at); }
+                return accept;
+            }
+            reject
+        }
+        list := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: root.label;
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: row.head ? Theme.raised : row.worn ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                border-width: keys.has-focus && root.at == i ? 1px : 0px;
+                border-color: Theme.accent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.detail;
+                accessible-item-selected: row.worn;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { enabled: !row.head; clicked => { keys.focus(); root.at = i; root.picked(i); } }
+                Rectangle {
+                    visible: !row.head;
+                    x: 6px;
+                    y: 4px;
+                    width: Drawn.skin;
+                    height: Drawn.skin;
+                    border-radius: Theme.radius;
+                    background: Theme.raised;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: row.picture;
+                        image-fit: contain;
+                        opacity: row.dim ? 45% : 100%;
+                    }
+                }
+                Text {
+                    x: row.head ? 12px : 50px;
+                    y: 4px;
+                    width: parent.width - 62px;
+                    height: 19px;
+                    text: row.name;
+                    color: row.dim ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: row.head ? 12px : 50px;
+                    y: 22px;
+                    width: parent.width - 62px;
+                    height: 17px;
+                    text: row.detail;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    Text {
+        visible: root.rows.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.empty-text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+// What is known of one thing: a word and its value to a line. A long value takes more lines.
+component FactList inherits Rectangle {
+    in property <[TableRow]> rows;     // two cells: the word and the value; dim: not proven
+    in property <string> empty-text;
+    in property <string> label;
+    in-out property <length> scroll-y <=> scroll.content-y;
+    background: Theme.bg;
+    accessible-role: list;
+    accessible-label: root.label;
+    scroll := PScroll {
+        width: parent.width;
+        height: parent.height;
+        content-height: facts-box.preferred-height;
+        facts-box := VerticalLayout {
+            width: parent.width;
+            alignment: start;
+            padding-top: 6px;
+            padding-bottom: 8px;
+            for row[i] in root.rows : HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 20px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 12px;
+                accessible-role: list-item;
+                accessible-label: row.cells[0] + ": " + row.cells[1];
+                Text { width: 104px; text: row.cells[0]; color: Theme.muted; font-size: Theme.body; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: row.cells[1];
+                    color: row.dim ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    font-weight: i == 0 ? 600 : 400;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    Text {
+        visible: root.rows.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.empty-text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
 }
 
 // ------------------------------------------------------------ NPC catalogue --
@@ -682,7 +963,7 @@ export component NpcWindow inherits Window {
     title: "NPC catalogue";
     preferred-width: 1400px;
     preferred-height: 820px;
-    min-width: 960px;
+    min-width: 1180px;
     min-height: 560px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -700,7 +981,17 @@ export component NpcWindow inherits Window {
     in property <[TableRow]> clips;
     in-out property <int> current-clip: -1;
     in-out property <bool> clips-open: true;    // the pane under the list
-    in-out property <int> tab;                  // in it: 0 clips, 1 what the NPC uses, 2 its voice lines
+    in-out property <int> tab;                  // in it: 0 its page, 1 its skills, 2 clips, 3 what it uses, 4 its voice lines
+    in property <[TableRow]> about;
+    in-out property <length> about-scroll-y;
+    in property <[SkinRow]> skills;
+    in-out property <length> skills-scroll-y;
+    in property <int> skills-count;
+    in property <string> skills-note;
+    in property <bool> families;                // the left list holds families, not bodies
+    in property <string> rank-name;             // "" for any
+    in property <bool> has-skills;
+    in property <bool> has-body;
     in property <[TableRow]> uses;
     in-out property <int> use: -1;
     in-out property <length> uses-scroll-y;
@@ -718,7 +1009,12 @@ export component NpcWindow inherits Window {
     in property <bool> busy;
     in property <[ExportJobRow]> export-jobs;   // this window's exports that run now
     callback export-cancel(int);
+    property <bool> asks: root.filter-text != "" || root.rank-name != "" || root.named-only || root.has-skills || root.has-body;   // else an empty list has another reason
     in property <bool> has-npc;
+    in property <string> wear-why;              // why there is no look to wear, "" when there is one
+    property <string> tip;
+    property <length> tip-x;
+    property <length> tip-y;
 
     // Preview
     in property <int> view-mode;
@@ -735,8 +1031,15 @@ export component NpcWindow inherits Window {
     out property <length> host-h: preview.host-h;
     property <length> preview-w: 460px;
     property <length> preview-w-start;
+    property <length> pane-h: max(208px, root.height * 40%);
 
     callback filter-edited(string);
+    callback families-picked(bool);
+    callback rank-open(length, length);
+    callback has-skills-toggled(bool);
+    callback has-body-toggled(bool);
+    callback skill-picked(int);
+    callback watch-fight();
     callback group-picked(int);
     callback npc-picked(int, bool);
     callback clip-picked(int);
@@ -746,11 +1049,13 @@ export component NpcWindow inherits Window {
     callback use-picked(int);
     callback line-picked(int);
     callback open-model();
+    callback wear-look(length, length);          // where its menu opens
     callback whole-body-toggled(bool);
     callback export-npc();
     callback export-unity();
     callback fetch-names();
     callback close-window();
+    ScaleWatch { }
     callback view-mode-picked(int);
     callback view-grid-toggled();
     callback view-skeleton-toggled();
@@ -773,13 +1078,13 @@ export component NpcWindow inherits Window {
                     width: 360px;
                     search := SearchBox {
                         text <=> root.filter-text;
-                        placeholder: "Name, number or words they say";
+                        placeholder: "Name, number, family, skill or words they say";
+                        key(e) => {
+                            if e.text == Key.DownArrow { npc-list.from-box(); return accept; }
+                            reject
+                        }
                         edited(t) => { root.filter-edited(t); }
                     }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Check { text: "Named only"; checked: root.named-only; toggled(on) => { root.named-only-toggled(on); } }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -795,22 +1100,68 @@ export component NpcWindow inherits Window {
                 Rectangle { horizontal-stretch: 1; }
                 VerticalLayout {
                     alignment: center;
-                    ActionButton { text: "Fetch names (GW2 API)"; enabled: !root.busy; clicked => { root.fetch-names(); } }
+                    ActionButton { text: "Download names"; enabled: !root.busy; clicked => { root.fetch-names(); } }
+                }
+            }
+        }
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            HLine { y: parent.height - 1px; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 14px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    width: 128px;
+                    ChoiceButton {
+                        text: root.rank-name;
+                        placeholder: "Any rank";
+                        tip: "Show one rank only";
+                        open(x, y) => { root.rank-open(x, y); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Check { text: "Named only"; checked: root.named-only; toggled(on) => { root.named-only-toggled(on); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Check { text: "Has skills"; checked: root.has-skills; toggled(on) => { root.has-skills-toggled(on); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Check { text: "Has a body to show"; checked: root.has-body; toggled(on) => { root.has-body-toggled(on); } }
                 }
             }
         }
 
         HorizontalLayout {
             vertical-stretch: 1;
-            group-list := Table {
+            VerticalLayout {
                 width: 280px;
-                label: "Creatures";
-                cols: [{ title: "Body", flex: 1 }, { title: "NPCs", width: 64px, right: true }];
-                fixed-sum: 64px;
-                rows: root.groups;
-                current <=> root.group;
-                empty-text: root.busy ? "Loading the catalogue\u{2026}" : "No NPC found";
-                activated(i, now) => { root.group-picked(i); }
+                Rectangle {
+                    height: 34px;
+                    background: Theme.panel;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        alignment: start;
+                        PageTab { text: "Families"; active: root.families; clicked => { root.families-picked(true); } }
+                        PageTab { text: "Bodies"; active: !root.families; clicked => { root.families-picked(false); } }
+                    }
+                }
+                group-list := Table {
+                    vertical-stretch: 1;
+                    label: root.families ? "Families" : "Bodies";
+                    cols: [{ title: root.families ? "Family" : "Body", flex: 1 }, { title: "NPCs", width: 64px, right: true }];
+                    fixed-sum: 64px;
+                    rows: root.groups;
+                    current <=> root.group;
+                    empty-text: root.busy ? "Loading the catalogue\u{2026}" : !root.asks ? "No NPCs" : "No NPC found";
+                    activated(i, now) => { root.group-picked(i); }
+                }
             }
             VLine { }
             VerticalLayout {
@@ -820,16 +1171,16 @@ export component NpcWindow inherits Window {
                     label: "NPCs";
                     cols: [
                         { title: "Name", flex: 1 },
-                        { title: "Race", width: 120px },
-                        { title: "Lines", width: 56px, right: true },
-                        { title: "Weapons", width: 72px, right: true },
-                        { title: "Skills", width: 56px, right: true },
-                        { title: "Id", width: 68px, right: true },
+                        { title: "Rank", width: 84px },
+                        { title: "Family", width: 136px },
+                        { title: "Skills", width: 52px, right: true },
+                        { title: "Lines", width: 52px, right: true },
+                        { title: "Number", width: 68px, right: true },
                     ];
-                    fixed-sum: 372px;
+                    fixed-sum: 392px;
                     rows: root.npcs;
                     current <=> root.npc;
-                    empty-text: root.busy ? "" : "No NPC found";
+                    empty-text: root.busy ? "" : !root.asks ? root.status : "No NPC found";
                     activated(i, now) => { root.npc-picked(i, now); }
                     opened(i) => { root.open-model(); }
                 }
@@ -840,17 +1191,43 @@ export component NpcWindow inherits Window {
                     HorizontalLayout {
                         padding-left: 4px;
                         alignment: start;
-                        PageTab { text: "Clips"; active: root.tab == 0; clicked => { root.tab = 0; } }
-                        PageTab { text: "What it uses"; active: root.tab == 1; clicked => { root.tab = 1; } }
+                        PageTab { text: "About"; active: root.tab == 0; clicked => { root.tab = 0; } }
+                        PageTab {
+                            text: root.skills-count > 0 ? "Skills (" + root.skills-count + ")" : "Skills";
+                            active: root.tab == 1;
+                            clicked => { root.tab = 1; }
+                        }
+                        PageTab { text: "Clips"; active: root.tab == 2; clicked => { root.tab = 2; } }
+                        PageTab { text: "What it uses"; active: root.tab == 3; clicked => { root.tab = 3; } }
                         PageTab {
                             text: root.lines-count > 0 ? "Voice lines (" + root.lines-count + ")" : "Voice lines";
-                            active: root.tab == 2;
-                            clicked => { root.tab = 2; }
+                            active: root.tab == 4;
+                            clicked => { root.tab = 4; }
+                        }
+                        if root.tab == 1 && root.skills-count > 0 : VerticalLayout {
+                            padding-left: 12px;
+                            alignment: center;
+                            ActionButton { text: "Watch it fight"; clicked => { root.watch-fight(); } }
                         }
                     }
                 }
-                if root.clips-open && root.tab == 1 : Table {
-                    height: 208px;
+                if root.clips-open && root.tab == 0 : FactList {
+                    height: root.pane-h;
+                    label: "About";
+                    rows: root.about;
+                    scroll-y <=> root.about-scroll-y;
+                    empty-text: "Pick an NPC to see what is known of it";
+                }
+                if root.clips-open && root.tab == 1 : SkinList {
+                    height: root.pane-h;
+                    label: "Skills (click to see one)";
+                    rows: root.skills;
+                    scroll-y <=> root.skills-scroll-y;
+                    empty-text: root.skills-note;
+                    picked(i) => { root.skill-picked(i); }
+                }
+                if root.clips-open && root.tab == 3 : Table {
+                    height: root.pane-h;
                     label: "What it uses";
                     cols: [{ title: "What", width: 112px }, { title: "Details", flex: 1 }, { title: "File (click to open)", width: 128px, right: true }];
                     fixed-sum: 240px;
@@ -861,8 +1238,8 @@ export component NpcWindow inherits Window {
                     activated(i, now) => { if now { root.use-picked(i); } }
                     opened(i) => { root.use-picked(i); }
                 }
-                if root.clips-open && root.tab == 2 : Table {
-                    height: 208px;
+                if root.clips-open && root.tab == 4 : Table {
+                    height: root.pane-h;
                     label: "Voice lines";
                     cols: [{ title: "Sound", width: 88px }, { title: "Line (click to play)", flex: 1 }, { title: "From", width: 128px }];
                     fixed-sum: 216px;
@@ -873,8 +1250,8 @@ export component NpcWindow inherits Window {
                     activated(i, now) => { if now { root.line-picked(i); } }
                     opened(i) => { root.line-picked(i); }
                 }
-                if root.clips-open && root.tab == 0 : Table {
-                    height: 208px;
+                if root.clips-open && root.tab == 2 : Table {
+                    height: root.pane-h;
                     label: "Clips";
                     cols: [{ title: "Clip", flex: 3 }, { title: "Group", flex: 2 }, { title: "Length", width: 80px, right: true }];
                     fixed-sum: 80px;
@@ -887,10 +1264,10 @@ export component NpcWindow inherits Window {
             }
             Splitter {
                 drag-started => { root.preview-w-start = root.preview-w; }
-                dragged(d) => { root.preview-w = clamp(root.preview-w-start - d, 320px, max(320px, root.width - 620px)); }
+                dragged(d) => { root.preview-w = clamp(root.preview-w-start - d, 320px, max(320px, root.width - 860px)); }
             }
             preview := PreviewPane {
-                width: min(root.preview-w, max(320px, root.width - 620px));
+                width: min(root.preview-w, max(320px, root.width - 860px));
                 mode: root.view-mode;
                 shader-ok: root.shader-ok;
                 grid: root.view-grid;
@@ -923,13 +1300,22 @@ export component NpcWindow inherits Window {
                         ToolButton {
                             text: "Show details";
                             checked: root.clips-open;
-                            tip: "Show or hide the clips, what the NPC uses and its voice lines";
+                            tip: "Show or hide the page, the skills, the clips, the files and the voice lines";
                             clicked => { root.clips-open = !root.clips-open; root.clips-toggled(root.clips-open); }
                         }
+                        TitleStar { what: "this NPC"; }
                         ActionButton { text: "Open model"; enabled: root.has-npc; clicked => { root.open-model(); } }
+                        TippedButton {
+                            text: "Wear this look\u{2026}";
+                            tip: root.wear-why != "" ? root.wear-why : "Copy this look to Character Creation";
+                            enabled: root.wear-why == "";
+                            clicked => { root.wear-look(self.absolute-position.x, self.absolute-position.y); }
+                            pointed(t, x, y) => { root.tip = t; root.tip-x = x; root.tip-y = y; }
+                        }
                         ActionButton { text: "Export\u{2026}"; primary: true; enabled: root.has-npc && !root.busy; clicked => { root.export-npc(); } }
                         Check { text: "Hide body under armor"; checked: !root.whole-body; toggled(on) => { root.whole-body-toggled(!on); } }
                         ActionButton { text: "Export to Unity\u{2026}"; enabled: root.has-npc && !root.busy; clicked => { root.export-unity(); } }
+                        WikiButton { height: 28px; }
                     }
                 }
                 Rectangle { width: 4px; }
@@ -941,6 +1327,9 @@ export component NpcWindow inherits Window {
             }
         }
     }
+
+    if root.tip != "" : TipBox { text: root.tip; x: min(root.tip-x, root.width - self.width - 8px); y: root.tip-y - 30px; }
+    if Wiki.tip : WikiTip { room: root.width; }
 }
 
 // --------------------------------------------------------------- Armor sets --
@@ -1156,6 +1545,7 @@ export component ArmorSetsWindow inherits Window {
     callback export-pieces();
     callback export-vrchat();
     callback close-window();
+    ScaleWatch { }
     callback view-mode-picked(int);
     callback view-grid-toggled();
     callback view-skeleton-toggled();
@@ -1182,6 +1572,10 @@ export component ArmorSetsWindow inherits Window {
                         search := SearchBox {
                             text <=> root.filter-text;
                             placeholder: "Find a set or a piece";
+                            key(e) => {
+                                if e.text == Key.DownArrow { set-list.from-box(); return accept; }
+                                reject
+                            }
                             edited(t) => { root.filter-edited(t); }
                         }
                         HorizontalLayout {
@@ -1241,14 +1635,19 @@ export component ArmorSetsWindow inherits Window {
                 VerticalLayout {
                     padding: 12px;
                     spacing: 8px;
-                    Text {
-                        height: 24px;
-                        text: root.has-set ? root.set-title : "No set picked";
-                        color: root.has-set ? Theme.text : Theme.muted;
-                        font-size: 16px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 6px;
+                        TitleStar { }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.has-set ? root.set-title : "No set picked";
+                            color: root.has-set ? Theme.text : Theme.muted;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
                     HorizontalLayout {
                         height: 28px;
@@ -1289,8 +1688,8 @@ export component ArmorSetsWindow inherits Window {
                             Rectangle {
                                 x: 30px;
                                 y: 2px;
-                                width: 34px;
-                                height: 34px;
+                                width: Drawn.piece;
+                                height: Drawn.piece;
                                 border-radius: Theme.radius;
                                 background: Theme.raised;
                                 clip: true;
@@ -1441,139 +1840,39 @@ export component ArmorSetsWindow inherits Window {
 
 // --------------------------------------------------------- Character Ripper --
 
-export struct SkinRow {
-    picture: image,
-    name: string,
-    detail: string,
-    dim: bool,         // the race cannot wear it
-    worn: bool,
-    head: bool,        // no skin: the line over a group
-}
-
-// The wardrobe's list: an icon, a name and a line under it. A click wears it.
-component SkinList inherits Rectangle {
-    in property <[SkinRow]> rows;
-    in property <string> empty-text;
-    callback picked(int);
-    property <length> row-h: 44px;
-    property <int> at: -1;             // where the keys are
-    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
-
-    public function to-top() { list.content-y = 0; root.at = -1; }
-    function move-to(row: int) {
-        if root.rows.length == 0 { return; }
-        root.at = clamp(row, 0, root.rows.length - 1);
-        if root.at * root.row-h < -list.content-y {
-            list.content-y = -root.at * root.row-h;
-        } else if (root.at + 1) * root.row-h > -list.content-y + list.visible-height {
-            list.content-y = -((root.at + 1) * root.row-h - list.visible-height);
-        }
+// The exports of a whole character. The Character Ripper and Character Creation have the same ones.
+component ExportButtons inherits HorizontalLayout {
+    in property <bool> ready;              // there is a character
+    in property <bool> busy;
+    in property <bool> combine;
+    in property <bool> hide-covered;
+    callback save-manifest();
+    callback pieces();
+    callback character();
+    callback combine-toggled(bool);
+    callback hide-covered-toggled(bool);
+    callback vrchat();
+    callback unity();
+    callback print();
+    spacing: 8px;
+    ActionButton { text: "Save manifest\u{2026}"; enabled: root.ready; clicked => { root.save-manifest(); } }
+    ActionButton { text: "Export pieces\u{2026}"; enabled: root.ready && !root.busy; clicked => { root.pieces(); } }
+    ActionButton { text: "Export character\u{2026}"; primary: true; enabled: root.ready && !root.busy; clicked => { root.character(); } }
+    VerticalLayout {
+        alignment: center;
+        Check { height: 20px; text: "Combine into one file"; checked: root.combine; toggled(on) => { root.combine-toggled(on); } }
+        Check { height: 20px; text: "Hide body under armor"; enabled: root.combine; checked: root.hide-covered; toggled(on) => { root.hide-covered-toggled(on); } }
     }
-
-    background: Theme.bg;
-    border-width: 1px;
-    border-color: Theme.hairline;
-    clip: true;
-    keys := FocusScope {
-        key-pressed(e) => {
-            if e.text == Key.UpArrow { root.move-to(root.at - 1); return accept; }
-            if e.text == Key.DownArrow { root.move-to(root.at + 1); return accept; }
-            if e.text == Key.PageUp { root.move-to(root.at - root.page); return accept; }
-            if e.text == Key.PageDown { root.move-to(root.at + root.page); return accept; }
-            if e.text == Key.Home { root.move-to(0); return accept; }
-            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
-            if e.text == Key.Return || e.text == " " {
-                if root.at >= 0 && root.at < root.rows.length && !root.rows[root.at].head { root.picked(root.at); }
-                return accept;
-            }
-            reject
-        }
-        list := ListView {
-            x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
-            height: parent.height - 2px;
-            vertical-scrollbar-policy: always-off;
-            horizontal-scrollbar-policy: always-off;
-            accessible-label: "Skins";
-            for row[i] in root.rows : Rectangle {
-                height: root.row-h;
-                background: row.head ? Theme.raised : row.worn ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
-                border-width: keys.has-focus && root.at == i ? 1px : 0px;
-                border-color: Theme.accent;
-                accessible-role: list-item;
-                accessible-label: row.name + ", " + row.detail;
-                accessible-item-selected: row.worn;
-                accessible-item-index: i;
-                accessible-action-default => { touch.clicked(); }
-                touch := TouchArea { enabled: !row.head; clicked => { keys.focus(); root.at = i; root.picked(i); } }
-                Rectangle {
-                    visible: !row.head;
-                    x: 6px;
-                    y: 4px;
-                    width: 36px;
-                    height: 36px;
-                    border-radius: Theme.radius;
-                    background: Theme.raised;
-                    clip: true;
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: row.picture;
-                        image-fit: contain;
-                        opacity: row.dim ? 45% : 100%;
-                    }
-                }
-                Text {
-                    x: row.head ? 12px : 50px;
-                    y: 4px;
-                    width: parent.width - 62px;
-                    height: 19px;
-                    text: row.name;
-                    color: row.dim ? Theme.muted : Theme.text;
-                    font-size: Theme.body;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                Text {
-                    x: row.head ? 12px : 50px;
-                    y: 22px;
-                    width: parent.width - 62px;
-                    height: 17px;
-                    text: row.detail;
-                    color: Theme.muted;
-                    font-size: Theme.small;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-        }
-    }
-    Text {
-        visible: root.rows.length == 0;
-        x: 16px;
-        width: parent.width - 32px;
-        text: root.empty-text;
-        color: Theme.muted;
-        font-size: Theme.body;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: word-wrap;
-    }
-    ScrollThumb {
-        x: parent.width - self.width - 1px;
-        height: parent.height;
-        content-y <=> list.content-y;
-        content-height: list.content-height;
-        visible-height: list.visible-height;
-    }
+    ActionButton { text: "Export for VRChat\u{2026}"; enabled: root.ready && !root.busy; clicked => { root.vrchat(); } }
+    ActionButton { text: "Export to Unity\u{2026}"; enabled: root.ready && !root.busy; clicked => { root.unity(); } }
+    ActionButton { text: "3D print\u{2026}"; enabled: root.ready; clicked => { root.print(); } }
 }
 
 export component RipperWindow inherits Window {
     title: "Character Ripper";
     preferred-width: 1400px;
     preferred-height: 840px;
-    min-width: 1000px;
+    min-width: 1180px;
     min-height: 600px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -1613,10 +1912,11 @@ export component RipperWindow inherits Window {
     in property <bool> look-dirty;
     property <string> palette-hover;
     property <length> cell-w: root.option-w + 16px;
-    property <length> cell-h: 112px + 36px;
+    property <length> cell-h: Drawn.look-h + 38px;
 
     // Preview
     in property <int> view-mode;
+    in property <int> camera: 1;
     in property <bool> shader-ok;
     in property <bool> view-grid;
     in property <bool> view-skeleton;
@@ -1627,6 +1927,8 @@ export component RipperWindow inherits Window {
     in property <bool> preview-weapons: true;
     // View page (never exported): armor on show, light, moves and pose
     in property <[bool]> armor-on: [true, true, true, true, true, true, true];
+    in property <[BackPart]> back-parts;
+    in property <bool> back-parts-all;
     in property <string> outfit-name;   // "" for none; the exports wear it
     in property <bool> outfit-helm: true;
     in property <int> light-turn;        // degrees + 180, 0..360
@@ -1634,10 +1936,20 @@ export component RipperWindow inherits Window {
     in property <int> light-bright: 100; // 0..400
     in property <int> light-ambient: 100; // 0..300
     in property <bool> light-default: true;
+    in property <bool> combat-ok;        // something on show looks otherwise in a fight
+    in property <bool> in-combat;
     in property <bool> preview-moves;
     in property <[TableRow]> clips;
     in-out property <int> clip-row: -1;
     in property <bool> clip-playing;
+    // The sounds of its moves; on, volume and ground are the same in every window.
+    in property <bool> sounds-on;
+    in property <int> sound-volume: 50;
+    in property <string> sound-ground: "Dirt";
+    in property <string> sound-note;
+    callback sounds-toggled();
+    callback sound-volume-moved(int);
+    callback sound-ground-open(length, length);
     in property <int> frame;
     in property <int> frame-count: 1;
     // Dress up
@@ -1664,6 +1976,9 @@ export component RipperWindow inherits Window {
     in property <bool> dress-look-dirty;
     in-out property <string> dress-look-name;
     in property <string> dress-note;
+    in property <bool> emblem-place;           // something worn shows a guild emblem
+    in property <bool> emblem-set;
+    in property <bool> emblem-changed;         // not the character's own guild's
     out property <length> host-x: preview.host-x;
     out property <length> host-y: preview.host-y;
     out property <length> host-w: preview.host-w;
@@ -1688,9 +2003,12 @@ export component RipperWindow inherits Window {
     callback look-toggled(bool);
     callback export-vrchat();
     callback export-unity();
+    callback export-print();
     callback close-window();
+    ScaleWatch { }
     callback look-tab-picked(int);
     callback look-option-picked(int);
+    callback look-in-view(int, int);           // the first cell on show, and how many there are
     callback look-colour-picked(int);
     callback palette-picked(int);
     callback glow-moved(int, bool);
@@ -1699,6 +2017,7 @@ export component RipperWindow inherits Window {
     callback face-reset();
     callback save-look();
     callback view-mode-picked(int);
+    callback camera-picked(int);
     callback view-grid-toggled();
     callback view-skeleton-toggled();
     callback view-reset();
@@ -1706,8 +2025,10 @@ export component RipperWindow inherits Window {
     callback photo-mode();
     callback armor-toggled(int, bool);
     callback armor-all(bool);
+    callback in-combat-toggled(bool);
     callback outfit-open(length, length);
     callback outfit-helm-toggled(bool);
+    callback back-part-toggled(int, bool);  // a row of back-parts; -1: all of them
     callback light-moved(int, int, bool);   // 0 turn, 1 height, 2 brightness, 3 ambient
     callback light-reset();
     callback moves-toggled(bool);
@@ -1717,6 +2038,7 @@ export component RipperWindow inherits Window {
     callback play-toggled();
     callback frame-moved(int, bool);
     callback open-game11();
+    callback add-to-closet();
     callback dress-opened();
     callback dress-slot-picked(int);
     callback dress-take-off();
@@ -1735,6 +2057,9 @@ export component RipperWindow inherits Window {
     callback dress-look-save();
     callback dress-look-rename();
     callback dress-look-delete();
+    callback emblem-choose();
+    callback emblem-off();
+    callback emblem-reset();
 
     changed page => { if root.page == 4 { root.dress-opened(); } }
     function show-page(p: int) {
@@ -1845,7 +2170,7 @@ export component RipperWindow inherits Window {
                     dots-col: 3;
                     rows: root.pieces;
                     current <=> root.piece;
-                    empty-text: "Pick a character: its equipped pieces show here, resolved to the archive's models";
+                    empty-text: "Pick a character on the left to see what it wears.";
                     activated(i, now) => { root.piece-picked(i); }
                     opened(i) => { root.piece-opened(i); }
                 }
@@ -1884,6 +2209,13 @@ export component RipperWindow inherits Window {
                                 ActionButton { text: "Reset"; enabled: root.dress-slot-changed; clicked => { root.dress-reset-slot(); } }
                                 ActionButton { text: "Reset all"; enabled: root.dress-changed; clicked => { root.dress-reset-all(); } }
                             }
+                            if root.emblem-place : HorizontalLayout {   // guild gear is on: the emblem it shows
+                                spacing: 6px;
+                                alignment: start;
+                                ActionButton { text: "Guild emblem\u{2026}"; clicked => { root.emblem-choose(); } }
+                                ActionButton { text: "Take off"; enabled: root.emblem-set; clicked => { root.emblem-off(); } }
+                                if root.emblem-changed : ActionButton { text: "Reset"; clicked => { root.emblem-reset(); } }
+                            }
                             Caption { height: 18px; text: root.dress-look != "" && root.dress-look-dirty ? "LOOK \u{2022}" : "LOOK"; }
                             ChoiceButton {
                                 text: root.dress-look;
@@ -1910,12 +2242,17 @@ export component RipperWindow inherits Window {
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 8px;
-                            Caption { horizontal-stretch: 1; height: 18px; text: root.dress-label; overflow: elide; }
+                            Caption { horizontal-stretch: 1; height: 28px; text: root.dress-label; overflow: elide; }
                             Text { text: root.dress-channel >= 0 ? "" : root.dress-count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            WikiButton { height: 28px; }
                         }
                         if root.dress-channel < 0 : SearchBox {
                             text <=> root.dress-filter;
                             placeholder: "Search by name or number";
+                            key(e) => {
+                                if e.text == Key.DownArrow { skin-list.from-box(); return accept; }
+                                reject
+                            }
                             edited(t) => { root.dress-filter-edited(t); skin-list.to-top(); }
                         }
                         if root.dress-channel < 0 : HorizontalLayout {
@@ -2006,6 +2343,12 @@ export component RipperWindow inherits Window {
                             ActionButton { text: "Show all"; enabled: root.has-character; clicked => { root.armor-all(true); } }
                             ActionButton { text: "Hide all"; enabled: root.has-character; clicked => { root.armor-all(false); } }
                         }
+                        Check {
+                            text: "In combat";
+                            checked: root.in-combat && root.combat-ok;
+                            enabled: root.combat-ok;
+                            toggled(on) => { root.in-combat-toggled(on); }
+                        }
                         Rectangle { height: 6px; }
                         Caption { height: 18px; text: "OUTFIT (EXPORTED TOO)"; }
                         ChoiceButton {
@@ -2041,19 +2384,50 @@ export component RipperWindow inherits Window {
                         }
                         Rectangle { vertical-stretch: 1; }
                         ActionButton { text: "Show in Game 1:1"; enabled: root.has-character; clicked => { root.open-game11(); } }
+                        ActionButton { text: "Add to closet"; enabled: root.has-character; clicked => { root.add-to-closet(); } }
                         Text {
-                            text: "Builds this character in the Character Creation window, with the game's own shaders.";
+                            text: "Builds this character in the Character Creation window, with the game's own shaders. Its closet keeps looks.";
                             color: Theme.muted;
                             font-size: Theme.small;
                             wrap: word-wrap;
                         }
                     }
                     VLine { }
-                    // Right: moves and pose.
+                    // Right: the back item's parts, moves and pose.
                     VerticalLayout {
                         horizontal-stretch: 1;
                         padding: 12px;
                         spacing: 6px;
+                        if root.back-parts.length > 0 : VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                Caption { height: 18px; horizontal-stretch: 1; text: "BACK ITEM: HIDDEN IN GAME"; }
+                                Check {
+                                    height: 18px;
+                                    text: "All";
+                                    checked: root.back-parts-all;
+                                    toggled(on) => { root.back-part-toggled(-1, on); }
+                                }
+                            }
+                            // Four at most, then it scrolls: the clips below give the room.
+                            ListView {
+                                height: min(4, root.back-parts.length) * 28px;
+                                vertical-scrollbar-policy: as-needed;
+                                horizontal-scrollbar-policy: always-off;
+                                accessible-label: "Parts of the back item the game hides";
+                                for part[i] in root.back-parts : Rectangle {
+                                    height: 28px;
+                                    clip: true;
+                                    Check {
+                                        x: 0;
+                                        text: part.name;
+                                        checked: part.shown;
+                                        toggled(on) => { root.back-part-toggled(i, on); }
+                                    }
+                                }
+                            }
+                            Rectangle { height: 6px; }
+                        }
                         Caption { height: 18px; text: "MOVES"; }
                         // In a layout of its own: a Check is as wide as its text, and would hold the page to that.
                         HorizontalLayout {
@@ -2101,6 +2475,15 @@ export component RipperWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
+                        SoundRow {
+                            on: root.sounds-on;
+                            volume: root.sound-volume;
+                            ground: root.sound-ground;
+                            note: root.sound-note;
+                            toggled => { root.sounds-toggled(); }
+                            volume-moved(v) => { root.sound-volume-moved(v); }
+                            ground-open(x, y) => { root.sound-ground-open(x, y); }
+                        }
                     }
                 }
                 if root.page == 2 : HorizontalLayout {
@@ -2131,6 +2514,12 @@ export component RipperWindow inherits Window {
                             grid := Flickable {
                                 content-width: self.width;
                                 content-height: 16px + ceil(root.look-options.length / grid-box.opt-cols) * root.cell-h;
+                                // The options on show: they are drawn first.
+                                property <int> seen: max(0, floor((-self.content-y - 12px) / root.cell-h)) * grid-box.opt-cols;
+                                property <int> seen-count: (ceil(self.height / root.cell-h) + 1) * grid-box.opt-cols;
+                                init => { root.look-in-view(self.seen, self.seen-count); }
+                                changed seen => { root.look-in-view(self.seen, self.seen-count); }
+                                changed seen-count => { root.look-in-view(self.seen, self.seen-count); }
                                 for opt[i] in root.look-options : Rectangle {
                                     x: 12px + Math.mod(i, grid-box.opt-cols) * root.cell-w;
                                     y: 12px + floor(i / grid-box.opt-cols) * root.cell-h;
@@ -2144,7 +2533,7 @@ export component RipperWindow inherits Window {
                                     accessible-role: button;
                                     accessible-label: opt.label;
                                     accessible-action-default => { root.look-option-picked(i); }
-                                    // The "none" cell has no picture and the others no dash.
+                                    // The "none" cell has no picture; the others have dots until theirs is there.
                                     Image {
                                         x: 4px;
                                         y: 4px;
@@ -2156,7 +2545,7 @@ export component RipperWindow inherits Window {
                                     Text {
                                         y: 4px;
                                         height: parent.height - 30px;
-                                        text: opt.none ? "\u{2013}" : "";
+                                        text: opt.none ? "\u{2013}" : opt.picture.width == 0 ? "\u{2026}" : "";
                                         color: Theme.muted;
                                         font-size: 28px;
                                         horizontal-alignment: center;
@@ -2210,7 +2599,7 @@ export component RipperWindow inherits Window {
                             side-col := VerticalLayout {
                                 padding: 12px;
                                 spacing: 4px;
-                                Caption { height: 20px; text: "COLOURS"; }
+                                Caption { height: 20px; text: "COLORS"; }
                                 for c[i] in root.look-colours : Rectangle {
                                     height: 32px;
                                     border-radius: Theme.radius;
@@ -2291,6 +2680,7 @@ export component RipperWindow inherits Window {
                                     Slider {
                                         horizontal-stretch: 1;
                                         value: root.glow;
+                                        max: 200;
                                         enabled: root.has-character && root.glow-note == "";
                                         tip: "Glow intensity";
                                         moved(v, final) => { root.glow-moved(v, final); }
@@ -2351,6 +2741,9 @@ export component RipperWindow inherits Window {
                 photo => { root.photo-mode(); }
                 weapons: root.preview-weapons;
                 mode-picked(m) => { root.view-mode-picked(m); }
+                camera-shown: true;
+                camera: root.camera;
+                camera-picked(c) => { root.camera-picked(c); }
                 grid-toggled => { root.view-grid-toggled(); }
                 skeleton-toggled => { root.view-skeleton-toggled(); }
                 reset => { root.view-reset(); }
@@ -2360,12 +2753,14 @@ export component RipperWindow inherits Window {
 
         ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
 
-        // Actions and results.
+        // Actions and results. The words have a line of their own: the buttons leave no room for them.
         Rectangle {
-            height: 44px;
+            height: 66px;
             background: Theme.panel;
             HLine { y: 0; }
             HorizontalLayout {
+                y: 0;
+                height: 44px;
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 8px;
@@ -2374,27 +2769,39 @@ export component RipperWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         ActionButton { text: "Open model"; enabled: root.has-character; clicked => { root.open-model(); } }
-                        ActionButton { text: "Save manifest\u{2026}"; enabled: root.has-character; clicked => { root.save-manifest(); } }
-                        ActionButton { text: "Export pieces\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-pieces(); } }
-                        ActionButton { text: "Export character\u{2026}"; primary: true; enabled: root.has-character && !root.busy; clicked => { root.export-character(); } }
-                        VerticalLayout {
-                            alignment: center;
-                            Check { height: 20px; text: "Combine into one file"; checked: root.combine; toggled(on) => { root.combine-toggled(on); } }
-                            Check { height: 20px; text: "Hide body under armor"; enabled: root.combine; checked: root.hide-covered; toggled(on) => { root.hide-covered-toggled(on); } }
+                        ExportButtons {
+                            ready: root.has-character;
+                            busy: root.busy;
+                            combine: root.combine;
+                            hide-covered: root.hide-covered;
+                            save-manifest => { root.save-manifest(); }
+                            pieces => { root.export-pieces(); }
+                            character => { root.export-character(); }
+                            combine-toggled(on) => { root.combine-toggled(on); }
+                            hide-covered-toggled(on) => { root.hide-covered-toggled(on); }
+                            vrchat => { root.export-vrchat(); }
+                            unity => { root.export-unity(); }
+                            print => { root.export-print(); }
                         }
-                        ActionButton { text: "Export for VRChat\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-vrchat(); } }
-                        ActionButton { text: "Export to Unity\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-unity(); } }
                     }
                 }
-                Rectangle { width: 4px; }
-                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy && root.export-jobs.length == 0; }
+                Rectangle { horizontal-stretch: 1; }
                 if root.width >= 1080px : VerticalLayout {   // else the title bar has it
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
                 }
             }
+            HorizontalLayout {
+                y: 43px;
+                height: 20px;
+                padding-left: 14px;
+                padding-right: 14px;
+                StatusLine { text: root.status; busy: root.busy && root.export-jobs.length == 0; }
+            }
         }
     }
+
+    if Wiki.tip : WikiTip { room: root.width; }
 }
 
 // ----------------------------------------------------------------- API keys --
@@ -2426,7 +2833,10 @@ export component KeysWindow inherits Window {
     callback save-key();
     callback rename-key();
     callback remove-key();
+    in property <bool> ask-guild;
+    callback ask-guild-toggled(bool);
     callback close-window();
+    ScaleWatch { }
 
     VerticalLayout {
         HorizontalLayout {
@@ -2469,6 +2879,8 @@ export component KeysWindow inherits Window {
                     ActionButton { text: "Rename"; enabled: root.key >= 0; clicked => { root.rename-key(); } }
                     ActionButton { text: "Remove"; enabled: root.key >= 0; clicked => { root.remove-key(); } }
                 }
+                Rectangle { height: 4px; }
+                Check { text: "Get the guild's emblem when a character wears guild gear"; checked: root.ask-guild; toggled(on) => { root.ask-guild-toggled(on); } }
                 Text {
                     vertical-stretch: 1;
                     text: root.message;
@@ -2598,8 +3010,8 @@ component NewsList inherits Rectangle {
                 Rectangle {
                     x: 8px;
                     y: 4px;
-                    width: 36px;
-                    height: 36px;
+                    width: Drawn.skin;
+                    height: Drawn.skin;
                     border-radius: Theme.radius;
                     background: Theme.raised;
                     clip: true;
@@ -2700,7 +3112,7 @@ component NewsPicture inherits VerticalLayout {
 }
 
 export component WhatsNewWindow inherits Window {
-    title: "What's new";
+    title: "What's new in the update";
     preferred-width: 1080px;
     preferred-height: 700px;
     min-width: 860px;
@@ -2722,6 +3134,7 @@ export component WhatsNewWindow inherits Window {
     in property <bool> busy;
     in property <bool> picked;
     in property <bool> can-open;
+    in property <bool> can-show;           // a map: what changed on it
     in property <string> picked-name;
     in property <string> picked-line;
     in property <string> picked-note;
@@ -2735,10 +3148,16 @@ export component WhatsNewWindow inherits Window {
     callback category-picked(int);
     callback row-picked(int);
     callback open-row(int);
+    callback show-row();
     callback close-window();
+    ScaleWatch { }
     public function list-to-top() { list.to-top(); }
 
     property <bool> both: root.has-before && root.has-now;
+    property <length> detail-w: clamp(root.width * 0.34, 290px, 460px);
+    // A side of a picture's box: C++ makes the pictures to fit it.
+    out property <length> side-box: root.both ? (root.detail-w - 42px) / 2 : min(root.detail-w - 32px, 280px);
+    changed side-box => { Theme.rescaled(); }
 
     VerticalLayout {
         Rectangle {
@@ -2796,7 +3215,7 @@ export component WhatsNewWindow inherits Window {
             }
             if root.has-updates : VLine { }
             if root.has-updates : Rectangle {
-                width: clamp(root.width * 0.34, 290px, 460px);
+                width: root.detail-w;
                 background: Theme.panel;
                 if !root.picked : Text {
                     x: 24px;
@@ -2820,20 +3239,22 @@ export component WhatsNewWindow inherits Window {
                         if root.has-before : NewsPicture {
                             title: "BEFORE";
                             width: root.both ? (side.inner - 10px) / 2 : side.inner;
-                            box: root.both ? (side.inner - 10px) / 2 : min(side.inner, 280px);
+                            box: root.side-box;
                             side: root.before;
                         }
                         if root.has-now : NewsPicture {
                             title: "NOW";
                             width: root.both ? (side.inner - 10px) / 2 : side.inner;
-                            box: root.both ? (side.inner - 10px) / 2 : min(side.inner, 280px);
+                            box: root.side-box;
                             side: root.now;
                         }
                     }
                     if root.picked-note != "" : Text { text: root.picked-note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
                     if root.can-open : HorizontalLayout {
                         alignment: start;
-                        ActionButton { text: "Open in the viewer"; primary: true; clicked => { root.open-row(root.row-at); } }
+                        spacing: 8px;
+                        if root.can-show : ActionButton { text: "Show on the map"; primary: true; clicked => { root.show-row(); } }
+                        ActionButton { text: "Open in the viewer"; primary: !root.can-show; clicked => { root.open-row(root.row-at); } }
                     }
                 }
             }
@@ -2858,10 +3279,34 @@ export component WhatsNewWindow inherits Window {
 
 // ------------------------------------------------------- Character Creation --
 
+// A window with undo and redo on the keyboard. What has the keyboard inside it gets a key first: a text field's own
+// Ctrl+Z and Ctrl+Y are its own.
+component UndoWindow inherits Window {
+    in property <bool> typing-a-name;      // in a field that lets Ctrl+Shift+Z through
+    callback undo-key();
+    callback redo-key();
+    public function focus-window() { window-keys.focus(); }
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        focus-gained(r) => { KeysAt.button = false; }   // also of a button that is gone
+        key-pressed(e) => {
+            if !e.modifiers.control || e.modifiers.alt { return reject; }
+            if e.text == "y" || e.text == "Y" { root.redo-key(); return accept; }
+            if e.modifiers.shift && (e.text == "Z" || e.text == "z") {
+                if !root.typing-a-name { root.redo-key(); }
+                return accept;
+            }
+            if e.text == "z" || e.text == "Z" { root.undo-key(); return accept; }
+            return reject;
+        }
+        @children
+    }
+}
+
 // The Character Creation editor (castlemist/ui/char_creator.h): a playable race and its
 // 13 equipment slots on the left, the character in a 3D pane of its own with its clips
 // under it, and on the right the slot on show or the meshes.
-export component CharEditorWindow inherits Window {
+export component CharEditorWindow inherits UndoWindow {
     title: "Character Creation";
     preferred-width: 1360px;
     preferred-height: 820px;
@@ -2879,10 +3324,32 @@ export component CharEditorWindow inherits Window {
     in property <bool> playing;
     in property <int> frame;
     in property <int> frame-count: 1;
+    // The sounds of its moves; on, volume and ground are the same in every window.
+    in property <bool> sounds-on;
+    in property <int> sound-volume: 50;
+    in property <string> sound-ground: "Dirt";
+    in property <string> sound-note;
+    callback sounds-toggled();
+    callback sound-volume-moved(int);
+    callback sound-ground-open(length, length);
     in property <string> frame-text;
     in property <int> speed: 100;          // percent, 0..400
+    in property <bool> ground;             // the character stands on a sloping ground
+    in property <int> ground-slope;
+    in property <int> ground-turn;
+    in property <int> ground-step;
+    in property <bool> combat-ok;          // something it wears looks otherwise in a fight
+    in property <bool> in-combat;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <string> undo-tip;         // "Undo: Chest armor (Ctrl+Z)"
+    in property <string> redo-tip;
+    property <string> tip;                 // of the button under the pointer, "" for none
+    property <length> tip-x;
+    property <length> tip-y;
     // The 3D pane
     in property <int> view-mode: 4;
+    in property <int> camera: 1;
     in property <bool> view-grid;
     in property <bool> view-skeleton;
     in property <bool> grid-ok;
@@ -2893,7 +3360,33 @@ export component CharEditorWindow inherits Window {
     out property <length> host-w: preview.host-w;
     out property <length> host-h: preview.host-h;
     // Slots
-    in-out property <int> page: 2;         // 0 the slot, 1 the meshes, 2 the wardrobe, 3 the face
+    in-out property <int> page: 2;         // 0 the slot, 1 the meshes, 2 the wardrobe, 3 the face, 4 the closet, 5 the moves
+    in property <int> weapon-set;          // the one in the hands: 0 set 1, 1 set 2, 2 and 3 under water
+    in property <[bool]> weapon-sets;      // which of them have weapons
+    callback weapon-set-picked(int);
+    // Poses, and the round pad (MovePadView)
+    in property <[string]> poses;
+    in property <int> pose: -1;
+    in property <bool> moving;
+    in property <string> move-note;        // while there is no pad
+    callback pose-picked(int);
+    callback move-toggled();
+    // The exports: the Ripper's
+    in-out property <bool> export-open;
+    in property <[ExportJobRow]> export-jobs;
+    in property <bool> export-busy;
+    in property <bool> combine;
+    in property <bool> hide-covered;
+    in property <string> export-note;      // what the character has that no file gets
+    callback export-cancel(int);
+    callback save-manifest();
+    callback export-pieces();
+    callback export-character();
+    callback combine-toggled(bool);
+    callback hide-covered-toggled(bool);
+    callback export-vrchat();
+    callback export-unity();
+    callback export-print();
     in property <[TableRow]> slots;
     in-out property <int> slot: -1;
     in property <string> slot-name;
@@ -2902,6 +3395,7 @@ export component CharEditorWindow inherits Window {
     in-out property <string> source;
     in property <string> note;
     in property <string> wield-name;
+    in property <string> version-name;     // of a weapon with more than one version, "" for the others
     in property <string> socket-name;
     in property <string> grip-name;
     in property <bool> item-pose: true;
@@ -2914,13 +3408,25 @@ export component CharEditorWindow inherits Window {
     in property <string> skins-count;
     in property <bool> outfit-headgear;    // the Outfit slot, and the outfit worn has a hat or helm
     in property <bool> outfit-headgear-on: true;
+    in-out property <bool> link-open;      // the row to paste a wardrobe link in
+    in-out property <string> wardrobe-link;
+    in property <string> link-note;        // what of the link is not on
+    in property <bool> piece-can-hide;     // the slot holds a piece the game can hide
+    in property <bool> piece-seen: true;
+    in property <string> piece-seen-text: "Show this piece";
     // The face
     in property <[FaceSlider]> face-sliders;
+    in-out property <bool> code-open;      // the row to paste a face code in
+    in-out property <string> face-code;
     // Colours
     in property <color> piece-swatch;
     in property <bool> piece-set;
     in property <color> skin-swatch;
     in property <bool> skin-set;
+    // The guild emblem
+    in property <bool> emblem-place;       // something worn shows one
+    in property <bool> emblem-set;
+    in property <image> emblem-picture;
     // Base meshes
     in property <[TableRow]> draws;
     in-out property <int> draw: -1;
@@ -2932,7 +3438,16 @@ export component CharEditorWindow inherits Window {
     callback play-toggled();
     callback frame-moved(int, bool);
     callback speed-moved(int, bool);
+    callback ground-toggled();
+    callback ground-moved(int, int, int);   // slope, turn, step
+    callback in-combat-toggled();
     callback view-mode-picked(int);
+    callback camera-picked(int);
+    callback page-shown(int);
+    changed page => {
+        if KeysAt.tab-pressed { KeysAt.tab-pressed = false; } else { root.focus-window(); }   // what had them may be gone
+        root.page-shown(root.page);
+    }
     callback view-grid-toggled();
     callback view-skeleton-toggled();
     callback photo-mode();
@@ -2947,7 +3462,12 @@ export component CharEditorWindow inherits Window {
     callback skin-picked(int);
     callback skins-get-names();
     callback outfit-headgear-toggled(bool);
+    callback wardrobe-link-use();
+    callback wardrobe-link-copy();
+    callback from-npc();
+    callback piece-seen-toggled(bool);
     callback wield-open(length, length);
+    callback version-open(length, length);
     callback socket-open(length, length);
     callback grip-open(length, length);
     callback item-pose-toggled(bool);
@@ -2955,12 +3475,39 @@ export component CharEditorWindow inherits Window {
     callback piece-reset();
     callback skin-colour();
     callback skin-reset();
+    callback emblem-choose();
+    callback emblem-off();
     callback face-slider-moved(int, int, bool);
     callback face-reset();
+    callback face-code-use();
+    callback face-code-file();
+    callback face-code-copy();
     callback draw-toggled(int);
     callback show-all();
     callback flip();
+    callback random(int);                  // 0 armor, 1 weapons, 2 the look, 3 dyes
+    callback dye-helper();
     callback close-window();
+    ScaleWatch { }
+
+    callback undo();
+    callback redo();
+    undo-key => { root.undo(); }
+    redo-key => { root.redo(); }
+    // From a text field, or one that is gone, back to the window: Ctrl+Z is the character's again.
+    // A list and a button pass that on, so they keep the keys.
+    public function take-keys() { if !KeysAt.button { root.focus-window(); } }
+    typing-a-name: Closet.naming != 0;
+    property <int> naming: Closet.naming;
+    changed naming => { if root.naming == 0 { root.take-keys(); } }
+    changed link-open => { if !root.link-open { root.take-keys(); } }
+    changed code-open => { if !root.code-open { root.take-keys(); } }
+
+    function point(text: string, x: length, y: length) {
+        root.tip = text;
+        root.tip-x = x;
+        root.tip-y = y;
+    }
 
     VerticalLayout {
         HorizontalLayout {
@@ -2993,12 +3540,43 @@ export component CharEditorWindow inherits Window {
                     empty-text: "Build a race first";
                     activated(i, now) => { root.slot-picked(i); }
                 }
+                Caption { height: 18px; text: "WEAPONS IN THE HANDS"; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for name[i] in ["Set 1", "Set 2", "Water 1", "Water 2"] : VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        ToolButton {
+                            text: name;
+                            tip: root.weapon-sets[i] ? name : name + ", empty";
+                            enabled: root.live;
+                            checked: root.live && root.weapon-set == i;
+                            clicked => { root.weapon-set-picked(i); }
+                        }
+                        // Under a set that has weapons.
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle { width: 18px; height: 2px; border-radius: 1px; background: root.live && root.weapon-sets[i] ? Theme.muted : transparent; }
+                        }
+                    }
+                }
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
                     Rectangle { width: 28px; height: 28px; border-radius: Theme.radius; border-width: 1px; border-color: Theme.hairline; background: root.skin-set ? root.skin-swatch : transparent; }
                     ActionButton { text: "Skin tone..."; enabled: root.live; clicked => { root.skin-colour(); } }
                     ActionButton { text: "Reset"; enabled: root.skin-set; clicked => { root.skin-reset(); } }
+                }
+                // Guild gear is on: the emblem it shows.
+                if root.emblem-place : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Rectangle {
+                        width: 28px; height: 28px; border-radius: Theme.radius; border-width: 1px; border-color: Theme.hairline;
+                        Image { width: Drawn.emblem; height: Drawn.emblem; source: root.emblem-picture; image-fit: contain; }
+                    }
+                    ActionButton { text: "Guild emblem..."; clicked => { root.emblem-choose(); } }
+                    ActionButton { text: "Take off"; enabled: root.emblem-set; clicked => { root.emblem-off(); } }
                 }
             }
             VLine { }
@@ -3019,6 +3597,9 @@ export component CharEditorWindow inherits Window {
                     busy: root.preview-busy;
                     note: root.preview-note;
                     mode-picked(m) => { root.view-mode-picked(m); }
+                    camera-shown: true;
+                    camera: root.camera;
+                    camera-picked(c) => { root.camera-picked(c); }
                     grid-toggled => { root.view-grid-toggled(); }
                     skeleton-toggled => { root.view-skeleton-toggled(); }
                     reset => { root.view-reset(); }
@@ -3036,7 +3617,7 @@ export component CharEditorWindow inherits Window {
                         ChoiceButton {
                             horizontal-stretch: 1;
                             text: root.clip-name;
-                            placeholder: "Pick a clip";
+                            placeholder: root.moving ? "Moving with the round pad" : "Pick a clip";
                             enabled: root.live;
                             tip: "Clip";
                             open(x, y) => { root.clip-open(x, y); }
@@ -3054,6 +3635,28 @@ export component CharEditorWindow inherits Window {
                             }
                         }
                         Text { width: 34px; text: (root.speed / 100) + "x"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        ToolButton {
+                            glyph: VGlyph.ground;
+                            text: root.width < 1240px ? "" : "Ground";
+                            tip: "Ground: tilt the ground, and the feet stand on it as in the game";
+                            enabled: root.live;
+                            checked: root.live && root.ground;
+                            clicked => { root.ground-toggled(); }
+                        }
+                        ToolButton {
+                            glyph: VGlyph.combat;
+                            text: root.width < 1240px ? "" : "In combat";
+                            tip: root.combat-ok ? "In combat: the armor opens and glows as in a fight" : "In combat: nothing worn here changes in a fight";
+                            enabled: root.combat-ok;
+                            checked: root.combat-ok && root.in-combat;
+                            clicked => { root.in-combat-toggled(); }
+                        }
+                    }
+                    if root.live && root.ground : GroundSliders {
+                        slope: root.ground-slope;
+                        turn: root.ground-turn;
+                        step: root.ground-step;
+                        moved(slope, turn, step) => { root.ground-moved(slope, turn, step); }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -3074,19 +3677,40 @@ export component CharEditorWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
+                    SoundRow {
+                        on: root.sounds-on;
+                        volume: root.sound-volume;
+                        ground: root.sound-ground;
+                        note: root.sound-note;
+                        toggled => { root.sounds-toggled(); }
+                        volume-moved(v) => { root.sound-volume-moved(v); }
+                        ground-open(x, y) => { root.sound-ground-open(x, y); }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "Random"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        TippedButton { text: "Armor"; tip: "Random armor, or another outfit when one is on"; enabled: root.live; clicked => { root.random(0); } pointed(t, x, y) => { root.point(t, x, y); } }
+                        TippedButton { text: "Weapons"; tip: "Random weapons that go together"; enabled: root.live; clicked => { root.random(1); } pointed(t, x, y) => { root.point(t, x, y); } }
+                        TippedButton { text: "Look"; tip: "Random face, hair, colors and body type"; enabled: root.live; clicked => { root.random(2); } pointed(t, x, y) => { root.point(t, x, y); } }
+                        TippedButton { text: "Dyes"; tip: "Random dyes on what is worn"; enabled: root.live; clicked => { root.random(3); } pointed(t, x, y) => { root.point(t, x, y); } }
+                        TippedButton { text: "Dye helper"; tip: "One set of dyes for all pieces, and dyes by color"; enabled: root.live; clicked => { root.dye-helper(); } pointed(t, x, y) => { root.point(t, x, y); } }
+                    }
                 }
             }
             VLine { }
             // Right: the slot on show, or the meshes.
             VerticalLayout {
-                width: 340px;
+                width: 356px;
                 HorizontalLayout {
                     alignment: start;
-                    padding-left: 8px;
-                    PageTab { text: "Wardrobe"; active: root.page == 2; clicked => { root.page = 2; } }
-                    PageTab { text: "Slot"; active: root.page == 0; clicked => { root.page = 0; } }
-                    PageTab { text: "Face"; active: root.page == 3; clicked => { root.page = 3; } }
-                    PageTab { text: "Meshes"; active: root.page == 1; clicked => { root.page = 1; } }
+                    padding-left: 6px;
+                    PageTab { side: 8px; text: "Wardrobe"; active: root.page == 2; clicked => { root.page = 2; } }
+                    PageTab { side: 8px; text: "Closet"; active: root.page == 4; clicked => { root.page = 4; } }
+                    PageTab { side: 8px; text: "Slot"; active: root.page == 0; clicked => { root.page = 0; } }
+                    PageTab { side: 8px; text: "Face"; active: root.page == 3; clicked => { root.page = 3; } }
+                    PageTab { side: 8px; text: "Moves"; active: root.page == 5; clicked => { root.page = 5; } }
+                    PageTab { side: 8px; text: "Meshes"; active: root.page == 1; clicked => { root.page = 1; } }
                 }
                 HLine { }
                 if root.page == 0 : VerticalLayout {
@@ -3107,7 +3731,7 @@ export component CharEditorWindow inherits Window {
                         TextField {
                             horizontal-stretch: 1;
                             text <=> root.source;
-                            placeholder: "An id or a chat link";
+                            placeholder: "A number or a chat link";
                             edited(t) => { root.source-edited(t); }
                         }
                     }
@@ -3118,10 +3742,11 @@ export component CharEditorWindow inherits Window {
                         ActionButton { text: "<"; enabled: root.live && root.slot >= 0; clicked => { root.step(-1); } }
                         ActionButton { text: ">"; enabled: root.live && root.slot >= 0; clicked => { root.step(1); } }
                         ActionButton { text: "Remove"; enabled: root.live && root.slot >= 0; clicked => { root.remove-piece(); } }
+                        WikiButton { height: 28px; }
                     }
                     Text { text: root.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
                     Rectangle { height: 4px; }
-                    Caption { height: 18px; text: "COLOUR (NOT EXPORTED)"; }
+                    Caption { height: 18px; text: "COLOR (NOT EXPORTED)"; }
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: start;
@@ -3133,6 +3758,7 @@ export component CharEditorWindow inherits Window {
                         spacing: 6px;
                         padding-top: 4px;
                         Caption { height: 18px; text: "HOW IT IS WORN"; }
+                        if root.version-name != "" : ChoiceButton { text: root.version-name; tip: "Version of this weapon"; open(x, y) => { root.version-open(x, y); } }
                         ChoiceButton { text: root.wield-name; tip: "Held or stowed"; open(x, y) => { root.wield-open(x, y); } }
                         ChoiceButton { text: root.socket-name; placeholder: "Character bone: automatic"; tip: "Character bone"; open(x, y) => { root.socket-open(x, y); } }
                         ChoiceButton { text: root.grip-name; placeholder: "Item bone: automatic"; tip: "Item bone"; open(x, y) => { root.grip-open(x, y); } }
@@ -3145,12 +3771,34 @@ export component CharEditorWindow inherits Window {
                     spacing: 8px;
                     HorizontalLayout {
                         spacing: 8px;
-                        Caption { horizontal-stretch: 1; height: 18px; text: root.slot-name == "" ? "PICK A SLOT ON THE LEFT" : root.slot-name; }
+                        alignment: start;
+                        ActionButton { text: "Open wardrobe link..."; clicked => { root.link-open = !root.link-open; } }
+                        ActionButton { text: "Copy wardrobe link"; enabled: root.live; clicked => { root.wardrobe-link-copy(); } }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton { text: "From an NPC..."; accessible-description: "Opens the NPC catalogue: pick one and press Wear this look"; clicked => { root.from-npc(); } }
+                    }
+                    if root.link-open : HorizontalLayout {
+                        spacing: 8px;
+                        TextField { horizontal-stretch: 1; text <=> root.wardrobe-link; placeholder: "Paste a link: [&D...]"; }
+                        ActionButton { text: "Use"; primary: true; enabled: root.wardrobe-link != ""; clicked => { root.wardrobe-link-use(); } }
+                    }
+                    if root.link-note != "" : Text { text: root.link-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Caption { horizontal-stretch: 1; height: 28px; text: root.slot-name == "" ? "PICK A SLOT ON THE LEFT" : root.slot-name; }
                         Text { text: root.skins-count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        WikiButton { height: 28px; }
                     }
                     SearchBox {
                         text <=> root.skin-filter;
                         placeholder: "Search by name or number";
+                        key(e) => {
+                            if e.text == Key.DownArrow { skins-list.from-box(); return accept; }
+                            if e.modifiers.control && e.modifiers.shift && (e.text == "Z" || e.text == "z") { return accept; }
+                            return reject;
+                        }
                         edited(t) => { root.skin-filter-edited(t); }
                     }
                     if root.skins-note != "" : Text { text: root.skins-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
@@ -3158,26 +3806,106 @@ export component CharEditorWindow inherits Window {
                         alignment: start;
                         ActionButton { text: "Download names"; clicked => { root.skins-get-names(); } }
                     }
+                    if root.piece-can-hide : Check {
+                        text: root.piece-seen-text;
+                        checked: root.piece-seen;
+                        toggled(on) => { root.piece-seen-toggled(on); }
+                    }
                     if root.outfit-headgear : Check {
                         text: "Show the outfit's headgear";
                         checked: root.outfit-headgear-on;
                         toggled(on) => { root.outfit-headgear-toggled(on); }
                     }
-                    SkinList {
+                    skins-list := SkinList {
                         vertical-stretch: 1;
                         rows: root.skins;
                         empty-text: root.skins-empty;
                         picked(i) => { root.skin-picked(i); }
                     }
                 }
+                if root.page == 4 : ClosetPage { vertical-stretch: 1; }
+                if root.page == 3 : VerticalLayout {
+                    padding: 12px;
+                    padding-bottom: 6px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        ActionButton { text: "Open face code..."; clicked => { root.code-open = !root.code-open; } }
+                        ActionButton { text: "Copy face code"; enabled: root.live; clicked => { root.face-code-copy(); } }
+                    }
+                    if root.code-open : TextField { text <=> root.face-code; placeholder: "Paste a code: CFP1-..."; }
+                    if root.code-open : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        ActionButton { text: "Use"; primary: true; enabled: root.face-code != ""; clicked => { root.face-code-use(); } }
+                        ActionButton { text: "From a file..."; clicked => { root.face-code-file(); } }
+                    }
+                }
+                if root.page == 3 : HLine { }
                 if root.page == 3 : FaceSliderList {
                     vertical-stretch: 1;
                     sliders: root.face-sliders;
                     name-w: 132px;
                     side: 12px;
-                    empty-text: root.live ? "This archive has no face sliders for this race." : "Build a race first.";
+                    empty-text: root.live ? "The game has no face sliders for this race." : "Build a race first.";
                     moved(i, v, final) => { root.face-slider-moved(i, v, final); }
                     reset => { root.face-reset(); }
+                }
+                // In a low window it scrolls by the wheel and the bar: a drag is the pad's.
+                if root.page == 5 : Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    moves := Flickable {
+                        interactive: false;
+                        content-width: self.width;
+                        content-height: moves-col.preferred-height;
+                        moves-col := VerticalLayout {
+                            y: 0px;
+                            width: parent.width;
+                            alignment: start;
+                            padding: 12px;
+                            spacing: 8px;
+                            Caption { height: 18px; text: "POSES"; }
+                            if root.poses.length == 0 : Text { text: "Build a race first."; color: Theme.muted; font-size: Theme.small; }
+                            Rectangle {
+                                height: ceil(root.poses.length / 3) * 30px;
+                                for name[i] in root.poses : ToolButton {
+                                    x: Math.mod(i, 3) * parent.width / 3;
+                                    y: floor(i / 3) * 30px;
+                                    width: parent.width / 3 - 4px;
+                                    text: name;
+                                    enabled: root.live;
+                                    checked: root.pose == i;
+                                    clicked => { root.pose-picked(i); }
+                                }
+                            }
+                            Caption { height: 18px; text: "WALK AND RUN"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton { text: root.moving ? "Stop" : "Start"; primary: !root.moving; enabled: root.live; clicked => { root.move-toggled(); } }
+                                if MovePadView.has-stances : ChoiceButton {
+                                    horizontal-stretch: 1;
+                                    text: MovePadView.stance;
+                                    tip: "What it moves like: each weapon has steps of its own";
+                                    open(x, y) => { MovePadView.stance-open(x, y); }
+                                }
+                                if !MovePadView.has-stances : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if !MovePadView.shown : Text { text: root.moving ? root.move-note : "The character walks and runs where you point, also while you change its clothes."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            if MovePadView.shown : HorizontalLayout {
+                                alignment: center;
+                                RoundPad { width: clamp(root.height - 470px, 170px, 332px); }   // a low window: a small pad
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> moves.content-y;
+                        content-height: moves.content-height;
+                        visible-height: moves.height;
+                    }
                 }
                 if root.page == 1 : VerticalLayout {
                     vertical-stretch: 1;
@@ -3204,6 +3932,36 @@ export component CharEditorWindow inherits Window {
                 }
             }
         }
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+        if root.export-open : Rectangle {
+            background: Theme.panel;
+            HLine { y: 0; }
+            VerticalLayout {
+                padding-top: 7px;
+                padding-bottom: 7px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: start;
+                    ExportButtons {
+                        ready: root.live;
+                        busy: root.export-busy;
+                        combine: root.combine;
+                        hide-covered: root.hide-covered;
+                        save-manifest => { root.save-manifest(); }
+                        pieces => { root.export-pieces(); }
+                        character => { root.export-character(); }
+                        combine-toggled(on) => { root.combine-toggled(on); }
+                        hide-covered-toggled(on) => { root.hide-covered-toggled(on); }
+                        vrchat => { root.export-vrchat(); }
+                        unity => { root.export-unity(); }
+                        print => { root.export-print(); }
+                    }
+                }
+                if root.export-note != "" : Text { text: root.export-note; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+            }
+        }
         Rectangle {
             height: 44px;
             background: Theme.panel;
@@ -3215,9 +3973,28 @@ export component CharEditorWindow inherits Window {
                 StatusLine { horizontal-stretch: 1; text: root.status; }
                 VerticalLayout {
                     alignment: center;
+                    TippedButton { text: "Undo"; tip: root.undo-tip; enabled: root.can-undo; clicked => { root.undo(); } pointed(t, x, y) => { root.point(t, x, y); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TippedButton { text: "Redo"; tip: root.redo-tip; enabled: root.can-redo; clicked => { root.redo(); } pointed(t, x, y) => { root.point(t, x, y); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton { text: root.export-open ? "Hide exports" : "Export\u{2026}"; enabled: root.live || root.export-open; clicked => { root.export-open = !root.export-open; } }
+                }
+                VerticalLayout {
+                    alignment: center;
                     ActionButton { text: "Done"; clicked => { root.close-window(); } }
                 }
             }
         }
     }
+
+    // The two 3D views of a comparison begin under it (closet_panel.cpp).
+    if Closet.comparing : ClosetNames { x: root.host-x; y: root.host-y; width: root.host-w; height: 26px; }
+
+    // Over its button: the 3D view above would cover it higher up, being a window of its own.
+    if root.tip != "" : TipBox { text: root.tip; x: min(root.tip-x, root.width - self.width - 8px); y: root.tip-y - 30px; }
+    if Wiki.tip : WikiTip { room: root.width; }
 }

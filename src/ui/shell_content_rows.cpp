@@ -13,8 +13,10 @@
 
 #include "castlemist/extract/content_types.h"
 #include "castlemist/format/chat_link.h"
+#include "castlemist/format/content_fields.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/content_text_names.h"
+#include "castlemist/format/content_type_names.h"
 #include "castlemist/format/portal_manifest.h"
 #include "castlemist/ui/shell_portal.h"
 
@@ -111,25 +113,8 @@ ContentTarget content_target(const ContentDb& db, const ContentKey& from, const 
 // ----------------------------------------------------------------- names --
 
 ContentTypeName content_type_label(uint32_t type) {
-    // Names this project measured (docs/research/gw2-skill-effects.md,
-    // gw2-armor-skins-and-dyes.md, format/content_map.h, npc/catalogue.cpp).
-    switch (type) {
-    case 9: return {"Color", true, true};
-    case 65: return {"Skill Bar", true, true};
-    case 67: return {"Character", true, true};
-    case 147: return {"Color Palette", true, true};
-    case 183: return {"Effect", true, true};
-    case 240: return {"Container Contents", true, true};
-    case 302: return {"Mount Skin", true, true};
-    case 377: return {"Skill Fact", true, true};
-    default: break;
-    }
-    if (const char* s = content_type_name(type)) {
-        // This one comes from another tool's list; no check of ours backs it.
-        const bool proven = type != 12;
-        return {s, true, proven};
-    }
-    return {"Type " + std::to_string(type), false, false};
+    const cs::ContentTypeName* n = cs::find_content_type_name(type);
+    return {cs::content_type_label(type), n != nullptr, n && n->proven};
 }
 
 std::string content_code_name(const cntc::Object& o) {
@@ -273,62 +258,6 @@ std::string content_object_note(const ContentDb& db, const ContentKey& k) {
 
 namespace {
 
-/// A number whose place in the object, and so its meaning, is known.
-struct Known {
-    uint32_t field;
-    const char* label;
-    std::string note;
-    bool proven;
-};
-
-/// "CraftingMaterial" reads "Crafting material".
-std::string enum_note(const char* s) {
-    if (!s) return "Not a value we know";
-    std::string out;
-    for (const char* c = s; *c; ++c) {
-        if (c != s && *c >= 'A' && *c <= 'Z') {
-            out += ' ';
-            out += static_cast<char>(*c - 'A' + 'a');
-        } else {
-            out += *c;
-        }
-    }
-    return out;
-}
-
-std::vector<Known> known_numbers(const cntc::Pack& p, const cntc::Object& o) {
-    std::vector<Known> out;
-    const uint32_t size = o.end - o.begin;
-    const auto has = [&](uint32_t f) { return f + 4 <= size; };
-    const auto v = [&](uint32_t f) { return p.u32(o, f); };
-    if (o.type == cs::CONTENT_TYPE_ITEMS) {
-        if (has(44)) out.push_back({44, "Item type", enum_note(cs::to_string(static_cast<cs::ItemType>(v(44)))), true});
-        if (has(96)) out.push_back({96, "Rarity", enum_note(cs::to_string(static_cast<cs::ItemRarity>(v(96)))), true});
-        if (has(116)) out.push_back({116, "Level", "", true});
-        if (has(44) && v(44) == static_cast<uint32_t>(cs::ItemType::Armor)) {
-            if (has(184)) out.push_back({184, "Armor slot", enum_note(cs::to_string(static_cast<cs::ArmorSlot>(v(184)))), true});
-            if (has(280))
-                out.push_back({280, "Armor weight", enum_note(cs::to_string(static_cast<cs::ArmorWeightClass>(v(280)))), true});
-        }
-    }
-    if (o.type == cs::CONTENT_TYPE_SKINS && has(128)) {
-        // docs/research/gw2-armor-skins-and-dyes.md: the numbers are the item types'.
-        out.push_back({128, "Skin type", enum_note(cs::to_string(static_cast<cs::ItemType>(v(128)))), true});
-        if (v(128) == static_cast<uint32_t>(cs::ItemType::Armor)) {
-            for (const cntc::Ref& r : o.refs) {
-                if (r.field != 136 || r.external || r.target_offset < o.begin || r.target_offset >= o.end) continue;
-                const uint32_t look = r.target_offset - o.begin;   // the appearance block
-                if (has(look + 48))
-                    out.push_back({look + 48, "Armor slot", enum_note(cs::to_string(static_cast<cs::ArmorSlot>(v(look + 48)))), true});
-                if (has(look + 52))
-                    out.push_back({look + 52, "Armor weight",
-                                   enum_note(cs::to_string(static_cast<cs::ArmorWeightClass>(v(look + 52)))), true});
-            }
-        }
-    }
-    return out;
-}
-
 /// What is known about a file slot's use. The label is about the use; what the file is
 /// comes from the file itself, in the shell.
 struct SlotLabel {
@@ -338,17 +267,15 @@ struct SlotLabel {
 SlotLabel file_label(uint32_t type, uint32_t field, uint32_t variants) {
     std::string s = cs::asset_ref_label(type, field);
     if (s == "model variant" && (field - cs::kSkinVariantFileOffset) / 32 >= variants) s = "file ref";
-    if (s == "file ref") return {"Field +" + std::to_string(field), true};
+    if (s == "file ref") {
+        const char* known = cs::content_file_field(type, field);
+        return {known ? known : "Field +" + std::to_string(field), true};
+    }
     std::string t = s;
     t[0] = static_cast<char>(t[0] >= 'a' && t[0] <= 'z' ? t[0] - 32 : t[0]);
     // Some maps hold a sound script in these slots, so the label is only the usual use.
     const bool proven = type != cs::CONTENT_TYPE_MAPS || field < 72 || field == 104;
     return {t, proven};
-}
-
-SlotLabel link_label(uint32_t type, uint32_t field) {
-    if (type == cs::CONTENT_TYPE_ITEMS && field == 176) return {"Skin", true};
-    return {"Field +" + std::to_string(field), true};
 }
 
 std::string join_folder(const ContentDb& db, uint32_t index, bool& codes) {
@@ -436,14 +363,51 @@ std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const Conte
     fact("Content file", p.file_id ? std::to_string(p.file_id) : std::string("not known"),
          number(size) + " bytes at " + number(o.begin));
 
-    // Numbers with a known place.
-    const std::vector<Known> known = known_numbers(p, o);
-    if (!known.empty()) {
-        head("Values");
-        for (const Known& n : known) {
-            fact(n.label, std::to_string(p.u32(o, n.field)), n.note, n.proven);
-            use(n.field, 4);
+    const auto link_row = [&](std::string label, const cntc::Ref& ref) {
+        const ContentTarget t = content_target(db, k, ref);
+        Row r{Row::Kind::Object, std::move(label)};
+        switch (t.state) {
+        case ContentTarget::State::Object:
+        case ContentTarget::State::Inside:
+            r.target = t.key;
+            r.link = true;
+            r.value = std::to_string(content_id(db, t.key).value);
+            if (t.inside) r.note = "Points inside it, at +" + std::to_string(t.inside);
+            break;
+        case ContentTarget::State::Waiting:
+            r.value = "…";
+            r.note = "In a content file that is still being read";
+            break;
+        case ContentTarget::State::Missing:
+            r.value = "Not found";
+            r.note = ref.external && !db.all_listed ? "In another content file. Use File > Build Index DB first."
+                                                    : "No object is there";
+            break;
         }
+        return r;
+    };
+
+    // The fields we know.
+    const cs::ContentFieldValues fields = cs::read_content_fields(p, o, [&](const cntc::Ref& ref) {
+        const ContentTarget t = content_target(db, k, ref);
+        return t.state == ContentTarget::State::Object ? std::pair{db.pack(t.key.pack), db.object(t.key)}
+                                                       : std::pair<const cntc::Pack*, const cntc::Object*>{};
+    });
+    for (const auto& [place, bytes] : fields.known) use(place, bytes);
+    if (!fields.rows.empty() && fields.rows.front().kind != cs::ContentFieldValue::Kind::Head) head("Values");
+    for (const cs::ContentFieldValue& f : fields.rows) {
+        using Kind = cs::ContentFieldValue::Kind;
+        if (f.kind == Kind::Head) {
+            head(f.label);
+            continue;
+        }
+        Row r = f.kind == Kind::Link ? link_row(f.label, f.link) : Row{Row::Kind::Fact, f.label, f.value};
+        if (!f.note.empty()) r.note = r.note.empty() ? f.note : f.note + " · " + r.note;
+        r.proven = f.proven && (f.kind != Kind::Link || r.link);   // a link's name was checked with what it leads to
+        r.text = f.text;
+        r.label_text = f.label_text;
+        if (r.text) r.value = "…";
+        out.push_back(std::move(r));
     }
 
     if (!o.files.empty()) {
@@ -479,43 +443,13 @@ std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const Conte
     std::vector<Row> links;
     std::vector<std::pair<uint32_t, Row>> rest;   // {place, row}: everything not understood
     for (const cntc::Ref& ref : o.refs) {
+        if (ref.field / 4 < used.size() && used[ref.field / 4]) continue;
         const ContentTarget t = content_target(db, k, ref);
-        SlotLabel l = link_label(o.type, ref.field);
-        if (l.text == "Skin") {   // the place is the usual one: the object there has the last word
-            const cntc::Object* there = t.state == ContentTarget::State::Object ? db.object(t.key) : nullptr;
-            if (!there) l.proven = false;
-            else if (there->type != cs::CONTENT_TYPE_SKINS) l.text = "Field +" + std::to_string(ref.field);
-        }
-        Row r{Row::Kind::Object, l.text};
-        r.proven = l.proven;
         use_slot(ref.field);
-        if (t.state == ContentTarget::State::Inside && t.key == k) {
-            r.kind = Row::Kind::Unknown;
-            r.label = "+" + std::to_string(ref.field);
-            r.value = "Points to +" + std::to_string(t.inside);
-            r.note = "A place in this same object";
-            rest.emplace_back(ref.field, std::move(r));
-            continue;
-        }
-        switch (t.state) {
-        case ContentTarget::State::Object:
-        case ContentTarget::State::Inside:
-            r.target = t.key;
-            r.link = true;
-            r.value = std::to_string(content_id(db, t.key).value);
-            if (t.inside) r.note = "Points inside it, at +" + std::to_string(t.inside);
-            break;
-        case ContentTarget::State::Waiting:
-            r.value = "…";
-            r.note = "In a content file that is still being read";
-            break;
-        case ContentTarget::State::Missing:
-            r.value = "Not found";
-            r.note = ref.external && !db.all_listed ? "In another content file. Use File > Build Index DB first."
-                                                    : "No object is there";
-            break;
-        }
-        links.push_back(std::move(r));
+        if (t.state == ContentTarget::State::Inside && t.key == k)
+            rest.emplace_back(ref.field, Row{Row::Kind::Unknown, "+" + std::to_string(ref.field), "Points to +" + std::to_string(t.inside),
+                                             "A place in this same object"});
+        else links.push_back(link_row("Field +" + std::to_string(ref.field), ref));
     }
     if (!links.empty()) {
         head("Links to other objects");
@@ -524,6 +458,7 @@ std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const Conte
 
     bool text_head = false;
     for (const auto& [field, s] : o.strings) {
+        if (field / 4 < used.size() && used[field / 4]) continue;
         use_slot(field);
         if (s.empty() || is_content_slug(s)) continue;
         if (!text_head) head("Text");
@@ -569,6 +504,27 @@ std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const Conte
             out.push_back({Row::Kind::Unknown, "", number(left_out) + " more values", "Left out here. The Hex tab shows every byte."});
     }
     return out;
+}
+
+std::vector<uint32_t> put_content_texts(std::vector<ContentFieldRow>& rows, const ContentTexts& texts) {
+    std::vector<uint32_t> missing;
+    const auto get = [&](uint32_t id) -> const cmap::GameText* {
+        if (!id) return nullptr;
+        const auto it = texts.find(id);
+        if (it != texts.end()) return &it->second;
+        missing.push_back(id);
+        return nullptr;
+    };
+    for (ContentFieldRow& r : rows) {
+        if (const cmap::GameText* t = get(r.text)) {
+            r.value = !t->text.empty() ? t->text : t->locked ? "Locked" : "None";
+            if (t->locked) r.note = "The game has not shown this text here yet";
+        }
+        if (const cmap::GameText* t = get(r.label_text); t && !t->text.empty()) r.label = t->text;
+    }
+    std::sort(missing.begin(), missing.end());
+    missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
+    return missing;
 }
 
 // --------------------------------------------------------------- history --

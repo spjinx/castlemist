@@ -1,11 +1,11 @@
 /// @file
-/// @brief The cinematic viewer's 3D picture (castlemist/render/cine_view.h). The map is
-///        drawn with WorldView's own shaders and instanced batches (world_view_shaders.h,
-///        world_draw.h); the actors with its skinned shader, faded by their opacity.
+/// @brief The cinematic viewer's 3D picture (castlemist/render/cine_view.h). Geometry and
+///        Materials: the map with WorldView's own shaders and instanced batches
+///        (world_view_shaders.h, world_draw.h), the actors with ActorLayer. Shader and
+///        In-game: a WorldView off screen on the same device, sharing textures and actors.
 
 #include "castlemist/render/cine_view.h"
 
-#include "castlemist/exportgltf/blend_mode.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/model_types.h"
@@ -16,12 +16,17 @@
 #include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/terrain_mesh.h"
 
+#include "actor_layer.h"
 #include "detail/light_calib.h"
 #include "detail/mesh_bake.h"
+#include "stage_fx_run.h"
+#include "world_actors.h"
 #include "world_camera.h"
+#include "world_curtain.h"
 #include "world_draw.h"
 #include "world_materials.h"
 #include "world_props.h"
+#include "world_shadows.h"
 #include "world_view_shaders.h"
 
 #include <d3d11.h>
@@ -41,7 +46,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr float kGroundTint[3] = {0.52f, 0.56f, 0.46f};
-constexpr float kPlainTint[3] = {0.78f, 0.76f, 0.72f};
+constexpr float kPropTint[3] = {0.78f, 0.76f, 0.72f};
 constexpr float kBack[4] = {0.10f, 0.11f, 0.13f, 1.0f};
 
 /// world_view_shaders.h's WorldCB (register b0).
@@ -70,70 +75,8 @@ struct ChunkCB {
     float pickerOffset[2]; float pickerScale; float groundRepeats;
     float present[4];
     float normalMaps; float specPower; float albedoOnly; float groundRepeats0;
+    float groundMove0[2]; float pad[2];
 };
-struct MatCB {
-    float uvOffset[2]; float uvSet; float alphaMode;
-    float textured; float tint[3];
-};
-static_assert(sizeof(MatCB) == kMatCBBytes);
-struct SkinCB {
-    uint32_t base, count, pad[2];
-};
-static_assert(sizeof(SkinCB) == kSkinCBBytes);
-struct InstVtx {
-    float r0[4], r1[4], r2[4], tint[4];
-};
-
-/// The skinned shaders with an opacity: i.tint.a scales what the material leaves on screen.
-constexpr const char* kFade = R"(
-float4 PSActor(VSOut i) : SV_Target {
-    float4 c = PSMain(i);
-    float o = i.tint.a;
-    if (uAlphaMode >= 6) { float n = (uAlphaMode == 7) ? 0.5 : 1.0; return float4(lerp(n.xxx, c.rgb, o), 1.0); }
-    if (uAlphaMode == 4 || uAlphaMode == 5) c.rgb *= o;
-    c.a *= o;
-    return c;
-}
-float4 PSActorAo(VSOut i) : SV_Target {
-    float4 c = PSAo(i);
-    return float4(c.rgb, i.tint.a);
-}
-)";
-
-/// A plain floor with a grid, fading out far away.
-constexpr const char* kFloor = R"(
-cbuffer FloorCB : register(b0) {
-    row_major float4x4 uViewProj;
-    float3 uAt; float uCell;
-    float3 uCam; float uReach;
-};
-struct VSOut { float4 pos : SV_POSITION; float2 xy : TEXCOORD0; float3 wp : TEXCOORD1; };
-VSOut VSMain(uint id : SV_VertexID) {
-    float2 q = float2((id == 1 || id == 3 || id == 5) ? 1 : -1, (id == 2 || id == 4 || id == 5) ? 1 : -1);
-    VSOut o;
-    o.wp = float3(uCam.xy + q * uReach, uAt.z);
-    o.xy = (o.wp.xy - uAt.xy) / uCell;
-    o.pos = mul(float4(o.wp, 1.0), uViewProj);
-    return o;
-}
-float grid(float2 p) {
-    float2 w = max(fwidth(p), 1e-5);
-    float2 d = abs(frac(p - 0.5) - 0.5) / w;
-    return (1.0 - saturate(min(d.x, d.y) - 0.3)) * saturate(1.0 - max(w.x, w.y) * 2.0);
-}
-float4 PSMain(VSOut i) : SV_Target {
-    float line_ = max(grid(i.xy) * 0.5, grid(i.xy / 10.0));
-    float3 c = lerp(float3(0.155, 0.165, 0.19), float3(0.33, 0.35, 0.40), line_);
-    float fade = saturate(1.0 - distance(i.wp, uCam) / uReach * 1.25);
-    return float4(c, fade);
-}
-)";
-struct FloorCB {
-    Mat4 viewProj;
-    float at[3]; float cell;
-    float cam[3]; float reach;
-};
-
 struct GroundChunk {
     ComPtr<ID3D11Buffer> vb, ib;
     UINT count = 0;
@@ -148,30 +91,6 @@ bool in_view(const float c[3], float r, const float planes[6][4]) {
     for (int p = 0; p < 6; ++p)
         if (planes[p][0] * c[0] + planes[p][1] * c[1] + planes[p][2] * c[2] + planes[p][3] < -r) return false;
     return true;
-}
-
-bool blended(WorldAlpha a) { return a != WorldAlpha::Opaque && a != WorldAlpha::Clip && a != WorldAlpha::Unmapped; }
-
-/// The state word multiplies twice what is there (DstColor / SrcColor).
-bool relief(const ModelMaterialCPU& m) {
-    namespace eg = castlemist::exportgltf;
-    return m.blendWord && eg::decode_blend(*m.blendWord, true, false, false).preset == eg::BlendPreset::Multiplicative2x;
-}
-
-/// What the material pass needs of a model's materials (as WorldView::add_models).
-void take_materials(MeshGPU& mesh, const ModelPreview& m, const std::vector<uint8_t>& tinted = {}) {
-    const std::vector<PropMaterial> pms = prop_materials(m);
-    mesh.materials.resize(pms.size());
-    for (size_t k = 0; k < pms.size(); ++k) {
-        mesh.materials[k].m = pms[k];
-        mesh.materials[k].blends = word_blends(m.materials[k]);
-        // Light and shade on what is behind it, out of a normal map (AMAT 157432). Drawn as a
-        // colour it is a solid blue ground, so it is left out.
-        if (relief(m.materials[k])) mesh.materials[k].m.textured = false;
-        mesh.materials[k].takesTint = k < tinted.size() && tinted[k];
-        for (int f = 0; f < 8; ++f)
-            mesh.materials[k].alphaBy[f] = world_alpha_mode(m.materials[k], (f & 1) != 0, (f & 2) != 0, (f & 4) != 0);
-    }
 }
 
 } // namespace
@@ -190,17 +109,17 @@ struct CineView::Impl {
     struct Pipe {
         ComPtr<ID3D11InputLayout> il;
         ComPtr<ID3D11VertexShader> vs;
-        ComPtr<ID3D11PixelShader> ps, ao;
+        ComPtr<ID3D11PixelShader> ps;
     };
-    Pipe ground, groundMat, inst, prop, actor, sky, floor;
-    ComPtr<ID3D11Buffer> cb, cbChunk, cbMat, cbSkin, cbSky, cbFloor, instVb, noSkin, paletteBuf;
-    ComPtr<ID3D11ShaderResourceView> paletteSrv, flatNormal;
-    UINT paletteCap = 0;
+    Pipe ground, groundMat, inst, prop, sky;
+    ComPtr<ID3D11Buffer> cb, cbChunk, cbSky;
+    ComPtr<ID3D11ShaderResourceView> flatNormal;
     ComPtr<ID3D11SamplerState> wrap, clampS, skyS;
     ComPtr<ID3D11RasterizerState> rs;
     ComPtr<ID3D11DepthStencilState> dss, dssRead, dssOff;
     ComPtr<ID3D11BlendState> blend[static_cast<int>(WorldAlpha::Count)];
 
+    WorldCurtain curtain;   ///< Geometry and Materials; the game's looks have the WorldView's own
     TextureCache textures;
     WorldMaterialSettings mat;
     bool world = false;
@@ -217,11 +136,13 @@ struct CineView::Impl {
     float horizon[3]{};
     InstancedBatch propBatch, waterBatch;
 
-    struct ActorMesh {
-        MeshGPU mesh;
-        UINT bones = 0;
-    };
-    std::vector<ActorMesh> actorMeshes;
+    std::shared_ptr<ActorLayer> layer = std::make_shared<ActorLayer>();
+    std::shared_ptr<StageFx> stage = std::make_shared<StageFx>();
+    WorldShading look = WorldShading::Materials;
+    std::unique_ptr<WorldView> game;   ///< Shader and In-game (open_game)
+    int gameW = 0, gameH = 0;
+    bool gameSettled = false;          ///< it has mirrored a place
+    bool gameLit = false;              ///< its last picture had lamps
     CineViewStats st;
 
     ComPtr<ID3DBlob> compile(const std::string& src, const char* entry, const char* target) {
@@ -295,30 +216,12 @@ struct CineView::Impl {
         auto pr = in;
         pr.push_back({"TEXCOORD", 4, DXGI_FORMAT_R32G32_FLOAT, 0, 16, V, 0});
         pr.push_back({"TEXCOORD", 5, DXGI_FORMAT_R32G32_FLOAT, 0, 24, V, 0});
-        auto sk = pr;
-        sk.push_back({"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 2, 0, V, 0});
-        sk.push_back({"BLENDWEIGHT", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 2, 4, V, 0});
-        const std::string skinned = prop_skinned_source() + kFade;
         if (!pipe(kTerrain, "PSMain", base, ground) || !pipe(kTerrainMat, "PSMain", gm, groundMat) ||
-            !pipe(kInstanced, "PSMain", in, inst) || !pipe(kPropMat, "PSMain", pr, prop) ||
-            !pipe(skinned, "PSActor", sk, actor) || !pixel(skinned, "PSActorAo", actor.ao) || !pipe(kSky, "PSMain", {}, sky) ||
-            !pipe(kFloor, "PSMain", {}, floor))
+            !pipe(kInstanced, "PSMain", in, inst) || !pipe(kPropMat, "PSMain", pr, prop) || !pipe(kSky, "PSMain", {}, sky))
             return false;
-        if (!constant(sizeof(WorldCB), cb) || !constant(sizeof(ChunkCB), cbChunk) || !constant(kMatCBBytes, cbMat) ||
-            !constant(kSkinCBBytes, cbSkin) || !constant(sizeof(Mat4) + 16, cbSky) || !constant(sizeof(FloorCB), cbFloor))
+        if (!constant(sizeof(WorldCB), cb) || !constant(sizeof(ChunkCB), cbChunk) ||
+            !constant(sizeof(Mat4) + 16, cbSky))
             return false;
-        D3D11_BUFFER_DESC bd{};
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.ByteWidth = sizeof(InstVtx);
-        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dev->CreateBuffer(&bd, nullptr, &instVb))) return false;
-        const SkinVtx none{};
-        bd.Usage = D3D11_USAGE_IMMUTABLE;
-        bd.ByteWidth = sizeof none;
-        bd.CPUAccessFlags = 0;
-        const D3D11_SUBRESOURCE_DATA sd{&none, 0, 0};
-        if (FAILED(dev->CreateBuffer(&bd, &sd, &noSkin))) return false;
 
         D3D11_SAMPLER_DESC sm{};
         sm.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -351,28 +254,7 @@ struct CineView::Impl {
         dd.DepthEnable = FALSE;
         if (FAILED(dev->CreateDepthStencilState(&dd, &dssOff))) return false;
 
-        // WorldView's colour factors; the picture's alpha is not used.
-        const struct { WorldAlpha a; D3D11_BLEND src, dst; } modes[] = {
-            {WorldAlpha::Blend, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA},
-            {WorldAlpha::Additive, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE},
-            {WorldAlpha::AdditiveOne, D3D11_BLEND_ONE, D3D11_BLEND_ONE},
-            {WorldAlpha::Premultiplied, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
-            {WorldAlpha::Multiply, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ZERO},
-            {WorldAlpha::Multiply2x, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_SRC_COLOR},
-        };
-        for (const auto& m : modes) {
-            D3D11_BLEND_DESC bl{};
-            auto& t = bl.RenderTarget[0];
-            t.BlendEnable = TRUE;
-            t.SrcBlend = m.src;
-            t.DestBlend = m.dst;
-            t.BlendOp = t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-            t.SrcBlendAlpha = D3D11_BLEND_ZERO;
-            t.DestBlendAlpha = D3D11_BLEND_ONE;
-            t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-            if (FAILED(dev->CreateBlendState(&bl, &blend[static_cast<int>(m.a)]))) return false;
-        }
-        return true;
+        return make_alpha_blends(dev.Get(), blend) && layer->create(dev.Get());
     }
 
     bool resize(int nw, int nh) {
@@ -411,6 +293,8 @@ struct CineView::Impl {
         if (!ok) rtv.Reset();
         return ok;
     }
+
+    bool on_game() const { return game && world_shading_uses_game(look); }
 
     // ------------------------------------------------------------- the map --
 
@@ -491,10 +375,10 @@ struct CineView::Impl {
         ctx->RSSetState(rs.Get());
     }
 
-    void draw_ground(const float planes[6][4]) {
+    void draw_ground(const float planes[6][4], bool plain) {
         for (const GroundChunk& g : chunks) {
             if (!in_view(g.center, g.radius, planes)) continue;
-            const bool full = painted(g);
+            const bool full = !plain && painted(g);
             const Pipe& p = full ? groundMat : ground;
             ctx->IASetInputLayout(p.il.Get());
             ctx->VSSetShader(p.vs.Get(), nullptr, 0);
@@ -543,104 +427,6 @@ struct CineView::Impl {
         props.push_back(in);
     }
 
-    // ---------------------------------------------------------- the actors --
-
-    bool palette(const std::vector<float>& pal) {
-        const UINT bones = static_cast<UINT>(pal.size() / 16);
-        if (!bones) return true;
-        if (!paletteBuf || paletteCap < bones) {
-            const UINT cap = std::max<UINT>(bones * 2, 512);
-            D3D11_BUFFER_DESC bd{};
-            bd.Usage = D3D11_USAGE_DYNAMIC;
-            bd.ByteWidth = cap * 64;
-            bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            bd.StructureByteStride = 64;
-            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
-            vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            vd.Buffer.NumElements = cap;
-            paletteBuf.Reset();
-            paletteSrv.Reset();
-            if (FAILED(dev->CreateBuffer(&bd, nullptr, &paletteBuf)) ||
-                FAILED(dev->CreateShaderResourceView(paletteBuf.Get(), &vd, &paletteSrv))) {
-                paletteCap = 0;
-                return false;
-            }
-            paletteCap = cap;
-        }
-        write(paletteBuf.Get(), pal.data(), static_cast<size_t>(bones) * 64);
-        return true;
-    }
-
-    /// One actor: @p pass 1 what covers, 2 what lets light through.
-    void draw_actor(const CineActorDraw& a, int pass, double time) {
-        if (a.model < 0 || static_cast<size_t>(a.model) >= actorMeshes.size() || !finite16(a.world.data())) return;
-        const ActorMesh& am = actorMeshes[static_cast<size_t>(a.model)];
-        const MeshGPU& m = am.mesh;
-        const bool fading = a.opacity < 0.996f;
-        if (m.subRanges.empty()) return;
-        const Mat4 W = colmajor_to_rowvec(a.world.data());
-        InstVtx in{};
-        float* cols[3] = {in.r0, in.r1, in.r2};
-        for (int c = 0; c < 3; ++c)
-            for (int r = 0; r < 4; ++r) cols[c][r] = W.m[r * 4 + c];
-        std::memcpy(in.tint, kPlainTint, sizeof kPlainTint);
-        in.tint[3] = std::clamp(a.opacity, 0.0f, 1.0f);
-        write(instVb.Get(), &in, sizeof in);
-        const bool posed = m.vbSkin && a.palette.size() / 16 >= am.bones && am.bones && palette(a.palette);
-        const SkinCB sk{0, posed ? am.bones : 0, {0, 0}};
-        write(cbSkin.Get(), &sk, sizeof sk);
-        ctx->VSSetConstantBuffers(2, 1, cbSkin.GetAddressOf());
-        ctx->VSSetShaderResources(1, 1, paletteSrv.GetAddressOf());
-        ID3D11Buffer* vbs[] = {m.vb.Get(), instVb.Get(), posed ? m.vbSkin.Get() : noSkin.Get()};
-        const UINT strides[] = {m.stride, sizeof(InstVtx), posed ? UINT(sizeof(SkinVtx)) : 0u}, offsets[] = {0, 0, 0};
-        ctx->IASetVertexBuffers(0, 3, vbs, strides, offsets);
-        ctx->IASetIndexBuffer(m.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-        ctx->IASetInputLayout(actor.il.Get());
-        ctx->VSSetShader(actor.vs.Get(), nullptr, 0);
-        for (const SubRange& r : m.subRanges[0]) {
-            ID3D11ShaderResourceView* srv = nullptr;
-            WorldAlpha mode = WorldAlpha::Opaque;
-            const PropMatGPU* pm = r.material < m.materials.size() ? &m.materials[r.material] : nullptr;
-            if (pm && pm->m.textured) {
-                srv = textures.srv(pm->m.diffuseFileId, mat.srgbColourTextures);
-                if (srv) mode = pm->alphaBy[prop_alpha_index(textures.info(pm->m.diffuseFileId))];
-                if (mode == WorldAlpha::Unmapped) srv = nullptr, mode = WorldAlpha::Opaque;
-            }
-            if (pm && pm->blends && !pm->m.textured) continue;  // a glow or an effect, not a surface
-            const bool through = blended(mode) || fading;
-            if (through != (pass == 2)) continue;
-            MatCB c{};
-            c.textured = 1;
-            c.tint[0] = c.tint[1] = c.tint[2] = 1;
-            if (srv) {
-                c.uvSet = static_cast<float>(pm->m.uvSet);
-                c.alphaMode = static_cast<float>(mode);
-                for (int k = 0; k < 2; ++k) {
-                    const double o = pm->m.scrollRate[k] * time / mat.uvScrollUnitSeconds;
-                    c.uvOffset[k] = static_cast<float>(o - std::floor(o));
-                }
-            }
-            write(cbMat.Get(), &c, sizeof c);
-            ID3D11Buffer* cbs[1] = {cbMat.Get()};
-            ctx->VSSetConstantBuffers(1, 1, cbs);
-            ctx->PSSetConstantBuffers(1, 1, cbs);
-            ctx->PSSetShader(srv ? actor.ps.Get() : actor.ao.Get(), nullptr, 0);
-            ctx->PSSetShaderResources(0, 1, &srv);
-            // A cut-out or solid surface that fades mixes as plain see-through.
-            ID3D11BlendState* b = blended(mode) ? blend[static_cast<int>(mode)].Get()
-                                  : fading      ? blend[static_cast<int>(WorldAlpha::Blend)].Get()
-                                                : nullptr;
-            ctx->OMSetBlendState(b, nullptr, 0xffffffff);
-            // A fading solid body still hides its own far side.
-            ctx->OMSetDepthStencilState(blended(mode) ? dssRead.Get() : dss.Get(), 0);
-            ctx->DrawIndexedInstanced(r.count, 1, r.first, 0, 0);
-        }
-        ID3D11ShaderResourceView* none = nullptr;
-        ctx->PSSetShaderResources(0, 1, &none);
-    }
-
     void draw(const CineFrame& f) {
         st.props = st.chunks = st.actors = 0;
         const D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
@@ -653,13 +439,14 @@ struct CineView::Impl {
         float planes[6][4];
         frustum_planes(VP, planes);
 
+        const bool plain = look == WorldShading::Geometry, sky_on = skySrv && !plain;
         WorldCB c{};
         c.viewProj = VP;
         c.exposure = c.aoStrength = 1.0f;
         for (int k = 0; k < 3; ++k) {
             c.camPos[k] = f.camera.pos[k];
             c.albedo[k] = kGroundTint[k];
-            c.fogCol[k] = skySrv ? std::pow(std::clamp(horizon[k], 0.0f, 1.0f), 2.2f) : std::pow(kBack[k], 2.2f);
+            c.fogCol[k] = sky_on ? std::pow(std::clamp(horizon[k], 0.0f, 1.0f), 2.2f) : std::pow(kBack[k], 2.2f);
         }
         c.groundCol[0] = 0.07f; c.groundCol[1] = 0.065f; c.groundCol[2] = 0.06f;
         if (world) {
@@ -686,7 +473,7 @@ struct CineView::Impl {
             c.fogEnd = farD * 2e6f;
         }
         write(cb.Get(), &c, sizeof c);
-        if (skySrv) {
+        if (sky_on) {
             struct { Mat4 inv; float hz[4]; } s{world_camera_sky_inv_viewproj(f.camera, aspect), {horizon[0], horizon[1], horizon[2], 1}};
             write(cbSky.Get(), &s, sizeof s);
             full_screen(sky, cbSky.Get());
@@ -700,33 +487,41 @@ struct CineView::Impl {
         }
         common_state();
         size_t tris = 0;
-        int plain = 0;
+        int untextured = 0;
         const InstPipeline ao{inst.il.Get(), inst.vs.Get(), inst.ps.Get(), blend[static_cast<int>(WorldAlpha::Blend)].Get(),
                               dssRead.Get(), dss.Get()};
         ID3D11BlendState* blendOf[static_cast<int>(WorldAlpha::Count)];
         for (int k = 0; k < static_cast<int>(WorldAlpha::Count); ++k) blendOf[k] = blend[k].Get();
-        const PropMatPipeline pm{ao, prop.il.Get(), prop.vs.Get(), prop.ps.Get(), cbMat.Get(), wrap.Get(), blendOf, &textures,
+        const PropMatPipeline pm{ao, prop.il.Get(), prop.vs.Get(), prop.ps.Get(), wrap.Get(), blendOf, &textures,
                                  mat.srgbColourTextures, f.time, mat.uvScrollUnitSeconds};
         bool up = false;
         propBatch.clear();
         waterBatch.clear();
         if (world) {
-            draw_ground(planes);
-            st.props = propBatch.cull_into(props, models, kPlainTint, 1.0f, f.camera, farD, planes);
-            up = propBatch.upload(dev.Get(), ctx.Get());
-            if (up) propBatch.draw_materials(ctx.Get(), pm, 1, tris, plain);
+            draw_ground(planes, plain);
+            st.props = propBatch.cull_into(props, models, kPropTint, 1.0f, f.camera, farD, planes);
+            if (plain) propBatch.draw(dev.Get(), ctx.Get(), ao, tris);
+            else if ((up = propBatch.upload(dev.Get(), ctx.Get()))) propBatch.draw_materials(ctx.Get(), pm, 1, tris, untextured);
         }
+        ActorLayer::Frame af;
+        af.dev = dev.Get();
+        af.ctx = ctx.Get();
+        af.world = cb.Get();
+        af.textures = &textures;
+        af.mat = &mat;
+        af.time = f.time;
+        af.plain = plain;
         for (const CineActorDraw& a : f.actors) {
-            draw_actor(a, 1, f.time);
+            layer->draw(af, a, 1);
             ++st.actors;
         }
-        if (f.floor) draw_floor(f, VP, farD);
+        if (f.floor) layer->draw_floor(ctx.Get(), VP, f.camera.pos, farD * 0.7f, f.floor_at, f.floor_cell);
         if (world) {
             common_state();
             waterBatch.cull_into(waterInst, waterMesh, castlemist::world::kFlatWaterTint, castlemist::world::kFlatWaterAlpha,
                                  f.camera, farD, planes);
             waterBatch.draw(dev.Get(), ctx.Get(), ao, tris);
-            if (up) propBatch.draw_materials(ctx.Get(), pm, 2, tris, plain);
+            if (up) propBatch.draw_materials(ctx.Get(), pm, 2, tris, untextured);
         }
         // Far ones first.
         std::vector<std::pair<float, const CineActorDraw*>> order;
@@ -736,10 +531,43 @@ struct CineView::Impl {
             order.emplace_back(d2, &a);
         }
         std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        common_state();
-        for (const auto& [d2, a] : order) draw_actor(*a, 2, f.time);
-        ID3D11ShaderResourceView* none = nullptr;
-        ctx->VSSetShaderResources(1, 1, &none);
+        for (const auto& [d2, a] : order) layer->draw(af, *a, 2);
+        for (const CineActorDraw& a : f.actors) layer->draw_glow(af, a);
+        if (stage->any()) stage->draw({dev.Get(), ctx.Get(), &textures, wrap.Get(), dssRead.Get(), rs.Get(), VP}, f.camera);
+    }
+
+    /// Shader and In-game: the WorldView's picture into `resolved`.
+    bool draw_game(const CineFrame& f) {
+        if (gameW != w || gameH != h) game->resize(gameW = w, gameH = h);
+        WorldMaterialSettings s = mat;
+        s.fog = world;   // no map: nothing to fade into
+        s.picture = look == WorldShading::InGame ? f.picture : PictureLook::Low;
+        s.stepsOff = f.steps_off;
+        const bool lit = s.picture != PictureLook::Low;
+        game->set_shadows(lit);
+        if (std::exchange(gameLit, lit) != lit) gameSettled = false;
+        game->set_lamps(lit);
+        game->show_lamps(lit ? f.lamps : std::vector<CineLamp>{});
+        game->set_material_settings(s);
+        game->set_shading(look);
+        game->set_time(f.time);
+        game->set_curtain(f.curtain);
+        WorldActors& on = game->actors();
+        on.show(f.actors);
+        on.light_with_map(lit);
+        on.set_floor(f.floor, f.floor_at, f.floor_cell);
+        on.set_light(world ? WorldTimeLight{} : viewer_light(f.light, f.camera));
+        if (f.jump || !gameSettled) game->begin_shot(f.camera);   // read here: a picture is never drawn without it
+        gameSettled = true;
+        game->render(f.camera);
+        WorldShadows::unbind(ctx.Get());   // Materials, drawn here, has none
+        if (game->device_lost() || !game->target()) return false;
+        const WorldViewStats s2 = game->stats();
+        st.props = s2.visible;
+        st.chunks = s2.terrainGame + s2.terrainGameFallback;
+        st.actors = static_cast<int>(f.actors.size());
+        ctx->CopyResource(resolved.Get(), game->target());
+        return true;
     }
 
     void full_screen(const Pipe& p, ID3D11Buffer* constants) {
@@ -752,20 +580,6 @@ struct CineView::Impl {
         ctx->RSSetState(rs.Get());
     }
 
-    void draw_floor(const CineFrame& f, const Mat4& VP, float farD) {
-        FloorCB c{};
-        c.viewProj = VP;
-        std::memcpy(c.at, f.floor_at.data(), sizeof c.at);
-        c.cell = std::max(f.floor_cell, 1e-3f);
-        std::memcpy(c.cam, f.camera.pos, sizeof c.cam);
-        c.reach = farD * 0.7f;
-        write(cbFloor.Get(), &c, sizeof c);
-        full_screen(floor, cbFloor.Get());
-        ctx->OMSetBlendState(blend[static_cast<int>(WorldAlpha::Blend)].Get(), nullptr, 0xffffffff);
-        ctx->OMSetDepthStencilState(dssRead.Get(), 0);
-        ctx->Draw(6, 0);
-        common_state();
-    }
 };
 
 CineView::CineView() : d(std::make_unique<Impl>()) {}
@@ -894,13 +708,30 @@ void CineView::set_sky(const std::vector<WorldSkyImage>& modes) {
 
 int CineView::add_actor_model(const ModelPreview& model, const PreparedModel& prep) {
     if (!d->dev || d->gone) return -1;
-    Impl::ActorMesh a;
-    if (!upload_mesh(d->dev.Get(), prep, a.mesh)) return -1;
-    take_materials(a.mesh, model);
-    a.bones = static_cast<UINT>(model.joints.size());
-    d->actorMeshes.push_back(std::move(a));
-    return static_cast<int>(d->actorMeshes.size()) - 1;
+    return d->layer->add(d->dev.Get(), model, prep);
 }
+
+void CineView::set_look(WorldShading look) { d->look = look; }
+WorldShading CineView::look() const { return d->look; }
+
+WorldView* CineView::open_game(const castlemist::world::WorldScene& scene, std::unique_ptr<FoliageGrid> grid,
+                               std::unique_ptr<std::vector<DecalPart>> groundDecals) {
+    if (!d->dev || d->gone) return nullptr;
+    if (d->game) return d->game.get();
+    auto view = std::make_unique<WorldView>();
+    d->gameW = std::max(d->w, 1);
+    d->gameH = std::max(d->h, 1);
+    if (!view->create_offscreen(d->dev.Get(), d->ctx.Get(), d->gameW, d->gameH)) return nullptr;
+    view->set_world(scene, std::move(grid), std::move(groundDecals));
+    view->share_textures(d->textures);
+    view->actors().set_layer(d->layer);
+    view->actors().set_stage(d->stage);
+    d->game = std::move(view);
+    d->gameSettled = false;
+    return d->game.get();
+}
+
+WorldView* CineView::game() const { return d->game.get(); }
 
 bool CineView::render(const CineFrame& f, int width, int height, std::vector<uint8_t>& rgba) {
     constexpr int kMost = 8192;
@@ -913,11 +744,20 @@ bool CineView::render(const CineFrame& f, int width, int height, std::vector<uin
         return false;
     };
     if (!d->resize(width, height)) return check();
-    d->draw(f);
-    if (d->samples > 1)
-        d->ctx->ResolveSubresource(d->resolved.Get(), 0, d->color.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-    else
-        d->ctx->CopyResource(d->resolved.Get(), d->color.Get());
+    d->stage->set_wind(d->on_game() ? wind_vector(d->game->wind_now()) : fx::Vec3{});
+    if (!f.effects.empty() || !f.rings.empty() || d->stage->any()) d->stage->show(f.effects, f.rings);
+    d->st.particles = static_cast<int>(d->stage->particles());
+    if (d->on_game()) {
+        if (!d->draw_game(f)) return check();
+    } else {
+        d->draw(f);
+        d->curtain.set(f.curtain);
+        d->curtain.draw(d->dev.Get(), d->ctx.Get(), d->rtv.Get(), width, height);
+        if (d->samples > 1)
+            d->ctx->ResolveSubresource(d->resolved.Get(), 0, d->color.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        else
+            d->ctx->CopyResource(d->resolved.Get(), d->color.Get());
+    }
     d->ctx->CopyResource(d->read.Get(), d->resolved.Get());
     D3D11_MAPPED_SUBRESOURCE ms;
     if (FAILED(d->ctx->Map(d->read.Get(), 0, D3D11_MAP_READ, 0, &ms))) return check();
@@ -935,7 +775,13 @@ bool CineView::render(const CineFrame& f, int width, int height, std::vector<uin
     return true;
 }
 
-CineViewStats CineView::stats() const { return d->st; }
+CineViewStats CineView::stats() const {
+    CineViewStats s = d->st;
+    s.actors_game = d->on_game() ? d->game->actors().drawn_game() : 0;
+    return s;
+}
+
+bool CineView::changing() const { return d->on_game() && (d->game->mirror_changing() || d->game->lamps_changing()); }
 
 std::vector<float> actor_palette(const ModelPreview& model, int clip, double seconds, float weight, int before,
                                  double before_seconds) {

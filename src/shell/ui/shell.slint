@@ -13,12 +13,20 @@
 // while one is open; menus are native popup menus, which open over everything.
 
 import { ListView, AboutSlint } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, Badge, IconButton, TextButton, Chip, SearchBox, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
-import { ControlItem, InfoSection, StatTile, LegendRow, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
-export { ControlItem, InfoSection, InfoRow, StatTile, LegendRow, Ctl, ModelFactsView, ModelShareItem, SimilarView, SimilarItem, ModelPartsView, ModelPartItem, ModelShapesView, ModelShapeItem, ModelPlayView } from "viewer.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, Badge, IconButton, StarButton, TextButton, Chip, SearchBox, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
+import { ControlItem, InfoSection, StatTile, LegendRow, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, ModelPlayView, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
+export { ControlItem, InfoSection, InfoRow, StatTile, LegendRow, Ctl, ModelFactsView, ModelShareItem, SimilarView, SimilarItem, ModelMapsView, ModelMapItem, ModelPartsView, ModelPartItem, ModelShapesView, ModelShapeItem, ModelRiderView, ModelPlayView, ModelLookView, ModelSwingView, ModelWindView, ModelGroundView, ModelPhotoView, ModelPoseView, ModelPortraitView } from "viewer.slint";
 import { AnimView, AnimToolbar, AnimTimeline, AnimCard, AnimSide } from "anim.slint";
 export { AnimView, AnimClipItem, AnimMarkerItem, AnimEventItem, AnimNodeItem } from "anim.slint";
+export { GadgetStatesView, GadgetStateItem } from "gadget_states.slint";
+export { VariantsView, VariantItem } from "variants.slint";
+export { MoveView, MoveMark, MoveClipItem } from "move_panel.slint";
+export { MovePadView, MovePadDot, MovePadRing } from "move_pad.slint";
+import { Windows, MenuBar, HotbarRow, WindowPicker, StartPage } from "windows.slint";
+export { Windows, WindowItem, WindowGroup } from "windows.slint";
+import { SkillBar, SkillView } from "skill_bar.slint";
+export { SkillView } from "skill_bar.slint";
 import { CategoryIcons } from "category_icons.slint";
 import { ImageViews, ImageViewer } from "image_view.slint";
 export { ImageViews, ImageFrame } from "image_view.slint";
@@ -29,7 +37,7 @@ export { TextViews, TextState, TextRow, TextRun, TextMark, TextFind } from "text
 import { AudioView, AudioDocCard } from "audio.slint";
 export { AudioView, AudioTabItem, AudioBankItem, AudioSoundItem, AudioRowItem } from "audio.slint";
 import { AnimDocsView, AnimDocCard } from "anim_docs.slint";
-export { AnimDocsView, AnimDocListItem, AnimDocSegment, AnimDocMarker, AnimDocStep, AnimDocChip, AnimDocChipLine, AnimDocVariant,
+export { AnimDocsView, AnimDocListItem, AnimDocSegment, AnimDocMarker, AnimDocStep, AnimDocChip, AnimDocVariant,
          AnimDocEmoteRow, AnimDocBoneRow, AnimDocBoneEdit, AnimDocBoneValue } from "anim_docs.slint";
 import { ContentCard } from "content.slint";
 export { ContentView, ContentTypeItem, ContentObjectItem, ContentFieldItem } from "content.slint";
@@ -37,6 +45,7 @@ import { PortalCard, ContentXmlCard } from "portal.slint";
 export { PortalView, PortalMapItem, PortalStartItem, PortalModelItem, PortalRedirectItem, PortalKindItem } from "portal.slint";
 import { ObjectTreeCard } from "content_tree.slint";
 export { ObjectTree, ObjectTreeRow, ObjectTreeField, ObjectTreeFile } from "content_tree.slint";
+export { TipView, TipLine } from "tooltip_card.slint";
 import { CineView, CineCard } from "cinematic.slint";
 export { CineView, CineTabItem, CineTickItem, CineGroupItem, CineTrackItem, CineLineItem, CineResourceItem } from "cinematic.slint";
 import { CompositeDocCard } from "composite.slint";
@@ -47,10 +56,22 @@ import { FontView, FontDocCard } from "font.slint";
 export { FontView, FontSampleItem, FontTableItem, FontSlotItem } from "font.slint";
 import { AmatView, AmatDocCard } from "amat_view.slint";
 export { AmatView, AmatFactItem, AmatChipItem, AmatVsItem, AmatTreeItem, AmatShaderItem, AmatInfoItem } from "amat_view.slint";
+import { MaterialsView, MaterialListPane, MaterialPage } from "materials_browser.slint";
+export { MaterialsView, MaterialRowItem, MaterialTextureItem, MaterialSettingItem } from "materials_browser.slint";
 import { ModelCollisionBar } from "model_collision.slint";
 export { ModelCollisionView } from "model_collision.slint";
+import { NewVersion, NewVersionLine, SettingsCard } from "new_version.slint";
+export { NewVersion } from "new_version.slint";
+import { FirstTour, TourBox, TourOffer, TourOverlay } from "first_tour.slint";
+export { FirstTour, TourBox, TourSpot } from "first_tour.slint";
+import { Wiki, WikiTip, WikiButton } from "wiki.slint";
+import { LinkHint, LinkHintCard } from "link_hint.slint";
+export { Wiki } from "wiki.slint";
+export { LinkHint } from "link_hint.slint";
 import { MapListCard, CollisionCard } from "tables.slint";
 export { TablesView, MapTypeItem, MapRowItem, CollisionRowItem } from "tables.slint";
+import { FactFilters, FactStrip, FactButton } from "fact_filter.slint";
+export { FactFilters, FactRow, FactChip } from "fact_filter.slint";
 import { Cli, CliBar, CliReference, CliForm, CliOutput } from "cli.slint";
 export { Cli, CliMatch, CliGroup, CliFlagRow, CliCard, CliHook, CliField, CliRun, CliOutRow } from "cli.slint";
 
@@ -62,6 +83,7 @@ export { SetupDialog, DataStatusDialog, ChatLinkDialog, DlgControl, DlgStep, Dlg
 export { PCtl } from "popup_widgets.slint";
 export { TokenDecoderPopup, BakeSelectPopup, SkyPreviewPopup, UvMapPopup, DyesPopup, NoticePopup, BakeRowData, DyeChannelData, DyeCellData } from "popups.slint";
 export { GalleryPopup, TgCell } from "gallery.slint";
+export { ExeShadersWindow, ExeRow, ExeTab } from "exe_shaders.slint";
 export { MaterialsPopup, MtSlot, MtShader, MtTexture, MtProperty, MtCell } from "materials.slint";
 
 export struct FileRow {
@@ -73,6 +95,7 @@ export struct FileRow {
     type: string,
     size: string,
     cat: int,           // badge colour (Theme.cat-color)
+    star: bool,         // a favorite: marked with a star before its name
 }
 
 export struct TreeNode {
@@ -121,8 +144,14 @@ component TopBar inherits Rectangle {
     callback open-palette();
     public function focus-search() { search.focus-input(); }
     public function focus-search-at(offset: int) { search.focus-at(offset); }
+    public function focus-menus() { menus.focus-first(); }
     out property <length> search-x: search.absolute-position.x;
     out property <length> search-w: search.width;
+    // For the short tour.
+    out property <TourBox> file-box: menus.file-box;
+    out property <TourBox> tools-box: menus.windows-box;
+    out property <TourBox> help-box: menus.help-box;
+    out property <TourBox> search-box: { x: search.absolute-position.x, y: search.absolute-position.y, w: search.width, h: search.height };
 
     height: 48px;
     background: Theme.panel;
@@ -136,6 +165,7 @@ component TopBar inherits Rectangle {
 
         // App mark.
         HorizontalLayout {
+            horizontal-stretch: 0;
             spacing: 8px;
             alignment: start;
             padding-right: 6px;
@@ -146,7 +176,7 @@ component TopBar inherits Rectangle {
                 border-radius: 3px;
                 background: @linear-gradient(135deg, Theme.accent 0%, #9b8cf7 100%);
             }
-            Text {
+            if root.width >= 1500px : Text {
                 text: "castlemist";
                 font-size: 15px;
                 font-weight: 600;
@@ -155,15 +185,12 @@ component TopBar inherits Rectangle {
             }
         }
 
-        // The menus: the classic File, View and Tools menus and the shell's Help.
-        HorizontalLayout {
+        // The menus (windows.slint): native popups, one button where they do not fit.
+        menus := MenuBar {
             padding-top: 10px;
             padding-bottom: 10px;
-            spacing: 0px;
-            TextButton { text: "File"; clicked(x, y) => { root.menu-requested(0, x, y); } }
-            TextButton { text: "View"; clicked(x, y) => { root.menu-requested(1, x, y); } }
-            TextButton { text: "Tools"; clicked(x, y) => { root.menu-requested(2, x, y); } }
-            TextButton { text: "Help"; clicked(x, y) => { root.menu-requested(3, x, y); } }
+            folded: root.width < 1400px;
+            requested(i, x, y) => { root.menu-requested(i, x, y); }
         }
 
         Rectangle { width: 8px; }
@@ -189,6 +216,7 @@ component TopBar inherits Rectangle {
                 edited(t) => { root.search-edited(t); }
                 // The command bar (a leading ">", cli.slint): the box keeps the focus.
                 key(e) => {
+                    if LinkHint.text != "" && e.text == Key.Return { LinkHint.enter(); return accept; }
                     if !Cli.bar-open { return reject; }
                     if e.text == Key.DownArrow { Cli.bar-current = min(Cli.matches.length - 1, Cli.bar-current + 1); return accept; }
                     if e.text == Key.UpArrow { Cli.bar-current = max(0, Cli.bar-current - 1); return accept; }
@@ -203,6 +231,7 @@ component TopBar inherits Rectangle {
             padding-top: 11px;
             padding-bottom: 11px;
             spacing: 6px;
+            FactButton { height: 26px; short: root.width < 1180px; usable: MaterialsView.list-mode == 0; }
             for f[i] in root.filters : Chip {
                 label: f.label;
                 value: f.value;
@@ -234,7 +263,7 @@ component TreeRow inherits Rectangle {
     animate height, opacity { duration: Theme.expand; easing: ease-in-out; }
 
     accessible-role: list-item;
-    accessible-label: root.node.label + ", " + root.node.count;
+    accessible-label: root.node.count == "" ? root.node.label : root.node.label + ", " + root.node.count;
     accessible-item-selected: root.current;
     accessible-action-default => { root.select(); }
 
@@ -455,6 +484,7 @@ component FileList inherits Rectangle {
     background: Theme.bg;
 
     VerticalLayout {
+        FactStrip { outer-width: root.outer-width; }
         Rectangle {
             height: 30px;
             background: Theme.panel;
@@ -464,7 +494,7 @@ component FileList inherits Rectangle {
                 HeaderCell { horizontal-stretch: 1; label: "Name"; active: root.sort-column == 0; ascending: root.sort-ascending; clicked => { root.sort-by(0); } }
                 HeaderCell { width: root.id-w; label: "Base ID"; right: true; active: root.sort-column == 1; ascending: root.sort-ascending; clicked => { root.sort-by(1); } }
                 HeaderCell { width: root.type-w; label: "Type"; active: root.sort-column == 2; ascending: root.sort-ascending; clicked => { root.sort-by(2); } }
-                if root.size-shown : HeaderCell { width: root.size-w; label: "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
+                if root.size-shown : HeaderCell { width: root.size-w; label: FactFilters.column != "" ? FactFilters.column : "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
             }
         }
 
@@ -499,7 +529,7 @@ component FileList inherits Rectangle {
                         height: Theme.row-h;
                         background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
                         accessible-role: list-item;
-                        accessible-label: (row.name == "" ? "unnamed" : row.name) + ", " + row.base-id + ", " + row.type + ", " + row.size;
+                        accessible-label: (row.name == "" ? "unnamed" : row.name) + ", " + row.base-id + ", " + row.type + ", " + row.size + (row.star ? ", favorite" : "");
                         accessible-item-selected: i == root.current;
                         accessible-item-index: i;
                         accessible-action-default => { touch.clicked(); }
@@ -528,7 +558,7 @@ component FileList inherits Rectangle {
                                 Text {
                                     x: 12px;
                                     width: parent.width - 24px;
-                                    text: row.pending ? "\u{2026}" : row.guess ? "~ " + row.name : row.asset ? "\u{25C7} " + row.name : row.name;
+                                    text: (row.star ? "\u{2605} " : "") + (row.pending ? "\u{2026}" : row.guess ? "~ " + row.name : row.asset ? "\u{25C7} " + row.name : row.name);
                                     color: row.guess || row.pending ? Theme.muted : Theme.text;
                                     font-italic: row.guess;
                                     font-size: Theme.body;
@@ -608,6 +638,14 @@ component FileList inherits Rectangle {
             }
         }
     }
+    // The branches of the tree that list no files (materials_browser.slint).
+    if MaterialsView.list-mode != 0 : MaterialListPane {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        outer-width: root.outer-width;
+    }
 }
 
 // ------------------------------------------------------------- preview pane --
@@ -643,10 +681,14 @@ component Tab inherits Rectangle {
 }
 
 component PreviewPane inherits Rectangle {
+    callback page-closed();     // the page with all windows, by the user
+    in property <bool> low-window;      // the lists under a 3D view leave it more room
     in property <bool> has-entry;
     in property <string> title;
     in property <bool> title-guess;
     in property <bool> title-asset;
+    in property <int> star;            // StarButton.state
+    callback star-clicked();
     in property <string> ids;
     in property <string> badge;
     in property <int> badge-cat;
@@ -660,7 +702,7 @@ component PreviewPane inherits Rectangle {
     in property <int> kind;   // 0 other, 1 model, 2 image, 3 audio, 4 video, 5 map, 6 animation clips, 7 animation graph,
                               // 20 image (the shell's viewer), 21 text (the shell's viewer)
                               // 40 voice bank index, 41 sound script, 44 soundbank (audio.slint)
-                              // 42 cinematic timeline (cinematic.slint), 43 material (amat_view.slint)
+                              // 42 cinematic timeline (cinematic.slint), 43 shader file (amat_view.slint)
                               // 50 animation sequences, 51 emotes, 52 bone scales (anim_docs.slint)
                               // 53 web browser file (web.slint)
                               // 60 Game Content Portal, 61 content XML (portal.slint)
@@ -723,7 +765,7 @@ component PreviewPane inherits Rectangle {
     property <bool> anim-doc: root.view >= 50 && root.view <= 52;
     property <bool> portal-doc: root.view == 60 || root.view == 61 || root.view == 65 || root.view == 68;
     property <bool> cine-doc: root.view == 42;   // the cinematic timeline (cinematic.slint), likewise
-    out property <bool> host-shown: root.has-entry && root.view != 5 && root.view != 20 && root.view != 21 && !root.audio-doc &&
+    out property <bool> host-shown: !Windows.page-asked && !MaterialsView.page-on && root.has-entry && root.view != 5 && root.view != 20 && root.view != 21 && !root.audio-doc &&
                                     !root.anim-doc && !root.portal-doc && !root.cine-doc && root.view != 62 &&
                                     root.view != 53 && root.view != 43 && root.view != 63 && root.view != 64 && root.view != 66 &&
                                     (!root.anim || AnimView.has-host);
@@ -739,12 +781,16 @@ component PreviewPane inherits Rectangle {
     out property <length> emote-y: host.absolute-position.y + (root.bones ? AnimDocsView.bone-view-y() : AnimDocsView.emote-view-y(host.height));
     out property <length> emote-w: root.bones ? AnimDocsView.bone-view-width(host.width) : AnimDocsView.emote-view-width(host.width);
     out property <length> emote-h: root.bones ? AnimDocsView.bone-view-height(host.width, host.height) : AnimDocsView.emote-view-height(host.height);
+    // For the short tour: the buttons of the file on show, or the header they will be in.
+    out property <TourBox> export-box: root.has-entry && root.actions.length > 0
+        ? { x: buttons.absolute-position.x, y: buttons.absolute-position.y, w: buttons.width, h: buttons.height }
+        : { x: header.absolute-position.x, y: header.absolute-position.y, w: header.width, h: header.height };
 
     background: Theme.panel;
 
     VerticalLayout {
         // Header: name, type badge, ids; the viewer, its actions and the tabs.
-        Rectangle {
+        header := Rectangle {
             height: hdr.preferred-height;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             hdr := VerticalLayout {
@@ -753,7 +799,11 @@ component PreviewPane inherits Rectangle {
                 padding-top: 12px;
                 spacing: 4px;
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 6px;
+                    if root.has-entry && root.star != 0 : VerticalLayout {
+                        alignment: center;
+                        StarButton { state: root.star; tip: root.star == 2 ? "Take out of Favorites (Ctrl+D)" : "Add to Favorites (Ctrl+D)"; clicked => { root.star-clicked(); } }
+                    }
                     Text {
                         horizontal-stretch: 1;
                         text: !root.has-entry ? "Nothing selected" : root.title == "" ? "Unnamed entry" : (root.title-guess ? "~ " + root.title : root.title-asset ? "\u{25C7} " + root.title : root.title);
@@ -787,9 +837,13 @@ component PreviewPane inherits Rectangle {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    for a in root.actions : TextButton {
-                        text: a.label;
-                        clicked(x, y) => { root.action(a.id, x, y); }
+                    buttons := HorizontalLayout {
+                        spacing: 4px;
+                        if root.view == 5 : WikiButton { height: 28px; }
+                        for a in root.actions : TextButton {
+                            text: a.label;
+                            clicked(x, y) => { root.action(a.id, x, y); }
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -862,7 +916,8 @@ component PreviewPane inherits Rectangle {
                     // The shell's own image viewer (image_view.slint): slot 0 of App::images.
                     if root.view == 20 : images := ImageViewer {
                         slot: 0;
-                        compact: root.width - (root.side-on ? 300px : 0px) < 640px;
+                        room: root.width - (root.side-on ? 300px : 0px);
+                        compact: self.room < (self.water ? 680px : 640px);
                         // Export... is in the header, as for every viewer.
                         ToolButton {
                             glyph: images.compact ? VGlyph.grid : "";
@@ -904,14 +959,15 @@ component PreviewPane inherits Rectangle {
                 wrap: word-wrap;
             }
                 }
-                if root.view == 1 && root.controls[Ctl.anim-clip].applies : AnimationStrip {
+                if root.view == 1 && (root.controls[Ctl.anim-clip].applies || ModelPlayView.has-sounds) : AnimationStrip {
                     room: root.room;
                     controls: root.controls;
                     click(id) => { root.control-click(id); }
                     set(id, v, f) => { root.control-set(id, v, f); }
                     choice-open(id, x, y) => { root.choice-open(id, x, y); }
                 }
-                if root.anim : AnimTimeline { }
+                if root.anim && SkillView.has : SkillBar { }
+                if root.anim : AnimTimeline { room: root.room; most-rows: root.low-window ? 2 : 5; }
             }
             if root.has-entry && root.side-on : Rectangle {
                 width: root.side-w;
@@ -959,6 +1015,22 @@ component PreviewPane inherits Rectangle {
             }
         }
     }
+    // A material on a model is no file: its page covers the entry (materials_browser.slint).
+    if MaterialsView.page-on : MaterialPage {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+    // All windows, while no file is picked, and when asked for (windows.slint).
+    if Windows.page-asked || !(root.has-entry || MaterialsView.page-on) : StartPage {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        closable: root.has-entry || MaterialsView.page-on;
+        closed => { root.page-closed(); }
+    }
 }
 
 // --------------------------------------------------------------- status bar --
@@ -971,7 +1043,12 @@ component StatusBar inherits Rectangle {
     in property <bool> busy;
     in property <string> badge;
     in property <string> renderer;
+    in property <bool> can-stop;    // an index build, the one task with a Stop here
+    callback stop();
     callback badge-clicked();
+    // The new-version line comes and goes in a narrow window with the room the progress bar leaves.
+    property <bool> narrow: root.width < 1300px;
+    property <bool> new-version: NewVersion.version != "" && !(root.narrow && root.busy);
 
     height: 28px;
     background: Theme.panel;
@@ -985,7 +1062,9 @@ component StatusBar inherits Rectangle {
         Text { width: 220px; text: root.selection; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
         Rectangle { width: 1px; background: Theme.hairline; height: 14px; y: 7px; }
         Text { horizontal-stretch: 1; text: root.task; color: root.busy ? Theme.text : Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
-        ProgressBar { y: 12px; visible: root.busy; progress: root.progress; }
+        if !(root.narrow && root.new-version) : ProgressBar { y: 12px; visible: root.busy; progress: root.progress; }
+        if root.can-stop : TextButton { y: 2px; height: 24px; text: "Stop"; tip: "Stop the index update. What is done is kept for the next time."; clicked => { root.stop(); } }
+        if root.new-version : NewVersionLine { short: root.narrow; }
         // Which Slint renderer draws the window (GPU, or the software fallback).
         Text { text: root.renderer; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
         if root.badge != "" : Rectangle {
@@ -1090,7 +1169,7 @@ component Palette inherits Rectangle {
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 spacing: 10px;
-                                Text { width: 52px; text: it.menu; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                Text { width: 116px; text: it.menu; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
                                 Text { horizontal-stretch: 1; text: it.title; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
                                 Text { text: it.shortcut; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
                             }
@@ -1114,6 +1193,7 @@ component Palette inherits Rectangle {
 export component Shell inherits Window {
     // Set here, not on the native window: Slint puts its own title back on every resize.
     in property <string> window-title: "castlemist";
+    ScaleWatch { }
     title: root.window-title;
     preferred-width: 1600px;
     preferred-height: 940px;
@@ -1160,6 +1240,8 @@ export component Shell inherits Window {
     in property <string> preview-title;
     in property <bool> preview-title-guess;
     in property <bool> preview-title-asset;
+    in property <int> preview-star;
+    callback star-clicked();
     in property <string> preview-ids;
     in property <string> preview-badge;
     in property <int> preview-badge-cat;
@@ -1195,18 +1277,23 @@ export component Shell inherits Window {
     out property <length> emote-y: preview.emote-y;
     out property <length> emote-w: preview.emote-w;
     out property <length> emote-h: preview.emote-h;
-    out property <bool> overlay-open: root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open || Cli.bar-open;
+    property <bool> card-open: root.palette-open || root.about-open || root.shortcuts-open || NewVersion.settings-open || Cli.reference-open || Cli.form-open || Cli.bar-open || Windows.picker-open;
+    // The short tour's card lies beside the viewer while it tells about it, so that one stays on show.
+    out property <bool> overlay-open: root.card-open || Windows.page-asked || (FirstTour.running && (FirstTour.part != "view" || tour.covers));
     // Only the command bar's list is open: the top bar stays clear of the scrim.
-    property <bool> bar-alone: Cli.bar-open && !(root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open);
+    property <bool> bar-alone: Cli.bar-open && !(root.palette-open || root.about-open || root.shortcuts-open || NewVersion.settings-open || Cli.reference-open || Cli.form-open || Windows.picker-open);
 
     // Status
     in property <string> status-counts;
     in property <string> status-selection;
+    in property <bool> crash-notice;
     in property <string> status-task;
     in property <float> status-progress: -1;
     in property <bool> status-busy;
     in property <string> status-badge;
     in property <string> status-renderer;
+    in property <bool> status-can-stop;
+    callback status-stop();
     callback badge-clicked();
     // The exports that run now (castlemist/ui/export_jobs.h)
     in property <[ExportJobRow]> export-jobs;
@@ -1223,6 +1310,16 @@ export component Shell inherits Window {
     in property <string> about-version;
     in-out property <bool> shortcuts-open;
     in property <[PaletteItem]> shortcut-items;
+
+    // Where the part is that a step of the short tour is about (castlemist/ui/shell_first_tour.h).
+    property <TourBox> tour-part: FirstTour.part == "file" ? top.file-box
+        : FirstTour.part == "tree" ? { x: categories.absolute-position.x, y: categories.absolute-position.y, w: categories.width, h: categories.height }
+        : FirstTour.part == "search" ? top.search-box
+        : FirstTour.part == "view" ? { x: preview.absolute-position.x, y: preview.absolute-position.y, w: preview.width, h: preview.height }
+        : FirstTour.part == "export" ? preview.export-box
+        : FirstTour.part == "tools" ? top.tools-box
+        : FirstTour.part == "help" ? top.help-box
+        : { x: 0px, y: 0px, w: 0px, h: 0px };
 
     // Keys the focused Slint element did not take: C++ looks the chord up in the
     // command table (shell_commands.h, command_for_chord).
@@ -1247,10 +1344,21 @@ export component Shell inherits Window {
     public function focus-cli-reference() { cli-reference.focus-input(); }
     public function focus-cli-form() { cli-form.focus-first(); }
     public function focus-cli-output() { cli-output.focus-rows(); }
+    // The short tour starts: nothing else is open, and the keys are its own.
+    public function show-tour() {
+        root.close-overlays();
+        Windows.page-asked = false;
+        shortcuts.focus();
+    }
     function close-overlays() {
+        // The field that was typed in goes with its card: without a new place for the keys, no
+        // shortcut works until the next click. The command bar's field stays, and keeps them.
+        if root.card-open && !Cli.bar-open { list.focus-list(); }
         root.palette-open = false;
         root.about-open = false;
         root.shortcuts-open = false;
+        NewVersion.settings-open = false;
+        Windows.picker-open = false;
         if Cli.form-open {
             Cli.form-cancel();
         } else {
@@ -1258,14 +1366,23 @@ export component Shell inherits Window {
         }
         if Cli.bar-open { root.search-text = ""; root.search-edited(""); }
     }
+    // A card without a field of its own: Escape comes from here.
+    property <bool> plain-card: root.about-open || root.shortcuts-open || NewVersion.settings-open;
+    changed plain-card => { if root.plain-card { shortcuts.focus(); } }
 
     forward-focus: shortcuts;
     shortcuts := FocusScope {
         key-pressed(e) => {
-            if e.text == Key.Escape && root.overlay-open {
+            if FirstTour.running { return tour.key(e); }
+            if e.text == Key.Escape && root.card-open {
                 root.close-overlays();
                 return accept;
             }
+            if e.text == Key.Escape && Windows.page-asked && (root.has-entry || MaterialsView.page-on) {
+                Windows.page-asked = false;
+                return accept;
+            }
+            if e.text == Key.F10 && !root.card-open { top.focus-menus(); return accept; }
             if e.text == Key.LeftArrow { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "Left") ? accept : reject; }
             if e.text == Key.RightArrow { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "Right") ? accept : reject; }
             if e.text == Key.F1 { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "F1") ? accept : reject; }
@@ -1290,9 +1407,11 @@ export component Shell inherits Window {
                 open-palette => { root.palette-open = true; root.palette-edited(""); pal.focus-input(); }
             }
 
+            hotbar := HotbarRow { narrow: root.width < 1200px; }
+
             HorizontalLayout {
                 vertical-stretch: 1;
-                CategoryTree {
+                categories := CategoryTree {
                     width: root.tree-w;
                     nodes: root.nodes;
                     current-node: root.current-node;
@@ -1325,6 +1444,7 @@ export component Shell inherits Window {
                     dragged(dx) => { root.preview-width = clamp(root.preview-drag-start - dx, 420px, max(420px, root.width - root.tree-w - root.list-min - 14px)); }
                 }
                 preview := PreviewPane {
+                    low-window: root.height < 700px;
                     // Never past the window's edge: the tree and the list keep theirs.
                     width: min(root.preview-width, max(420px, root.width - root.tree-w - root.list-min - 14px));
                     // A viewer taller than the window never pushes the status bar out of it.
@@ -1333,6 +1453,8 @@ export component Shell inherits Window {
                     title: root.preview-title;
                     title-guess: root.preview-title-guess;
                     title-asset: root.preview-title-asset;
+                    star: root.preview-star;
+                    star-clicked => { root.star-clicked(); }
                     ids: root.preview-ids;
                     badge: root.preview-badge;
                     badge-cat: root.preview-badge-cat;
@@ -1359,6 +1481,7 @@ export component Shell inherits Window {
                     info-copy(i) => { root.info-copy(i); }
                     info-copy-all => { root.info-copy-all(); }
                     info-open-file(f) => { root.info-open-file(f); }
+                    page-closed => { shortcuts.focus(); }
                 }
             }
 
@@ -1367,22 +1490,34 @@ export component Shell inherits Window {
 
             ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
 
+            if FirstTour.offer : TourOffer { }
+
             StatusBar {
                 counts: root.status-counts;
-                selection: root.status-selection;
+                selection: root.crash-notice ? "Crash? Help > Problem report..." : root.status-selection;
                 task: root.status-task;
                 progress: root.status-progress;
                 busy: root.status-busy;
                 badge: root.status-badge;
                 renderer: root.status-renderer;
+                can-stop: root.status-can-stop;
+                stop => { root.status-stop(); }
                 badge-clicked => { root.badge-clicked(); }
             }
         }
     }
 
+    tour := TourOverlay {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        part: root.tour-part;
+    }
+
     // The overlays. C++ hides the native preview pane while one is open
     // (overlay-open), since nothing Slint draws can cover it.
-    if root.overlay-open : Rectangle {
+    if root.card-open : Rectangle {
         y: root.bar-alone ? top.height : 0px;
         height: parent.height - self.y;
         background: Theme.scrim;
@@ -1397,18 +1532,32 @@ export component Shell inherits Window {
         query <=> root.palette-query;
         current <=> root.palette-current;
         edited(q) => { root.palette-edited(q); }
-        run(id) => { root.palette-open = false; root.palette-run(id); }
-        close => { root.palette-open = false; }
+        run(id) => { root.palette-open = false; list.focus-list(); root.palette-run(id); }
+        close => { root.palette-open = false; list.focus-list(); }
     }
 
     // The command line (cli.slint): the reference page, a command's argument form
     // and the command bar's matches under the search box.
-    cli-reference := CliReference { visible: Cli.reference-open; }
+    cli-reference := CliReference { visible: Cli.reference-open; closed => { list.focus-list(); } }
     cli-form := CliForm { visible: Cli.form-open; }
     if Cli.bar-open : CliBar {
         x: max(12px, min(top.search-x, root.width - self.width - 12px));
         y: top.height - 4px;
         width: min(root.width - 24px, max(top.search-w, 820px));
+    }
+
+    if Windows.picker-open : WindowPicker {
+        x: clamp(hotbar.add-x, 12px, root.width - self.width - 12px);
+        y: top.height + hotbar.height + 2px;
+        height: min(420px, root.height - self.y - 40px);
+        done => { root.close-overlays(); hotbar.focus-bar(); }
+    }
+
+    // What a chat link in the search field is. It covers the header at most, never the view.
+    if LinkHint.text != "" && !root.card-open : LinkHintCard {
+        x: max(12px, min(top.search-x, root.width - self.width - 12px));
+        y: top.height - 6px;
+        width: min(root.width - 24px, max(top.search-w, 520px));
     }
 
     if root.about-open : Card {
@@ -1429,6 +1578,12 @@ export component Shell inherits Window {
             }
             AboutSlint { }
         }
+    }
+
+    if NewVersion.settings-open : SettingsCard {
+        x: (parent.width - self.width) / 2;
+        y: 100px;
+        closed => { root.close-overlays(); }
     }
 
     if root.shortcuts-open : Card {
@@ -1452,4 +1607,6 @@ export component Shell inherits Window {
             Text { text: "Arrows move in the tree and the list; Enter opens; Escape closes this."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
         }
     }
+
+    if Wiki.tip : WikiTip { room: root.width; }
 }

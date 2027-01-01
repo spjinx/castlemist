@@ -1,0 +1,480 @@
+// Tools > Add-ons: viewers other people made (castlemist/ui/shell_addons.h). Two windows: the list
+// with a switch for each, and what an add-on answered for one file.
+//
+// Everything an add-on wrote is shown as plain words, cells, a picture or a model: nothing in it
+// can be clicked. The 3D view is a native window over `host`; of a text or a table only the rows
+// on show exist, C++ (src/shell/addons_window.cpp) fills them in.
+
+import { Theme } from "theme.slint";
+import { ScrollThumb, ProgressBar } from "widgets.slint";
+import { PButton, PCheck, PScroll, PCombo } from "popup_widgets.slint";
+
+export { Theme }
+
+export struct AoRow {
+    id: string,
+    name: string,
+    by: string,
+    about: string,
+    files: string,
+    trouble: string,
+    on: bool,
+    can-switch: bool,
+}
+
+export struct AoCell {
+    text: string,
+    at: int,           // in characters from the left
+    wide: int,
+}
+
+export struct AoLine {
+    at: int,           // its place in the text or the table
+    head: bool,
+    cells: [AoCell],
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Words inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    wrap: word-wrap;
+}
+
+component Card inherits Rectangle {
+    in property <AoRow> one;
+    in property <bool> asking;
+    in property <string> warning;
+    in property <bool> enabled: true;
+    callback switched();
+    callback yes();
+    callback no();
+    callback open-folder();
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.asking ? Theme.warning : Theme.hairline;
+    background: Theme.panel;
+    accessible-role: list-item;
+    accessible-label: root.one.name + ", " + root.one.by + ", " + (root.one.on ? "on" : "off");
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text { text: root.one.name; color: Theme.text; font-size: Theme.title; font-weight: 600; overflow: elide; }
+                if root.one.by != "" : Text { text: root.one.by; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+            }
+            if root.one.can-switch : VerticalLayout {
+                alignment: center;
+                PCheck {
+                    text: root.one.on ? "On" : "Off";
+                    checked: root.one.on;
+                    enabled: root.enabled;
+                    toggled => { root.switched(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PButton { text: "Open the folder"; clicked => { root.open-folder(); } }
+            }
+        }
+        if root.one.about != "" : Words { text: root.one.about; }
+        if root.one.files != "" : Words { text: root.one.files; color: Theme.muted; font-size: Theme.small; }
+        if root.one.trouble != "" : Words { text: root.one.trouble; color: Theme.warning; }
+        if root.asking : VerticalLayout {
+            padding-top: 8px;
+            spacing: 8px;
+            Words { text: root.warning; font-weight: 600; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                PButton { text: "Switch it on"; enabled: root.enabled; clicked => { root.yes(); } }
+                PButton { text: "Leave it off"; primary: true; clicked => { root.no(); } }
+            }
+        }
+    }
+}
+
+export component AddonsWindow inherits Window {
+    title: "Add-ons";
+    preferred-width: 760px;
+    preferred-height: 620px;
+    min-width: 520px;
+    min-height: 360px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[AoRow]> rows;
+    in property <bool> looked;
+    in property <bool> busy;
+    in property <string> warning;
+    in property <string> asking;       // the id of the one to switch on
+    in property <string> message;
+
+    callback switched(string);
+    callback yes();
+    callback no();
+    callback open-folder(string);      // "" for the one they all lie in
+    callback look-again();
+    callback close-window();
+
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Words {
+                text: "An add-on shows a kind of file in its own way. Put its folder into the add-ons folder and switch it on here. Its name then stands above every file it is for.";
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                PButton { text: "Open the add-ons folder"; clicked => { root.open-folder(""); } }
+                PButton { text: "Look again"; enabled: !root.busy; clicked => { root.look-again(); } }
+            }
+            if root.message != "" : Words { text: root.message; color: Theme.warning; }
+        }
+        Line { height: 1px; }
+        PScroll {
+            vertical-stretch: 1;
+            content-height: cards.preferred-height;
+            cards := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                padding: 14px;
+                spacing: 10px;
+                alignment: start;
+                if root.rows.length == 0 : Words {
+                    text: root.looked ? "There is no add-on yet." : "Looking...";
+                    color: Theme.muted;
+                }
+                for r in root.rows : Card {
+                    one: r;
+                    asking: root.asking != "" && root.asking == r.id;
+                    warning: root.warning;
+                    enabled: !root.busy;
+                    switched => { root.switched(r.id); }
+                    yes => { root.yes(); }
+                    no => { root.no(); }
+                    open-folder => { root.open-folder(r.id); }
+                }
+            }
+        }
+    }
+    FocusScope {
+        width: 0;
+        height: 0;
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if root.asking != "" { root.no(); } else { root.close-window(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// Rows of a text or a table: whole rows from `top`, all of the same height.
+component Rows inherits Rectangle {
+    in property <[AoLine]> rows;
+    in property <[AoCell]> heads;       // of a table
+    in property <int> count;
+    in property <int> columns;          // how wide the widest row is, in characters
+    out property <int> first: root.top;
+    out property <int> shown: ceil(body.height / root.row-h) + 1;
+    property <length> row-h: 20px;
+    property <length> char-w: measure.preferred-width / 20;
+    property <length> scroll-y;         // <= 0
+    property <length> scroll-x;         // <= 0
+    property <length> wheel;
+    property <int> full-rows: max(1, floor(body.height / root.row-h));
+    property <int> max-top: max(0, root.count - root.full-rows);
+    property <int> top: clamp(round(-root.scroll-y / root.row-h), 0, root.max-top);
+    property <length> over: max(0px, root.columns * root.char-w + 40px - body.width);
+    clip: true;
+    background: Theme.bg;
+
+    public function to(row: int) { root.scroll-y = -clamp(row, 0, root.max-top) * root.row-h; }
+    public function home() { root.scroll-y = 0; root.scroll-x = 0; }
+    function sideways(by: length) { root.scroll-x = clamp(root.scroll-x + by, -root.over, 0px); }
+
+    measure := Text { visible: false; text: "00000000000000000000"; font-family: "Consolas"; font-size: Theme.body; }
+
+    if root.heads.length > 0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: 26px;
+        background: Theme.panel;
+        clip: true;
+        for h in root.heads : Text {
+            x: 14px + root.scroll-x + h.at * root.char-w;
+            width: h.wide * root.char-w;
+            height: 26px;
+            text: h.text;
+            color: Theme.muted;
+            font-family: "Consolas";
+            font-size: Theme.body;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    body := Rectangle {
+        x: 0;
+        y: root.heads.length > 0 ? 26px : 6px;
+        width: root.width;
+        height: root.height - self.y - (root.over > 0 ? 14px : 0px);
+        clip: true;
+        for r in root.rows : Rectangle {
+            x: 0;
+            y: (r.at - root.top) * root.row-h;
+            width: parent.width;
+            height: root.row-h;
+            background: root.heads.length > 0 && Math.mod(r.at, 2) == 1 ? Theme.hover : transparent;
+            for c in r.cells : Text {
+                x: 14px + root.scroll-x + c.at * root.char-w;
+                width: c.wide * root.char-w + 4px;
+                height: root.row-h;
+                text: c.text;
+                color: r.head ? Theme.accent : Theme.text;
+                font-family: "Consolas";
+                font-size: Theme.body;
+                font-weight: r.head ? 700 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.to(root.top - 1); return accept; }
+            if e.text == Key.DownArrow { root.to(root.top + 1); return accept; }
+            if e.text == Key.PageUp { root.to(root.top - root.full-rows); return accept; }
+            if e.text == Key.PageDown { root.to(root.top + root.full-rows); return accept; }
+            if e.text == Key.Home { root.to(0); return accept; }
+            if e.text == Key.End { root.to(root.max-top); return accept; }
+            if e.text == Key.LeftArrow { root.sideways(60px); return accept; }
+            if e.text == Key.RightArrow { root.sideways(-60px); return accept; }
+            return reject;
+        }
+    }
+    TouchArea {
+        width: parent.width - 12px;
+        pointer-event(e) => { if e.kind == PointerEventKind.down { keys.focus(); } }
+        scroll-event(e) => {
+            if e.delta-x != 0 || e.modifiers.shift {
+                root.sideways(e.delta-x != 0 ? e.delta-x : e.delta-y);
+                return accept;
+            }
+            root.wheel += e.delta-y;
+            if abs(root.wheel / 1px) >= 20 {
+                root.to(root.top - round(root.wheel / 20px));
+                root.wheel = 0;
+            }
+            return accept;
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        y: body.y;
+        height: body.height;
+        content-y <=> root.scroll-y;
+        content-height: root.count * root.row-h;
+        visible-height: root.full-rows * root.row-h;
+    }
+    // Sideways, for what is wider than the window.
+    if root.over > 0 : side := Rectangle {
+        property <length> thumb-w: max(30px, self.width * (body.width / (body.width + root.over)));
+        x: 4px;
+        y: parent.height - 12px;
+        width: parent.width - 20px;
+        height: 10px;
+        Rectangle {
+            x: (side.width - self.width) * (-root.scroll-x / root.over);
+            width: side.thumb-w;
+            height: 5px;
+            border-radius: 2.5px;
+            background: drag.pressed ? Theme.accent : drag.has-hover ? Theme.thumb-hover : Theme.thumb;
+        }
+        drag := TouchArea {
+            moved => { root.scroll-x = -root.over * clamp((self.mouse-x - side.thumb-w / 2) / max(1px, side.width - side.thumb-w), 0, 1); }
+        }
+    }
+}
+
+export component AnswerWindow inherits Window {
+    title: root.name + ": " + root.file;
+    preferred-width: 960px;
+    preferred-height: 680px;
+    min-width: 520px;
+    min-height: 360px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> name;
+    in property <string> file;
+    in property <string> foot;
+    in property <bool> running;
+    in property <int> seconds;
+    in property <string> error;
+    in property <string> said;
+
+    in property <[string]> tabs;
+    in property <int> tab;
+    in property <int> look: -1;        // 0 text, 1 table, 2 picture, 3 model; -1 nothing yet
+    in property <string> note;
+    in property <[AoLine]> rows;
+    in property <[AoCell]> heads;
+    in property <int> count;
+    in property <int> columns;
+    in property <image> picture;
+    in property <bool> no-view;        // the 3D view could not be made
+
+    out property <int> first: body.first;
+    out property <int> shown: body.shown;
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    callback tab-picked(int);
+    callback rows-moved();
+    callback stop();
+    callback copy();
+    callback view-reset();
+    callback close-window();
+    changed first => { root.rows-moved(); }
+    changed shown => { root.rows-moved(); }
+
+    public function home() { body.home(); }
+
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        HorizontalLayout {
+            height: 46px;
+            padding: 8px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            Text {
+                text: root.name;
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.file;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if !root.running && root.tabs.length > 1 && root.tabs.length <= 5 : HorizontalLayout {
+                spacing: 6px;
+                for t[i] in root.tabs : PButton { text: t; active: i == root.tab; clicked => { root.tab-picked(i); } }
+            }
+            if !root.running && root.tabs.length > 5 : PCombo {
+                width: 220px;
+                items: root.tabs;
+                current: root.tab;
+                label: "Part of the answer";
+                selected(i) => { root.tab-picked(i); }
+            }
+            if !root.running && (root.look == 0 || root.look == 1) : PButton { text: "Copy"; clicked => { root.copy(); } }
+            if !root.running && root.look == 3 : PButton { text: "Reset view"; clicked => { root.view-reset(); } }
+            if root.running : PButton { text: "Stop"; clicked => { root.stop(); } }
+        }
+        Line { height: 1px; }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            body := Rows {
+                visible: !root.running && (root.look == 0 || root.look == 1);
+                width: parent.width;
+                height: parent.height;
+                rows: root.rows;
+                heads: root.heads;
+                count: root.count;
+                columns: root.columns;
+            }
+            host := Rectangle { width: parent.width; height: parent.height; }
+            if !root.running && root.look == 2 : Image {
+                // Pixel for pixel, or smaller to fit.
+                property <float> fit: min(1, (root.width - 24px) / max(1phx, root.picture.width * 1phx), (root.height - 130px) / max(1phx, root.picture.height * 1phx));
+                width: root.picture.width * 1phx * self.fit;
+                height: root.picture.height * 1phx * self.fit;
+                source: root.picture;
+                image-fit: contain;
+                accessible-role: image;
+                accessible-label: "The add-on's picture";
+            }
+            if !root.running && root.look == 3 && root.no-view : Words { text: "The 3D view could not be started."; color: Theme.warning; width: parent.width - 48px; horizontal-alignment: center; }
+            if root.running : VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                Text {
+                    text: "Working" + (root.seconds > 0 ? ", " + root.seconds + " s" : "...");
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    ProgressBar { width: 240px; progress: -1; }
+                }
+            }
+            if !root.running && root.error != "" : VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                alignment: root.said == "" ? center : start;
+                Words { text: root.error; color: Theme.warning; horizontal-alignment: root.said == "" ? center : left; }
+                if root.said != "" : Words { text: "What it printed:"; color: Theme.muted; }
+                if root.said != "" : PScroll {
+                    height: 320px;
+                    background: Theme.panel;
+                    border-radius: 6px;
+                    content-height: printed.preferred-height;
+                    printed := VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        padding: 10px;
+                        padding-right: 16px;
+                        alignment: start;
+                        Text {
+                            text: root.said;
+                            color: Theme.text;
+                            font-family: "Consolas";
+                            font-size: Theme.small;
+                            wrap: char-wrap;
+                        }
+                    }
+                }
+            }
+        }
+        Line { height: 1px; }
+        VerticalLayout {
+            padding: 8px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 2px;
+            if !root.running && root.note != "" : Words { text: root.note; color: Theme.warning; font-size: Theme.small; }
+            Words { text: root.foot; color: Theme.muted; font-size: Theme.small; }
+        }
+    }
+}

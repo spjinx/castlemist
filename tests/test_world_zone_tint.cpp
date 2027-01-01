@@ -73,6 +73,30 @@ CM_TEST(zone_tint, within_the_ranges_and_repeatable) {
     CHECK(seen.size() > 50);
 }
 
+// A range over the red runs past 1: the hue turns on into the yellows and greens, it does not stop at red.
+CM_TEST(zone_tint, a_hue_past_one_turns_on) {
+    ZoneScatter z = scatter();
+    z.layers[0].hslRanges[0][0] = 1.23f;   // 83 to 137 degrees
+    z.layers[0].hslRanges[0][1] = 1.38f;
+    for (int k = 0; k < 100; ++k) {
+        const uint32_t t = zone_instance_tint(z, plant(0, static_cast<float>(k)));
+        const uint32_t r = t & 255, g = (t >> 8) & 255, b = (t >> 16) & 255;
+        CHECK(g > r);
+        CHECK(g > b);
+    }
+    z.layers[0].hslRanges[0][0] = 0.9f;   // over the red: some lean to blue, some to green
+    z.layers[0].hslRanges[0][1] = 1.4f;
+    int blue = 0, green = 0;
+    for (int k = 0; k < 300; ++k) {
+        const uint32_t t = zone_instance_tint(z, plant(0, static_cast<float>(k)));
+        const uint32_t r = t & 255, g = (t >> 8) & 255, b = (t >> 16) & 255;
+        if (b > g) ++blue;
+        if (g > r) ++green;
+    }
+    CHECK(blue > 30 && blue < 100);     // a fifth: 0.9..1.0
+    CHECK(green > 100 && green < 200);  // 1.167..1.4
+}
+
 CM_TEST(zone_tint, plants_left_as_they_are) {
     ZoneScatter z = scatter();
     z.layers[0].layerFlags = 0;

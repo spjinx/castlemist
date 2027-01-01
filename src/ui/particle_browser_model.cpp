@@ -237,9 +237,9 @@ std::vector<FieldLine> describe_emitter(const ParticleEmitterCPU& e) {
     add("motion", "drag", num(e.drag), "v *= 1 - (emitter + cloud drag) dt");
     if (e.extra.present) add("motion", "velocityInherit", pair(e.extra.velocityInherit), "of the emitter's own motion");
     // colour
-    add("colour", "colorPeriod", num(e.colorPeriod), "life fractions; ping-pongs begin <-> end");
-    add("colour", "colorFalloff", pair(e.colorFalloff));
-    add("colour", "opacity", e.opacityCurve.empty() ? "preset " + std::to_string(e.opacityCurvePreset)
+    add("color", "colorPeriod", num(e.colorPeriod), "life fractions; ping-pongs begin <-> end");
+    add("color", "colorFalloff", pair(e.colorFalloff));
+    add("color", "opacity", e.opacityCurve.empty() ? "preset " + std::to_string(e.opacityCurvePreset)
                                                     : std::to_string(e.opacityCurve.size()) + " keys",
         e.opacityCurve.empty() ? preset_name(e.opacityCurvePreset) : "stored curve, clamped 0..1");
     // size
@@ -262,7 +262,7 @@ std::vector<FieldLine> describe_emitter(const ParticleEmitterCPU& e) {
     if (e.flipbook.present)
         add("flipbook", "flipbook", std::to_string(e.flipbook.columns) + "x" + std::to_string(e.flipbook.rows) + ", " +
             std::to_string(e.flipbook.count) + " frames from " + std::to_string(e.flipbook.start),
-            e.flipbook.fps > 0 ? num(e.flipbook.fps) + " fps, looping" : "spread over the life");
+            e.flipbook.fps > 0 ? num(e.flipbook.fps) + " fps, looping" : (e.flags & 0x800) ? "a random one for each sprite" : "stands still");
     // wind
     if (e.windInfluence) add("wind", "windInfluence", std::to_string(e.windInfluence), "x 100/255 of the environment wind");
     // flags

@@ -58,7 +58,7 @@ void set_names(std::shared_ptr<const fmt::MapNames> names) {
     g_codename_rows.clear();
     const fmt::MapNames& n = *g_map_names;
     for (uint32_t f : n.files())
-        if (n.file_name(f).empty() && !n.file_codename(f).empty())
+        if (n.file_label(f).empty() && !n.file_codename(f).empty())
             if (const uint32_t base = get_by_base_id(g_app->data_gw2, f)) g_codename_rows[base] = utf8_to_wide(n.file_codename(f));
     adopt_map_names(n);
 }
@@ -207,6 +207,10 @@ std::string map_names_status() {
 std::string map_file_title(const fmt::MapNames& names, uint32_t file_id) {
     const std::string id = std::to_string(file_id);
     if (const std::string& n = names.file_name(file_id); !n.empty()) return n + " (" + id + ")";
+    if (const std::string n = names.file_label(file_id); !n.empty()) {   // the stand-in: many maps, one file
+        const size_t more = names.by_file(file_id).size() - 1;
+        return (more ? n + " and " + std::to_string(more) + (more == 1 ? " more map" : " more maps") : n) + " (" + id + ")";
+    }
     if (const std::string& c = names.file_codename(file_id); !c.empty()) return "\xE2\x97\x87 " + c + " (" + id + ")";
     return id;
 }
@@ -291,8 +295,11 @@ bool map_stand_in(const std::vector<uint32_t>& file_ids) {
 std::vector<uint32_t> map_files_matching(const fmt::MapNames& names, const std::function<bool(const std::string&)>& matches) {
     std::vector<uint32_t> out;
     for (uint32_t file : names.files()) {
-        if (file == fmt::kContentPlaceholderMapFile) continue;
         const auto& maps = names.by_file(file);
+        if (file == fmt::kContentPlaceholderMapFile) {   // found by the name it is listed under, not by its other 300
+            if (matches(names.file_label(file))) out.push_back(file);
+            continue;
+        }
         if (std::any_of(maps.begin(), maps.end(), [&](const fmt::MapName* m) { return matches(m->name) || matches(m->codename); }))
             out.push_back(file);
     }

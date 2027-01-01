@@ -16,11 +16,17 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, SearchBox } from "widgets.slint";
-import { VGlyph, ToolButton, Slider } from "viewer.slint";
+import { VGlyph, ToolButton, ChoiceButton, Slider } from "viewer.slint";
 
 export struct AudioTabItem {
     label: string,
     count: string,      // "31", "" for none
+}
+
+export struct AudioChoiceItem {
+    label: string,      // "Ground"
+    values: [AudioTabItem],
+    picked: int,
 }
 
 export struct AudioBankItem {
@@ -98,6 +104,9 @@ export global AudioView {
     in property <[AudioTabItem]> grounds;       // the grounds a script has step sounds for; "All" first
     in property <int> ground: 0;
     in property <bool> grounds-shown;           // the Sounds tab of a script with steps
+    in property <[AudioChoiceItem]> choices;    // of the handler selected: what changes the sound it plays
+    in property <string> handler-line;          // "hfootlg plays lfootlgsnd"; "" = no handler selected
+    in property <bool> handler-playable;
     in property <[AudioRowItem]> rows;
     in property <[string]> shared-scripts;      // "Also uses the shared script rootanims · 155 sounds"
     in-out property <int> current-row: -1;
@@ -130,6 +139,12 @@ export global AudioView {
     in property <string> tune-pitch-note;
     in property <bool> tune-pitch-changed;
     in property <string> tune-note;             // how the units are read (UNPROVEN)
+    // The game's echo on that sound.
+    in property <bool> echo-shown;              // the archive has the game's echoes
+    in property <bool> echo-can;                // the game plays this sound with echo
+    in property <bool> echo-on;
+    in property <string> echo-place;            // "Cave"
+    in property <string> echo-note;             // what the place sounds like
 
     callback language-selected(int);
     callback bank-filter-edited(string);
@@ -142,6 +157,8 @@ export global AudioView {
     callback script-tab-selected(int);
     callback script-filter-edited(string);
     callback ground-selected(int);              // shows that ground's steps and plays one
+    callback choice-picked(int, int);           // choice, value: plays the sound that comes of it
+    callback handler-play();
     callback row-clicked(int);
     callback row-toggled(int);
     callback row-play(int);
@@ -156,6 +173,8 @@ export global AudioView {
     callback tune-pitch-moved(int, bool);
     callback tune-volume-reset();
     callback tune-pitch-reset();
+    callback echo-toggled();
+    callback echo-place-open(length, length);   // a menu of the places, at this point
 
     public pure function dot(code: int, i: int) -> int {
         return mod(floor(code / pow(4, i)), 4);
@@ -321,13 +340,16 @@ component Chip inherits Rectangle {
 component CheckLine inherits Rectangle {
     in property <string> text;
     in property <bool> checked;
+    in property <bool> enabled: true;
     callback toggled;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-enabled: root.enabled;
     height: 24px;
     width: row.preferred-width;
     accessible-role: checkbox;
     accessible-label: root.text;
     accessible-checked: root.checked;
-    accessible-action-default => { root.toggled(); }
+    accessible-action-default => { if root.enabled { root.toggled(); } }
     row := HorizontalLayout {
         spacing: 7px;
         Rectangle {
@@ -355,7 +377,7 @@ component CheckLine inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    touch := TouchArea { clicked => { root.toggled(); } }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.toggled(); } }
 }
 
 component Track inherits Rectangle {
@@ -935,6 +957,17 @@ component RowList inherits Rectangle {
                     width: 2px;
                     background: i == AudioView.current-row ? Theme.accent : transparent;
                 }
+                // A line of what a handler does: one text across.
+                if r.kind == 7 : Text {
+                    x: 52px + (r.depth - 1) * (root.narrow ? 12px : 18px);
+                    width: parent.width - self.x - 12px;
+                    height: parent.height;
+                    text: r.name;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
                 // A heading of the Properties tab: one line across.
                 if r.kind == 10 : HorizontalLayout {
                     padding-left: 14px;
@@ -944,7 +977,7 @@ component RowList inherits Rectangle {
                     Text { text: r.name; color: Theme.text; font-size: Theme.small; font-weight: 600; vertical-alignment: center; }
                     Text { horizontal-stretch: 1; text: r.a; color: Theme.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
                 }
-                if r.kind != 10 && root.narrow : VerticalLayout {
+                if r.kind != 7 && r.kind != 10 && root.narrow : VerticalLayout {
                     padding-left: 6px + r.depth * 14px;
                     padding-right: 10px;
                     padding-top: 2px;
@@ -980,9 +1013,8 @@ component RowList inherits Rectangle {
                         Text {
                             horizontal-stretch: 1;
                             text: r.name;
-                            color: r.kind == 7 ? Theme.muted : Theme.text;
+                            color: Theme.text;
                             font-size: Theme.body;
-                            font-family: r.kind == 7 ? "Consolas" : Theme.font;
                             font-weight: r.depth == 0 && r.kind != 9 && r.kind != 3 ? 600 : 400;
                             vertical-alignment: center;
                             overflow: elide;
@@ -1016,12 +1048,11 @@ component RowList inherits Rectangle {
                         text: r.a + (r.b == "" ? "" : "  \u{00B7}  " + r.b) + (r.c == "" ? "" : "  \u{00B7}  " + r.c);
                         color: r.unproven ? Theme.accent : Theme.muted;
                         font-size: 11px;
-                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
-                if r.kind != 10 && !root.narrow : HorizontalLayout {
+                if r.kind != 7 && r.kind != 10 && !root.narrow : HorizontalLayout {
                     padding-left: 6px + r.depth * 18px;
                     padding-right: 12px;
                     spacing: 6px;
@@ -1052,14 +1083,13 @@ component RowList inherits Rectangle {
                         }
                     }
                     Rectangle {
-                        width: r.kind == 7 ? 52px : 190px - r.depth * 18px;
+                        width: 190px - r.depth * 18px;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: r.name;
-                            color: r.link && nt.has-hover ? Theme.accent : r.kind == 7 ? Theme.muted : Theme.text;
+                            color: r.link && nt.has-hover ? Theme.accent : Theme.text;
                             font-size: Theme.body;
-                            font-family: r.kind == 7 ? "Consolas" : Theme.font;
                             font-weight: r.depth == 0 && r.kind != 9 && r.kind != 3 ? 600 : 400;
                             vertical-alignment: center;
                             overflow: elide;
@@ -1079,11 +1109,10 @@ component RowList inherits Rectangle {
                         }
                     }
                     Text {
-                        width: r.kind == 7 ? 330px : 150px;
+                        width: 150px;
                         text: r.a;
-                        color: r.kind == 7 ? Theme.text : Theme.muted;
+                        color: Theme.muted;
                         font-size: Theme.small;
-                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -1092,7 +1121,6 @@ component RowList inherits Rectangle {
                         text: r.b;
                         color: r.unproven ? Theme.accent : Theme.muted;
                         font-size: Theme.small;
-                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -1212,7 +1240,7 @@ component TuneLine inherits HorizontalLayout {
 // The selected sound's volume and pitch, applied when it plays.
 component TuneBar inherits Rectangle {
     in property <bool> narrow;
-    height: AudioView.tune-shown ? 98px : 0px;
+    height: !AudioView.tune-shown ? 0px : AudioView.echo-shown ? 128px : 98px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
@@ -1269,6 +1297,35 @@ component TuneBar inherits Rectangle {
             changed: AudioView.tune-pitch-changed;
             moved(v, final) => { AudioView.tune-pitch-moved(v, final); }
             reset => { AudioView.tune-pitch-reset(); }
+        }
+        if AudioView.echo-shown : HorizontalLayout {
+            spacing: 8px;
+            height: 28px;
+            CheckLine {
+                y: 2px;
+                text: "Echo";
+                checked: AudioView.echo-on && AudioView.echo-can;
+                enabled: AudioView.echo-can;
+                toggled => { AudioView.echo-toggled(); }
+            }
+            ChoiceButton {
+                y: 1px;
+                height: 26px;
+                width: root.narrow ? 130px : 190px;
+                text: AudioView.echo-place;
+                enabled: AudioView.echo-can;
+                tip: "The place it echoes in";
+                open(x, y) => { AudioView.echo-place-open(x, y); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: AudioView.echo-note;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                wrap: word-wrap;    // two lines fit the row
+                overflow: elide;
+            }
         }
     }
 }
@@ -1328,6 +1385,55 @@ component ScriptView inherits Rectangle {
                 lead: 4px;
                 what: "grounds";
                 selected(i) => { AudioView.ground-selected(i); }
+            }
+        }
+        // The handler selected: what changes the sound it plays, and that sound.
+        if AudioView.handler-line != "" : VerticalLayout {
+            for c[i] in AudioView.choices : HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 4px;
+                Text {
+                    width: 76px;
+                    text: c.label;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TabStrip {
+                    horizontal-stretch: 1;
+                    tabs: c.values;
+                    current: c.picked;
+                    compact: true;
+                    counts: false;
+                    lead: 4px;
+                    what: "values";
+                    selected(v) => { AudioView.choice-picked(i, v); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                height: 32px;
+                ToolButton {
+                    glyph: VGlyph.play;
+                    text: "Play";
+                    tip: "Play the sound it picks";
+                    height: 26px;
+                    y: 3px;
+                    enabled: AudioView.handler-playable;
+                    clicked => { AudioView.handler-play(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: AudioView.handler-line;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
         // The scripts this one shares with others: their sounds follow its own in the list.

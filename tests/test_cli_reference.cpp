@@ -312,7 +312,7 @@ CM_TEST(cli_reference, synopsis_shows_required_alternatives_and_options) {
     const cli::Command* list = cli::find_command("gw2dat_cli", "list");
     CHECK(list != nullptr);
     if (list == nullptr) return;
-    CHECK_EQ(cli::synopsis(*list), std::string("list --dat <Gw2.dat> [--offset K] [--limit N]"));
+    CHECK_EQ(cli::synopsis(*list), std::string("list --dat <Gw2.dat> [--offset K] [--limit N] [--filter FACTS] [--sort FACT] [--lowest-first] [--index <gw2_index.db>]"));
     CHECK_EQ(cli::brief_synopsis(*list), std::string("list --dat <Gw2.dat> [options]"));
     const cli::Command* app = cli::find_command("castlemist", "");
     CHECK(app != nullptr);

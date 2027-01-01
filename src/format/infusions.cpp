@@ -5,6 +5,7 @@
 
 #include "castlemist/format/content_schema.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <windows.h>
 

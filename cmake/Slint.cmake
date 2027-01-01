@@ -71,11 +71,17 @@ FetchContent_Declare(Slint
 FetchContent_MakeAvailable(Slint)
 set(BUILD_SHARED_LIBS "${_cm_saved_shared_libs}")
 
+# The optimized slint_cpp.dll is built the way Slint builds its own downloads:
+# as one piece over all its Rust libraries. That leaves out what nobody calls.
+# Cargo's debug profile, and so the Debug build, is not changed by this.
+corrosion_set_env_vars(slint_cpp CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1)
+
 # -----------------------------------------------------------------------------
 # castlemist_slint_runtime(<target>)
 #
 # slint_cpp.dll beside the target's exe (bin/), like the layer DLLs, and Slint's
-# licence texts in bin/licenses/slint/.
+# licence texts in bin/licenses/slint/, with those of the Rust libraries built into
+# it: licences/rust_crates.py writes that file, again after a new Slint version.
 # -----------------------------------------------------------------------------
 function(castlemist_slint_runtime target)
     add_custom_command(TARGET ${target} POST_BUILD
@@ -83,5 +89,6 @@ function(castlemist_slint_runtime target)
         COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:${target}>/licenses/slint
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${slint_SOURCE_DIR}/LICENSES" $<TARGET_FILE_DIR:${target}>/licenses/slint
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${slint_SOURCE_DIR}/LICENSE.md" $<TARGET_FILE_DIR:${target}>/licenses/slint/LICENSE.md
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/licences/rust-crates.txt" $<TARGET_FILE_DIR:${target}>/licenses/slint/rust-crates.txt
         COMMENT "runtime: slint_cpp.dll and Slint's licence texts")
 endfunction()

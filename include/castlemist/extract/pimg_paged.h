@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+struct Gw2Dat;
+
 namespace castlemist::extract {
 
 /// A tile is at most this many pixels a side (one page, when a page is larger).
@@ -69,6 +71,13 @@ struct PagedImage {
     /// stand side by side, a page is copied rather than blended, and each channel is
     /// averaged on its own.
     bool data = false;
+    /// The alpha is the depth of the water on the world map, not an opacity
+    /// (format/map_pictures.h). The pixels made here are then as stored, every channel on
+    /// its own as with `data`; paint_map_water() makes of them what the game shows. A cell
+    /// without a page is black there. Set by whoever knows the file (map_water_file()).
+    bool water = false;
+    /// A page is copied and each channel averaged on its own.
+    bool values() const { return data || water; }
     struct Page {
         uint32_t file_id = 0;  ///< The page's texture; 0: one solid colour.
         uint8_t rgba[4] = {0, 0, 0, 0};
@@ -131,6 +140,9 @@ bool parse_paged_image(const std::vector<uint8_t>& pimg, bool full_atlas, PagedI
 ///        second); false, with @p why, when the entry is not a PIMG with pages.
 bool load_paged_image(const std::string& dat_path, uint32_t base_id, bool full_atlas, PagedImage& out, std::string* why = nullptr);
 
+/// @brief Finds each textured page of @p image in @p dat (PagedImage::Page::offset...).
+void paged_locate(PagedImage& image, Gw2Dat& dat);
+
 /// @brief The level to draw at zoom @p zoom (screen pixels per picture pixel): the
 ///        coarsest that is still at least as sharp as the screen. Above 50 %: 0;
 ///        above 25 % up to 50 %: 1; ...; never past max_level().
@@ -174,7 +186,7 @@ struct PagedPixels {
     std::vector<uint8_t> rgba;  ///< RGBA8, top row first
     int textured = 0;           ///< textured pages in the block
     int missing = 0;            ///< of those, pages whose texture could not be read
-    bool any_alpha = false;     ///< a pixel is not opaque
+    bool any_alpha = false;     ///< a pixel is see-through (never with PagedImage::water)
     size_t bytes() const { return rgba.size(); }
 };
 
@@ -187,7 +199,7 @@ public:
     /// stored mip that is still at least that size, where a texture has mips) and
     /// scaled down by averaging, each texel's colour weighed by its alpha. False when
     /// the page was not found in the archive or does not decode.
-    /// With @p data every channel is averaged on its own (PagedImage::data).
+    /// With @p data every channel is averaged on its own (PagedImage::values()).
     bool decode(const PagedImage::Page& page, int w, int h, uint8_t* rgba, bool data = false) const;
     struct CellCount {
         int textured = 0;  ///< textured pages in the cell

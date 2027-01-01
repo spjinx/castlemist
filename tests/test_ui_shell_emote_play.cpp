@@ -681,6 +681,29 @@ CM_TEST(shell_emote_play, a_loops_clip_starts_over_under_the_moving_marker) {
     CHECK(close_to(emote_clip_time(p[0], 3.0f), 2.0f));   // only a loop starts over
 }
 
+CM_TEST(shell_emote_play, the_first_clip_starts_at_the_start_offset) {
+    auto src = std::make_shared<FakeSource>();
+    EmoteResolver r(src);
+    EmoteAsk a = ask("wave", kChair, 2000);
+    a.timing.startOffset = 500;
+    const EmotePlay p = r.resolve(a);
+    CHECK_EQ(p.parts.size(), size_t(1));
+    if (p.parts.empty()) return;
+    CHECK(close_to(p.seconds(), 1.5f));   // a clip of 2 s
+    CHECK(close_to(emote_clip_time(p.parts[0], 0), 0.5f));
+    CHECK(close_to(emote_clip_time(p.parts[0], 1.0f), 1.5f));
+    CHECK(close_to(emote_clip_time(p.parts[0], 9.0f), 2.0f));
+    // Only the first clip; an offset past the clip's end is not used.
+    a = ask("sit", kChair, 1000, 1000, 1000);
+    a.timing.startOffset = 500;
+    const EmotePlay sit = r.resolve(a);
+    CHECK_EQ(sit.parts.size(), size_t(3));
+    if (sit.parts.size() == 3) CHECK(sit.parts[0].from == 0.5f && sit.parts[1].from == 0 && sit.parts[2].from == 0);
+    a = ask("wave", kChair, 2000);
+    a.timing.startOffset = 2000;
+    CHECK(close_to(r.resolve(a).seconds(), 2.0f));
+}
+
 CM_TEST(shell_emote_play, broken_times_do_not_stick) {
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
     std::vector<EmotePart> p(1);

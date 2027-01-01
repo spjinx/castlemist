@@ -71,6 +71,17 @@ std::vector<MaterialUniform> material_uniforms(const GameMaterial& g);
 /// @brief True for a uniform the engine fills, not the material.
 bool is_engine_uniform(const std::string& name);
 
+/// @brief How a vertex shader bends a plant in the wind: 0 it does not, 1 as grass, 2 as a tree
+///        (docs/research/gw2-plant-wind.md). @p shader: its blob with the uniform table; only the tree's formula
+///        has the number 1.975 in its code.
+uint8_t plant_kind(const std::vector<uint8_t>& shader);
+/// @brief The same for a shader's bare code and its uniforms.
+uint8_t plant_kind(const std::vector<uint8_t>& code, const std::vector<GameShaderUniform>& uniforms);
+
+/// @brief The material constant that feeds the uniform @p uniform: its name as a token decodes it, but `grvegp`
+///        for a plant's `VegPara`.
+std::string constant_of_uniform(const std::string& uniform);
+
 /// @brief Writes @p value to uniform @p key in every stage that reads it.
 /// @return False when neither shader has that uniform.
 bool set_material_uniform(GameMaterial& g, const std::string& key, const std::array<float, 4>& value);

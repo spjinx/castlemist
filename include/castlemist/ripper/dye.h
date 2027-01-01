@@ -28,10 +28,15 @@ std::array<uint8_t, 3> apply_dye(const ColorMatrix& m, std::array<uint8_t, 3> rg
 /// where `w` is the mask texel's luminance (masks decode to gray RGB) and
 /// `base` is the undyed texel. `out` starts as `rest(base)` when a `rest`
 /// matrix is given (what no mask covers: a character's skin colour), else as
-/// `base`. Alpha is left untouched. Masks must be w*h RGBA8.
+/// `base`. Alpha is left untouched. Masks must be w*h RGBA8. @p cut, over all of it: what keeps `base`.
 void bake_dyes(std::vector<uint8_t>& rgba, int w, int h, const std::array<const std::vector<uint8_t>*, 4>& masks,
                const std::array<std::optional<ColorMatrix>, 4>& dyes,
-               const std::optional<ColorMatrix>& rest = std::nullopt);
+               const std::optional<ColorMatrix>& rest = std::nullopt, const std::vector<uint8_t>* cut = nullptr);
+
+/// What a worn piece paints on skin that stays in view: its texture as authored through the cut mask, then its dyes
+/// through theirs. Its alpha is how much of the skin each texel covers. Sizes as bake_dyes().
+std::vector<uint8_t> paint_on_skin(const std::vector<uint8_t>& rgba, const std::array<const std::vector<uint8_t>*, 4>& masks,
+                                   const std::array<std::optional<ColorMatrix>, 4>& dyes, const std::vector<uint8_t>* cut);
 
 } // namespace castlemist::ripper
 

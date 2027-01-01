@@ -325,6 +325,22 @@ CM_TEST(model_view, parts_follow_the_clip_and_the_picks) {
             r::set_anim_time(0.5f);   // scrubbed back
             CHECK_EQ(covered_pixels(), big);
         }
+        // Two clips at once, "Move" and its kind: the stronger one's word.
+        {
+            const auto clips = std::make_shared<std::vector<castlemist::granny::Anim>>(mp.animClips);
+            const auto parts = std::make_shared<std::vector<castlemist::extract::ClipVisTracks>>(mp.animClipVis);
+            r::set_animation(-1);
+            r::begin_pose_mix(clips, parts);
+            r::set_pose_mix({{0, 0, 0.6f, false}, {1, 0.5f, 0.4f, false}}, 0, 0);
+            CHECK(!r::part_shown(1));
+            r::set_pose_mix({{0, 0, 0.4f, false}, {1, 0.5f, 0.6f, false}}, 0, 0);
+            CHECK(r::part_shown(1));
+            r::set_pose_mix({{0, 0, 0.4f, false}, {1, 1.5f, 0.6f, false}}, 0, 0);
+            CHECK(!r::part_shown(1));
+            r::end_pose_mix();
+            r::set_animation(1);
+            r::set_anim_time(0.5f);
+        }
         CHECK_EQ(r::part_slot(1), 4u);
         CHECK(r::part_shown(1));
         CHECK_EQ(r::shown_numbers().triangles, 4ll);
@@ -473,4 +489,39 @@ CM_TEST(model_view, each_view_draws_its_own_model) {
     r::shutdown();
     DestroyWindow(tool_wnd);
     DestroyWindow(main_wnd);
+}
+
+// A picture on the ground: seen from above, not in another view, and gone with its model.
+CM_TEST(model_view, a_picture_lies_on_the_ground) {
+    if (!view_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    HWND wnd = view_window(200, 200);
+    r::View* view = r::create_view();
+    {
+        r::ViewScope scope(view);
+        CHECK(r::initialize(wnd));
+        r::set_show_grid(false);
+        r::set_gizmo_mode(r::GizmoMode::None);
+        r::set_ground_picture(1, {255, 0, 0, 255});
+        CHECK(!r::has_ground_picture());   // no model, no ground
+        const ModelPreview mp = square_model(0.1f);
+        std::vector<uint8_t> middle(4 * 4 * 4, 0);   // white, with a clear edge: the corner stays background
+        for (const size_t i : {5, 6, 9, 10}) std::fill_n(middle.begin() + static_cast<std::ptrdiff_t>(i * 4), 4, uint8_t{255});
+        for (r::RenderMode mode : {r::RenderMode::Full, r::RenderMode::GameShader}) {
+            r::set_model(mp);
+            r::set_mode(mode);
+            const int alone = covered_pixels();
+            r::set_ground_picture(4, middle);
+            CHECK(r::has_ground_picture());
+            CHECK(covered_pixels() > alone + 2000);
+            r::set_ground_picture(3, {1, 2, 3});   // no picture
+            CHECK(!r::has_ground_picture());
+            CHECK_EQ(covered_pixels(), alone);
+            r::set_ground_picture(4, middle);
+            r::set_model(mp);
+            CHECK(!r::has_ground_picture());
+        }
+        r::set_mode(r::RenderMode::Full);
+    }
+    r::destroy_view(view);
+    DestroyWindow(wnd);
 }

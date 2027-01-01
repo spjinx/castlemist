@@ -120,3 +120,11 @@ CM_TEST(text, formats_byte_counts) {
     CHECK_EQ(format_bytes(1024ull * 1024), std::wstring(L"1.00 MB"));
     CHECK_EQ(format_bytes(1024ull * 1024 * 1024), std::wstring(L"1.00 GB"));
 }
+
+CM_TEST(text, takes_soft_hyphens_out) {
+    CHECK_EQ(without_soft_hyphens("April Fools! cat\xC2\xAD" "egory"), std::string("April Fools! category"));
+    CHECK_EQ(without_soft_hyphens("\xC2\xAD\xC2\xAD"), std::string());
+    CHECK_EQ(without_soft_hyphens("caf\xC3\xA9 \xC2\xB7 x"), std::string("caf\xC3\xA9 \xC2\xB7 x"));   // other signs that begin alike
+    CHECK_EQ(without_soft_hyphens("cut \xC2"), std::string("cut \xC2"));
+    CHECK_EQ(without_soft_hyphens(""), std::string());
+}

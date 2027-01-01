@@ -30,7 +30,9 @@ namespace dx = castlemist::dxbc;
 uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
-bool valid_dxbc(const uint8_t* d, size_t n) {
+} // namespace
+
+bool dxbc_container_valid(const uint8_t* d, size_t n) {
     constexpr size_t header = 32;
     if (n < header || std::memcmp(d, "DXBC", 4) != 0 || rd32(d + 24) != n) return false;
     const size_t count = rd32(d + 28);
@@ -49,6 +51,8 @@ bool valid_dxbc(const uint8_t* d, size_t n) {
         if (spans[i].first < spans[i - 1].second) return false;
     return true;
 }
+
+namespace {
 
 std::string hex(uint64_t v, int digits = 0) {
     char b[32];
@@ -349,7 +353,7 @@ void read_shader_blob(AmatViewShader& s) {
     const bool magic = code >= 4 && std::memcmp(d + s.dxbc_offset, "DXBC", 4) == 0;
     s.container += magic ? " \xC2\xB7 DXBC" : " \xC2\xB7 unknown code";
     if (!magic) return;
-    if (!valid_dxbc(d + s.dxbc_offset, code)) {
+    if (!dxbc_container_valid(d + s.dxbc_offset, code)) {
         s.container += " (invalid container)";
         return;
     }
@@ -377,7 +381,7 @@ void read_shader_blob(AmatViewShader& s) {
 AmatView read_material(const std::vector<uint8_t>& bytes, const nlohmann::json& tpl) {
     AmatView doc;
     if (!castlemist::core::is_packfile(bytes, "AMAT")) {
-        doc.error = "not an AMAT packfile";
+        doc.error = "not a shader file (AMAT)";
         return doc;
     }
     cm::AmatHeader h;
@@ -545,7 +549,7 @@ std::string shader_disassembly(const AmatViewShader& s, ShaderListingStatus* sta
         return {};
     }
     const uint8_t* code = s.blob.data() + s.dxbc_offset;
-    if (!valid_dxbc(code, s.dxbc_size)) {
+    if (!dxbc_container_valid(code, s.dxbc_size)) {
         if (why) *why = "The DXBC container is truncated or has invalid chunk bounds.";
         return {};
     }

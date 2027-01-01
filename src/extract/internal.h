@@ -28,7 +28,7 @@
 
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/pimg_paged.h"
@@ -103,6 +103,10 @@ bool fill_preview_from_dds(ExtractedEntry& result);
 /// @return false on any parse or decode failure, so the entry falls back to hex.
 bool fill_preview_from_atex(ExtractedEntry& result);
 
+/// @brief The preview's RGBA8 pixels as the game paints them where their alpha is water
+///        depth (format/map_pictures.h); the stored ones go to ExtractedEntry::stored_pixels.
+void paint_preview_water(ExtractedEntry& result);
+
 // --------------------------------------------------------- texture sourcing --
 // texture_source.cpp
 
@@ -147,8 +151,8 @@ void parse_bgfx(const std::vector<uint8_t>& blob, std::vector<uint8_t>& dxbc,
 ///        one of @p uniforms.
 ///
 /// By name: a constant's token32 decodes to its uniform's name, compared
-/// through castlemist::model::canonicalTokenName23 (so `prjfall` takes the
-/// constant that decodes as `prkfall`). Samplers and engine-filled uniforms are
+/// through constant_of_uniform (so `prjfall` takes the constant that decodes as
+/// `prkfall`). Samplers and engine-filled uniforms are
 /// skipped; a constant binds to the first uniform that matches. @p matIndex only
 /// labels the `GW2_CONSTDBG` trace.
 void bind_material_constants(const std::vector<castlemist::model::MatConstant>& constants,
@@ -262,6 +266,9 @@ bool decode_dds_bytes(const std::vector<uint8_t>& bytes, size_t i0, ModelTexture
 ///        false (never throws) for anything else.
 bool read_dds_cube_by_fileid(Gw2Dat& dat, uint32_t fileId, std::vector<uint8_t>& bytes);
 
+/// @brief read_dds_cube_by_fileid() for GameSamplerCPU::cube; null when the file is no cubemap.
+std::shared_ptr<const std::vector<uint8_t>> read_material_cube(Gw2Dat& dat, uint32_t fileId);
+
 /// @brief Size of the plain "DDS " entry in archive row @p row, from its header; false if it is none.
 bool dds_row_size(Gw2Dat& dat, size_t row, int& w, int& h);
 
@@ -269,10 +276,11 @@ bool dds_row_size(Gw2Dat& dat, size_t row, int& w, int& h);
 bool peek_texture_by_fileid(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU& out);
 
 /// @brief Overload that opens its own archive handle, for background threads with no shared Gw2Dat.
+///        @p materials: the named set of materials to take (ModelLoadOptions::permutation).
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes,
                                                   const std::string& dat_path,
                                                   const nlohmann::json& tpl, bool want_game = false,
-                                                  const std::function<bool()>& stop = {});
+                                                  const std::function<bool()>& stop = {}, uint64_t materials = 0);
 
 /// @brief Text fallback for a MODL build_model_preview() turned down (no mesh
 /// AND no skeleton anywhere in the file). Empty when there is nothing to
@@ -390,16 +398,16 @@ std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer
 /// tiles (subsampling beyond), so a 67x104-tile world map still previews in seconds.
 /// Solid-colour pages inside the canvas are all painted, first, under the textured ones.
 /// An atlas with several layers draws them side by side, layer 0 first, each channel as
-/// stored (PimgAtlas::isData).
+/// stored (PimgAtlas::isData). With @p water its alpha is the depth of water: the preview
+/// is painted as the game does it (paint_preview_water).
 ///
 /// @return A human-readable format label, or an empty string on failure.
-std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas = false);
+std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas = false,
+                           bool water = false);
 
 /// @brief The atlas as a grid of pages (castlemist/extract/pimg_paged.h): the full
 ///        extent with @p full_atlas, else the crop.
 PagedImage paged_image_of(const PimgAtlas& atlas, bool full_atlas);
-/// @brief Finds each textured page of @p image in @p dat (PagedImage::Page::offset...).
-void paged_locate(PagedImage& image, Gw2Dat& dat);
 
 // -------------------------------------------------------------- audio banks --
 // audio_bank.cpp

@@ -137,7 +137,9 @@ bool anim_set_clips(const ModelPreview* carrier) {
     model.animClipTokens = from.animClipTokens;
     model.animClipErrors = from.animClipErrors;
     model.animClipMoveSpeed = from.animClipMoveSpeed;
+    model.clipFootDowns = from.clipFootDowns;
     model.animClipVis = from.animClipVis;
+    model.animClipAims = from.animClipAims;
     model.animClipConsts = from.animClipConsts;
     model.animClipUvs = from.animClipUvs;
     model.animClipEffectTracks = from.animClipEffectTracks;
@@ -177,6 +179,20 @@ void anim_seek(float seconds) {
     castlemist::gw2bgfxview::set_anim_time(t);
     update_anim_seek_ui(false);
     repaint_model();
+}
+
+void anim_seek_parts(const std::vector<float>& parts, float seconds) {
+    namespace r = castlemist::render;
+    if (!g_app || r::current_animation() < 0) return;
+    size_t part = 0;
+    while (part + 1 < parts.size() && seconds >= parts[part]) seconds -= parts[part++];
+    const int clip = static_cast<int>(part);
+    if (!parts.empty() && clip < r::animation_count() && r::current_animation() != clip) {
+        r::set_animation(clip);
+        castlemist::gw2bgfxview::set_animation(clip);
+        SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, static_cast<WPARAM>(clip) + 1, 0);
+    }
+    anim_seek(seconds);
 }
 
 float anim_clip_duration() {

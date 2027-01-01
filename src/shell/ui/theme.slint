@@ -17,7 +17,7 @@ export global Theme {
     in-out property <color> muted: #9aa1b2;
     // One accent, one warning
     in-out property <color> accent: #6ea8fe;
-    in-out property <color> warning: #f0b45a;
+    out property <color> warning: root.dark ? #f0b45a : #8a5a00;   // both read well as text on every surface
     out property <color> hover: root.dark ? #ffffff0d : #0000000d;   // a 5 % wash over any surface
     out property <color> selected: root.accent.with-alpha(0.18);
     // A line that must show on any surface: a check box, a field under the mouse, a dimmed icon.
@@ -28,6 +28,9 @@ export global Theme {
     out property <color> thumb: root.dark ? #3a4050 : #c4c8d0;
     out property <color> thumb-hover: root.dark ? #5a6275 : #a0a6b2;
     out property <color> scrim: root.dark ? #00000088 : #00000044;
+
+    // The window went to a screen of another scale: C++ makes its pictures again (a ScaleWatch in the window tells).
+    callback rescaled();
 
     // Type
     in-out property <string> font: "Segoe UI";
@@ -49,7 +52,7 @@ export global Theme {
 
     // Category colours for the type badges (the `cat` of a row or node), as
     // castlemist/ui/shell_catalog.h numbers them (Tone):
-    // 0 other, 1 models, 2 textures, 3 audio, 4 maps, 5 cinematics, 6 text, 7 materials.
+    // 0 other, 1 models, 2 textures, 3 audio, 4 maps, 5 cinematics, 6 text, 7 shaders, 8 materials.
     public pure function cat-color(cat: int) -> color {
         if cat == 1 { return #4fc1b5; }   // teal
         if cat == 2 { return #a98bf5; }   // violet
@@ -58,8 +61,27 @@ export global Theme {
         if cat == 5 { return #ee7f9e; }   // rose
         if cat == 6 { return #8d9ab0; }   // slate
         if cat == 7 { return #5fb0e0; }   // sky
+        if cat == 8 { return #e58f6f; }   // coral
         return #7d8597;                    // neutral
     }
+}
+
+// How large the lists of the Map Window draw their pictures; C++ makes them as large (../drawn_side.h).
+export global MapDrawn {
+    out property <length> prop: 36px;
+    out property <length> chosen-prop: 42px;
+    out property <length> marker: 24px;
+    out property <length> marker-kind: 20px;
+}
+
+// One in each window with pictures in a list. No room, nothing to see.
+export component ScaleWatch inherits Rectangle {
+    x: 0;
+    y: 0;
+    width: 0;
+    height: 0;
+    property <float> scale: 1px / 1phx;
+    changed scale => { Theme.rescaled(); }
 }
 
 // Segoe Fluent Icons code points (Windows 11; Windows 10 has the same points in
@@ -75,6 +97,8 @@ export global Glyph {
     out property <string> sort-down: "\u{E70D}";
     out property <string> dismiss: "\u{E711}";
     out property <string> info: "\u{E946}";
+    out property <string> star: "\u{E734}";
+    out property <string> star-on: "\u{E735}";
     out property <string> filter: "\u{E71C}";
     out property <string> command: "\u{E756}";
     out property <string> map: "\u{E707}";

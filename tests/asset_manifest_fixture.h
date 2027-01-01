@@ -120,8 +120,10 @@ inline Bytes list(uint32_t build, const std::vector<ManifestFile>& files, const 
     return k.done();
 }
 
-/// An archive in the game's layout holding @p files (file id, bytes), stored unpacked.
-inline void write_archive(const std::filesystem::path& path, const std::vector<std::pair<uint32_t, Bytes>>& files) {
+/// An archive in the game's layout holding @p files (file id, bytes), stored unpacked. File i has
+/// base id i + 3. @p also: further file ids, each with the base id it stands for.
+inline void write_archive(const std::filesystem::path& path, const std::vector<std::pair<uint32_t, Bytes>>& files,
+                          const std::vector<std::pair<uint32_t, uint32_t>>& also = {}) {
     const auto put = [](Bytes& out, uint64_t v, size_t n) {
         for (size_t i = 0; i < n; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
     };
@@ -129,6 +131,10 @@ inline void write_archive(const std::filesystem::path& path, const std::vector<s
     for (size_t i = 0; i < files.size(); ++i) {
         put(rows[1], files[i].first, 4);
         put(rows[1], i + 3, 4);
+    }
+    for (const auto& [id, base] : also) {
+        put(rows[1], id, 4);
+        put(rows[1], base, 4);
     }
     for (const auto& [id, bytes] : files) rows.push_back(castlemist::cmp::add_crc32_framing(bytes));
     rows[0] = castlemist::cmp::add_crc32_framing(rows[0]);

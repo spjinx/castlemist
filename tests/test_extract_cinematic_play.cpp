@@ -5,7 +5,7 @@
 #include "test_framework.h"
 
 #include "castlemist/extract/cinematic_play.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <cmath>
 #include <limits>
@@ -205,6 +205,24 @@ CM_TEST(cinematic_play, a_bare_body_the_game_dresses_is_left_out) {
     CHECK_EQ(file_of(31, 52, 42871, "playerlocal"), 42871u);
 }
 
+CM_TEST(cinematic_play, a_model_can_have_a_file_of_further_clips) {
+    for (const int version : {17, 33, 35, 36}) {
+        CinematicProperty body, clips;
+        body.type = static_cast<uint8_t>(cinematic_file_property(version));
+        body.fileId = 2586641;
+        clips.type = static_cast<uint8_t>(cinematic_animation_property(version));
+        clips.fileId = 13376;
+        CHECK_EQ(int(clips.type), int(body.type) - 1);
+        auto g = group(CinematicGroupKind::Model, 1, {});
+        g.prop = {clips, body};
+        const auto both = make_cinematic_play(scene({g}, version), 0);
+        CHECK_EQ(both.actors.at(0).fileId, 2586641u);
+        CHECK_EQ(both.actors.at(0).animFileId, 13376u);
+        g.prop = {body};
+        CHECK_EQ(make_cinematic_play(scene({g}, version), 0).actors.at(0).animFileId, 0u);
+    }
+}
+
 CM_TEST(cinematic_play, older_versions_number_some_tracks_lower) {
     CHECK_EQ(cinematic_track_type(36, 29), 29);
     CHECK_EQ(cinematic_track_type(31, 48), 49);
@@ -262,4 +280,71 @@ CM_TEST(cinematic_play, map_codename_is_the_last_part_of_the_path) {
     CHECK_EQ(cinematic_map_codename(L"Map\\Kryta/ValleyHill.amap2"), std::string("valleyhill"));
     CHECK_EQ(cinematic_map_codename(L""), std::string());
     CHECK_EQ(cinematic_map_codename(L"a/\x4e2d"), std::string());
+}
+
+CM_TEST(extract, cinematic_play_colour_filter) {
+    // From all white to nothing in two seconds, over a scene of ten.
+    auto view = scene({group(CinematicGroupKind::Camera, 1, {still(13, 60)}),
+                       group(CinematicGroupKind::ColourFilter, 2, {still(9, 255), still(8, 128), still(7, 0), curve(22, {{0, 100, 0, 0}, {2, 0, 0, 0}})})});
+    CinematicPlay p = make_cinematic_play(view, 0);
+    CHECK_EQ(p.filters.size(), size_t{1});
+    auto c = p.filter_at(0);
+    CHECK_NEAR(c[0], 1, 1e-4);
+    CHECK_NEAR(c[1], 128 / 255.0, 1e-4);
+    CHECK_NEAR(c[2], 0, 1e-4);
+    CHECK_NEAR(c[3], 1, 1e-4);
+    CHECK_NEAR(p.filter_at(1)[3], 0.5, 1e-4);
+    CHECK_NEAR(p.filter_at(5)[3], 0, 1e-4);
+    CHECK_FALSE(p.covered);
+    CHECK(p.fade_at(1) == p.filter_at(1));
+    // Without keys it is all white, unless it is switched off. That is no fade: it would hide the whole scene.
+    view.sequence[0].trackGroup[1].track.clear();
+    p = make_cinematic_play(view, 0);
+    c = p.filter_at(5);
+    CHECK_NEAR(c[1], 1, 1e-4);
+    CHECK_NEAR(c[3], 1, 1e-4);
+    CHECK(p.covered);
+    CHECK_NEAR(p.fade_at(5)[3], 0, 1e-4);
+    CinematicTrackView off;
+    off.type = 0;
+    off.flagKey = {{0, 0}};
+    view.sequence[0].trackGroup[1].track = {off};
+    CHECK_NEAR(make_cinematic_play(view, 0).filter_at(5)[3], 0, 1e-4);
+    // One that mixes in another way is told, not shown.
+    view.sequence[0].trackGroup[1].track.clear();
+    view.sequence[0].trackGroup[1].prop.push_back({1, 0, 7});
+    p = make_cinematic_play(view, 0);
+    CHECK(p.filters[0].special);
+    CHECK_NEAR(p.filter_at(5)[3], 0, 1e-4);
+}
+
+CM_TEST(extract, cinematic_play_a_screen_effect_stops_the_light_adjustment) {
+    const auto flag = [](int type, std::vector<CinematicFlagKey> keys) {
+        CinematicTrackView t;
+        t.type = static_cast<uint8_t>(type);
+        t.flagKey = std::move(keys);
+        return t;
+    };
+    constexpr auto kind = static_cast<CinematicGroupKind>(10);
+    CHECK(make_cinematic_play(scene({}), 0).adjusts_light(1));
+    // On from 2 to 6; from 4 on it asks for the adjustment.
+    const auto one = group(kind, 1, {flag(0, {{0, 0}, {2, 1}, {6, 0}}), flag(58, {{0, 0}, {4, 1}})});
+    CinematicPlay p = make_cinematic_play(scene({one}), 0);
+    CHECK_EQ(p.effects.size(), size_t{1});
+    CHECK(p.adjusts_light(1));
+    CHECK_FALSE(p.adjusts_light(3));
+    CHECK(p.adjusts_light(5));
+    CHECK(p.adjusts_light(7));
+    // Without tracks it is on and asks for nothing; one that stops it is enough.
+    CHECK_FALSE(make_cinematic_play(scene({group(kind, 2, {})}), 0).adjusts_light(1));
+    CHECK_FALSE(make_cinematic_play(scene({one, group(kind, 2, {})}), 0).adjusts_light(5));
+}
+
+CM_TEST(extract, cinematic_play_picks_the_scene_with_a_camera) {
+    auto view = scene({group(CinematicGroupKind::Audio, 1, {})});
+    CHECK_EQ(cinematic_camera_sequence(view), -1);
+    view.sequence.push_back(scene({group(CinematicGroupKind::Camera, 1, {})}).sequence[0]);
+    view.startIndex = 0;
+    CHECK_EQ(cinematic_camera_sequence(view), 1);
+    CHECK_EQ(cinematic_camera_sequence(CinematicView{}), -1);
 }

@@ -216,6 +216,7 @@ export component TextPackViewer inherits Rectangle {
                                 width: parent.width;
                                 text: row.action;
                                 enabled: row.enabled;
+                                tab: false;   // a long list: Tab goes past it
                                 clicked => { TextPackView.activate(i); }
                             }
                         }

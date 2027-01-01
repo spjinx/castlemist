@@ -103,6 +103,7 @@ CM_TEST(text_names, a_search_can_name_a_profession) {
     CHECK(q.rest == L"hard to catch");
     CHECK_EQ(ui::profession_query(L"mesmers").mask, uint16_t{0});
     CHECK_EQ(ui::profession_query(L"dueling").mask, uint16_t{0});
+    CHECK(ui::gadget_query(L"gadget") && ui::gadget_query(L"gadgets") && !ui::gadget_query(L"asura gadget"));
 }
 
 CM_TEST(text_names, profession_pictures_take_the_file_number_of_the_address) {
@@ -120,4 +121,15 @@ CM_TEST(text_names, a_minor_name_counts_every_user_of_the_file) {
     CHECK_EQ(ui::minor_others(1, Names{{1, 293, 2, 0}, {1, 293, 1, 1}}), size_t{2});   // three share an id
     CHECK_EQ(ui::minor_others(1, Names{{1, 199, 1, 0}}), size_t{0});
     CHECK_EQ(ui::minor_others(0, Names{}), size_t{0});
+}
+
+CM_TEST(text_names, lists_of_the_web_api_give_numbers_and_names) {
+    const auto got = ui::api_list_names(R"([
+        {"id": 15, "name": "Fear Not This Night", "level": 80}, {"id": 16, "name": ""}, {"id": 17}, 3,
+        {"id": "215AAA0F-CDAC-4F93-86DA-C155A99B5784", "name": "My Story", "order": 1}])");
+    CHECK((got == std::vector<std::pair<uint32_t, std::string>>{
+        {15, "Fear Not This Night"}, {ui::api_list_number("215aaa0f-cdac-4f93-86da-c155a99b5784"), "My Story"}}));
+    CHECK(ui::api_list_number("A") != ui::api_list_number("B"));
+    CHECK(ui::api_list_names("<html>").empty());
+    CHECK(ui::api_list_names("{}").empty());
 }

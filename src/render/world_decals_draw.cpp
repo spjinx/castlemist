@@ -2,6 +2,8 @@
 /// @brief WorldView's decal pass (world_decals_draw.h).
 
 #include "world_decals_draw.h"
+#include "world_lights_hlsl.h"
+#include "world_shadows_hlsl.h"
 
 #include <d3dcompiler.h>
 
@@ -17,7 +19,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 /// Shades as kPropMat (world_view_shaders.h) does, so a decal is as bright as the ground it lies on.
-constexpr const char* kDecal = R"(
+constexpr const char* kDecal = CM_WORLD_SHADOWS_HLSL CM_WORLD_LIGHTS_HLSL R"(
 cbuffer WorldCB : register(b0) {
     row_major float4x4 uViewProj;
     float3 uSunDir;     float uExposure;
@@ -35,6 +37,8 @@ cbuffer DecalCB : register(b1) {
     int uAlpha;   // DecalAlpha: 0 none, 1 raw, 2 twice, 3 step
     int uMasked;
     int uLit;
+    float4 uMoveU;   // xyz: u' of (u, v, 1); w: 1 when the colour moves
+    float4 uMoveV;   // xyz: v' of (u, v, 1); w: 1 when the mask moves
 };
 Texture2D tColour : register(t0);
 Texture2D tMask   : register(t1);
@@ -47,13 +51,17 @@ struct VSIn {
 };
 struct VSOut {
     float4 pos : SV_POSITION; float3 nrm : NORMAL;
-    float4 uv : TEXCOORD0; float4 tint : TEXCOORD1; float2 sd : TEXCOORD2;
+    float4 uv : TEXCOORD0; float4 tint : TEXCOORD1; float2 sd : TEXCOORD2; float3 wp : TEXCOORD3;
 };
+float2 moved(float2 uv, float on) {
+    return on > 0 ? float2(dot(uMoveU.xyz, float3(uv, 1)), dot(uMoveV.xyz, float3(uv, 1))) : uv;
+}
 VSOut VSMain(VSIn i) {
     VSOut o;
     o.pos = mul(float4(i.pos, 1.0), uViewProj);
     o.nrm = i.nrm;
-    o.uv = float4(i.uvc, i.uvm);
+    o.wp = i.pos;
+    o.uv = float4(moved(i.uvc, uMoveU.w), moved(i.uvm, uMoveV.w));
     o.tint = float4(i.tint, i.fade.x);
     o.sd = float2(i.fade.y, distance(i.pos, uCamPos));
     return o;
@@ -78,7 +86,7 @@ float4 PSMain(VSOut i) : SV_Target {
     if (uLit) {
         float3 N = normalize(i.nrm);
         float3 hemi = lerp(uGroundCol, uMatSkyCol, saturate(-N.z * 0.5 + 0.5));   // up is -Z
-        col *= (hemi + uMatSunCol * saturate(dot(N, uSunDir))) * uExposure;
+        col *= max(hemi + uMatSunCol * worldSun(i.wp) * saturate(dot(N, uSunDir)) + worldLights(i.pos, N), 0.0) * uExposure;
     }
     col = uBlend == 1 ? col * (1.0 - f) : lerp(col, uFogCol, f);
     return float4(pow(saturate(col), 1.0 / 2.2), a);
@@ -88,7 +96,7 @@ float4 PSMain(VSOut i) : SV_Target {
 /// A full group's buffers are never made again: what a batch of models adds goes in the next one.
 constexpr size_t kGroupVerts = 65536;
 
-struct DecalCB { int blend, alpha, masked, lit; };
+struct DecalCB { int blend, alpha, masked, lit; float moveU[4], moveV[4]; };
 
 bool in_view(const float c[3], float r, const WorldDecals::Frame& f) {
     float d2 = 0;
@@ -101,11 +109,14 @@ bool in_view(const float c[3], float r, const WorldDecals::Frame& f) {
 
 } // namespace
 
+std::vector<ShaderText> WorldDecals::shader_texts() {
+    return {{kDecal, "VSMain", "vs_5_0"}, {kDecal, "PSMain", "ps_5_0"}};
+}
+
 bool WorldDecals::create(ID3D11Device* dev) {
     *this = WorldDecals{};
-    ComPtr<ID3DBlob> vsb, psb, err;
-    if (FAILED(D3DCompile(kDecal, std::strlen(kDecal), "world_decal", nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vsb, &err)) ||
-        FAILED(D3DCompile(kDecal, std::strlen(kDecal), "world_decal", nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psb, &err)))
+    ComPtr<ID3DBlob> vsb, psb;
+    if (FAILED(compile_shader(kDecal, "VSMain", "vs_5_0", &vsb)) || FAILED(compile_shader(kDecal, "PSMain", "ps_5_0", &psb)))
         return false;
     const D3D11_INPUT_ELEMENT_DESC el[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(DecalVtx, pos), D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -163,6 +174,7 @@ void WorldDecals::set_world(const cw::WorldScene& s, const std::vector<DecalPart
     groups_.clear();
     looks_.clear();
     drawn_ = parts_ = 0;
+    moving_ = false;
     const auto& ds = s.extras.decals.decals;
     if (s.extras.decalLooks.size() != ds.size()) return;
     for (size_t k = 0; k < ds.size(); ++k) looks_.push_back({ds[k].material, s.extras.decalLooks[k]});
@@ -175,7 +187,7 @@ void WorldDecals::add(const std::vector<DecalPart>& parts) {
         const uint32_t material = looks_[p.decal].material;
         const cw::DecalLook& l = looks_[p.decal].look;
         const auto same = [&](const Group& g) {
-            return g.verts.size() < kGroupVerts &&
+            return g.verts.size() < kGroupVerts && g.motion == l.motion &&
                    std::tie(g.sortOrder, g.material, g.colour, g.mask, g.blend, g.alpha, g.lit) ==
                    std::tie(l.sortOrder, material, l.colour, l.mask, l.blend, l.alpha, l.lit);
         };
@@ -189,6 +201,7 @@ void WorldDecals::add(const std::vector<DecalPart>& parts) {
             n.blend = l.blend;
             n.alpha = l.alpha;
             n.lit = l.lit;
+            n.motion = l.motion;
             // By sort order, then material and textures: the same picture whatever order the models load in.
             const auto key = [](const Group& x) { return std::tie(x.sortOrder, x.material, x.colour, x.mask); };
             g = groups_.insert(std::upper_bound(groups_.begin(), groups_.end(), n,
@@ -200,6 +213,7 @@ void WorldDecals::add(const std::vector<DecalPart>& parts) {
         r.first = static_cast<uint32_t>(g->idx.size());
         r.count = static_cast<uint32_t>(p.idx.size());
         r.terrain = p.terrain;
+        r.prop = p.prop;
         float lo[3], hi[3];
         for (int k = 0; k < 3; ++k) lo[k] = hi[k] = p.verts[0].pos[k];
         for (const DecalVtx& v : p.verts)
@@ -231,6 +245,7 @@ std::vector<WorldDecals::Near> WorldDecals::near_textures(const float from[3], f
 
 int WorldDecals::draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Frame& f, size_t& tris) {
     drawn_ = 0;
+    moving_ = false;
     if (!vs_ || groups_.empty()) return 0;
     int calls = 0;
     for (Group& g : groups_) {
@@ -247,6 +262,7 @@ int WorldDecals::draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Frame& 
             count = 0;
         };
         for (const Range& r : g.ranges) {
+            if (f.there && r.prop < f.there->size() && !(*f.there)[r.prop]) continue;
             if (!(r.terrain ? f.terrain : f.props) || !in_view(r.centre, r.radius, f)) continue;
             if (!bound) {
                 if (g.dirty) {
@@ -280,7 +296,16 @@ int WorldDecals::draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Frame& 
                 }
                 D3D11_MAPPED_SUBRESOURCE ms;
                 if (FAILED(ctx->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) break;
-                const DecalCB c{static_cast<int>(g.blend), static_cast<int>(g.alpha), g.mask ? 1 : 0, g.lit ? 1 : 0};
+                DecalCB c{static_cast<int>(g.blend), static_cast<int>(g.alpha), g.mask ? 1 : 0, g.lit ? 1 : 0, {}, {}};
+                if (g.motion.any()) {
+                    float to[6];
+                    g.motion.at(f.clock, to);
+                    std::copy_n(to, 3, c.moveU);
+                    std::copy_n(to + 3, 3, c.moveV);
+                    c.moveU[3] = g.motion.colour ? 1.0f : 0.0f;
+                    c.moveV[3] = g.motion.mask ? 1.0f : 0.0f;
+                    moving_ = true;
+                }
                 std::memcpy(ms.pData, &c, sizeof c);
                 ctx->Unmap(cb_.Get(), 0);
                 const UINT stride = sizeof(DecalVtx), zero = 0;

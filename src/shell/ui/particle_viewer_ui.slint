@@ -12,9 +12,14 @@
 // (castlemist/ui/particle_preview.h); nothing here is a native child window.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
 import { ScrollThumb, SearchBox, Splitter } from "widgets.slint";
 import { ToolButton, ToolSep, ChoiceButton, Slider, VGlyph } from "viewer.slint";
+
+// How large the emitters' pictures are drawn; they are made as large (../drawn_side.h).
+export global Drawn {
+    out property <length> emitter: 54px;
+}
 
 export { Theme }
 
@@ -89,7 +94,8 @@ export global FxCtl {
     out property <int> markers: 24;
     out property <int> reset-view: 25;
     out property <int> show-in-browser: 26;
-    out property <int> count: 27;
+    out property <int> shake: 27;
+    out property <int> count: 28;
 }
 
 component TabButton inherits Rectangle {
@@ -221,8 +227,8 @@ component EmitterCard inherits Rectangle {
         HorizontalLayout {
             spacing: 10px;
             Rectangle {
-                width: 56px;
-                height: 56px;
+                width: Drawn.emitter + 2px;
+                height: Drawn.emitter + 2px;
                 border-radius: 4px;
                 border-width: 1px;
                 border-color: Theme.hairline;
@@ -263,7 +269,7 @@ component EmitterCard inherits Rectangle {
         CardLine { caption: "Looping"; value: root.e.looping; }
         HorizontalLayout {
             spacing: 8px;
-            Text { width: 58px; text: "Colour"; color: Theme.muted; font-size: Theme.small; }
+            Text { width: 58px; text: "Color"; color: Theme.muted; font-size: Theme.small; }
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 3px;
@@ -338,14 +344,16 @@ component EmitterCard inherits Rectangle {
 }
 
 export component ParticleViewer inherits Window {
-    title: "Particle Viewer";
+    title: "Particle Browser";
     preferred-width: 1480px;
     preferred-height: 880px;
-    min-width: 1120px;
+    min-width: 1270px;
     min-height: 600px;
     background: Theme.bg;
     default-font-family: Theme.font;
     default-font-size: Theme.body;
+
+    ScaleWatch { }
 
     // The lists
     in-out property <int> tab;                 // 0 Models, 1 Effects
@@ -391,6 +399,8 @@ export component ParticleViewer inherits Window {
     in property <bool> replays;                // a burst-only model: the loop replays it
     in property <bool> grid;
     in property <bool> markers;
+    in property <bool> has-shake;              // the picked effect shakes the view in the game
+    in property <bool> shaking;
     callback seek(int, bool);
     callback seed-accepted(string);
 
@@ -539,6 +549,7 @@ export component ParticleViewer inherits Window {
                                     height: Theme.row-h;
                                     background: i == root.current-row ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
                                     accessible-role: list-item;
+                                    accessible-label: (root.tab == 0 ? "Model " : "Effect ") + row.cells[0];
                                     accessible-item-selected: i == root.current-row;
                                     accessible-item-index: i;
                                     accessible-action-default => { touch.clicked(); }
@@ -730,9 +741,15 @@ export component ParticleViewer inherits Window {
                                 tip: "A cross at each emitter's origin";
                                 clicked => { root.click(FxCtl.markers); }
                             }
+                            if root.has-shake : ToolButton {
+                                text: "Shake";
+                                checked: root.shaking;
+                                tip: "Shake the view as this effect does in the game";
+                                clicked => { root.click(FxCtl.shake); }
+                            }
                             ToolButton {
                                 glyph: VGlyph.fit;
-                                text: root.tight ? "" : "Reset view";
+                                text: root.tight || root.has-shake ? "" : "Reset view";   // no room for both
                                 tip: "Reset the camera (double-click the preview)";
                                 clicked => { root.click(FxCtl.reset-view); }
                             }

@@ -1,0 +1,149 @@
+// Buttons, sliders and headings of the panels beside a picture: photo mode and the pose maker.
+// Each can be reached with Tab and says its name to a screen reader.
+
+import { Theme } from "theme.slint";
+
+// The line around what the keyboard is on.
+export component FocusRing inherits Rectangle {
+    in property <bool> on;
+    Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: Theme.radius + 2px;
+        border-width: root.on ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// A button; lit while `checked`.
+export component KButton inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <string> tip;           // its name when the text is not enough
+    in property <bool> checked;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 28px;
+    min-width: max(28px, row.preferred-width);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.checked || root.primary ? Theme.accent.with-alpha(0.7) : Theme.hairline;
+    background: root.checked || root.primary ? (touch.pressed ? Theme.accent.with-alpha(0.4) : touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.selected)
+        : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : Theme.bg;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 7px : 10px;
+        padding-right: root.text == "" ? 7px : 10px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "" : Text { text: root.glyph; font-family: Theme.icons; font-size: 12px; color: root.checked ? Theme.accent : Theme.text; vertical-alignment: center; }
+        if root.text != "" : Text { text: root.text; font-size: Theme.small; color: root.checked || root.primary ? Theme.accent : Theme.text; vertical-alignment: center; }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+    FocusRing { on: keys.has-focus; }
+}
+
+// A slider the arrow keys move too. `value-text` is what it says beside its name.
+export component KSlider inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value-text;
+    in property <int> value;
+    in property <int> min: 0;
+    in property <int> max: 100;
+    in property <int> from: root.min;    // where the bar starts: 0 for one that goes both ways
+    in property <color> tint: Theme.accent;
+    in property <int> step: 1;
+    in property <bool> enabled: true;
+    in property <length> label-width: 74px;
+    callback moved(int);
+    function set(v: int) { root.moved(clamp(v, root.min, root.max)); }
+    height: 26px;
+    spacing: 8px;
+    Text { width: root.label-width; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    Rectangle {
+        horizontal-stretch: 1;
+        min-width: 60px;
+        opacity: root.enabled ? 1 : 0.45;
+        accessible-role: slider;
+        accessible-label: root.label;
+        accessible-value: root.value-text;
+        accessible-value-minimum: root.min;
+        accessible-value-maximum: root.max;
+        accessible-value-step: root.step;
+        accessible-enabled: root.enabled;
+        accessible-action-increment => { if root.enabled { root.set(root.value + root.step); } }
+        accessible-action-decrement => { if root.enabled { root.set(root.value - root.step); } }
+        function part(v: int) -> float { return root.max > root.min ? clamp((v - root.min) / (root.max - root.min), 0, 1) : 0; }
+        property <float> shown: self.part(root.value);
+        property <float> first: root.from <= root.min ? 0 : self.part(root.from);
+        keys := FocusScope {
+            enabled: root.enabled;
+            key-pressed(e) => {
+                if e.text == Key.LeftArrow || e.text == Key.DownArrow { root.set(root.value - root.step); return accept; }
+                if e.text == Key.RightArrow || e.text == Key.UpArrow { root.set(root.value + root.step); return accept; }
+                if e.text == Key.PageDown { root.set(root.value - root.step * 10); return accept; }
+                if e.text == Key.PageUp { root.set(root.value + root.step * 10); return accept; }
+                if e.text == Key.Home { root.set(root.min); return accept; }
+                if e.text == Key.End { root.set(root.max); return accept; }
+                reject
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                function follow() { root.set(root.min + round(clamp((self.mouse-x - 6px) / Math.max(1px, self.width - 12px), 0, 1) * (root.max - root.min))); }
+                pointer-event(e) => { if e.kind == PointerEventKind.down { keys.focus(); self.follow(); } }
+                moved => { if self.pressed { self.follow(); } }
+            }
+        }
+        Rectangle {
+            y: (parent.height - 4px) / 2;
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.hairline;
+            Rectangle {
+                x: first == 0 ? 0px : 6px + (parent.width - 12px) * Math.min(first, shown);
+                width: first == 0 ? 6px + (parent.width - 12px) * shown : (parent.width - 12px) * abs(shown - first);
+                border-radius: 2px;
+                background: root.tint;
+            }
+        }
+        Rectangle {
+            x: (parent.width - 12px) * shown;
+            y: (parent.height - 12px) / 2;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            border-width: keys.has-focus ? 2px : 0px;
+            border-color: Theme.accent;
+            background: Theme.text;
+        }
+    }
+    Text { width: 58px; text: root.value-text; color: Theme.text; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+export component Head inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    height: 20px;
+    vertical-alignment: bottom;
+    accessible-role: text;
+}

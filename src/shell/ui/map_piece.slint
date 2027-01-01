@@ -1,0 +1,254 @@
+// Export a piece: the map from above, a rectangle drawn on it, what it holds
+// (castlemist/ui/shell_map_piece.h; src/shell/piece_window.cpp fills it in).
+
+import { Theme } from "theme.slint";
+import { PButton, PCheck, PField, PFooter, PRadio, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+component Say inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+component Head inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    font-weight: 600;
+}
+
+component Handle inherits Rectangle {
+    in property <length> at-x;
+    in property <length> at-y;
+    x: root.at-x - 4px;
+    y: root.at-y - 4px;
+    width: 8px;
+    height: 8px;
+    background: white;
+    border-width: 1px;
+    border-color: #000000a0;
+}
+
+export component MapPieceWindow inherits Window {
+    title: "Export a piece";
+    preferred-width: 1060px;
+    preferred-height: 720px;
+    min-width: 820px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+
+    in property <string> map-name;
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <length> pic-x;          // where the picture lies in the pane
+    in property <length> pic-y;
+    in property <length> pic-w;
+    in property <length> pic-h;
+    in property <bool> has-rect;
+    in property <length> rect-x;
+    in property <length> rect-y;
+    in property <length> rect-w;
+    in property <length> rect-h;
+    in property <int> grip;              // what the mouse is over: PieceChooser::Grip
+    in property <bool> camera;           // the Map Window's camera, a dot
+    in property <length> camera-x;
+    in property <length> camera-y;
+    in property <angle> camera-turn;
+
+    in property <bool> reading;
+    in property <bool> ready;
+    in property <bool> has-game-picture;
+    in property <bool> drawing;
+    in-out property <string> size <=> size-field.text;
+    in property <string> size-text;      // "150 x 120 m"
+    in property <string> holds;
+    in property <string> disk;
+    in property <string> cut;
+    in-out property <bool> to-middle: true;
+    in property <string> status;
+    in property <bool> warning;
+    in property <bool> can-export;
+
+    out property <length> map-w: pane.width;
+    out property <length> map-h: pane.height;
+
+    callback close-window();
+    callback map-resized();
+    callback pointed(length, length);
+    callback pressed(length, length, bool);   // true: with the right or the middle button
+    callback dragged(length, length);
+    callback released();
+    callback wheeled(length, length, length);
+    callback zoom-step(int);
+    callback show-all();
+    callback show-rect();
+    callback around();
+    callback drawing-picked(bool);
+    callback export(bool);                    // true: into the Unity project
+
+    changed map-w => { root.map-resized(); }
+    changed map-h => { root.map-resized(); }
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            if e.text == "+" || e.text == "=" { root.zoom-step(1); return accept; }
+            if e.text == "-" { root.zoom-step(-1); return accept; }
+            if e.text == Key.Home { root.show-all(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                pane := Rectangle {
+                    horizontal-stretch: 1;
+                    background: #22252a;
+                    clip: true;
+                    accessible-role: image;
+                    accessible-label: "The map from above. Draw a rectangle on it with the mouse.";
+                    if root.has-picture : Image {
+                        x: root.pic-x;
+                        y: root.pic-y;
+                        width: root.pic-w;
+                        height: root.pic-h;
+                        source: root.picture;
+                        image-fit: fill;
+                    }
+                    // What is not in the piece is darker.
+                    if root.has-rect : Rectangle { x: 0; y: 0; width: parent.width; height: max(0px, root.rect-y); background: #00000080; }
+                    if root.has-rect : Rectangle { x: 0; y: root.rect-y + root.rect-h; width: parent.width; height: max(0px, parent.height - self.y); background: #00000080; }
+                    if root.has-rect : Rectangle { x: 0; y: root.rect-y; width: max(0px, root.rect-x); height: root.rect-h; background: #00000080; }
+                    if root.has-rect : Rectangle { x: root.rect-x + root.rect-w; y: root.rect-y; width: max(0px, parent.width - self.x); height: root.rect-h; background: #00000080; }
+                    if root.has-rect : Rectangle {
+                        x: root.rect-x - 1px;
+                        y: root.rect-y - 1px;
+                        width: root.rect-w + 2px;
+                        height: root.rect-h + 2px;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                    }
+                    if root.has-rect && root.rect-w > 24px && root.rect-h > 24px : Rectangle {
+                        Handle { at-x: root.rect-x; at-y: root.rect-y; }
+                        Handle { at-x: root.rect-x + root.rect-w; at-y: root.rect-y; }
+                        Handle { at-x: root.rect-x; at-y: root.rect-y + root.rect-h; }
+                        Handle { at-x: root.rect-x + root.rect-w; at-y: root.rect-y + root.rect-h; }
+                        Handle { at-x: root.rect-x + root.rect-w / 2; at-y: root.rect-y; }
+                        Handle { at-x: root.rect-x + root.rect-w / 2; at-y: root.rect-y + root.rect-h; }
+                        Handle { at-x: root.rect-x; at-y: root.rect-y + root.rect-h / 2; }
+                        Handle { at-x: root.rect-x + root.rect-w; at-y: root.rect-y + root.rect-h / 2; }
+                    }
+                    if root.camera : Rectangle {
+                        x: root.camera-x - 9px;
+                        y: root.camera-y - 9px;
+                        width: 18px;
+                        height: 18px;
+                        transform-rotation: root.camera-turn;
+                        Path {
+                            width: 18px;
+                            height: 18px;
+                            viewbox-width: 18;
+                            viewbox-height: 18;
+                            fill: #ffd54a;
+                            stroke: #000000;
+                            stroke-width: 1px;
+                            commands: "M 9 1 L 15 16 L 9 12.5 L 3 16 Z";
+                        }
+                    }
+                    if root.reading : Text { text: "Reading the map\u{2026}"; color: #d0d4da; font-size: Theme.body; }
+                    hand := TouchArea {
+                        enabled: root.ready;
+                        mouse-cursor: root.grip == 2 ? move
+                            : root.grip == 3 || root.grip == 4 ? ew-resize
+                            : root.grip == 5 || root.grip == 6 ? ns-resize
+                            : root.grip == 7 || root.grip == 10 ? nesw-resize
+                            : root.grip == 8 || root.grip == 9 ? nwse-resize : crosshair;
+                        property <bool> down;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down {
+                                self.down = true;
+                                root.pressed(self.mouse-x, self.mouse-y, e.button != PointerEventButton.left);
+                            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                self.down = false;
+                                root.released();
+                            } else if e.kind == PointerEventKind.move {
+                                if self.down { root.dragged(self.mouse-x, self.mouse-y); } else { root.pointed(self.mouse-x, self.mouse-y); }
+                            }
+                        }
+                        scroll-event(e) => { root.wheeled(e.delta-y, self.mouse-x, self.mouse-y); accept }
+                    }
+                    // The size stands beside the rectangle while it is drawn.
+                    if root.has-rect : Rectangle {
+                        x: clamp(root.rect-x + root.rect-w / 2 - self.width / 2, 6px, parent.width - self.width - 6px);
+                        y: root.rect-y > 32px ? root.rect-y - 28px : min(root.rect-y + root.rect-h + 6px, parent.height - 28px);
+                        width: badge.preferred-width + 16px;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: #000000b0;
+                        badge := Text { text: root.size-text; color: white; font-size: Theme.small; }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.hairline; }
+                PScroll {
+                    width: 300px;
+                    vertical-stretch: 1;
+                    content-height: page.preferred-height;
+                    page := VerticalLayout {
+                        width: parent.width - 8px;
+                        padding: 16px;
+                        spacing: 10px;
+                        alignment: start;
+                        Text { text: root.map-name; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                        Say { text: "Draw a rectangle on the map. Pull its edges to change it, or drag it to move it. The wheel zooms, the right mouse button moves the map."; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            PButton { text: "Around the camera"; enabled: root.ready && root.camera; clicked => { root.around(); } }
+                            size-field := PField { width: 58px; text: "100"; label: "Size in meters"; accepted(t) => { root.around(); } }
+                            Text { text: "m"; color: Theme.text; font-size: Theme.body; vertical-alignment: center; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            PButton { text: "Whole map"; enabled: root.ready; clicked => { root.show-all(); } }
+                            PButton { text: "Zoom to the piece"; enabled: root.has-rect; clicked => { root.show-rect(); } }
+                        }
+                        if root.has-game-picture : HorizontalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            PRadio { text: "Picture"; checked: !root.drawing; picked => { root.drawing-picked(false); } }
+                            PRadio { text: "Drawing with props"; checked: root.drawing; picked => { root.drawing-picked(true); } }
+                        }
+                        Rectangle {
+                            background: Theme.panel;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Head { text: root.has-rect ? root.size-text : "No piece yet"; }
+                                if root.holds != "" : Text { text: root.holds; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                                if root.disk != "" : Text { text: root.disk; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                            }
+                        }
+                        PCheck { text: "Move the piece to the middle"; checked: root.to-middle; toggled => { root.to-middle = !root.to-middle; } }
+                        Say {
+                            text: root.to-middle ? "Its middle is at 0, 0 in the files. The heights stay. The files say where it was."
+                                : "The piece stays where it is in the map.";
+                        }
+                        Say { text: root.cut; }
+                        Say { text: "What is on the map, a homestead layout and the switches of the File menu count here too."; }
+                    }
+                }
+            }
+            PFooter {
+                status: root.status;
+                warning: root.warning;
+                PButton { text: "Export to Unity project\u{2026}"; enabled: root.can-export; clicked => { root.export(true); } }
+                PButton { text: "Export\u{2026}"; primary: true; enabled: root.can-export; clicked => { root.export(false); } }
+            }
+        }
+    }
+}

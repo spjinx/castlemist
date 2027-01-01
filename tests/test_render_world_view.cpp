@@ -9,6 +9,7 @@
 #include "castlemist/render/world_prep.h"
 
 #include "world_camera.h"
+#include "world_ingame.h"
 #include "world_props.h"
 
 #include <cmath>
@@ -660,7 +661,7 @@ CM_TEST(world_view, flatten_subranges_cover_each_lod_once) {
 
 CM_TEST(world_view, prepare_matvtx_carries_uvs) {
     CHECK_EQ(sizeof(MatVtx), size_t(32));
-    CHECK_EQ(sizeof(SkinVtx), size_t(8));
+    CHECK_EQ(sizeof(SkinVtx), size_t(12));
     ModelPreview mp = cube_model();
     GVertex& g = mp.meshes[0].vertices[5];
     g.u = 0.25f; g.v = 0.5f;
@@ -703,8 +704,13 @@ CM_TEST(world_view, prepare_skin_only_when_asked) {
     for (size_t i = 24; i < 27; ++i)   // the unskinned second mesh
         for (int k = 0; k < 4; ++k) CHECK_EQ(int(p.skinVerts[i].weight[k]), 0);
 
-    // More than 256 joints: no skinVerts (the byte indices cannot reach them).
-    mp.joints.resize(257);
+    // The big dragons have more than 256 joints.
+    mp.joints.resize(441);
+    mp.meshes[0].vertices[3].bidx[0] = 440;
+    const PreparedModel big = prepare_world_model(mp, true);
+    CHECK_EQ(big.skinVerts.size(), size_t(27));
+    if (big.skinVerts.size() == 27) CHECK_EQ(int(big.skinVerts[3].bone[0]), 440);
+    mp.joints.resize(kSkinMaxJoints + 1);
     CHECK(prepare_world_model(mp, true).skinVerts.empty());
 }
 
@@ -900,6 +906,12 @@ CM_TEST(foliage_grid, fade_ends) {
     // n >= f: a step at f.
     CHECK_EQ(foliage_fade(199, 300, 200), 1.0f);
     CHECK_EQ(foliage_fade(200, 300, 200), 0.0f);
+    // The client's: whole until 500 before the reach, whatever fadeRange[0] says.
+    CHECK_EQ(foliage_fade(4000, 4561), 1.0f);
+    CHECK_NEAR(foliage_fade(4311, 4561), 0.5f, 1e-5f);
+    CHECK_EQ(foliage_fade(4561, 4561), 0.0f);
+    CHECK_EQ(foliage_fade(299, 300), 1.0f);   // a reach under 500
+    CHECK_EQ(foliage_fade(300, 300), 0.0f);
 }
 
 CM_TEST(foliage_grid, bayer_matrix) {
@@ -934,7 +946,7 @@ CM_TEST(foliage_grid, instances_in_tiles) {
     const float distanceScale = 1;
     CHECK_EQ(g.tiles[0].farMax * distanceScale, 200.0f);
     CHECK_EQ(g.tiles[1].farMax * distanceScale, 200.0f);
-    CHECK_EQ(g.fadeNear[0], 100.0f);
+    CHECK_EQ(g.fadeFar[0], 200.0f);
     CHECK_EQ(g.fadeFar[1], 200.0f);
     CHECK_EQ(g.sphere.size(), size_t(8));
     CHECK(g.sphere[3] < 0.0f);
@@ -955,7 +967,6 @@ CM_TEST(foliage_grid, unresolved_layer_takes_largest_type3_fade) {
     add_zone(s, 10, 10, 0);
     s.zones.instances[0].layer = UINT32_MAX;   // a collider linked by geometry only
     const FoliageGrid g = build_foliage_grid(s);
-    CHECK_EQ(g.fadeNear[0], 900.0f);
     CHECK_EQ(g.fadeFar[0], 4000.0f);
     CHECK_EQ(g.tiles[0].farMax, 4000.0f);
 }
@@ -971,6 +982,33 @@ CM_TEST(foliage_grid, aabb_from_spheres) {
     CHECK_EQ(t.aabbMin[0], 7.0f); CHECK_EQ(t.aabbMin[1], 7.0f); CHECK_EQ(t.aabbMin[2], -8.0f);
     CHECK_EQ(t.aabbMax[0], 13.0f); CHECK_EQ(t.aabbMax[1], 13.0f); CHECK_EQ(t.aabbMax[2], -2.0f);
     CHECK_EQ(g.sphere[3], 3.0f);
+}
+
+// A plant keeps its full shape to the distance its own model names, grown by the plant's scale.
+CM_TEST(foliage_grid, lods_switch_where_the_model_says) {
+    auto s = foliage_scene();
+    add_zone(s, 10, 10, 0);
+    add_zone(s, 20, 10, 0);
+    FoliageGrid g = build_foliage_grid(s);
+    float at[2] = {-1, -1};
+    CHECK(g.lod_at(0, at));
+    CHECK_EQ(at[0], 0.0f);   // no model yet: the screen-size rule alone
+    const float own[2] = {3500, 7500}, c[3] = {10, 10, 0};
+    foliage_set_lods(g, 0, own, 10);
+    foliage_set_sphere(g, 0, c, 10);   // scale 1
+    foliage_set_sphere(g, 1, c, 5);    // half as large
+    CHECK(g.lod_at(0, at));
+    CHECK_NEAR(at[0], 3500.0f, 0.01f);
+    CHECK_NEAR(at[1], 7500.0f, 0.01f);
+    CHECK_EQ(game_lod(10, 900.0f * 900.0f, 4), 3);      // by its size alone, a stub
+    CHECK_EQ(game_lod(10, 900.0f * 900.0f, 4, at), 0);
+    CHECK(g.lod_at(1, at));
+    CHECK_NEAR(at[0], 1750.0f, 0.01f);
+    CHECK_FALSE(g.lod_at(99, at));
+    foliage_set_lods(g, 99, own, 10);   // ignored
+    foliage_set_lods(g, 0, own, 0);     // ignored: no size to go by
+    CHECK(g.lod_at(0, at));
+    CHECK_NEAR(at[0], 3500.0f, 0.01f);
 }
 
 CM_TEST(foliage_grid, draw_data_by_model) {
@@ -1081,12 +1119,11 @@ CM_TEST(foliage_grid, far_tile_culled) {
     foliage_cull(g, inside, planes, 1, false, kFoliageMaxVisible, out, st);
     CHECK(out.empty());
     CHECK_EQ(st.tiles, 0);
-    // The distance scale stretches the range: 150 units away, fade 0.5 at scale 1, 1 at scale 2.
+    // The distance scale stretches the reach (200): 250 units away, gone at scale 1, whole at scale 2.
     all_planes(planes);
-    const float mid[3] = {10, 160, 0};
+    const float mid[3] = {10, 260, 0};
     foliage_cull(g, mid, planes, 1, false, kFoliageMaxVisible, out, st);
-    CHECK_EQ(out.size(), size_t(1));
-    if (!out.empty()) CHECK_NEAR(out[0].fade, 0.5f, 1e-5f);
+    CHECK(out.empty());
     foliage_cull(g, mid, planes, 2, false, kFoliageMaxVisible, out, st);
     CHECK_EQ(out.size(), size_t(1));
     if (!out.empty()) CHECK_EQ(out[0].fade, 1.0f);
@@ -1271,17 +1308,17 @@ CM_TEST(world_view, foliage_draws_zone_instances) {
     v.set_foliage_distance_scale(0.01f);
     v.render(cam);
     CHECK_EQ(v.stats().foliageVisible, 0);
-    // Half faded: the collider 1500 units away with [50000, 60000] x 1500/55000
-    // (with the quality 1.5) = [1363.6, 1636.4] has fade 0.5, so the screen door drops about half its pixels.
-    // The fade ranges are also scaled by the client's factor at graphics
-    // quality 2 (zone_fade_quality_scale, 1.5): 0.025 x 1.5 x [50000, 60000]
-    // = [1875, 2250] keeps the collider 1500 units away, 0.025 alone would not.
+    // Half faded: the collider 1500 units away with a reach of 60000 x 1750/60000
+    // (with the quality 1.5) = 1750 is whole to 1250, so has fade 0.5: the screen door drops about half its pixels.
+    // The reaches are also scaled by the client's factor at graphics
+    // quality 2 (zone_fade_quality_scale, 1.5): 0.025 x 1.5 x 60000
+    // = 2250 keeps the collider 1500 units away, 0.025 alone (1500) would not.
     CHECK_EQ(v.foliage_fade_quality_scale(), 1.5f);
     v.set_foliage_show(FoliageShow::Colliders);
     v.set_foliage_distance_scale(0.025f);
     v.render(cam);
     CHECK_EQ(v.stats().foliageVisible, 1);
-    v.set_foliage_distance_scale(1500.0f / 55000.0f / 1.5f);
+    v.set_foliage_distance_scale(1750.0f / 60000.0f / 1.5f);
     v.render(cam);
     CHECK_EQ(v.stats().foliageVisible, 1);
     const std::string halfPath = std::string(tmp) + "cm_world_view_foliage_half.bmp";

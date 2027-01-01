@@ -37,7 +37,7 @@ const ex::AmatView& doc() {
 } // namespace
 
 CM_TEST(shell_material, the_summary_and_facts_say_what_the_file_holds) {
-    CHECK_EQ(cm::material_summary(doc()), std::string("BGFX v3 \xC2\xB7 2 techniques \xC2\xB7 3 shaders \xC2\xB7 2 samplers"));
+    CHECK_EQ(cm::material_summary(doc()), std::string("BGFX v3 \xC2\xB7 2 techniques \xC2\xB7 3 programs \xC2\xB7 2 samplers"));
     const std::vector<cm::MaterialFact> f = cm::material_facts(doc());
     auto value = [&](const std::string& label) {
         for (const cm::MaterialFact& x : f) if (x.label == label) return x.value;
@@ -46,7 +46,7 @@ CM_TEST(shell_material, the_summary_and_facts_say_what_the_file_holds) {
     CHECK_EQ(value("Sort order"), std::string("1"));
     CHECK_EQ(value("Flags"), std::string("0x0000004C"));
     CHECK_EQ(value("Texture array range"), std::string("1"));
-    CHECK_EQ(value("Shaders"), std::string("2 vertex, 1 pixel"));
+    CHECK_EQ(value("Programs"), std::string("2 vertex, 1 pixel"));
     CHECK_EQ(value("Effects"), std::string("3"));
     CHECK_EQ(value("Chunks"), std::string("GRMT v6 \xC2\xB7 BGFX v3 \xC2\xB7 TOOL v3"));
     CHECK_EQ(value("Description"), std::string("Hand-built test material"));
@@ -109,7 +109,7 @@ CM_TEST(shell_material, the_shader_filter_takes_numbers_stages_and_effects) {
 }
 
 CM_TEST(shell_material, a_shader_shows_its_tables) {
-    CHECK_EQ(cm::material_shader_title(doc(), 0), std::string("Shader #0"));
+    CHECK_EQ(cm::material_shader_title(doc(), 0), std::string("Program #0"));
     const std::string facts = cm::material_shader_facts(doc(), 0);
     CHECK(facts.find("vertex \xC2\xB7 vs_5_0 \xC2\xB7 75 instructions \xC2\xB7 bgfx VSH v11") == 0);
     CHECK(facts.find("UNPROVEN") == std::string::npos);
@@ -270,7 +270,7 @@ CM_TEST(shell_material, refreshing_the_index_keeps_the_shader_document) {
     available = false;
     s.refresh_models();
     pump();
-    CHECK(s.state().usage.find("Build index") != std::string::npos);
+    CHECK(s.state().usage.find("Update the Index") != std::string::npos);
     CHECK(s.state().doc == original);
     CHECK_EQ(s.state().serial, serial);
     CHECK_EQ(reads, 1);
@@ -361,7 +361,7 @@ CM_TEST(shell_material, previews_only_matching_meshes_and_drops_stale_results) {
     CHECK(!s.state().preview.valid());
     s.open(3, bytes);
     pump();
-    CHECK(s.state().usage.find("Build index") != std::string::npos);
+    CHECK(s.state().usage.find("Update the Index") != std::string::npos);
     CHECK(!s.state().models);
 }
 
@@ -479,12 +479,82 @@ CM_TEST(shell_material, without_the_shader_the_shapes_wear_the_plain_texture_and
     }
 }
 
+// A material's own page: its models are given, and only the parts in its slot are drawn.
+CM_TEST(shell_material, a_material_shows_on_its_own_slot_of_its_own_models) {
+    std::deque<std::function<void()>> posted;
+    std::vector<uint32_t> loaded;
+    int asked = 0;
+    cm::MaterialSession::Env env;
+    env.of_material = true;
+    env.post = [&](auto f) { posted.push_back(std::move(f)); };
+    env.tpl = [] { return std::make_shared<const nlohmann::json>(mf::material_template()); };
+    env.models = [&](uint32_t) -> std::optional<cm::MaterialModels> { return ++asked, cm::MaterialModels{}; };
+    env.load = [&](uint32_t id) {
+        loaded.push_back(id);
+        auto model = std::make_shared<ModelPreview>();
+        model->materials.resize(2);   // both with the same shader
+        for (uint32_t i = 0; i < 2; ++i) {
+            model->materials[i].materialFile = 99;
+            model->materials[i].index = i;
+            auto& mesh = model->meshes.emplace_back();
+            mesh.materialIndex = i;
+            mesh.vertices.resize(3);
+            mesh.vertices[1].px = 1;
+            mesh.vertices[2].pz = 1;
+            mesh.indices = {0, 1, 2};
+        }
+        return model;
+    };
+    cm::MaterialSession s(env);
+    const auto open = [&](int slot) {
+        auto models = std::make_shared<cm::MaterialModels>(1);
+        models->front().file_id = 11;
+        models->front().slot = slot;
+        s.open(1, std::make_shared<const std::vector<uint8_t>>(mf::amat()), {}, models);
+        for (int i = 0; i < 3; ++i) {
+            s.drain();
+            std::deque<std::function<void()>> q;
+            q.swap(posted);
+            for (auto& f : q) f();
+        }
+    };
+    open(1);
+    CHECK_EQ(asked, 0);                              // it was told which models
+    CHECK_EQ(loaded.size(), size_t(1));
+    CHECK_EQ(s.state().picture_slot, 1);
+    CHECK(s.state().preview.valid());
+    open(5);                                         // no part wears it
+    CHECK_EQ(s.state().picture_slot, -1);
+    CHECK_EQ(s.state().picture.note, std::string("No visible part wears this material."));
+}
+
+CM_TEST(shell_material, a_shader_says_how_many_materials_use_it) {
+    std::deque<std::function<void()>> posted;
+    cm::MaterialSession::Env env;
+    env.post = [&](auto f) { posted.push_back(std::move(f)); };
+    env.tpl = [] { return std::make_shared<const nlohmann::json>(mf::material_template()); };
+    env.models = [](uint32_t) { return std::optional<cm::MaterialModels>(cm::MaterialModels(2)); };
+    env.materials = [](uint32_t base) { return base == 1 ? std::optional<size_t>(1200) : std::nullopt; };
+    cm::MaterialSession s(env);
+    const auto open = [&](uint32_t base) {
+        s.open(base, std::make_shared<const std::vector<uint8_t>>(mf::amat()));
+        s.drain();
+        std::deque<std::function<void()>> q;
+        q.swap(posted);
+        for (auto& f : q) f();
+    };
+    open(1);
+    CHECK_EQ(s.state().usage, std::string("Used by 1,200 materials on 2 models"));
+    open(2);                                         // an older index knows only the models
+    CHECK_EQ(s.state().usage, std::string("Used by 2 models"));
+}
+
 CM_TEST(shell_material, a_material_no_model_uses_shows_a_shape_or_says_why) {
     Bench b;
     b.open(2);
     CHECK_FALSE(b.state().can_preview);
     CHECK_FALSE(b.state().picture.pixels.valid());
-    CHECK(b.state().picture.note.find("No model uses this material") == 0);
+    CHECK(b.state().picture.note.find("No model uses this shader") == 0);
     b.open(3);
     CHECK(b.state().picture.note.find("needs a model") != std::string::npos);
     // It takes no texture: the sphere stands in for the model, and the choice stays.

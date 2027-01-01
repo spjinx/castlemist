@@ -413,13 +413,25 @@ CM_TEST(effect_meshes, a_material_that_draws_nothing_is_skipped_in_full) {
     haze.isEffect = true;
     haze.diffuseTex = 0;     // it has a picture of its own
     CHECK(!r::material_draws_nothing(haze));
+    ModelMaterialCPU hull;   // no effect of its shader file writes colour
+    hull.paintsNothing = true;
+    CHECK(r::material_draws_nothing(hull));
 
     if (!fx_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
     FullView view;
     CHECK(view.ok);
     if (!view.ok) return;
+    for (const ModelMaterialCPU& none : {m, hull}) {
+        r::set_mode(r::RenderMode::Full);
+        r::set_model(square_on_material(none));
+        CHECK_EQ(fx_covered_pixels(), 0);
+        r::set_mode(r::RenderMode::GameShader);   // nor a stand-in for the shader it has not
+        CHECK_EQ(fx_covered_pixels(), 0);
+    }
+    r::set_model(square_on_material(half));
+    CHECK(fx_covered_pixels() > 500);
+    r::set_mode(r::RenderMode::Full);
     r::set_model(square_on_material(m));
-    CHECK_EQ(fx_covered_pixels(), 0);
     r::set_mode(r::RenderMode::Plain);
     CHECK(fx_covered_pixels() > 500);
     r::set_mode(r::RenderMode::Full);
@@ -450,6 +462,35 @@ CM_TEST(effect_meshes, glass_is_drawn_unless_its_colour_gate_is_black) {
     m.namedConstantVectors[0].second[0] = 0.5f;
     r::set_model(glass_pane(m, true));
     CHECK(fx_covered_pixels() > 500);
+}
+
+// Heat haze writes no depth: the glow behind it, or inside a shell of it, still shows. Glass that does write it hides
+// that glow, as in the game.
+CM_TEST(effect_meshes, a_glow_shows_through_heat_haze) {
+    if (!fx_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    FullView view;
+    CHECK(view.ok);
+    if (!view.ok) return;
+    ModelMaterialCPU m;
+    m.hasRenderState = m.sceneDistortion = true;
+    for (uint32_t flags : {0x41u, 0x1u}) {
+        int shown = 0;
+        for (float z : {-0.5f, 0.5f}) {   // one of them is behind the pane
+            ModelPreview mp = glass_pane(m, true);
+            mp.gameMaterials[0].shaderPassFlags = flags;
+            ModelPreview glow = square_on_material(blended("opacity", false));
+            for (GVertex& v : glow.meshes[0].vertices) v.pz = z;
+            glow.meshes[0].materialIndex = 1;
+            glow.materials[0].index = 6;
+            glow.materials[0].diffuseTex = static_cast<int>(mp.textures.size());
+            mp.textures.push_back(solid(0, 255, 0, 200));
+            mp.meshes.push_back(glow.meshes[0]);
+            mp.materials.push_back(glow.materials[0]);
+            r::set_model(mp);
+            shown += fx_green_middle();
+        }
+        CHECK_EQ(shown, flags & 0x40 ? 2 : 1);
+    }
 }
 
 // A green prop that has glass: a tool's flat colour wins over whatever its material would do. Each
@@ -513,6 +554,19 @@ CM_TEST(effect_meshes, a_black_diffuse_takes_the_specular_map) {
     CHECK_EQ(r::material_base_texture(m, tex), 0);
     m.diffuseTex = -1;
     CHECK_EQ(r::material_base_texture(m, tex), -1);
+}
+
+// The wolf statue 74146: the alpha of its stone is shine. It looks like holes, and Full showed only dots.
+CM_TEST(effect_meshes, the_games_shader_says_what_has_holes) {
+    ModelTextureCPU t = solid(90, 90, 90, 255);
+    ModelMaterialCPU m;
+    CHECK(!r::diffuse_has_holes(m, t));
+    t.hasCutout = true;
+    CHECK(r::diffuse_has_holes(m, t));    // no game shader: as the pixels look
+    m.hasRenderState = true;
+    CHECK(!r::diffuse_has_holes(m, t));   // a shader that cuts nothing
+    m.shaderDiscards = true;
+    CHECK(r::diffuse_has_holes(m, t));    // leaves, hair, fences
 }
 
 // Effect lights are drawn as discs, which is the preview's own choice: none for a light with no
@@ -789,4 +843,42 @@ CM_TEST(effect_meshes, a_two_texture_glow_draws_as_its_shader_does) {
     CHECK(fx_green_middle());
     r::set_model(planes(255, 128));   // d below 0: nothing
     CHECK_EQ(fx_covered_pixels(), 0);
+}
+
+// A blade that is a window onto a cube texture of its own: its "diffuse", black here, is no color. It is solid.
+CM_TEST(effect_meshes, a_window_onto_its_own_cube_shows_the_cube) {
+    if (!fx_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    FullView view;
+    CHECK(view.ok);
+    if (!view.ok) return;
+    std::vector<uint8_t> dds(128, 0);   // one texel a face, all green
+    const auto put = [&](size_t at, uint32_t v) { std::memcpy(&dds[at], &v, 4); };
+    std::memcpy(dds.data(), "DDS ", 4);
+    put(4, 124), put(8, 0x1007), put(12, 1), put(16, 1), put(28, 1);
+    put(76, 32), put(80, 0x41), put(88, 32), put(92, 0xff0000), put(96, 0xff00), put(100, 0xff), put(104, 0xff000000);
+    put(108, 0x1008), put(112, 0xfe00);
+    for (int face = 0; face < 6; ++face) dds.insert(dds.end(), {0, 220, 0, 255});
+
+    ModelPreview mp = square_on_material(ModelMaterialCPU{});
+    mp.textures = {solid(0, 0, 0, 255)};
+    mp.materials[0].diffuseTex = 0;
+    GameMaterial gm;
+    auto rec = std::make_shared<castlemist::extract::ShaderRecipe>();
+    rec->decoded = true;
+    rec->psNormHash = r::kCubeWindowShader;
+    gm.recipe = rec;
+    GameSamplerCPU diffuse, cube;
+    diffuse.slot = diffuse.gameTex = 0;
+    cube.slot = 1;
+    cube.isCube = true;
+    cube.cube = std::make_shared<const std::vector<uint8_t>>(dds);
+    gm.samplers = {diffuse, cube};
+    mp.gameMaterials = {gm};
+    r::set_model(mp);
+    CHECK(fx_green_middle());
+    CHECK(fx_covered_pixels() > 500);
+    mp.gameMaterials[0].samplers[1].cube = nullptr;   // the file is gone: as any other material
+    r::set_model(mp);
+    CHECK(!fx_green_middle());
+    CHECK(fx_covered_pixels() > 500);
 }

@@ -72,7 +72,7 @@ data as readable text, for building the 010 Editor templates in
 
 ### When to regenerate
 
-**Tools > Data status** says when. The generators write a `source` block
+**Help > Data status** says when. The generators write a `source` block
 (`{"exe", "peTimestamp", "size", "tool"}`), which castlemist compares against
 the installed `Gw2-64.exe`. Templates generated before that block existed are
 judged only by whether the index holds chunk versions they cannot name.
@@ -234,6 +234,13 @@ when available. Open the model for the full 3D view.
 **Similar models.** Clue revision 8 adds `model_shapes`, a small fingerprint of each model
 with meshes. An index without it still opens. Castlemist then says that the index must be
 updated to see similar models. See [gw2-similar-models](research/gw2-similar-models.md).
+
+**What a model is.** Clue revision 10 adds `model_facts`: triangles, vertices, size,
+materials, clips, bones, effects and parts that glow. The
+[filters](using/search.md#filters-find-files-by-what-they-are) use it. A model that
+cannot be read keeps empty values, not zeros. An index without the table still opens, and
+the filters say that it must be updated. In a debug build with 6 threads the update of an
+older index took about 200 s instead of 140 s, and the file grew by about 2.5 percent.
 
 **Name-guess clues.** With a template, a build also records which textures each
 model's materials use (`model_textures`) and which models each map places, and how

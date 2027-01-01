@@ -49,6 +49,9 @@ struct CellMesh {
 CellMesh build_cell_terrain(const castlemist::world::Terrain& t, const castlemist::world::Cell& c,
                             std::vector<std::string>* warnings = nullptr);
 
+/// @brief Cuts a ground mesh of @p c at the edge of the scene's piece (WorldScene::piece); without one nothing changes.
+void cut_cell_ground(CellMesh& m, const castlemist::world::WorldScene& s, const castlemist::world::Cell& c);
+
 /// @brief The cell rect's full sample grid at z = planeZ (cell-local), normals
 ///        up, uv as the terrain. Empty without a plane, when the cell has no
 ///        chunks (c_all: a known limit), or when !world::water_below_plane at

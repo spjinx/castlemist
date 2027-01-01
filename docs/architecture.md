@@ -134,6 +134,7 @@ the layer, declared next to the comments that explain it.
 | `game_material.cpp` | building D3D objects from the game's DXBC blobs |
 | `geometry.cpp` | uploading a model or a scene; LOD and texture-size selectors |
 | `skeleton.cpp` | bind pose, animation, bone palette, CPU skinning |
+| `billboard_view.cpp`, `spring_view.cpp`, `world_billboards.cpp` | bones that turn to the camera and bones that swing, in the model view and on maps |
 | `lighting.cpp` | the deferred light pre-pass and tone mapping |
 | `particles.cpp` | the baked emitter system |
 | `cloth_bridge.cpp` | driving the cloth solver from the displayed mesh |

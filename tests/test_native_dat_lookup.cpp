@@ -37,6 +37,33 @@ CM_TEST(dat_lookup, base_to_files_sorted) {
     CHECK(get_by_file_id(d, 4).empty());
 }
 
+CM_TEST(dat_lookup, a_file_id_list_holds_any_number_of_ids) {
+    std::vector<uint32_t> want;
+    FileIdList list;
+    CHECK(list.empty());
+    for (uint32_t id = 1; id <= 70; ++id) {
+        want.push_back(id * 1000003u);
+        list.push_back(id * 1000003u);
+        CHECK_EQ(list.size(), want.size());
+        CHECK(std::equal(list.begin(), list.end(), want.begin(), want.end()));
+        CHECK_EQ(list.front(), want.front());
+        CHECK_EQ(list.back(), want.back());
+        CHECK_EQ(list[want.size() / 2], want[want.size() / 2]);
+        FileIdList copy = list;
+        FileIdList moved = std::move(copy);
+        CHECK(copy.empty());
+        copy = moved;               // over an empty one, then over itself, then a short one over a long one
+        copy = *&copy;
+        CHECK(static_cast<std::vector<uint32_t>>(copy) == want);
+        moved = FileIdList{7, 8, 9};
+        moved = FileIdList{5};
+        CHECK_EQ(moved.size(), size_t{1});
+        CHECK_EQ(moved[0], 5u);
+        CHECK(static_cast<std::vector<uint32_t>>(copy) == want);
+    }
+    CHECK(static_cast<std::vector<uint32_t>>(FileIdList(want.begin(), want.end())) == want);
+}
+
 CM_TEST(dat_lookup, lookups_are_logarithmic) {
     constexpr uint32_t kN = 800000;
     Gw2Dat d;
@@ -139,7 +166,6 @@ std::string load_error(const std::string& bytes, Gw2Dat* out = nullptr) {
     std::string error;
     Gw2Dat d;
     try { load_dat_file(d, path.string()); } catch (const std::exception& e) { error = e.what(); }
-    d.dat_file.close();
     std::filesystem::remove(path);
     if (out) *out = std::move(d);
     return error;

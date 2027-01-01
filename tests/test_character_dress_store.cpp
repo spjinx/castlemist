@@ -123,3 +123,30 @@ CM_TEST(dress_store, an_infusion_is_kept_and_a_look_without_one_is_written_as_be
     CHECK(!back.load(file, &err));
     fs::remove_all(file.parent_path());
 }
+
+CM_TEST(dress_store, a_guild_emblem_is_kept_and_a_look_without_one_is_written_as_before) {
+    const fs::path file = scratch("emblem") / "dress_looks.json";
+    const auto text = [&] {
+        std::ifstream f(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    std::string err;
+    DressStore s;
+    s.set("A", "Plain", look());
+    CHECK(s.save(file, &err));
+    CHECK(text().find("guild_emblem") == std::string::npos);
+    DressLook l = look(), off;
+    l.emblem = GuildEmblem{2, 40, {473, 673, 71}, 4};
+    CHECK(!(l == look()));
+    off.emblem = GuildEmblem{};   // the guild's own one is taken off
+    CHECK(!off.empty());
+    s.set("A", "Guild", l);
+    s.set("A", "Off", off);
+    CHECK(s.save(file, &err));
+    DressStore back;
+    CHECK(back.load(file, &err));
+    CHECK(back == s);
+    CHECK(back.get("A", "Off")->emblem && !back.get("A", "Off")->emblem->any());
+    CHECK(!back.get("A", "Plain")->emblem);
+    fs::remove_all(file.parent_path());
+}

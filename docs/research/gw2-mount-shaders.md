@@ -56,11 +56,11 @@ Engine-provided inputs and the Unity stand-ins:
 
 | GW2 input | where | Unity stand-in |
 |---|---|---|
-| `Time` (s, UNPROVEN units; the fire ports use `_Time.y` the same way) | fur glow scroll, particle perturb/flow scroll | `_Time.y` |
+| `Time` (seconds in x, see [gw2-engine-uniform-values.md](gw2-engine-uniform-values.md); the fire ports use `_Time.y` the same way) | fur glow scroll, particle perturb/flow scroll | `_Time.y` |
 | `LightBuffer` t14 (deferred diffuse light, .y scale, .a = spec visibility) | fur, eye, saddle | Unity's own lighting (CM lit path) |
 | env cube t13 (role 33) | reflection along R (mip from gloss and distance) and irradiance along N | reflection probe (`unity_SpecCube0`); `_EnvCube` only for unlit FX |
 | shadow map t15 (role 37, VSM) | fur, eye | Unity shadows |
-| scene depth t12 (role 35) | particle soft fade / depth band | `_CameraDepthTexture`. On avatars it is often missing: treat as "very far", as the viewer does (`kRoleSceneDepth`) |
+| scene depth t12 (role 35) | particle soft fade / depth band | `_CameraDepthTexture`. On avatars it is often missing: treat as "very far", as the viewer does where nothing solid is behind (`kRoleSceneDepth`) |
 | fog (VS o6 / o2) | all | Unity fog |
 | `BacklightColor` / `BacklightDirection` (used here as the key light: N·L and the half vector) | fur, eye, saddle | `_LightColor0` / main light dir |
 | `fxclr` | not used by any of these | -- |
@@ -200,7 +200,7 @@ emission += saturate(gate * 4 * _GloFade * G * tint) * _EmissionStrength   // _E
 - `_Dye4R/G/B` already exist (the `_UseDye` block). The glow reads them even with `_UseDye 0`, because the
   diffuse dye is already baked.
 - Do the scroll and perturb in GW2 space (`CM_FireG` / `CM_FIRE_TEX`, as the fire ports do), so the v sign
-  is right. UNPROVEN until seen moving.
+  is right (proven by running both shaders: [gw2-proofs-materials.md](gw2-proofs-materials.md)).
 - Lighting: the existing lit path, with the reflection tint = envcp.rgb and the reflection amount =
   `saturate(2a-1) × envcp.w`. Use the legacy-spec layer convention: specular RGB = colour, A = exponent/128,
   ×0.5 and ×blint.
@@ -428,10 +428,7 @@ They were switched off in GW2Mount as "untextured red squares". They are the hea
 through GW2 Distort (MaterialContext.ParticleDistortion), not be hidden. Outside this read's scope to verify
 in Unity.
 
-## UNPROVEN / to check against the viewer's dyed Shader view
+## To check against the viewer's dyed Shader view
 
-- The hsmnt row orientation for Musa's dyes (ch4 on red → orange expected).
-- `Time` units and the v-sign of gscrolv / pspedv in Unity's flipped UVs.
 - 1913772's depth band reading, and what stands in for it without scene depth.
-- The exact blend factors of the particle presets versus their renderStates.
 - The bake-vs-chain difference of the fur's ch3/ch4 diffuse dye.

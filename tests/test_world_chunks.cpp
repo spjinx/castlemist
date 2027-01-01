@@ -475,3 +475,30 @@ CM_TEST(world_chunks, terrain_holes_are_whole_chunks) {
     for (const auto& w : w2) warned += w.find("only one of the no-draw") != std::string::npos;
     CHECK_EQ(warned, size_t(1));
 }
+
+// Mistlock Sanctuary had a bright sea under it: its ground lies above the sea everywhere, but most of it is cut out.
+CM_TEST(world_terrain, a_sea_below_all_the_ground_is_not_seen_through_cut_out_ground) {
+    castlemist::world::Terrain t;
+    t.present = true;
+    t.chunksX = 2;
+    t.chunksY = 1;
+    for (int cx = 0; cx < 2; ++cx) {
+        castlemist::world::TerrainChunk c;
+        c.cx = cx;
+        c.samples = 2;
+        c.rect[0] = 100.0f * static_cast<float>(cx);
+        c.rect[2] = c.rect[0] + 100;
+        c.rect[3] = 100;
+        c.heights = {-50, -50, -50, 0};   // up is -Z: on the sea's height is not below it
+        c.holes = {1};
+        t.chunks.push_back(c);
+    }
+    const float whole[4] = {0, 100, 200, 0}, wider[4] = {0, 0, 300, 100};
+    CHECK(castlemist::world::ground_hides_sea(t, 0));
+    CHECK(castlemist::world::ground_hides_sea(t, 0, whole));
+    CHECK_FALSE(castlemist::world::ground_hides_sea(t, 0, wider));   // open sea beside the ground
+    CHECK_FALSE(castlemist::world::ground_hides_sea(t, -10));        // one corner is under water
+    t.chunks.pop_back();
+    CHECK_FALSE(castlemist::world::ground_hides_sea(t, 0));          // no ground at all there: deep
+    CHECK_FALSE(castlemist::world::ground_hides_sea({}, 0));
+}

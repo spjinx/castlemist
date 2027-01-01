@@ -24,6 +24,7 @@ struct WorldScene;
 
 /// @name `flags` bits the client reads
 /// @{
+constexpr uint32_t kDecalMoves = 0x2;           ///< its picture slides, turns or changes size
 constexpr uint32_t kDecalNoTerrain = 0x8;       ///< does not print on the terrain
 constexpr uint32_t kDecalNoProps = 0x10;        ///< does not print on props
 constexpr uint32_t kDecalStartsHidden = 0x80;   ///< off until the game turns it on

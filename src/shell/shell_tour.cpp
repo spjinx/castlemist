@@ -30,9 +30,16 @@
 /// from the selection, and a sort by Name while names resolve.
 
 #include "shell_app.h"
+#include "shell_similar.h"
 
+#include "photo_window.h"
+#include "shell_riders.h"
+#include "shell_gadget_states.h"
 #include "shell_tools.h"
+#include "shell_variants.h"
 #include "shell_win32.h"
+
+#include "castlemist/ui/theme.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +48,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <windowsx.h>
 #include <psapi.h>
 
@@ -518,7 +526,7 @@ private:
                    budget_ms);
     }
     /// Lets @p window draw, writes it to a PNG, then calls @p then.
-    void shot(HWND window, const char* name, std::function<void()> then) {
+    void shot(HWND window, std::string name, std::function<void()> then) {
         if (!window) {
             log << "shot " << name << " FAILED (no window)\n";
             return then();
@@ -666,6 +674,103 @@ private:
         wait_ms(400, done);
     }
 
+    /// CASTLEMIST_SHELL_TOUR_RIDER: that rider on the model, in both views and both themes (never saved).
+    void build_rider() {
+        const auto look = [this](cm::Control mode, const char* name) {
+            steps.push_back([this, mode, name](auto done) {
+                cm::control_click(mode);
+                app.refresh_controls();
+                wait_ms(3000, [this, name, done] { wait_until([this] { return app.model_rider->settled(); }, [this, name, done] { shot(app.top, name, done); }); });
+            });
+        };
+        steps.push_back([this](auto done) {
+            app.ui->set_inspector_tab(0);
+            app.model_rider->pick(static_cast<int>(env_base("CASTLEMIST_SHELL_TOUR_RIDER")));
+            wait_until([this] { return app.model_rider->settled(); }, [this, done] { wait_ms(1500, done); });
+        });
+        look(cm::Control::ModeFull, "20-rider-full.png");
+        look(cm::Control::ModeGame, "21-rider-game.png");
+        steps.push_back([](auto done) {
+            castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);
+            done();
+        });
+        steps.push_back([this](auto done) {
+            app.apply_palette();
+            done();
+        });
+        look(cm::Control::ModeFull, "22-rider-light.png");
+        steps.push_back([this](auto done) {   // photo mode takes the rider along
+            open_photo_window(app.top, cm::viewer_photo());
+            wait_until([] { return photo_tool() && photo_tool()->surface() && photo_tool()->surface()->has_model(); }, [this, done] {
+                wait_ms(2500, [this, done] {
+                    std::vector<Overlay> overlays;
+                    Overlay o;
+                    o.bmp_path = (dir / "view.bmp").string();
+                    if (photo_tool()->surface()->save_frame(o.bmp_path, o.screen)) overlays.push_back(o);
+                    log << "photo " << (save_window_png(photo_top(), (dir / "23-rider-photo.png").string(), overlays) ? "ok" : "FAILED") << "\n";
+                    close_photo_window();
+                    done();
+                });
+            });
+        });
+    }
+
+    /// CASTLEMIST_SHELL_TOUR_LOOKS: rows of the Variants list on the model, each in every view, then back.
+    void build_looks() {
+        steps.push_back([this](auto done) {
+            app.ui->set_inspector_tab(0);
+            // A gadget's list waits for the gadgets to be read.
+            wait_until([this] { return !app.gadget_states->gadget().asking(); }, [this, done] {
+                for (const auto& r : app.variants->looks().rows()) log << "variant " << (r.chosen ? "* " : "  ") << r.name << " | " << r.detail << "\n";
+                wait_ms(500, [this, done] { shot(app.top, "00-as-it-is.png", done); });
+            });
+        });
+        std::istringstream rows(std::getenv("CASTLEMIST_SHELL_TOUR_LOOKS"));
+        for (std::string part; std::getline(rows, part, ',');) {
+            const int row = std::atoi(part.c_str());
+            const std::string head = (row < 10 ? "0" : "") + std::to_string(row) + "-";
+            steps.push_back([this, row](auto done) {
+                if (row > 0) app.variants->pick(row);
+                wait_until([this] { return !app.variants->looks().busy(); }, [this, row, done] {
+                    app.variants->refresh();
+                    const auto& all = app.variants->looks().rows();
+                    const bool on = static_cast<size_t>(row) < all.size() && all[static_cast<size_t>(row)].chosen;
+                    log << "row " << row << (on ? " ok" : " NOT ON") << " " << app.variants->looks().trouble() << "\n";
+                    done();
+                });
+            });
+            const std::pair<cm::Control, const char*> views[] = {{cm::Control::ModeFull, "full"}, {cm::Control::ModePlain, "plain"},
+                {cm::Control::ModeWire, "wire"}, {cm::Control::ModeShader, "shader"}, {cm::Control::ModeGame, "game"}};
+            for (const auto& [mode, name] : views)
+                steps.push_back([this, mode = mode, file = head + name + ".png"](auto done) {
+                    cm::control_click(mode);
+                    app.refresh_controls();
+                    wait_ms(1500, [this, file, done] { shot(app.top, file, done); });
+                });
+            steps.push_back([this, file = head + "photo.png"](auto done) {
+                cm::control_click(cm::Control::ModeFull);
+                open_photo_window(app.top, cm::viewer_photo());
+                wait_until([] { return photo_tool() && photo_tool()->surface() && photo_tool()->surface()->has_model(); }, [this, file, done] {
+                    wait_ms(1500, [this, file, done] {
+                        std::vector<Overlay> overlays;
+                        Overlay o;
+                        o.bmp_path = (dir / "view.bmp").string();
+                        if (photo_tool()->surface()->save_frame(o.bmp_path, o.screen)) overlays.push_back(o);
+                        log << "photo " << (save_window_png(photo_top(), (dir / file).string(), overlays) ? "ok" : "FAILED") << "\n";
+                        close_photo_window();
+                        done();
+                    });
+                });
+            });
+        }
+        steps.push_back([this](auto done) {
+            app.variants->pick(0);
+            wait_until([this] { return !app.variants->looks().busy(); }, [this, done] {
+                wait_ms(1000, [this, done] { shot(app.top, "99-back.png", done); });
+            });
+        });
+    }
+
     void build() {
         if (list_bench_asked()) return build_list_bench();
         if (std::getenv("CASTLEMIST_SHELL_STREAM")) return build_stream();
@@ -674,6 +779,8 @@ private:
             wait_ms(1500, done);  // names for the first screen of rows
         });
         steps.push_back([this](auto done) { open_and_shoot(model_base, 2500, "01-shell-model.png", done); });
+        if (env_base("CASTLEMIST_SHELL_TOUR_RIDER")) return build_rider();
+        if (std::getenv("CASTLEMIST_SHELL_TOUR_LOOKS")) return build_looks();
         steps.push_back([this](auto done) { chrome_report("model"); done(); });
         steps.push_back([this](auto done) { drive_model(done); });
         steps.push_back([this](auto done) {  // the model's info inspector (the side panel's Details tab)
@@ -684,6 +791,10 @@ private:
                     done();
                 });
             });
+        });
+        steps.push_back([this](auto done) {  // the models like it, in the side panel
+            app.similar->show(model_base);
+            wait_ms(6000, [this, done] { shot(app.top, "08-shell-similar.png", done); });
         });
         if (std::getenv("CASTLEMIST_SHELL_BENCH")) steps.push_back([this](auto done) { bench(done); });
         steps.push_back([this](auto done) { open_and_shoot(texture_base, 1200, "02-shell-texture.png", done); });

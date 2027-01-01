@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "castlemist/character/look_store.h"
+#include "castlemist/character/manifest_json.h"
 #include "castlemist/core/write_atomic.h"
 
 namespace castlemist::character {
@@ -28,6 +29,7 @@ DressLook look_from(const json& j) {
     DressLook look;
     look.outfit_helm = j.value("outfit_helm", true);
     if (j.contains("infusion")) look.infusion = id_from(j["infusion"], false);
+    if (j.contains("guild_emblem")) look.emblem = emblem_from_json(j["guild_emblem"]);
     for (const auto& [slot, s] : j.at("slots").items()) {
         DressChange c;
         if (s.contains("skin")) c.skin = id_from(s["skin"], false);
@@ -56,6 +58,7 @@ json look_to(const DressLook& look) {
     json out = {{"slots", std::move(slots)}};
     if (!look.outfit_helm) out["outfit_helm"] = false;
     if (look.infusion) out["infusion"] = *look.infusion;
+    if (look.emblem) out["guild_emblem"] = emblem_to_json(*look.emblem);
     return out;
 }
 

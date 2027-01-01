@@ -12,7 +12,9 @@
 
 #include <cmath>
 
+#include "castlemist/render/character_camera.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/ui/frame_meter.h"
 
 namespace castlemist::ui {
 namespace {
@@ -20,7 +22,6 @@ namespace {
 namespace bv = castlemist::gw2bgfxview;
 
 const wchar_t* const kClass = L"Gw2ToolGame11Wnd";
-constexpr UINT_PTR kTickTimer = 1;
 constexpr float kHomeZoom = 0.62f;   // the whole bounding sphere, with a little room
 
 } // namespace
@@ -64,7 +65,7 @@ std::unique_ptr<Game11Surface> Game11Surface::create(HWND parent, std::string& e
 
 Game11Surface::~Game11Surface() {
     if (hwnd_) {
-        KillTimer(hwnd_, kTickTimer);
+        ticker_.stop();
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
     }
     bv::destroy_view(view_);   // the swap chain goes before its window
@@ -89,17 +90,14 @@ void Game11Surface::changed() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// The frame timer runs only while something moves by itself. Every paint asks again.
+// Frames are asked for only while something moves by itself. Every paint asks again.
 void Game11Surface::sync_timer() {
     bool moving;
     {
         bv::ViewScope scope(view_);
         moving = bv::moves_by_itself();
     }
-    if (moving == ticking_) return;
-    ticking_ = moving;
-    if (moving) SetTimer(hwnd_, kTickTimer, 16, nullptr);
-    else KillTimer(hwnd_, kTickTimer);
+    ticker_.run_while(hwnd_, moving || (game_camera() && character_->moving()));
 }
 
 void Game11Surface::hold(bool on) {
@@ -107,7 +105,26 @@ void Game11Surface::hold(bool on) {
     if (!on) changed();
 }
 
+// Before every frame: it glides, and the character's own middle can change with what it wears.
+void Game11Surface::place_camera() {
+    if (!game_camera()) return;
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    if (rc.bottom <= 0) return;
+    bv::ViewScope scope(view_);
+    bv::place_character(character_->place(static_cast<float>(rc.right) / static_cast<float>(rc.bottom)));
+}
+
+void Game11Surface::camera_changed() {
+    if (!game_camera()) return reset_view();
+    changed();
+}
+
 void Game11Surface::reset_view() {
+    if (game_camera()) {
+        character_->reset();
+        return changed();
+    }
     {
         bv::ViewScope scope(view_);
         bv::reset_view();
@@ -118,6 +135,7 @@ void Game11Surface::reset_view() {
 
 bool Game11Surface::save_frame(const std::string& bmp_path, RECT& screen_rect) {
     if (!IsWindowVisible(hwnd_)) return false;
+    place_camera();
     bv::ViewScope scope(view_);
     GetWindowRect(hwnd_, &screen_rect);
     return bv::save_screenshot(bmp_path.c_str());
@@ -142,6 +160,8 @@ LRESULT Game11Surface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         {
+            FrameMeter meter(MeteredView::ToolGame11);
+            place_camera();
             bv::ViewScope scope(view_);
             bv::render();
         }
@@ -157,10 +177,12 @@ LRESULT Game11Surface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
         if (bv::on_resize(LOWORD(lparam), HIWORD(lparam))) InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
-    case WM_TIMER:
-        if (wparam == kTickTimer) InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
     case WM_MOUSEWHEEL: {
+        if (game_camera()) {
+            character_->wheel(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         bv::ViewScope scope(view_);
         bv::zoom(std::pow(0.9f, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA));
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -175,7 +197,9 @@ LRESULT Game11Surface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_MOUSEMOVE:
         if (dragging_) {
             const POINT now{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            {
+            if (game_camera()) {
+                character_->drag(static_cast<float>(now.x - drag_last_.x));
+            } else {
                 bv::ViewScope scope(view_);   // the main Game 1:1 view's mapping (BgfxWndProc)
                 bv::orbit(static_cast<float>(now.x - drag_last_.x) * 0.01f, static_cast<float>(now.y - drag_last_.y) * 0.01f);
             }
@@ -189,6 +213,9 @@ LRESULT Game11Surface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
             ReleaseCapture();
         }
         return 0;
+    case WM_KEYDOWN:
+        if (on_key && on_key(wparam)) return 0;
+        return DefWindowProcW(hwnd_, msg, wparam, lparam);
     case WM_CAPTURECHANGED:
         dragging_ = false;
         return 0;

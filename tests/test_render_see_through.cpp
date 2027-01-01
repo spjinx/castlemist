@@ -142,6 +142,30 @@ CM_TEST(see_through, a_glow_covers_as_much_as_it_is_bright) {
     CHECK(is(at(m, 10), 255, 128, 64, 100));
 }
 
+// Some holograms fade out near the middle of the world, where an export has its model.
+CM_TEST(see_through, a_glow_that_is_nothing_near_the_middle_is_drawn_where_the_game_shows_it) {
+    const char* vs = R"(
+cbuffer C : register(b0) { row_major float4x4 World; row_major float4x4 ViewProjection; };
+struct VO { float2 uv : TEXCOORD0; float far_ : TEXCOORD1; float4 pos : SV_POSITION; };
+VO main(float3 p : POSITION, float2 uv : TEXCOORD0) {
+    VO o; float4 w = mul(World, float4(p, 1)); o.uv = uv; o.far_ = saturate((abs(w.z) - 24) / 24); o.pos = mul(ViewProjection, w); return o; }
+)";
+    ModelPreview m = square("return float4(t.rgb * K.x, 1);", kAdd);
+    GameMaterial g = *m.materials[0].seeThrough;
+    g.vsDXBC = compile(vs, "vs_5_0");
+    g.vsUniforms = {{"World", 2, 0, 0, 4}, {"ViewProjection", 2, 0, 64, 4}};
+    g.psDXBC = compile("Texture2D T : register(t0); SamplerState P : register(s0);\n"
+                       "float4 main(float2 uv : TEXCOORD0, float f : TEXCOORD1) : SV_TARGET { return float4(T.Sample(P, uv).rgb * 0.5 * f, 1); }", "ps_5_0");
+    g.psUniforms.clear();
+    g.psConsts.clear();
+    CHECK(!g.vsDXBC.empty());
+    CHECK(!g.psDXBC.empty());
+    m.materials[0].seeThrough = std::make_shared<const GameMaterial>(g);
+    extract::bake_surfaces(m);
+    CHECK(m.materials[0].surfaceTex >= 0);
+    CHECK(is(at(m, 10), 255, 128, 64, 100));
+}
+
 CM_TEST(see_through, premultiplied_colour_comes_out_straight) {
     ModelPreview m = square("return float4(t.rgb * t.a, t.a);", kPremultiplied);
     extract::bake_surfaces(m);
@@ -170,6 +194,83 @@ CM_TEST(see_through, solid_and_cut_out_materials_stay_as_they_are) {
         CHECK_EQ(m->materials[0].surfaceTex, -1);
         CHECK_EQ(m->textures.size(), size_t(1));
     }
+}
+
+// The same square, by a shader that reads where in the world it is: `h` is the height, 0 at the sea.
+ModelPreview by_height(const std::string& body) {
+    ModelPreview m = square("return t;", kPremultiplied);
+    auto g = std::make_shared<GameMaterial>(*m.materials[0].seeThrough);
+    g->vsDXBC = compile(R"(
+cbuffer C : register(b0) { row_major float4x4 World; row_major float4x4 ViewProjection; };
+struct VO { float2 uv : TEXCOORD0; float h : TEXCOORD1; float4 pos : SV_POSITION; };
+VO main(float3 p : POSITION, float2 uv : TEXCOORD0) {
+    VO o; float4 w = float4(mul(World, float4(p, 1)).xyz, 1); o.uv = uv; o.h = w.z; o.pos = mul(ViewProjection, w); return o;
+}
+)", "vs_5_0");
+    g->vsUniforms = {{"World", 4, 0, 0, 4}, {"ViewProjection", 4, 0, 64, 4}};
+    g->psDXBC = compile("Texture2D T : register(t0); SamplerState P : register(s0);\n"
+                        "float4 main(float2 uv : TEXCOORD0, float h : TEXCOORD1) : SV_TARGET { float4 t = T.Sample(P, uv); " + body + " }",
+                        "ps_5_0");
+    CHECK(!g->vsDXBC.empty());
+    CHECK(!g->psDXBC.empty());
+    m.materials[0].seeThrough = std::move(g);
+    return m;
+}
+
+CM_TEST(see_through, what_fades_at_the_sea_is_drawn_high_above_it) {
+    // As the game's holograms: nothing within 1 of the sea, all of it 24 away.
+    ModelPreview m = by_height("float a = t.a * smoothstep(1, 24, abs(h)); return float4(t.rgb * a, a);");
+    extract::bake_surfaces(m);
+    CHECK(m.materials[0].surfaceTex >= 0);
+    CHECK(is(at(m, 10), 200, 100, 50, 64));
+    CHECK(is(at(m, 50), 200, 100, 50, 192));
+}
+
+CM_TEST(see_through, a_pattern_by_height_stays_where_it_was) {
+    ModelPreview m = by_height("float a = 0.5 + 0.5 * cos(h * 0.5); return float4(t.rgb * a, a);");
+    extract::bake_surfaces(m);
+    CHECK(m.materials[0].surfaceTex < 0);   // at the sea it is solid all over
+    m = by_height("float a = 0.5 + 0.25 * cos(h * 0.5); return float4(t.rgb * a, a);");
+    extract::bake_surfaces(m);
+    CHECK(m.materials[0].surfaceTex >= 0);
+    CHECK(is(at(m, 10), 200, 100, 50, 191));
+}
+
+CM_TEST(see_through, what_shows_only_from_far_off_or_in_the_sun_is_not_empty) {
+    // As the game's far rocks: nothing nearer than 1000 units.
+    ModelPreview far_off = square("return t;", kAlpha);
+    auto g = std::make_shared<GameMaterial>(*far_off.materials[0].seeThrough);
+    g->vsDXBC = compile(R"(
+cbuffer C : register(b0) { float4 CameraPosition; };
+struct VO { float2 uv : TEXCOORD0; float d : TEXCOORD1; float4 pos : SV_POSITION; };
+VO main(float3 p : POSITION, float2 uv : TEXCOORD0) { VO o; o.uv = uv; o.d = length(p - CameraPosition.xyz); o.pos = float4(p, 1); return o; }
+)", "vs_5_0");
+    g->vsUniforms = {{"CameraPosition", 2, 0, 0, 1}};
+    g->psDXBC = compile("Texture2D T : register(t0); SamplerState P : register(s0);\n"
+                        "float4 main(float2 uv : TEXCOORD0, float d : TEXCOORD1) : SV_TARGET { float4 t = T.Sample(P, uv); t.a *= smoothstep(1000, 3000, d); return t; }",
+                        "ps_5_0");
+    CHECK(!g->vsDXBC.empty());
+    CHECK(!g->psDXBC.empty());
+    far_off.materials[0].seeThrough = g;
+    extract::bake_surfaces(far_off);
+    CHECK(far_off.materials[0].surfaceTex >= 0);
+    CHECK(is(at(far_off, 50), 200, 100, 50, 192));
+
+    // As the light on a sea bed: the picture times the colour of the sun.
+    ModelPreview lit = square("return float4(t.rgb * K.rgb, 1);", kAdd);
+    g = std::make_shared<GameMaterial>(*lit.materials[0].seeThrough);
+    g->psUniforms[0].name = "shSunColor";
+    g->psConsts.clear();
+    lit.materials[0].seeThrough = g;
+    extract::bake_surfaces(lit);
+    CHECK(lit.materials[0].surfaceTex >= 0);
+    CHECK(is(at(lit, 10), 255, 128, 64, 200));
+
+    // What no light and no place shows stays empty.
+    ModelPreview none = square("return float4(t.rgb * K.z, 1);", kAdd);
+    extract::bake_surfaces(none);
+    CHECK(none.materials[0].surfaceTex >= 0);
+    CHECK(is(at(none, 10), 0, 0, 0, 0));
 }
 
 CM_TEST(see_through, a_moving_opacity_is_not_baked) {

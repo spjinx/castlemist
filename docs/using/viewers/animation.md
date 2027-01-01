@@ -14,6 +14,9 @@ Click an animation file. The side panel lists its **Clips**.
   second and its length. A blank means the file does not say.
 - The timeline at the bottom has the playhead, the speed (like 1×) and the
   clip's events.
+- The speaker plays the clip's **sounds**, for files of a body or a creature that has them. With the
+  sounds on you can set how loud, and pick the **Ground**. For a creature that has no footsteps
+  in the game files there is a switch to [give it some](models.md).
 - **Load every clip** loads them all at once.
 
 A model has a **Clips** tab too. Its own clips come first. The ones under **Shared** come from
@@ -55,6 +58,61 @@ no speed has none in the file.
 **Try it:** base id 820747 (human female, 2,058 clips), 27431 (charr male), 528464 (the
 animation plan), 730655 (a model with its own clips).
 
+## Move
+
+See a model run, jump and land as in the game. Open a model, then **Clips** on the right, then
+**Move**. The model stays in place. With **Grid** on, the ground passes under it.
+
+- **Run** starts it, **Stop** stops it. Pick one of the eight arrows for another direction.
+- **Speed** decides if it walks, runs or sprints. The marks show where that changes.
+  A player starts at the game's speed, 294. Backward and sideways are slower, as in the game.
+- **Jump** plays the jump, the fall and the landing. **Fall height** picks the landing: under
+  32 inches there is none, from 400 inches on it is the hard one (if the model has one).
+- **In combat** makes it stand ready. A player then runs at 210, as in the game.
+- **Sounds** plays the steps, the jump and the landing, for models that have them. Pick the
+  **Ground** beside it. A long fall lands louder.
+- Click in the panel and you can use the game's keys: W A S D, Q and E to turn, Space to jump.
+
+Under the controls you see what plays: the state, the change into it, and each clip with its
+strength. Compare it with the game.
+
+### Round pad
+
+**Round pad** at the top of the panel shows how the Unity export mixes the walk, run and sprint clips.
+Up is forward. Every dot is a clip. The rings are the speeds, in metres per second.
+
+- Drag the ring out from the middle. The model walks, runs, sprints or goes sideways to match.
+- The clips that play light up and show their share. The list under the pad names them.
+- Let go and the ring stays. **Middle** puts it back.
+- With the keyboard: the arrow keys move the ring, **Home** puts it in the middle.
+- **Stance** picks the weapon, if the model has clips for more than one.
+
+Some clips hold no speed. The pad then measures it from the feet. If the feet do not show one, the clip
+is put at 5 metres per second. A note under the pad tells you.
+
+The game itself does not mix these clips. It plays one, then changes to the next. Pick **As in the
+game** to see that.
+
+You get no round pad for a model without walk or run clips, or for a mount.
+
+### Mounts
+
+**Mounts** run on the game's own blend trees. You get three more controls:
+
+- **Walk** switches from running to walking.
+- **Turning** is how fast it turns while you hold a turn. It leans into the turn.
+  Most mounts turn faster or slower at full speed.
+- **Slope** tilts it up or down a hill. When it stands across the hill, it tilts to the side.
+
+!!! note "What is the game's and what is ours"
+    From the game: the states, the blends, all speeds, how fast it starts, stops and turns, the
+    jumps and the falls. A mount's skills and masteries count as off.
+    Ours: a key to the side turns a mount that way. We think the game does this too, but we have
+    no proof. A creature's limits come from the speeds of its own walk and run clips. If those hold
+    no speed, it gets the player's limits. When a model lacks something, the panel says so.
+
+**Try it:** base id 194291 (human female), 143493 (raptor), 144553 (griffon).
+
 ## Sequences, emotes and bone scales
 
 These files show as cards:
@@ -64,6 +122,26 @@ These files show as cards:
 | Animation sequences | each sequence's **Variants**: intro, loop, outro. **Play in 3D** plays one. |
 | Emote animations | each emote's **Timings**: start, duration, blend in and out |
 | Bone scales | the model with the scales on it, and a slider for each bone |
+
+### Play a skill at its real speed
+
+**Play in 3D** on a sequence card plays the skill as the game does: each step at its own speed.
+The row over the timeline has the controls:
+
+- **Skill** or **Clip**: the skill at its real speed, or the plain clip.
+- **Attack speed**: drag it, or click **Slow** (0.67×), **Normal** or **Quickness** (1.5×).
+- **Repeat**: how often the repeating part runs. Pick **Hold until I let go** to keep it
+  going, then click **Let go**.
+
+The line below shows the real length and when the cast ends. The marks move with the speed.
+The 1× button next to **Loop** is slow motion for you to watch. It does not change these numbers.
+
+!!! note "What is sure and what is a guess"
+    Sure: the speeds, Quickness and Slow, the repeating part, and where the cast ends.
+    A guess: triggers 3, 4 and 5 are probably the hits.
+    A few skills ignore Quickness in the game. The file does not say which.
+
+### Emotes
 
 To see an emote, click its bar. It plays on its model right below; use the buttons to
 pause it or loop it.

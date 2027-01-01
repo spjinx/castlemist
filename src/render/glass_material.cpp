@@ -186,6 +186,7 @@ GlassGPU build_glass(const GameMaterial& m, const ModelPreview& model) {
     if (out.mask) cb.maskUv = uv_set(*mask);
 
     out.blended = blend != 0;
+    out.depth = !(m.shaderPassFlags & 0x40);
     if (out.blended) {
         const auto opacity = [](const RecipeSampler& s) { return used_as(s.channels[3], "opacity") || used_as(s.channels[0], "opacity"); };
         if (out.mask) cb.opacity = float(GlassOpacity::Mask);
@@ -202,6 +203,62 @@ GlassGPU build_glass(const GameMaterial& m, const ModelPreview& model) {
         const float white[4] = {0.6f, 0.6f, 0.6f, 256.0f};
         std::copy(white, white + 4, cb.spec);
     }
+    out.on = true;
+    return out;
+}
+
+GlassGPU build_cube_window(const GameMaterial& m, const ModelPreview& model) {
+    GlassGPU out;
+    if (!g_glassPs || !m.recipe || !m.recipe->decoded || m.recipe->psNormHash != kCubeWindowShader) return out;
+    for (const GameSamplerCPU& s : m.samplers) {
+        if (s.isCube && s.cube) out.cube = make_cube(g_dev.Get(), *s.cube);
+        else if (s.slot == 0 && s.gameTex >= 0 && s.gameTex < int(model.textures.size())) {
+            const ModelTextureCPU& t = model.textures[size_t(s.gameTex)];
+            out.cover = make_srv(t.rgba, t.width, t.height);
+        }
+    }
+    if (!out.cube) return GlassGPU{};
+    out.cb.opacity = float(GlassOpacity::Window);
+    out.on = true;
+    return out;
+}
+
+GlassGPU build_layer(const GameMaterial& m, const ModelPreview& model) {
+    GlassGPU out;
+    if (!g_glassPs || !m.recipe || !m.recipe->decoded) return out;
+    GlassCB& cb = out.cb;
+    const uint64_t shader = m.recipe->psNormHash;
+    int top = 2, mask = -1, mod = -1;   // slots
+    const char* light = nullptr;        // the constant its light is multiplied by
+    switch (shader) {
+    case kGlowShader: light = "glofade"; break;
+    case kMaskedGlowShader: light = "glofade", mask = 4; break;
+    case kDecalGlowShader: light = "glowcol", cb.layerBy[0] = 1, cb.layerBy[1] = -1, cb.layerBy[3] = 1; break;
+    case kDecalShader: cb.layerBy[1] = 2; break;
+    case kMaskedDecalShader: cb.layerBy[0] = 1, cb.layerBy[2] = -1, mask = 4, mod = 6; break;
+    default: return out;
+    }
+    std::fill_n(cb.tint, 3, 0.0f);
+    if (light)
+        if (const float* c = pixel_const(m, light))
+            for (int i = 0; i < 3; ++i) cb.tint[i] = shader == kDecalGlowShader ? c[i] : c[0];
+    if (light && !cb.layerBy[0] && !cb.layerBy[1] && !cb.tint[0]) return out;   // its light is off
+    for (const GameSamplerCPU& s : m.samplers) {
+        if (s.engineRole || s.gameTex < 0 || s.gameTex >= int(model.textures.size())) continue;
+        const ModelTextureCPU& t = model.textures[size_t(s.gameTex)];
+        if (int(s.slot) == top) out.glow = make_srv(t.rgba, t.width, t.height);
+        else if (int(s.slot) == mask) out.mask = make_srv(t.rgba, t.width, t.height);
+        else if (int(s.slot) == mod) out.pane = make_srv(t.rgba, t.width, t.height);
+    }
+    if (!out.glow || (mask >= 0 && !out.mask)) return GlassGPU{};
+    for (const RecipeSampler& s : m.recipe->samplers) {
+        const uint32_t uv = s.uvSets.empty() ? 0 : uint32_t(std::clamp(s.uvSets.front(), 0, 7));
+        if (s.slot == top) cb.coverUv = uv;
+        else if (s.slot == mask) cb.maskUv = uv;
+    }
+    cb.cover = out.mask ? 1.0f : 0.0f;
+    cb.pane = out.pane ? 1.0f : 0.0f;
+    cb.opacity = float(GlassOpacity::Layer);
     out.on = true;
     return out;
 }
@@ -231,9 +288,11 @@ void set_gate_colours(GlassCB& cb, const ModelMaterialCPU& m, const LiveConstant
     if (const auto* c = material_constant(m, "texmult", now)) cb.gateMult = (*c)[0];
 }
 
-void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
-    const float bf[4] = {0, 0, 0, 0};
-    GlassCB cb = mat.glass.cb;
+namespace {
+
+/// Its constants, textures and vertex shader.
+void bind_glass(const GlassGPU& glass, Vec3 eye) {
+    GlassCB cb = glass.cb;
     cb.eye[0] = eye.x; cb.eye[1] = eye.y; cb.eye[2] = eye.z;
     D3D11_MAPPED_SUBRESOURCE ms;
     if (SUCCEEDED(g_ctx->Map(g_glassCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -245,10 +304,44 @@ void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
     g_ctx->PSSetConstantBuffers(1, 1, cbs);
     g_ctx->IASetInputLayout(g_glassIl.Get());
     g_ctx->VSSetShader(g_glassVs.Get(), nullptr, 0);
-    ID3D11ShaderResourceView* srvs[6] = {mat.glass.cover.Get(), nullptr,          nullptr, mat.glass.mask.Get(),
-                                         mat.glass.glow.Get(), mat.glass.pane.Get()};
-    g_ctx->PSSetShaderResources(0, 6, srvs);
+    ID3D11ShaderResourceView* srvs[7] = {glass.cover.Get(), nullptr, nullptr, glass.mask.Get(), glass.glow.Get(), glass.pane.Get(), glass.cube.Get()};
+    g_ctx->PSSetShaderResources(0, 7, srvs);
+}
 
+void bind_full() {
+    g_ctx->IASetInputLayout(g_il.Get());
+    g_ctx->VSSetShader(g_vs.Get(), nullptr, 0);
+    g_ctx->PSSetShader(g_ps.Get(), nullptr, 0);
+}
+
+} // namespace
+
+void draw_layer(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
+    const float bf[4] = {0, 0, 0, 0};
+    bind_glass(mat.layer, eye);
+    g_ctx->PSSetShader(g_glassPs.Get(), nullptr, 0);
+    g_ctx->OMSetBlendState(g_blendGlass.Get(), bf, 0xffffffff);
+    g_ctx->OMSetDepthStencilState(g_dssEqual.Get(), 0);
+    g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+    g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
+    g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+    bind_full();
+}
+
+void draw_glass_depth(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
+    const float bf[4] = {0, 0, 0, 0};
+    bind_glass(mat.glass, eye);
+    g_ctx->RSSetState(g_rsSolid.Get());
+    g_ctx->PSSetShader(nullptr, nullptr, 0);
+    g_ctx->OMSetBlendState(g_blendNoColour.Get(), bf, 0xffffffff);
+    g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
+    g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+    bind_full();
+}
+
+void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
+    const float bf[4] = {0, 0, 0, 0};
+    bind_glass(mat.glass, eye);
     if (mat.glass.blended) {
         g_ctx->PSSetShader(g_glassPs.Get(), nullptr, 0);
         g_ctx->OMSetBlendState(g_blendGlass.Get(), bf, 0xffffffff);
@@ -270,9 +363,7 @@ void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye) {
         g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
         g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     }
-    g_ctx->IASetInputLayout(g_il.Get());
-    g_ctx->VSSetShader(g_vs.Get(), nullptr, 0);
-    g_ctx->PSSetShader(g_ps.Get(), nullptr, 0);
+    bind_full();
 }
 
 } // namespace castlemist::render

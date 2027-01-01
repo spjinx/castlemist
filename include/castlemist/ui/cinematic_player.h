@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "castlemist/extract/cinematic_play.h"
+#include "castlemist/render/cine_view.h"
 #include "castlemist/render/world_view.h"
 
 namespace castlemist::ui::shell {
@@ -30,6 +31,11 @@ struct CineClipPose {
 /// The clip and the time inside it, @p time seconds after its start. @p durations: the
 /// clips that play one after the other; the last one repeats unless @p once.
 CineClipPose cine_clip_pose(const std::vector<double>& durations, double time, bool once);
+
+/// The clips clip name @p token plays, one after the other, as indices into @p names; none when no
+/// clip has that name. The first @p own of @p names are the model's, searched before the others:
+/// those of the animation file the scene gives it.
+std::vector<int> cine_find_clips(const std::vector<uint64_t>& names, size_t own, uint64_t token);
 
 /// What the loading found out, for cine_missing().
 struct CineLoadFacts {
@@ -51,6 +57,13 @@ std::string cine_nothing_to_show(const castlemist::extract::CinematicPlay& play,
 
 /// The scene camera at @p time as the renderer's camera, always finite. False without a camera.
 bool cine_scene_camera(const castlemist::extract::CinematicPlay& play, double time, castlemist::render::WorldCamera& out);
+/// Whether the picture at @p now does not go on from the one at @p before: the scene cut in between, or the time jumped.
+bool cine_jumps(const castlemist::extract::CinematicPlay& play, double before, double now);
+
+/// The lamps @p m carries as it stands at @p world, posed by @p palette (render::actor_palette) @p seconds into its clip
+/// @p clip (-1: at rest), and as strong as it is itself (@p opacity).
+void cine_add_lamps(const ModelPreview& m, int clip, double seconds, const std::vector<float>& palette,
+                    const std::array<float, 16>& world, float opacity, std::vector<castlemist::render::CineLamp>& out);
 
 /// What the 3D view shows of the loading.
 struct CinePlayerState {
@@ -63,6 +76,9 @@ struct CinePlayerState {
     bool map = false;            ///< the map is drawn
     castlemist::render::WorldCamera front;  ///< a camera that sees the actors, for a scene without one
     float size = 200.0f;         ///< how big the actors are, for the free camera's speed
+    castlemist::render::WorldShading look = castlemist::render::WorldShading::Materials;  ///< the one chosen
+    bool look_ready = true;      ///< the pictures have it; else they show Materials while it loads
+    std::string look_note;       ///< what this look draws as Materials, or why it does not come
     uint64_t content = 0;        ///< goes up whenever a picture would look different
 };
 
@@ -71,6 +87,7 @@ struct CineShot {
     double time = 0.0;
     castlemist::render::WorldCamera camera;
     int width = 0, height = 0;
+    bool fades = false;  ///< with the scene's fades from and to a color
 };
 struct CinePicture {
     double time = 0.0;
@@ -88,6 +105,8 @@ public:
         std::function<MapFile(std::function<bool()> quit)> map_finder;
         std::function<void(std::function<void()>)> post;  ///< onto the UI thread
         std::function<void()> changed;                    ///< state() moved on
+        /// How much of the game's finish the In-game look has, asked for each picture on the drawing thread. None: Medium.
+        std::function<castlemist::render::PictureLook()> finish;
         std::function<void(CinePicture&&)> picture;       ///< the answer to a shot, also when it failed
     };
     explicit CinematicPlayer(Env env);
@@ -98,6 +117,9 @@ public:
 
     /// Loads sequence @p sequence of @p view.
     void open(std::shared_ptr<const castlemist::extract::CinematicView> view, int sequence);
+    /// How the pictures look; kept from scene to scene. Shader and In-game load the game's shaders
+    /// first: until the actors have theirs, the pictures show Materials.
+    void set_look(castlemist::render::WorldShading look);
     /// Stops the loading and keeps what is there.
     void cancel();
     /// Lets go of the scene.
@@ -114,7 +136,12 @@ public:
 
 private:
     struct Scene;
+    static bool start(std::shared_ptr<Scene> scene, void (Scene::*run)());
     void card_lost();
+    void start_look();
+    void look_loaded();
+    void look_done();
+    void look_failed(const std::string& why);
     Env env_;
     std::shared_ptr<const castlemist::extract::CinematicView> view_;
     int sequence_ = -1;
@@ -123,6 +150,9 @@ private:
     std::shared_ptr<bool> alive_;
     castlemist::extract::CinematicPlay play_;
     CinePlayerState state_;
+    castlemist::render::WorldShading look_ = castlemist::render::WorldShading::Materials;
+    bool look_started_ = false;  ///< this scene loads or has the game's shaders
+    bool look_broken_ = false;   ///< and they did not start
 };
 
 /// An Env for the archive at @p datPath that knows its maps by name; `post`, `changed` and

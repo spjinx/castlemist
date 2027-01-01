@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,8 @@ public:
     void show();
     /// The command: the objects that use the file on show.
     void show_file();
+    /// All chat links: shows this object, opening the content database first when needed.
+    void show_object(const cschema::ContentObjectId& id);
     /// Whether an object uses the entry @p base; false while the objects are not read.
     bool used(uint32_t base) const;
 
@@ -72,6 +75,7 @@ private:
     void scroll_to_row(int row);
     void set_scroll(float y, size_t old_rows);
     void show_detail();
+    void show_tooltip();
     void open_base_later(uint32_t base);
 
     App& app_;
@@ -85,10 +89,12 @@ private:
     cm::ContentTreeRows rows_;
     std::shared_ptr<ObjectRowsModel> model_;
     const void* view_seen_ = nullptr;
+    const void* fields_seen_ = nullptr;
     /// What to show once a view without filters is there (go_to), and whether the first hit
     /// of the next view is to be picked (show_file).
     cm::TreeRow wanted_{};
     bool pick_first_ = false;
+    std::optional<cschema::ContentObjectId> object_;   ///< show_object(): until a view without filters is there
 
     cm::TreeRow picked_{};    ///< id kNone: none
     cm::TreeDetail detail_;

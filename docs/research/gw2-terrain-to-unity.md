@@ -68,7 +68,7 @@ answered: the foliage scatter (§1.3), the holes (§1.6) and the ground repeat (
 - **Test maps:** Queensdale 192711, Lion's Arch 191000, Spirit Vale 1151420.
 - **Web:** Unity 2022.3 manual and scripting reference, VRChat creator docs and
   release notes, VRChat feedback board, Unity forums, Poiyomi docs. URLs inline.
-- **T3D** (GPL-3) is cited as prior art only. Nothing here is copied from it.
+- **T3D** (GPL-3) is named as prior art only (§9).
 
 ---
 
@@ -160,8 +160,8 @@ From `gw2-world-frame.md` §4 and `gw2-world-materials.md` §1:
 - The ground repeat per chunk: PROVEN 2026-12-22, `tiling[1]` per chunk, used
   in the export ([gw2-proofs.md](gw2-proofs.md) §3.1). `kGroundRepeatsPerChunk`
   (8) is only for a chunk that stores no number.
-- **UNPROVEN:** the normal maps' tangent sign; the 36 Spirit Vale
-  chunks with `uvData` animation and a third UV set.
+- The normal maps' tangent sign is LIKELY as we have it. The motion of the 36 Spirit Vale
+  chunks with `uvData` and a third UV set is read: [gw2-proofs-maps.md](gw2-proofs-maps.md) §2.
 
 ### 1.3 Foliage and ground clutter: `zon2` — decoded (client decode) and exported as foliage records
 
@@ -181,7 +181,7 @@ the Map Window draws it, the world export writes it as foliage records. Spec:
 `docs/superpowers/specs/2026-10-16-world-foliage-design.md` (corrections M1-M2, amendment of 2026-10-18). The rule that
 places each instance is the scatter rule below.
 
-**Tried and wrong:** the first walk (ported from Tyria3D's ZoneRenderer; see §9) read `flags[]` as `(skip, flag)` pairs,
+**Tried and wrong:** the first walk read `flags[]` as `(skip, flag)` pairs,
 planted only `modelArray[0]`, unrotated at scale 1, and gave 217 114 / 32 448 / 7 642 placements.
 
 The grid is 48 units from the `parm` rect corner (half a height sample). The data agrees: Queensdale is 896 terrain
@@ -210,8 +210,8 @@ What the layer types hold — all 195 distinct Queensdale zone models through
 Type 1 is grass and small clutter; type 2 is larger plants (several layers
 name a `materialname`, e.g. 184994, the same AMAT their models use); type 3
 holds trees and big shrubs (85448: 152 triangles, 2119 units tall; 85520: 2540
-triangles, 4 meshes). This reading of `type` is inference from sizes and
-fade ranges; the game's meaning is LIKELY, §8.5. Type-1 layers are always
+triangles, 4 meshes). The game's meaning is read since: 2 is ground cover
+with its normal map, 1 without, 3 single plants ([gw2-proofs-maps.md](gw2-proofs-maps.md) §5). Type-1 layers are always
 2 × 2 cells (`width`, `height`); type 3 ranges 2-14, which looks like a
 spacing.
 
@@ -225,6 +225,46 @@ formula is **UNPROVEN** (proof: transcribe one VS, as `gw2-world-materials.md`
 (`gw2-model-lods.md` §3); trees fade out at `fadeRange` instead.
 
 `noise` is not applied (spec D11). The `hslRanges` colour is since 2026-12-22: [gw2-zone-tint.md](gw2-zone-tint.md).
+
+#### 2026-12-29: painted pages (static client, all 289 maps)
+
+`zoneArray` is only a part of the ground cover. Each def can also hold a `pageTable`
+(`PackMapZonePageTableV11`) with a `pageArray`: grass brushed onto single 32 x 32-cell chunks. A page
+(41 bytes stored) has `flags[1024]` (one byte per cell, the same byte as a zone's, never run-length
+coded), `chunkCoord[2]`, `seed`, `paintFlags` and a string. Until this date nothing here read it, so tall
+grass along walls, between graves and at path edges was missing.
+
+**The rule (PROVEN, read in the client).** The def loader `0x140cc1e30` keeps the pages. The chunk builder
+`0x140ccb620` runs the zones (`0x140cc8770`) and then the pages (`0x140cd3c30`, `0x140cd38d0`). A page's cell
+is at map corner + `chunkCoord` x 1536 + cell x 48 and always takes the tiling path below (the same function,
+`0x140cc71c0`), with the seed formula of a zone 32 cells wide and no zoneFlags. `paintFlags` and the table's
+`flags` are not used to place anything. Nothing switches the pages off.
+
+**The data agrees.** 185 of 289 maps have pages: 68 437 of them, 2 435 829 plants' cells beside the zones'
+15 750 654 (+15 %). None has a wrong size, lies outside its map, doubles a chunk of its def, or names a layer or
+model its def lacks; all cells are of type 1 (1 924 276) or 2 (511 553) and have bit 0 set. Queensdale: 1 436
+pages, 42 658 cells, 92 558 plants (369 184 -> 461 742 with the trees). A few maps are nearly all paint (Ascalonian
+Catacombs 83 %, Chantry of Secrets and Harvest Temple 100 %).
+
+**A picture agrees too.** With the camera of a public picture of Shaemoor's cemetery (fitted on 7 gravestones to
+1-2 pixels), single tufts on the path and the strips along the walls stand where the game has them. That is
+the first check of the tiling path against the game itself.
+Four more pictures (Brigid's Overlook and The Rowanwoods in Caledon, Hautclaire Vale in Fields of Ruin, Plains of
+Jarin in Istan) show the same: every tuft, fern and bush that can be told apart is there in both, at the same spot.
+Drawn three times as large and then shrunk, as those pictures were, the tufts also look as full as the game's. Drawn
+at the window's own size, thin blades break up, because the In-game look has no edge smoothing.
+
+**World exports (measured 2026-12-30).** The pages go into `foliage/` like the zones: Queensdale 36.9 -> 48.0 MB of
+2.98 -> 3.01 GB (+1 %), Ascalonian Catacombs 1.2 -> 10.2 MB of 818 -> 846 MB (+3.5 %).
+
+**When the client shows a chunk (PROVEN, `0x140cc3930`, `0x140ccd260`).** Per chunk and layer, by the flat distance
+from the camera to the chunk's middle: on below far - 500, off beyond far, faded over time in between; far =
+`fadeRange[1]` x the quality factor. Layer flag `0x100` staggers it per plant, with `instanceScaleJitter` (500
+unless set) as its width. `fadeRange[0]` is not read there (`0x140cc3e67`: far and far - 500). Castlemist fades each
+plant by its own distance from far - 500 to far. Until 2026-12-30 it faded from `fadeRange[0]` on, which left half the
+plants out in the middle distance on maps with a wide range (Fields of Ruin: 1600 to 4561). The quality is an option with four steps that also scales the model LOD distances
+(LIKELY the graphics option for LOD distance). Castlemist uses step 2 (x 1.5); step 3 (x 2) only reaches farther,
+the plants are the same.
 
 #### 2026-10-16: zone scatter rule (static client and data fit)
 
@@ -285,6 +325,7 @@ The game was never launched, attached to or hooked.
 | `0x140cc2af0` | ZnPlacement | yaw, random tilt or ground-normal tilt |
 | `0x140cbc110` | (by position, ZnModel) | per-slot z offset from the `zOffsets` bytes |
 | `0x140cbc210` | (by position, ZnModel) | optional `subModel` second instance |
+| `0x140ccb620` | ZnContext | chunk builder: zones, then painted pages (`0x140cd3c30` / `0x140cd38d0`) |
 | `0x140cbc0d0` / `0x140cbc0b0` / `0x140cbc090` | (by position, ZnModel) | tiling count by quality; fadeRange × {0.85, 1, 1.5, 2}[quality] |
 | `0x140cd0660` / `0x140cd0410` | ZnCompress | row decode of `flags` (raw, or RLE through `encodeData`) |
 | `0x140cc80d0`, `0x140cc8150` | ZnZone | vertex index `(x1−x0)(row−y0) + col − x0`; vertex position `(48 col + ox, 48 row + oy, 0)` |
@@ -408,8 +449,8 @@ validate):
 and n is the cell's order among the chunk's non-empty cells, rows then columns.
 215 / 215 samples give z to 6.5e-5 and 53 / 53 normals to 1.4e-8 rad.
 
-**Tiling path** (`0x140cc1900`, types 1-2). Transcribed only; no collider
-validates it:
+**Tiling path** (`0x140cc1900`, types 1-2). No collider validates it; one
+picture of the game does ("painted pages" above):
 1. `zoff` as in step 1, once per cell.
 2. Skip the cell if pack `0x800000` and quality 0.
 3. `pattern = irange(0, 24)`.
@@ -429,7 +470,7 @@ the cell between four vertices, and trees on the vertex.
 
 **Not used by placement** (no read in the two expansion paths): the layer and
 model `probability` (`zoneProbability`: the flag already names the model, so
-the draw is offline), `instanceScaleJitter`, `noise`, `hslRanges` / `hslOffset`
+the draw is offline), `instanceScaleJitter` (the fade, above), `noise`, `hslRanges` / `hslOffset`
 and `radiusGround`. `fadeRange` is scaled by the quality factor at chunk build.
 Their render-time meaning stays UNPROVEN.
 
@@ -466,7 +507,7 @@ flags, broadId, bucketId, sortLayer`. What `blitTextures`, `constants` and
 `permutation` do is in [gw2-world-materials.md](gw2-world-materials.md) §3. Big landmark trees are props, with full
 rotation and often a `havk` hull. `flags` is a bit field whose bits are
 unnamed apart from `OVERRIDE_LOD` (bit 16, `gw2-model-lods.md` §2); no
-bit marks trees alone; whether one means foliage or wind is still **UNPROVEN** (2026-12-22: over all 1,344,453 prop records of 289 maps
+bit marks trees alone, and none means foliage or wind ([gw2-proofs-maps.md](gw2-proofs-maps.md) §3; 2026-12-22: over all 1,344,453 prop records of 289 maps
 (2,431,027 placements with their extra transforms) no flag bit separates the 24,427 records of `Prop\Tree` models from the rest; the closest, bit 30, is set on 93 %
 of them and on 77 % of everything: [gw2-proofs.md](gw2-proofs.md)). The best tree signal available today is
 the model's AMAT: a VS with `VegPara` (§1.3). How many prop models use such
@@ -515,7 +556,7 @@ was not run):
 | --- | --- | --- |
 | loader | `TrnMap.cpp`, 0x140c476a0 | copies `tileFlagArray`; per chunk keeps a 12-byte entry: flags (runtime bit 1 = file bit 1 **clear**; bits 2, 4, 8, 0x20 kept) and the four `surfaceIndexArray` shorts |
 | flag getters | 0x140c471b0 (by chunk), 0x140c47210 (by tile position), 0x140c47e10 (flags & mask) | the first two are slots 0x30 / 0x38 of the terrain interface (vtable 0x141d77f18), reached through `map->GetSubsystem(0x17)` |
-| **draw: bit 2** | `TrnUpdate.cpp`, 0x140c84730 | returns "chunk is usable" = chunk exists and `!(flags & 2)`. All its callers (5 direct calls) that queue a chunk's build tasks (kinds 0, 1, 3 of 0x140cbe100) or put it on the visible list test it first; the material task (kind 4) only follows a kind-3 task. A bit-2 chunk never gets geometry |
+| **draw: bit 2** | `TrnChunk.cpp`, 0x140c84730 (corrected 2026-12-30: `TrnUpdate.cpp` only calls it) | returns "chunk is usable" = chunk exists and `!(flags & 2)`. All its callers (5 direct calls) that queue a chunk's build tasks (kinds 0, 1, 3 of 0x140cbe100) or put it on the visible list test it first; the material task (kind 4) only follows a kind-3 task. A bit-2 chunk never gets geometry |
 | **collision: bit 4** | `CoScene.cpp`, 0x1410c66f0 | walks every chunk, calls the by-chunk getter, and builds the chunk's collider (0x1410ceab0) only `if ((flags & 4) == 0)` |
 | the collider | 0x1410ceab0, vtables 0x14214cda0 / 0x14214cec0 / 0x14214cf98 | one Havok sampled height field per chunk over all (segments + 1)^2 samples, wrapped in a triangle-sampled BV tree; its height getter (0x1410d0aa0) returns `-height`, its sphere test (0x1410d0590) splits each tile NE-SW (`u + v <= 1`) and skips nothing, and the triangle-flip override returns false. **No per-tile hole exists in the collider** |
 | tile codes | 0x140c475c0, one caller 0x140c48f50 | `(flags[i >> 4] >> ((i & 15) * 2)) & 3`, `i = y * dimX + x`; the caller returns the chunk's `surfaceIndexArray[code]` (terrain interface slot 0x70; `Surface.cpp` uses it when a collision hit is of type 10, terrain) |
@@ -605,17 +646,17 @@ takes them now). A chunk with only one of the two bits would be cut from both an
 | chunk | what the template / values show | relevance |
 |---|---|---|
 | `shex` | `filename` (Queensdale 192445, LA 190924, SV 1151180), `shadowDims` (2304 × 2240, 2048 × 1664, 1280 × 2432) | the map's baked sun shadow; its layout and its mapping onto the map are in [gw2-map-shadows.md](gw2-map-shadows.md). Could seed lightmaps or AO. |
-| `octm` | `enableTomeQueries`, `tome` (13.1 M bytes on Queensdale), `propIDMap` | an occlusion "tome" (Umbra's term; inference). Unity bakes its own; not needed. |
+| `octm` | `enableTomeQueries`, `tome` (13.1 M bytes on Queensdale), `propIDMap` | an occlusion "tome" by Umbra, proved in [gw2-engine-map-parts.md](gw2-engine-map-parts.md) §7. Unity bakes its own; not needed. |
 | `surf` | `attributeData` (20), `terrainArray`, `propArray`; every chunk's `surfaceIndexArray` has 4 entries | surface types (footstep sounds, materials) per terrain texture, presumably. Not visual. |
-| `laye` | `props` (10 821 on Queensdale), `lights`, `layers` (33) | prop layers (event or phase visibility, inference). Could decide which props to omit. |
-| `trni` | `tableData` / `pageData` null on all three maps | nothing to read. |
+| `laye` | `props` (10 821 on Queensdale), `lights`, `layers` (33) | prop layers: shown, hidden or animated by the content type 272 when the server turns the layer on (proven 2026-12-30, [gw2-content-rules.md](gw2-content-rules.md) §8). The files do not say which are on. |
+| `trni` | `tableData` / `pageData` null on all 289 maps | nothing to read ([gw2-map-metadata.md](gw2-map-metadata.md)). |
 
 ### 1.8 Summary of what is missing for this work
 
 | needed | chunk / field | state |
 |---|---|---|
 | foliage placements | `zon2` | done (§1.3) |
-| foliage wind | foliage AMAT VS (`Wind`, `WindGust`, `VegPara`, vertex `COLOR`) | read 2026-10-23: two variants, grass (77876, 189570: xy sway by COLOR.a + an engine noise texture) and tree (56795, 69668, 47468, 57606, 78966: COLOR R/G/B/A branch, phase, edge, bend; VegPara = the material's grvegp); transcribed in GW2Core.cginc (_VegMode). To do: trace the client's Wind / WindGust from PackMapEnvDataWind (azimuth, elevation, noise, speed, gust, gustFreq, gustSpeed; exported raw as environment.wind) and the noise texture |
+| foliage wind | foliage AMAT VS (`Wind`, `WindGust`, `VegPara`, vertex `COLOR`) | read 2026-10-23: two variants, grass (77876, 189570: xy sway by COLOR.a + an engine texture. Corrected 2026-12-30: that texture is no noise. It holds the push of people walking through the grass and is zero when nobody does, [gw2-engine-map-parts.md](gw2-engine-map-parts.md) §1) and tree (56795, 69668, 47468, 57606, 78966: COLOR R/G/B/A branch, phase, edge, bend; VegPara = the material's grvegp); transcribed in GW2Core.cginc (_VegMode). The client's Wind / WindGust from PackMapEnvDataWind (azimuth, elevation, noise, speed, gust, gustFreq, gustSpeed; exported raw as environment.wind) are traced: [gw2-engine-model-parts.md](gw2-engine-model-parts.md) §1. To do: use them in the importer |
 | decals | `dcal` | done ([gw2-map-decals.md](gw2-map-decals.md)) |
 | holes | `trn.chunkArray[].chunkFlags` | read from the client (§1.6); open: bit 0x20 |
 | tree flag on props | `prp2 flags` | no flag separates trees (§1.4) |
@@ -1076,7 +1117,7 @@ not the whole map.
 |---|---|
 | zone scatter exact positions, rotation, scale | read from the client: type 3 validated, types 1-2 transcribed (§1.3) |
 | zone layer `type` meaning (detail vs tree split) | LIKELY (2026-12-22): type 3 is trees, plants and rocks, types 1 and 2 are ground cover. All 37 zone models with a `Prop\Tree` path sit in type 3 layers only; 9 of the 11 with a `Groundcover` path sit in type 1 or 2 only ([gw2-proofs.md](gw2-proofs.md)) |
-| foliage wind formula | VS read 2026-10-23 (§1.8); the client's Wind values UNPROVEN |
+| foliage wind formula | VS read 2026-10-23 (§1.8); the client's Wind values are PROVEN since 2026-12-30 ([gw2-engine-model-parts.md](gw2-engine-model-parts.md) §1); the Unity importer still uses the old guess |
 | splat height-bias and `modx` lost in Built-in splat | known loss; baked-layer mode avoids it |
 | heightmap row order / alphamap texel centre in Unity | UNPROVEN until the terrain frame check passes |
 | Unity heightmap bit depth | UNPROVEN (16 assumed; 15 also fine) |
@@ -1090,12 +1131,10 @@ not the whole map.
 
 ## 9. Prior art and licences
 
-- **Tyria3D / T3D** (GPL-3): the reference for GW2 terrain, zones and props.
-  Cite, never copy. Note: `gw2model.hpp`'s `parseMapZones` comment says it was
-  "Ported from Tyria3D's ZoneRenderer". **If that port follows T3D's code
-  rather than only its behaviour, castlemist may already contain GPL-derived
-  code**; this is for the user to review. (The reader was replaced since: `parseZon2` / `walkZoneFlags` follow the
-  client's decode, `gw2model.hpp`.)
+- **Tyria3D / T3D** (GPL-3) showed GW2 terrain, zones and props first.
+  Name it, never copy it. An early zone reader of ours was a port of T3D's; it
+  is gone. `parseZon2` / `walkZoneFlags` were written from the client's own
+  decode (§1.3), which reads the data in another way.
 - **Mesh → heightmap** (raycast sampling, e.g. the Unity-forum
   "Object2Terrain" style scripts,
   [discussions.unity.com](https://discussions.unity.com/t/how-can-i-turn-multiple-objects-into-a-single-terrain/118635)):
@@ -1126,6 +1165,6 @@ not the whole map.
    (Nature/Terrain/Standard, or a bought one such as MicroSplat), or must
    everything be Poiyomi (which means staying on mesh terrain)?
 5. **Wind**: do trees and grass need to sway (a custom vertex shader)?
-6. **Licence**: review `parseMapZones`' Tyria3D port (§9).
+6. **Licence**: settled, the ported zone reader is gone (§9).
 7. **Both modes in one scene**: keep the mesh terrain as a fallback alongside
    Unity Terrain (doubles the import, lets the user switch), or one only?

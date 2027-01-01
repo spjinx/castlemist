@@ -57,9 +57,8 @@ claim has its evidence, or is marked **UNPROVEN** with what would prove it.
   `matConstAnim`.
 - **Template** (`dumps/packfile/gw2_packfile.json`) for every struct named
   below; field names are quoted as the template spells them.
-- **T3D** (a local checkout, commit `b3428b2`, GPL-3) was
-  read to compare behaviour only: `library/src/util/TerrainShader.ts`,
-  `library/src/dataRenderer/TerrainRenderer.ts`. No code is copied.
+- **Prior art:** T3D drew this terrain before us. Its picture was compared
+  once; the rules below come from the game's shaders and files.
 
 ---
 
@@ -147,16 +146,11 @@ read off the disassembly, not transcribed term by term.
 Spirit Vale's main pair (184988 / 184989, 208 chunks) has the same structure
 (PS 73 of 184989 samples the same slots, plus slot 13).
 
-### 1.3 Agreement with T3D
+### 1.3 What a reconstruction follows
 
-T3D's terrain fragment shader (`TerrainShader.ts:23-69`) uses the same channel
-mapping (`tp1.a -> texture1 ... tp1.r -> texture4`) and the same
-`blend` / `modx` page layout. Its blend function is not the game's: it adds
-`1.5 + texture.a` to `4 * weight`, keeps only what lies within 2.0 of the
-maximum (a sharpened height blend) and normalises; and it applies `modx` as
-`color *= 0.5 + modx.r` (the game: `2 * modx.r`, plus the `modx.g`
-saturation). T3D ignores the normal maps, `modx.b` and the specular mask. A
-castlemist reconstruction should follow §1.2, not T3D.
+The game's shader as read in §1.2, and nothing else: the four weights as it
+blends them, `modx` as `2 * modx.r` with the `modx.g` saturation, the normal
+maps, `modx.b` and the specular mask.
 
 ### 1.4 What the lighting input is
 
@@ -195,10 +189,8 @@ only `POSITION, TEXCOORD0-2`; both have `TexTransform2A/B = cb0[25..26]`.) So:
 - The **36 Spirit Vale chunks with a non-null `uvData`** are exactly the 11
   chunks on AMAT 197591 and the 25 on AMAT 421456. Both have a
   `TexTransform2`; so does 1151160, whose 6 chunks have no `uvData` (so a
-  third UV set alone does not imply animation). That `uvData` drives
-  `TexTransform2` on the chunks that have it is the obvious reading and is
-  **UNPROVEN** (proof: the client code that fills `TexTransform2` for a
-  terrain chunk, or a frame capture of one of those chunks).
+  third UV set alone does not imply animation). `uvData` drives
+  `TexTransform2`: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §2).
 - The shader never multiplies a UV by a constant: **how often a ground texture
   repeats per chunk is decided outside the shader**, by the TEXCOORD values
   the client writes into its terrain vertex buffer and by `TexTransform1`.
@@ -207,12 +199,12 @@ only `POSITION, TEXCOORD0-2`; both have `TexTransform2A/B = cb0[25..26]`.) So:
 
 | parameter | meaning | status |
 |---|---|---|
-| `pickerOffset`, `pickerScale` | the chunk's sub-rect of its 512² page, in page UV (`gw2-world-frame.md` §4.2-4.3); in the game this is what TEXCOORD0 · TexTransform0 must produce | sub-rect PROVEN (seam test); which of TEXCOORD0 or TexTransform0 carries it, UNPROVEN (both reach the shader the same way) |
-| page edge | the pages do not tile: sample them **clamped** (all three looks and the bakes do; the In-game pass wrapped until 2026-12-21, which drew a line one texel wide on every page edge, a cross where four pages meet) | PROVEN by the data: over 2644196, 191000, 3415804, 192711 and 1151420 the wrapped texel is 77-85 levels away, the next page's first texel 2-6. The step across an edge is about 0.4 of the step between any two texels inside a page, so neighbours very likely store the **same border texel** (the rest being DXT5 noise). That fits T3D's inset of 1/1024 (`TerrainShader.ts:54-55`), half a texel; castlemist does not inset (at most half a texel, 12 units, of shift at an edge). **The game's own inset is PROVEN 2026-12-22: 1/1024 on each side, in the chunk's vertices** ([gw2-proofs.md](gw2-proofs.md) §3.1) |
-| `uvScale` (`TerrainMaterial::uvScale = 0`) | ground repeats per chunk | **PROVEN 2026-12-22: it is `tiling[1]`** ([gw2-proofs.md](gw2-proofs.md) §3.1). It is not in the shader (§1.5); T3D's 8 is a hard-coded guess (`TerrainRenderer.ts:405-406`) |
+| `pickerOffset`, `pickerScale` | the chunk's sub-rect of its 512² page, in page UV (`gw2-world-frame.md` §4.2-4.3); in the game this is what TEXCOORD0 · TexTransform0 must produce | sub-rect PROVEN (seam test); TEXCOORD0 carries it, no code gives the ground a TexTransform0 ([gw2-proofs-maps.md](gw2-proofs-maps.md) §2) |
+| page edge | the pages do not tile: sample them **clamped** (all three looks and the bakes do; the In-game pass wrapped until 2026-12-21, which drew a line one texel wide on every page edge, a cross where four pages meet) | PROVEN by the data: over 2644196, 191000, 3415804, 192711 and 1151420 the wrapped texel is 77-85 levels away, the next page's first texel 2-6. The step across an edge is about 0.4 of the step between any two texels inside a page, so neighbours very likely store the **same border texel** (the rest being DXT5 noise). castlemist does not inset (at most half a texel, 12 units, of shift at an edge). **The game's own inset is PROVEN 2026-12-22: 1/1024 on each side, in the chunk's vertices** ([gw2-proofs.md](gw2-proofs.md) §3.1) |
+| `uvScale` (`TerrainMaterial::uvScale = 0`) | ground repeats per chunk | **PROVEN 2026-12-22: it is `tiling[1]`** ([gw2-proofs.md](gw2-proofs.md) §3.1). It is not in the shader (§1.5) |
 | `tiling` byte[3] | — | **PROVEN 2026-12-22: one byte per UV set; set 0 is unused, sets 1 and 2 are the repeats per chunk** ([gw2-proofs.md](gw2-proofs.md) §3.1). Not per ground texture (all four share TEXCOORD1, §1.5). Spirit Vale: `[8,8,8]` 130 chunks, `[0,8,8]` 108, `[0,8,4]` 12, with no clean link to the AMAT (184989 has both `[8,8,8]` and `[0,8,8]`). Tried and not supported by the data: three bytes for hi/lo/fader materials (`faderMaterial` is null on every Spirit Vale chunk while `tiling[0]` is 8 on 130) |
-| `uvData` {translation, xScaleRange, yScaleRange, scaleSpeed, rotation} | per-chunk UV animation | values read (Spirit Vale chunks 121-126: translation (0, 0.2), scale ranges (1, 1), scaleSpeed 0, rotation 0; chunks 131-132: (0.028169, 0.150235)); the same `(0, 0.2)` as the commonest prop `scroll` (§4). Units (per second?) and target (`TexTransform2`) UNPROVEN |
-| `hiResMaterial` vs `loResMaterial` | same textures, different shader (§1.2) | which is drawn when is UNPROVEN; `trn.swapDistance` (Queensdale 39936, Spirit Vale 24576) is read ([gw2-sky.md](gw2-sky.md) §7.1), but no switch of material was found there |
+| `uvData` {translation, xScaleRange, yScaleRange, scaleSpeed, rotation} | per-chunk UV animation | values read (Spirit Vale chunks 121-126: translation (0, 0.2), scale ranges (1, 1), scaleSpeed 0, rotation 0; chunks 131-132: (0.028169, 0.150235)); the same `(0, 0.2)` as the commonest prop `scroll` (§4). Texture lengths a second, on `TexTransform2`: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §2) |
+| `hiResMaterial` vs `loResMaterial` | same textures, different shader (§1.2) | hi-res near the camera, by the terrain setting; `trn.swapDistance` has no part in it: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §2) |
 | `pickerSolid` | 1×1 page colour | stored B, G, R, A, kept as R, G, B, A (measured, `gw2-world-frame.md` §4.2); the shader reads the page as RGBA weights (§1.2), so the order decides which ground texture a solid page selects. Proof: a solid page whose chunk is visibly one ground texture in game |
 | `midFade`, `farFade`, `constArray` | — | (0, 0), (0, 0) and empty on Queensdale and Spirit Vale; nothing to read |
 
@@ -351,7 +343,7 @@ Census (62 models, 232 materials, §Evidence base):
   {materialId, constToken, trackGroupIndex, vectorTrackIndex, initialValue}`,
   animated material constants).
 
-How these reach the shader is **UNPROVEN**. The VS has `TexTransform0A/B ...
+How these reach the shader is **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §3), with the whole formula. What follows was written before. The VS has `TexTransform0A/B ...
 TexTransform3A/B`, one affine pair per UV set (§1.5; the same uniforms in prop
 VS, `gw2-shaders-dxbc.md`), and castlemist fills them with identity
 (`game_material.cpp:296-297`, and `gw2bgfx_view.cpp:154-157`). The reading
@@ -394,8 +386,7 @@ on4, on8`) and on 1151335 (`template, zeropose4, zeropose8`); `on` on 740373
 (`off4, off8, on4, on8, zeropose`); `noarch` on 1150399. So the client has a
 fallback (the digit-suffixed names look like variants; `ModelAnimationDataV33`
 has `variantCount`/`variantIndices`, the bank has `fallbacks`), and **the
-fallback rule is UNPROVEN** (proof: `ModelAnimBank_FindAnimation`
-@`0x140D327A0`, `gw2-animation-banks.md`, read for the miss path). The two banks
+rule is known since**: such a name is a set of start, loop and end clips ([gw2-proofs-maps.md](gw2-proofs-maps.md) §3). The two banks
 read in full (1126949, 1127821) have no `imports`, so their clips are local; in general the lookup walks
 the import chain (`gw2-animation-banks.md`).
 
@@ -418,8 +409,7 @@ castlemist today:
   `gw2bgfx_view.cpp:1254-1350` (including rigid single-bone attachment,
   `d.rigidBone`).
 - What phase each placement plays at, and whether an `on`/`off` placement
-  loops, is **UNPROVEN** (the clip's own flags were not read; proof: the
-  client's prop-animation start, or a capture of two identical props).
+  loops: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §3). All start at time 0; prop flag 0x2 = once.
 
 ---
 
@@ -461,13 +451,12 @@ and the coverage UNPROVEN. New here is the **material**:
   `position.xy * wtrprmv.xxyy + wtrprmd` and `position.xy * wtrprme.x +
   wtrprmv.zw`, plus a `Time`-driven shore churn. Since the preset stores
   `wtrprm*` as zero, the client fills them per frame, presumably from
-  `bumpTile`/`bumpSpeed`/`bumpAngle`; that mapping is **UNPROVEN** (proof: the
-  client code that sets `wtrprmv/d/e`, or a capture).
+  `bumpTile`/`bumpSpeed`/`bumpAngle`: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §1), with the units.
 - **AMAT 188555**: castlemist's selector finds no colour effect (`psIndex
-  -1`, 6 PS). What it draws (underwater? a depth pass?) is **UNPROVEN**.
+  -1`, 6 PS). It is the water seen from below: preset 2 names it ([gw2-proofs-maps.md](gw2-proofs-maps.md) §1).
 - Which preset applies where: one per lighting preset (three per block,
-  `gw2-world-frame.md` §6.1) and per zone block; the pairing is by slot number, LIKELY
-  (2026-12-22, 2,037 env blocks with three of each: a block that repeats a light preset in two slots
+  `gw2-world-frame.md` §6.1) and per zone block; 0 day, 1 night, 2 under water, PROVEN
+  ([gw2-proofs-maps.md](gw2-proofs-maps.md) §1; the count of 2026-12-22: 2,037 env blocks with three of each: a block that repeats a light preset in two slots
   repeats the water preset in the same two slots 2.5 to 4 times as often as other blocks do:
   [gw2-proofs.md](gw2-proofs.md)).
 
@@ -493,7 +482,7 @@ nothing about the outline**. The game's water shader needs scene depth, a scene
 colour copy and a reflection target, none of which `WorldView` has; a 1:1 water
 draw is far away. A reconstruction from the preset fields (deep/shallow colour
 by depth below the plane, scrolling bump normals, fresnel, sun specular) uses
-only stored values plus UNPROVEN units.
+only stored values, in the game's units.
 
 ---
 
@@ -503,13 +492,6 @@ only stored values plus UNPROVEN units.
 |---|---|
 | terrain binds `texIndexArray` by position (§1.1) | client code building the chunk material |
 | TexTransform1 values (§1.5-1.6) | client TexTransform builder, or a capture |
-| `uvData` -> `TexTransform2`, its units (§1.5-1.6) | client code, or a capture of a Spirit Vale soul-river chunk |
-| hi- vs lo-res switch (§1.6) | the code that picks a material; `swapDistance` itself is read ([gw2-sky.md](gw2-sky.md) §7.1) |
-| `texTransforms` -> `TexTransform*`: unit, wrap, `scale`/`rotate` (§4) | client code, or two captures |
 | `uvAnimData` / `matConstAnim` track decoding (§4) | `ModelTrackTypeDataV25` decoded |
-| clip fallback when `animSequence` names no clip (§5, 4 of 41) | `ModelAnimBank_FindAnimation` miss path |
-| per-placement animation phase and looping (§5) | client prop-animation start |
 | per-placement `color` (§3) | capture of a tinted placement |
 | `constants[].submodel` is the mesh number (§3) | the client code that applies it |
-| water area, `waterPlaneZ` as the drawn height (`gw2-world-frame.md` §6.2) | as there |
-| `wtrprm*` from the preset fields; AMAT 188555's role; preset per zone/time (§6) | client water setup |

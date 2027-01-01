@@ -86,7 +86,7 @@ bool SimilarJump::arrived(uint32_t base) {
 
 std::unique_ptr<MapPropPictures> similar_pictures(int size) {
     if (!g_app || g_app->data_gw2.file_info.file_path.empty()) return nullptr;
-    // Its own copy of the archive's tables: the window's may be swapped while it draws.
+    // The archive opened for itself: the window's may be swapped while it draws.
     struct Own {
         std::string path;
         Gw2Dat dat;

@@ -20,9 +20,10 @@ adds something. **Not used** means Castlemist doesn't touch it.
 | VRCFury | Optional | avatar weapons, glider and mount toggles | [VRCFury](vrcfury.md) |
 | Sylan's GM Menu | Optional (only for GM worlds) | GM-only controls: events, weather, doors | [Sylan's GM Menu](gm-menu.md) |
 | Mochie Screen FX | Optional (with GM Menu) | the GM fog | [Sylan's GM Menu](gm-menu.md#mochie-fog) |
-| RED_SIM Particle Volumes | Optional (with GM Menu) | GM rain and snow | [Light Volumes](light-volumes.md#weather) |
-| MicroSplat | **Not used** by Castlemist | the owner's own world uses it | [MicroSplat](microsplat.md) |
-| MicroSplat VRC fix | **Not used** by Castlemist | keeps MicroSplat terrain in VRChat builds | [MicroSplat VRC](microsplat-vrc.md) |
+| RedSim (RED_SIM) rain, snow and fog | Optional | weather over a whole map, with controls | [RedSim weather](redsim-weather.md) |
+| Mochie Water, free or Pro | Optional | real waves on a map's water, if you pick it | [Mochie water](mochie-water.md) |
+| MicroSplat 3.9 | Optional | a sharper ground for maps, if you pick it | [MicroSplat](microsplat.md) |
+| MicroSplat VRC fix | **Not used** by Castlemist | keeps other MicroSplat terrain in VRChat builds | [MicroSplat VRC](microsplat-vrc.md) |
 | Sylan's AudioManager, AudioLink, ProTV | **Not used** | | [Not used](not-used.md) |
 
 ## Defines

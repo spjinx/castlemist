@@ -84,7 +84,7 @@ std::vector<ManifestPiece> outfit_pieces(uint32_t outfit_id, const composite::Co
         p.file_ids = {fd->mesh_base};
         p.status = PieceStatus::Ok;
         for (const cmap::SkinDye& d : assets.outfit_dyes(skin)) {
-            if (d.slot >= 4 || !fd->mask_dye[d.slot]) continue;
+            if (!fd->offers_dye(d.slot)) continue;
             const uint32_t material = (fd->dye_flags >> (2 * d.slot)) & 3u;
             const cmap::ColorShift& s = d.shifts[material];
             ManifestDye m;

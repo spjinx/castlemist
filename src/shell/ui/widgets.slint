@@ -72,6 +72,102 @@ export component Badge inherits Rectangle {
     }
 }
 
+// Who has the keys, for a window that takes them back from a text field.
+export global KeysAt {
+    in-out property <bool> button;      // a button or a list: it passes on what it does not use
+    in-out property <bool> tab-pressed; // a page was picked with a key: its tab keeps the keys
+}
+
+// Makes a button reachable with the keyboard: Tab goes to it, Space or Enter presses it and every
+// other key goes on to the window. It is a button's last child. A click does not take the focus, so
+// the keys stay with the list, the box or the view that had them, and the ring shows only after Tab.
+export component TabStop inherits FocusScope {
+    in property <length> round: Theme.radius;
+    in property <bool> tab: true;       // false: Tab goes past it
+    callback pressed;
+    focus-on-click: false;
+    focus-on-tab-navigation: root.tab;
+    focus-gained(r) => { KeysAt.button = true; }
+    focus-lost(r) => { KeysAt.button = false; }
+    key-pressed(e) => {
+        if !root.enabled || e.modifiers.control || e.modifiers.alt { return reject; }
+        if e.text == " " || e.text == Key.Return { root.pressed(); return accept; }
+        reject
+    }
+    Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: root.round + 2px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// The left list of a window (its kinds): Tab goes to the row that is picked, Up and Down pick the
+// one before and after it. Each row has one as its last child; `step` says whether there is a row there.
+export global SideKeys {
+    in-out property <bool> moving;      // the row picked next takes the keys
+}
+export component SideStop inherits FocusScope {
+    in property <bool> current;
+    callback step(int) -> bool;
+    function take() { if root.current && SideKeys.moving { SideKeys.moving = false; root.focus(); } }
+    function go(d: int) { SideKeys.moving = true; if !root.step(d) { SideKeys.moving = false; } }
+    focus-on-click: false;
+    focus-on-tab-navigation: root.current;
+    init => { root.take(); }
+    changed current => { root.take(); }
+    key-pressed(e) => {
+        if e.text == Key.UpArrow { root.go(-1); return accept; }
+        if e.text == Key.DownArrow { root.go(1); return accept; }
+        reject
+    }
+    Rectangle {
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// A row of a list, or a picture of a wall `across` wide, that a press only picks: Tab goes to one of
+// them, the arrows to the others, Space or Enter picks it. All rows share `at` and `count`.
+// Tab goes to the row that is `picked`, when there is one.
+export component RowStop inherits FocusScope {
+    in property <bool> picked;
+    init => { if root.picked { root.at = root.index; } }
+    changed picked => { if root.picked { root.at = root.index; } }
+    in property <int> index;
+    in property <int> count;
+    in property <int> across;           // 0: a list
+    in property <length> round: Theme.radius;
+    in-out property <int> at;
+    callback pressed;
+    function go(d: int) {
+        if root.index + d < 0 || root.index + d >= root.count { return; }
+        SideKeys.moving = true;
+        root.at = root.index + d;
+    }
+    focus-on-click: false;
+    focus-on-tab-navigation: root.index == min(root.at, root.count - 1);
+    focus-gained(r) => { root.at = root.index; }
+    changed at => { if root.at == root.index && SideKeys.moving { SideKeys.moving = false; root.focus(); } }
+    key-pressed(e) => {
+        if e.modifiers.control || e.modifiers.alt { return reject; }
+        if e.text == " " || e.text == Key.Return { root.pressed(); return accept; }
+        if e.text == Key.UpArrow { root.go(root.across > 0 ? -root.across : -1); return accept; }
+        if e.text == Key.DownArrow { root.go(root.across > 0 ? root.across : 1); return accept; }
+        if root.across > 0 && e.text == Key.LeftArrow { root.go(-1); return accept; }
+        if root.across > 0 && e.text == Key.RightArrow { root.go(1); return accept; }
+        reject
+    }
+    Rectangle {
+        border-radius: root.round;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
 // A text button for the menu bar (File, View, Tools, Help) and the header's
 // actions: `clicked` gives its bottom-left corner in window coordinates, where
 // the native popup menu opens.
@@ -81,6 +177,7 @@ export component TextButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> active;
     in property <string> tip;
+    in property <bool> tab: true;       // false: Tab goes past it, as in the rows of a long list
     callback clicked(length, length);
     height: 28px;
     width: row.preferred-width;
@@ -113,6 +210,7 @@ export component TextButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); }
     }
+    TabStop { enabled: root.enabled; tab: root.tab; pressed => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); } }
 }
 
 // A filter chip: its name, the current choice, and a highlight when it restricts.
@@ -146,12 +244,14 @@ export component Chip inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); }
     }
+    TabStop { enabled: root.enabled; round: root.border-radius; pressed => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); } }
 }
 
 export component IconButton inherits Rectangle {
     in property <string> glyph;
     in property <bool> enabled: true;
     in property <string> tip;
+    in property <bool> tab: true;       // false: Tab goes past it, as in the rows of a long list
     callback clicked;
     width: 30px;
     height: 30px;
@@ -174,10 +274,49 @@ export component IconButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
+    TabStop { enabled: root.enabled; tab: root.tab; pressed => { root.clicked(); } }
+}
+
+// The star of a favorite: an outline, filled when it is on. Its state is 0 for a thing that
+// cannot be starred (nothing shows), 1 off, 2 on.
+export component StarButton inherits Rectangle {
+    in property <int> state;
+    in property <string> tip: root.state == 2 ? "Take out of Favorites" : "Add to Favorites";
+    callback clicked;
+    width: root.state == 0 ? 0px : 26px;
+    height: 26px;
+    border-radius: Theme.radius;
+    background: touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.state != 0;
+    accessible-action-default => { if root.state != 0 { root.clicked(); } }
+    if root.state != 0 : Text {
+        text: root.state == 2 ? Glyph.star-on : Glyph.star;
+        font-family: Theme.icons;
+        font-size: 15px;
+        color: root.state == 2 ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.state != 0;
+        clicked => { root.clicked(); }
+    }
+    TabStop { enabled: root.state != 0; pressed => { root.clicked(); } }
+}
+
+// The tip of the switch or the search box the pointer rests on. A window shows it with a SwitchTipBox
+// (switch_tip.slint).
+export global SwitchTip {
+    in-out property <string> text;      // "" while the pointer is on none
+    in-out property <length> at-x;
+    in-out property <length> at-y;
 }
 
 // The single search box: an icon, a borderless TextInput, a placeholder and a
-// clear button. Escape clears. The focus ring is the accent hairline.
+// clear button. Escape clears. The focus ring is the accent hairline. Where the
+// placeholder does not fit it says "Search", and the whole one is a tip (SwitchTip).
 export component SearchBox inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder: "Search names and ids";
@@ -199,64 +338,91 @@ export component SearchBox inherits Rectangle {
     border-color: input.has-focus ? Theme.accent : (hover.has-hover ? Theme.edge(25%) : Theme.hairline);
     animate border-color, background { duration: Theme.fade; }
 
+    property <bool> fits: whole.preferred-width <= room.width;
+    property <bool> tipped: hover.has-hover && !root.fits && input.text == "";
+    changed tipped => {
+        if root.tipped {
+            SwitchTip.at-x = root.absolute-position.x;
+            SwitchTip.at-y = root.absolute-position.y;
+        }
+        SwitchTip.text = root.tipped ? root.placeholder : "";
+    }
+
     hover := TouchArea {
         mouse-cursor: MouseCursor.text;
         clicked => { input.focus(); }
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 4px;
-        spacing: 8px;
-        Text {
-            text: Glyph.search;
-            font-family: Theme.icons;
-            font-size: 13px;
-            color: input.has-focus ? Theme.accent : Theme.muted;
-            vertical-alignment: center;
-        }
-        Rectangle {
-            horizontal-stretch: 1;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 4px;
+            spacing: 8px;
             Text {
-                x: 0;
-                width: parent.width;
-                height: parent.height;
-                text: root.placeholder;
-                visible: input.text == "";
-                color: Theme.muted;
-                font-size: Theme.body;
+                text: Glyph.search;
+                font-family: Theme.icons;
+                font-size: 13px;
+                color: input.has-focus ? Theme.accent : Theme.muted;
                 vertical-alignment: center;
             }
-            input := TextInput {
-                width: parent.width;
-                height: parent.height;
-                color: Theme.text;
-                font-size: Theme.body;
-                vertical-alignment: center;
-
-                selection-background-color: Theme.accent.with-alpha(0.35);
-                selection-foreground-color: Theme.text;
-                accessible-role: text-input;
-                accessible-label: root.name;
-                edited => { root.edited(self.text); }
-                key-pressed(e) => {
-                    if root.key(e) == EventResult.accept { return accept; }
-                    if e.text == Key.Escape {
-                        root.clear();
-                        return accept;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 40px;   // a long text scrolls: it must not push the box out of its place
+                room := Rectangle {
+                    x: 0;
+                    width: parent.width + 34px;   // the clear button is not there yet
+                    visible: input.text == "";
+                    whole := Text {
+                        x: 0;
+                        height: parent.height;
+                        width: self.preferred-width;
+                        visible: root.fits;
+                        text: root.placeholder;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
                     }
-                    reject
+                    if !root.fits : Text {
+                        x: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Search";
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                input := TextInput {
+                    width: parent.width;
+                    height: parent.height;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    selection-foreground-color: Theme.text;
+                    accessible-role: text-input;
+                    accessible-label: root.name;
+                    accessible-placeholder-text: root.placeholder;
+                    edited => { root.edited(self.text); }
+                    key-pressed(e) => {
+                        if root.key(e) == EventResult.accept { return accept; }
+                        if e.text == Key.Escape {
+                            root.clear();
+                            return accept;
+                        }
+                        reject
+                    }
                 }
             }
-        }
-        IconButton {
-            y: 1px;
-            width: 26px;
-            height: 26px;
-            glyph: Glyph.dismiss;
-            tip: "Clear search";
-            visible: input.text != "";
-            clicked => { root.clear(); }
+            IconButton {
+                y: 1px;
+                width: 26px;
+                height: 26px;
+                glyph: Glyph.dismiss;
+                tip: "Clear search";
+                tab: false;   // Esc does it
+                visible: input.text != "";
+                clicked => { root.clear(); }
+            }
         }
     }
 }
@@ -292,12 +458,8 @@ export component Splitter inherits Rectangle {
 // A slim progress bar. Below 0 a part of it moves from side to side: work goes on, how far is not known.
 export component ProgressBar inherits Rectangle {
     in property <float> progress;       // 0..1; < 0 = moving
-    property <float> phase;             // 0..2: there and back
-    Timer {
-        interval: 50ms;
-        running: root.progress < 0 && root.visible;
-        triggered => { root.phase = root.phase >= 2 ? 0 : root.phase + 0.05; }
-    }
+    // 0..2: there and back. No Timer: Slint can still run one after its element is gone, and that crashes.
+    property <float> phase: root.progress < 0 ? Math.mod(animation-tick() / 1s, 2) : 0;
     width: 120px;
     height: 4px;
     border-radius: 2px;
@@ -328,6 +490,7 @@ export struct ExportJobRow {
 export component ExportStrip inherits VerticalLayout {
     in property <[ExportJobRow]> jobs;
     callback cancel(int);
+    max-width: 100000px;   // a line on its own bounds the width: the window would shrink while it saves
     for job in root.jobs : Rectangle {
         height: 36px;
         background: Theme.raised;

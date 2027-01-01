@@ -2,9 +2,10 @@
 // game's shader (AMAT 187551, gw2-world-materials.md §6) but a reconstruction of what it reads: the
 // scene colour behind the water (ssScreen0, here a GrabPass), scene depth (ssDepth0, the camera depth
 // texture), the bump (ssBump0), the pattern (ssPattern0) and a reflection (ssReflect0 / ssEnvMap0,
-// here the reflection probe), with the env water preset's values. Units UNPROVEN, castlemist's looks:
-//   bump     two samples of _BumpTex at uv_k = R(angle_k) mapXY x tile_k / _TileUnit + (speed_k
-//            _SpeedScale t, 0) (mapXY = world xz / _UnityScale, angles degrees), xy x 2 - 1;
+// here the reflection probe), with the env water preset's values:
+//   bump     two samples of _BumpTex at uv_k = (mapXY + 32 speed_k t (cos, sin)(angle_k)) x tile_k /
+//            _TileUnit (mapXY = world xz / _UnityScale, angles degrees; the game's own numbers,
+//            gw2-proofs-maps.md §1), xy x 2 - 1;
 //            nb = (n0 + n1) x _BumpAmount, N = normalize(nb.x, 1, nb.y)
 //   depth    t = the view ray's length through the water (scene eye depth - the water's, along the
 //            ray), from the scene depth at the refracted pixel; T = exp(-t / _DepthAtten), the
@@ -17,8 +18,7 @@
 //            the offset is dropped where the scene there is in front of the water
 //   body     water = lerp(_Deep, _Shallow, T) x (ambient SH + sun x L.y);
 //            body = lerp(water, refracted x lerp(1, _Shallow, 1 - T), T)
-//   pattern  _PatternTex.a at R(patternAngle) mapXY x patternTile / _TileUnit + (patternSpeed
-//            _SpeedScale t, 0), offset by nb; m = saturate((a - patternEdge) / (1 - patternEdge));
+//   pattern  _PatternTex.a at the same UV from patternTile, patternSpeed and patternAngle, offset by nb; m = saturate((a - patternEdge) / (1 - patternEdge));
 //            body = lerp(body, _PatternColor.rgb x light, m x _PatternColor.a)
 //   surface  F = 0.02 + 0.98 (1 - N.V)^_Fresnel; c = lerp(body, probe(reflect(-V, N)), F x _Reflection)
 //            (probe: _ReflCube when _UseReflCube, 2026-11-18, so a scene without baked reflections can
@@ -73,8 +73,8 @@ Shader "Castlemist/GW2 Water"
         _BumpSpeed ("Bump speeds (x, y: bumpSpeed0 / 1)", Vector) = (1.3, 0.64, 0, 0)
         _BumpAngle ("Bump angles, degrees (x, y)", Vector) = (0, 0, 0, 0)
         _BumpAmount ("Bump strength", Float) = 0.15
-        _TileUnit ("Map units per tile", Float) = 4000
-        _SpeedScale ("Speed scale (tiles per second per bumpSpeed)", Float) = 0.02
+        _TileUnit ("Map units per tile", Float) = 3072
+        _SpeedScale ("River speed scale (tiles per second per bumpSpeed)", Float) = 0.02
         _UnityScale ("Unity metres per map unit", Float) = 0.0254
         [ToggleUI] _UsePattern ("Draw the pattern", Float) = 0
         _PatternTex ("Pattern (preset textureFilenames[2], alpha)", 2D) = "black" {}
@@ -185,7 +185,9 @@ Shader "Castlemist/GW2 Water"
             {
                 float a = radians(angleDeg), c = cos(a), s = sin(a);
                 float k = _TileUnit > 0 ? tile / _TileUnit : 0;
-                return float2((c * xy.x - s * xy.y) * k + frac(speed * _SpeedScale * _Time.y), (s * xy.x + c * xy.y) * k);
+                if (_FlowUV > 0.5)   // a river ribbon: turned to run along the mesh
+                    return float2((c * xy.x - s * xy.y) * k + frac(speed * _SpeedScale * _Time.y), (s * xy.x + c * xy.y) * k);
+                return xy * k + frac(32 * speed * k * _Time.y * float2(c, s));
             }
 
             float SceneEye(float2 suv) { return LinearEyeDepth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, suv)); }

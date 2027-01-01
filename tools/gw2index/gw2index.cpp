@@ -117,6 +117,7 @@ int main(int argc, char** argv) {
     // the struct template, so without --template the index has none.
     opt.clues = castlemist::extract::read_index_clues;
     opt.clue_revision = castlemist::extract::kIndexClueRevision;
+    opt.clue_kinds = castlemist::extract::index_clue_kinds();
     if (opt.dat_path.empty() || opt.db_path.empty()) {
         std::fprintf(stderr, "usage: gw2index --dat <path> --out <index.db> [--template j] [--threads N] [--full] "
                              "[--replace-damaged]\n");
@@ -129,6 +130,7 @@ int main(int argc, char** argv) {
         using castlemist::db::BuildPhase;
         if (p.loading_mft) { std::fprintf(stderr, "loading MFT from %s ...\n", opt.dat_path.c_str()); return; }
         if (!announced) { std::fprintf(stderr, "MFT entries: %zu\n", p.total); announced = true; }
+        if (p.phase == BuildPhase::Preparing) { std::fprintf(stderr, "  preparing the working index\n"); return; }
         if (p.publishing) {
             // Once per phase: Checking reports every few thousand rows.
             if (p.phase == last_phase) return;
@@ -139,8 +141,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "  %s (%zu rows written this run)\n", what, p.written);
             return;
         }
-        std::fprintf(stderr, "  ...%zu written (processed %zu, skipped %zu of %zu)\n",
-                     p.written, p.processed, p.skipped, p.total);
+        std::fprintf(stderr, "  ...%zu written (processed %zu, skipped %zu of %zu; %.0f%% of the work)\n",
+                     p.written, p.processed, p.skipped, p.total,
+                     p.work_total ? 100.0 * static_cast<double>(p.work) / static_cast<double>(p.work_total) : 100.0);
     };
 
 #ifdef _WIN32

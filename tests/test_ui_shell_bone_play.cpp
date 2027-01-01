@@ -6,7 +6,7 @@
 #include "test_framework.h"
 
 #include "castlemist/native/granny_pose.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/ui/shell_bone_play.h"
 

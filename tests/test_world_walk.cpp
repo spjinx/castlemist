@@ -1,8 +1,10 @@
 /// @file
-/// @brief Tests for CollisionIndex and raycast (world/walk.h).
+/// @brief Tests for CollisionIndex and raycast (world/walk.h) and for the body that walks on it
+///        (world/map_walker.h).
 
 #include "test_framework.h"
 
+#include "castlemist/world/map_walker.h"
 #include "castlemist/world/walk.h"
 
 #include <algorithm>
@@ -272,12 +274,54 @@ CM_TEST(walk, build_terrain_sloped_asymmetric) {
 namespace {
 
 constexpr float kDt = 1.0f / 60.0f;
-const float kNoMove[2] = {0, 0};
+constexpr float kGap = 1.6f;            // the body stays this far from everything
+constexpr float kAway = 24.0f + kGap;   // and its middle this far
+
+FootInput ahead(float x, float y) {
+    FootInput in;
+    in.forward = true;
+    const float l = std::hypot(x, y);
+    in.look[0] = x / l;
+    in.look[1] = y / l;
+    return in;
+}
+
+/// A walker, where its feet are and what the last step said.
+struct Walk {
+    MapWalker w;
+    float at[3] = {0, 0, 0};
+    WalkResult last;
+    explicit Walk(const CollisionIndex& idx) : w(&idx) {}
+    bool stand(float x, float y, float z = 0) {
+        const float from[3] = {x, y, z};
+        const bool ok = w.stand(from);
+        w.feet(at);
+        return ok;
+    }
+    void hang(float z) {
+        const float from[3] = {0, 0, z};
+        w.hang(from);
+        w.feet(at);
+    }
+    void go(const FootInput& in, float seconds, float dt = kDt) {
+        for (int i = 0, n = static_cast<int>(std::lround(seconds / dt)); i < n; ++i) last = w.step(in, dt);
+        w.feet(at);
+    }
+};
 
 /// Big flat floor at z = 0.
 CollisionIndex flat_floor() {
     std::vector<float> t;
-    quad(t, -1000, -1000, 1000, 1000, 0);
+    quad(t, -5000, -5000, 5000, 5000, 0);
+    return CollisionIndex::from_triangles(t, {});
+}
+/// A floor up to x = 0, then a slope of @p degrees upward to x = 2000.
+CollisionIndex slope(float degrees) {
+    std::vector<float> t;
+    quad(t, -2000, -2000, 0, 2000, 0);
+    const float z = -2000.0f * std::tan(degrees * 0.017453293f);
+    const float v[] = {0, -2000, 0, 2000, -2000, z, 2000, 2000, z, 0, -2000, 0, 2000, 2000, z, 0, 2000, 0};
+    t.insert(t.end(), v, v + 18);
     return CollisionIndex::from_triangles(t, {});
 }
 
@@ -285,14 +329,55 @@ CollisionIndex flat_floor() {
 
 CM_TEST(walk, walker_settles_on_flat_ground) {
     const auto idx = flat_floor();
-    Walker w(&idx);
-    float pos[3] = {0, 0, -300};
-    w.reset(pos);
-    StepResult r;
-    for (int i = 0; i < 120; ++i) r = w.step(pos, kNoMove, kDt);
-    CHECK(r.grounded);
-    CHECK(w.grounded());
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
+    Walk k(idx);
+    k.hang(-300);
+    k.go({}, 2.0f);
+    CHECK(k.last.grounded);
+    CHECK(k.w.grounded());
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
+}
+
+// Land at 1,000 over a cave with its floor at 0 and its ceiling at 300. Further west one 800 high.
+CM_TEST(walk, walker_starts_on_the_floor_of_the_cave_it_is_in) {
+    std::vector<float> cave, land;
+    quad(cave, -500, -500, 500, 500, 0);
+    quad(cave, -500, -500, 500, 500, -300);
+    quad(cave, -1800, -500, -1000, 500, 0);
+    quad(cave, -1800, -500, -1000, 500, -800);
+    quad(land, -2000, -2000, 2000, 2000, -1000);
+    const auto idx = CollisionIndex::from_triangles(cave, land);
+    Walk k(idx);
+    const auto stands = [&](float x, float z) {
+        if (!k.stand(x, 0, z)) return 1e9f;
+        k.go({}, 0.5f);
+        return k.at[2];
+    };
+    CHECK_NEAR(stands(0, -150), -kGap, 0.02f);           // in the cave
+    CHECK_NEAR(stands(0, -290), -kGap, 0.02f);           // close under its ceiling
+    CHECK_NEAR(stands(-1400, -780), -kGap, 0.02f);       // the same in the high one
+    CHECK_NEAR(stands(0, 30), -kGap, 0.02f);             // a little under its floor
+    CHECK_NEAR(stands(0, -1500), -1000 - kGap, 0.02f);   // over the land
+    CHECK_NEAR(stands(0, -960), -1000 - kGap, 0.02f);    // dipped into it
+    CHECK_NEAR(stands(1000, -200), -1000 - kGap, 0.02f); // in the rock beside the cave, with nothing below
+    CHECK_NEAR(stands(0, 5000), -1000 - kGap, 0.02f);    // far below everything
+    CHECK(stands(3000, -200) == 1e9f);                   // beside the map
+}
+
+CM_TEST(walk, walker_goes_as_fast_as_the_game) {
+    const auto idx = flat_floor();
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
+    k.go(ahead(1, 0), 1.0f);
+    const float from = k.at[0];
+    k.go(ahead(1, 0), 2.0f);
+    CHECK_NEAR(k.at[0] - from, 2 * 294.0f, 1.0f);
+    FootInput back = ahead(1, 0);
+    back.forward = false;
+    back.back = true;
+    k.go(back, 1.0f);
+    const float turned = k.at[0];
+    k.go(back, 1.0f);
+    CHECK_NEAR(turned - k.at[0], 105.0f, 0.5f);
 }
 
 CM_TEST(walk, walker_blocked_by_wall_and_slides) {
@@ -300,14 +385,47 @@ CM_TEST(walk, walker_blocked_by_wall_and_slides) {
     quad(t, -1000, -1000, 1000, 1000, 0);
     wall_x(t, 100, -1000, 1000, -400, 0);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    const float d[2] = {10, 10};
-    for (int i = 0; i < 60; ++i) w.step(pos, d, kDt);
-    CHECK(pos[0] < 100 - 18 + 0.5f);
-    CHECK(pos[1] > 200);
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
+    k.go(ahead(1, 1), 2.0f);
+    CHECK_NEAR(k.at[0], 100 - kAway, 0.02f);
+    CHECK(k.at[1] > 200);
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
+}
+
+CM_TEST(walk, walker_stays_in_a_corner_at_the_fast_speed_too) {
+    std::vector<float> t;
+    quad(t, -1000, -1000, 1000, 1000, 0);
+    wall_x(t, 100, -1000, 1000, -400, 0);
+    wall_y(t, 100, -1000, 1000, -400, 0);
+    const auto idx = CollisionIndex::from_triangles(t, {});
+    for (const float boost : {1.0f, 6.0f, 60.0f}) {
+        Walk k(idx);
+        CHECK(k.stand(0, 0));
+        FootInput in = ahead(1, 0.7f);
+        in.boost = boost;
+        k.go(in, 2.0f);
+        CHECK_NEAR(k.at[0], 100 - kAway, 0.05f);
+        CHECK_NEAR(k.at[1], 100 - kAway, 0.05f);
+    }
+}
+
+CM_TEST(walk, walker_landed_beside_a_wall_does_not_go_through_it) {
+    // A fence on a floor: it lands with its middle one inch from the fence.
+    std::vector<float> t;
+    quad(t, -5000, -5000, 5000, 5000, 0);
+    wall_x(t, 100, -5000, 5000, -60, 0);
+    const auto idx = CollisionIndex::from_triangles(t, {});
+    for (const float boost : {1.0f, 6.0f, 20.0f}) {
+        Walk k(idx);
+        const float from[3] = {99, 0, -30};
+        k.w.hang(from);
+        FootInput in = ahead(1, 0.3f);
+        in.boost = boost;
+        k.go(in, 1.0f);
+        CHECK(k.at[0] < 100.0f);
+        CHECK(k.at[1] > 50.0f);   // along it
+    }
 }
 
 CM_TEST(walk, walker_climbs_low_step) {
@@ -316,14 +434,73 @@ CM_TEST(walk, walker_climbs_low_step) {
     quad(t, 50, -1000, 1000, 1000, -10);
     wall_x(t, 50, -1000, 1000, -10, 0);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    const float d[2] = {5, 0};
-    for (int i = 0; i < 60; ++i) w.step(pos, d, kDt);
-    CHECK(pos[0] > 100);
-    CHECK_NEAR(pos[2], -130.0f, 0.5f);
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
+    k.go(ahead(1, 0), 1.0f);
+    CHECK(k.at[0] > 100);
+    CHECK_NEAR(k.at[2], -10.0f - kGap, 0.02f);
+    k.go(ahead(-1, 0), 2.0f);   // and down again, without a fall
+    CHECK(k.at[0] < 50);
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
+}
+
+CM_TEST(walk, walker_climbs_24_and_no_more) {
+    // Counted from the feet, and those stand 1.6 over the ground.
+    for (const float high : {8.0f, 16.0f, 24.0f, 27.0f}) {
+        std::vector<float> t;
+        quad(t, -1000, -1000, 1000, 1000, 0);
+        quad(t, 50, -1000, 1000, 1000, -high);
+        wall_x(t, 50, -1000, 1000, -high, 0);
+        const auto idx = CollisionIndex::from_triangles(t, {});
+        Walk k(idx);
+        CHECK(k.stand(0, 0));
+        k.go(ahead(1, 0.3f), 1.0f);
+        CHECK_EQ(k.at[0] > 100, high < 25);
+        CHECK_NEAR(k.at[2], high < 25 ? -high - kGap : -kGap, 0.02f);
+    }
+}
+
+CM_TEST(walk, walker_is_stopped_by_a_door_step_that_is_one_thing_with_the_house) {
+    // A step 20 high between two door posts.
+    std::vector<float> t;
+    quad(t, -1000, -1000, 1000, 1000, 0);
+    std::vector<uint32_t> one(t.size() / 9, 0), two = one;
+    quad(t, 50, -1000, 1000, 1000, -20);
+    wall_x(t, 50, -1000, 1000, -20, 0);
+    one.resize(t.size() / 9, 1);
+    two.resize(t.size() / 9, 1);
+    wall_x(t, 50, 28, 1000, -200, 0);
+    wall_x(t, 50, -1000, -28, -200, 0);
+    one.resize(t.size() / 9, 1);
+    two.resize(t.size() / 9, 2);
+    for (const auto& things : {one, two}) {
+        const auto idx = CollisionIndex::from_triangles(t, {}, things);
+        Walk k(idx);
+        CHECK(k.stand(0, 0));
+        k.go(ahead(1, 0), 1.0f);
+        CHECK_EQ(k.at[0] > 100, things == two);
+        k.w.jump();
+        k.go(ahead(1, 0), 1.0f);
+        CHECK(k.at[0] > 100);
+    }
+}
+
+CM_TEST(walk, a_moment_over_an_edge_it_can_still_jump) {
+    std::vector<float> t;
+    quad(t, -1000, -1000, 0, 1000, -500);
+    quad(t, -1000, -1000, 2000, 1000, 0);
+    const auto idx = CollisionIndex::from_triangles(t, {});
+    for (const int late : {2, 7}) {
+        Walk k(idx);
+        CHECK(k.stand(-10, 0));
+        const float dt = static_cast<float>(kFootStep);
+        while (k.w.grounded()) k.go(ahead(1, 0), dt, dt);
+        CHECK(k.at[0] > 0);
+        for (int i = 1; i < late; ++i) k.go(ahead(1, 0), dt, dt);
+        k.w.jump();
+        k.go(ahead(1, 0), dt, dt);
+        CHECK_EQ(k.w.mover().speed[2] > 0, late == 2);
+    }
 }
 
 CM_TEST(walk, walker_blocked_by_high_step) {
@@ -332,13 +509,82 @@ CM_TEST(walk, walker_blocked_by_high_step) {
     quad(t, 50, -1000, 1000, 1000, -40);
     wall_x(t, 50, -1000, 1000, -40, 0);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    const float d[2] = {5, 0};
-    for (int i = 0; i < 60; ++i) w.step(pos, d, kDt);
-    CHECK(pos[0] < 50);
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
+    k.go(ahead(1, 0), 1.0f);
+    CHECK_NEAR(k.at[0], 50 - kAway, 0.02f);
+    // A jump of 56 inches gets it up there.
+    k.w.jump();
+    k.go(ahead(1, 0), 1.0f);
+    CHECK(k.at[0] > 60);
+    CHECK_NEAR(k.at[2], -40.0f - kGap, 0.02f);
+}
+
+CM_TEST(walk, walker_climbs_50_degrees_and_slides_down_what_is_steeper) {
+    for (const float degrees : {20.0f, 49.0f}) {
+        const auto idx = slope(degrees);
+        Walk k(idx);
+        CHECK(k.stand(-50, 0));
+        k.go(ahead(1, 0), 2.0f);
+        CHECK(k.w.grounded());
+        const float x = k.at[0], z = k.at[2];
+        // The round bottom touches beside the feet, so they hang over the slope.
+        CHECK_NEAR(z, 24 - kAway / std::cos(degrees * 0.017453293f) - x * std::tan(degrees * 0.017453293f), 0.1f);
+        k.go(ahead(1, 0), 1.0f);   // as far along the ground as on level ground
+        CHECK_NEAR(std::hypot(k.at[0] - x, k.at[2] - z), 294.0f, 2.0f);
+        const float rest = k.at[0];
+        k.go({}, 2.0f);            // and it stands there
+        CHECK(k.at[0] - rest < 35.0f);   // about 22 to stop, 12 the picture is behind
+        CHECK(k.w.grounded());
+        CHECK_NEAR(k.w.mover().speed[0], 0.0f, 0.01f);
+    }
+    const auto idx = slope(55.0f);
+    Walk up(idx);
+    CHECK(up.stand(-100, 0));
+    up.go(ahead(1, 0), 3.0f);
+    CHECK(up.at[0] < 30.0f);
+    CHECK(up.at[2] > 0.0f - 45.0f);
+    Walk down(idx);
+    CHECK(down.stand(1000, 0));
+    CHECK_FALSE(down.w.grounded());
+    const float x = down.at[0], z = down.at[2];
+    // It falls along the slope. No key is down, so the rule of the air holds it back on the way ahead.
+    down.go({}, 1.0f);
+    CHECK(down.at[0] < x - 30.0f);
+    CHECK(down.at[2] > z + 50.0f);
+    CHECK_FALSE(down.w.grounded());
+    const float slow = x - down.at[0], from = down.at[0];
+    down.go(ahead(-1, 0), 1.0f);   // a key down the slope helps
+    CHECK(from - down.at[0] > 2 * slow);
+    down.go(ahead(-1, 0), 4.0f);
+    CHECK(down.w.grounded());
+    CHECK_NEAR(down.at[2], -kGap, 0.02f);
+}
+
+CM_TEST(walk, seams_in_a_steep_slope_carry_nobody) {
+    // The same slope of 60 degrees as many small triangles: each seam is a rim, none is an edge.
+    std::vector<float> t;
+    const float rise = std::tan(60 * 0.017453293f);
+    for (int i = 0; i < 100; ++i)
+        for (int j = -5; j < 5; ++j) {
+            const float x = i * 20.0f, X = x + 20, y = j * 20.0f, Y = y + 20, z = -x * rise, Z = -X * rise;
+            const float v[] = {x, y, z, X, y, Z, X, Y, Z, x, y, z, X, Y, Z, x, Y, z};
+            t.insert(t.end(), v, v + 18);
+        }
+    quad(t, -2000, -2000, 0, 2000, 0);
+    const auto idx = CollisionIndex::from_triangles(t, {});
+    Walk k(idx);
+    const float from[3] = {1000, 3, 0};
+    CHECK(k.w.stand(from));
+    float before = 1000;
+    for (int i = 0; i < 100; ++i) {
+        k.go({}, 0.1f, 0.1f);
+        if (k.at[0] < 60) break;
+        CHECK_FALSE(k.last.grounded);
+        if (i > 3) CHECK(before - k.at[0] > 3.0f);
+        before = k.at[0];
+    }
+    CHECK(k.at[0] < 700);
 }
 
 CM_TEST(walk, walker_falls_off_ledge_and_lands) {
@@ -346,146 +592,153 @@ CM_TEST(walk, walker_falls_off_ledge_and_lands) {
     quad(t, -1000, -1000, 0, 1000, -500);
     quad(t, 0, -1000, 1000, 1000, 0);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {-10, 0, -620};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    CHECK_NEAR(pos[2], -620.0f, 0.5f);
-    const float d[2] = {3, 0};
+    Walk k(idx);
+    CHECK(k.stand(-10, 0));
+    CHECK_NEAR(k.at[2], -500.0f - kGap, 0.02f);
     bool airborne = false;
-    for (int i = 0; i < 300; ++i) {
-        const StepResult r = w.step(pos, d, kDt);
-        if (!r.grounded) airborne = true;
+    for (int i = 0; i < 120; ++i) {
+        k.go(ahead(1, 0), kDt);
+        airborne = airborne || !k.last.grounded;
     }
     CHECK(airborne);
-    CHECK(w.grounded());
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
+    CHECK(k.w.grounded());
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
 }
 
 CM_TEST(walk, jump_rises_then_lands_no_double_jump) {
     const auto idx = flat_floor();
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    w.jump();
-    w.step(pos, kNoMove, kDt);
-    CHECK(w.vertical_velocity() > 0);
-    CHECK(pos[2] < -120.0f);
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
+    k.w.jump();
+    k.go({}, 0.1f);
+    CHECK(k.w.mover().speed[2] > 0);
+    CHECK(k.at[2] < 0.0f);
     float peak = 0;
-    for (int i = 0; i < 240; ++i) {
-        if (!w.grounded()) w.jump();   // mid-air requests must be ignored
-        w.step(pos, kNoMove, kDt);
-        peak = std::max(peak, -120.0f - pos[2]);
+    for (int i = 0; i < 240 && !k.w.grounded(); ++i) {
+        k.w.jump();   // mid-air requests must be ignored
+        k.go({}, kDt);
+        peak = std::max(peak, -k.at[2]);
     }
-    CHECK(peak > 100.0f);
-    CHECK(peak <= 900.0f * 900.0f / (2 * 2800.0f) + 1.0f);
-    CHECK(w.grounded());
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
+    CHECK_NEAR(peak - kGap, 56.0f, 1.5f);
+    k.go({}, 1.0f);
+    CHECK(k.w.grounded());
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
+}
+
+CM_TEST(walk, the_same_way_at_30_60_and_144_pictures_a_second) {
+    // A run, a jump off a ledge, a fall and a slide along a wall.
+    std::vector<float> t;
+    quad(t, -1000, -1000, 200, 1000, -200);
+    quad(t, 200, -1000, 3000, 1000, 0);
+    wall_x(t, 900, -1000, 1000, -400, 0);
+    const auto idx = CollisionIndex::from_triangles(t, {});
+    float first[3] = {0, 0, 0};
+    for (const int fps : {30, 60, 144}) {
+        Walk k(idx);
+        CHECK(k.stand(0, 0));
+        const float dt = 1.0f / static_cast<float>(fps);
+        k.go(ahead(1, 0.2f), 0.5f, dt);
+        k.w.jump();
+        k.go(ahead(1, 0.2f), 3.5f, dt);
+        if (fps == 30) std::copy(k.at, k.at + 3, first);
+        for (int a = 0; a < 3; ++a) CHECK_NEAR(k.at[a], first[a], 0.1f);
+        CHECK_NEAR(k.at[0], 900 - kAway, 0.1f);
+        CHECK_NEAR(k.at[2], -kGap, 0.02f);
+    }
 }
 
 CM_TEST(walk, fall_safety_returns_to_safe_ground) {
     std::vector<float> t;
     quad(t, -100, -100, 100, 100, 0);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    for (int i = 0; i < 10; ++i) w.step(pos, kNoMove, kDt);
-    pos[0] = 500;
-    StepResult r;
+    Walk k(idx);
+    CHECK(k.stand(0, 0));
     bool recovered = false;
-    for (int i = 0; i < 1000 && !recovered; ++i) {
-        r = w.step(pos, kNoMove, kDt);
-        recovered = r.recovered;
+    for (int i = 0; i < 300 && !recovered; ++i) {
+        k.go(ahead(1, 0), kDt);
+        recovered = k.last.recovered;
     }
     CHECK(recovered);
-    CHECK_FALSE(r.gaveUp);
-    CHECK(r.grounded);
-    CHECK_NEAR(pos[0], 0.0f, 1e-3f);
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
+    CHECK_FALSE(k.last.gaveUp);
+    CHECK(k.last.grounded);
+    CHECK(k.at[0] > 100 && k.at[0] < 100 + kAway * 0.767f);
+    CHECK(k.at[2] < 24 * 0.36f);   // on its round bottom, over the edge
+}
+
+CM_TEST(walk, a_long_fall_onto_ground_is_never_cut_short) {
+    const auto idx = flat_floor();
+    Walk k(idx);
+    k.hang(-9000);
+    float fastest = 0;
+    float landed = 0;
+    bool put_back = false, too_low = false;
+    for (int i = 0; i < 150; ++i) {
+        const float before = k.at[2];
+        k.go({}, 0.1f, 0.1f);
+        fastest = std::max(fastest, (k.at[2] - before) / 0.1f);
+        landed = std::max(landed, k.last.landed);
+        put_back = put_back || k.last.recovered || k.last.gaveUp;
+        too_low = too_low || k.at[2] > 0.0f + 0.01f;
+    }
+    CHECK_NEAR(fastest, 1024.0f, 2.0f);
+    CHECK_NEAR(landed, 1024.0f, 0.1f);
+    CHECK_FALSE(put_back);
+    CHECK_FALSE(too_low);
+    CHECK(k.w.grounded());
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
 }
 
 CM_TEST(walk, walker_no_geometry_never_grounded_and_reports) {
     const auto idx = CollisionIndex::from_triangles({}, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, 0};
-    w.reset(pos);
-    CHECK_FALSE(w.snap_to_ground(pos));
+    Walk k(idx);
+    CHECK_FALSE(k.stand(0, 0));
     bool gaveUp = false;
     for (int i = 0; i < 300; ++i) {
-        const StepResult r = w.step(pos, kNoMove, kDt);
-        CHECK_FALSE(r.grounded);
-        if (r.gaveUp) gaveUp = true;
+        k.go({}, kDt);
+        CHECK_FALSE(k.last.grounded);
+        gaveUp = gaveUp || k.last.gaveUp;
     }
     CHECK(gaveUp);
 }
 
-CM_TEST(walk, snap_from_below_finds_top_surface) {
+CM_TEST(walk, stand_from_below_finds_top_surface) {
     std::vector<float> t;
     quad(t, -100, -100, 100, 100, 0);
     quad(t, -100, -100, 100, 100, -300);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, 500};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    CHECK_NEAR(pos[2], -420.0f, 0.5f);
+    Walk k(idx);
+    CHECK(k.stand(0, 0, 500));
+    CHECK_NEAR(k.at[2], -300.0f - kGap, 0.02f);
 }
 
-CM_TEST(walk, large_dt_is_clamped_no_tunnel) {
+CM_TEST(walk, a_long_stop_is_no_long_step) {
     const auto idx = flat_floor();
-    float a[3] = {0, 0, -2000}, b[3] = {0, 0, -2000};
-    Walker wa(&idx), wb(&idx);
-    wa.reset(a);
-    wb.reset(b);
-    wa.step(a, kNoMove, 5.0f);
-    wb.step(b, kNoMove, 0.1f);
-    CHECK(a[2] < 0);
-    for (int k = 0; k < 3; ++k) CHECK_NEAR(a[k], b[k], 1e-3f);
-    bool tooLow = false;
-    StepResult r;
-    for (int i = 0; i < 300; ++i) {
-        r = wa.step(a, kNoMove, kDt);
-        if (a[2] > -120.0f + 0.5f) tooLow = true;
-    }
-    CHECK_FALSE(tooLow);
-    CHECK(r.grounded);
-    CHECK_NEAR(a[2], -120.0f, 0.5f);
+    Walk a(idx), b(idx);
+    a.hang(-2000);
+    b.hang(-2000);
+    a.go({}, 5.0f, 5.0f);
+    b.go({}, 0.25f, 0.25f);
+    for (int k = 0; k < 3; ++k) CHECK_NEAR(a.at[k], b.at[k], 1e-3f);
 }
 
-CM_TEST(walk, sweep_catches_fast_fall) {
-    const auto idx = flat_floor();
-    Walker w(&idx);
-    float pos[3] = {0, 0, -7000};   // < maxFall from the fallback, > 400 per frame at the end
-    w.reset(pos);
-    float maxDrop = 0;
-    bool tooLow = false;
-    for (int i = 0; i < 300; ++i) {
-        const float before = pos[2];
-        w.step(pos, kNoMove, 0.1f);
-        maxDrop = std::max(maxDrop, pos[2] - before);
-        if (pos[2] > -120.0f + 0.5f) tooLow = true;
-    }
-    CHECK(maxDrop > 400.0f);   // a single frame really did exceed the unswept ray reach
-    CHECK_FALSE(tooLow);
-    CHECK(w.grounded());
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
-}
-
-CM_TEST(walk, low_ceiling_is_not_ground) {
+CM_TEST(walk, low_ceiling_is_not_ground_and_stops_a_jump) {
     std::vector<float> t;
     quad(t, -1000, -1000, 1000, 1000, 0);
-    quad(t, -1000, -1000, 1000, 1000, -200);
+    quad(t, -1000, -1000, 1000, 1000, -92);
     const auto idx = CollisionIndex::from_triangles(t, {});
-    Walker w(&idx);
-    float pos[3] = {0, 0, -120};
-    w.reset(pos);
-    StepResult r;
-    for (int i = 0; i < 120; ++i) r = w.step(pos, kNoMove, kDt);
-    CHECK(r.grounded);
-    CHECK_NEAR(pos[2], -120.0f, 0.5f);
+    Walk k(idx);
+    k.hang(0.0f);
+    k.go({}, 0.5f);
+    CHECK(k.w.grounded());
+    CHECK_NEAR(k.at[2], -kGap, 0.02f);
+    k.w.jump();
+    float peak = 0;
+    for (int i = 0; i < 60; ++i) {
+        k.go({}, kDt);
+        peak = std::max(peak, -k.at[2]);
+    }
+    CHECK_NEAR(peak, 92.0f - 70.0f - kGap, 0.2f);
+    CHECK(k.w.grounded());
 }
 
 #include "castlemist/world/terrain.h"
@@ -523,33 +776,22 @@ CM_TEST(walk, map_window_draw_and_walk_agree_on_holes) {
             if (hit) CHECK_NEAR(hit->point[2], 5.0f, 1e-3f);
         }
 
-    const float still[2] = {0, 0}, dt = 1.0f / 60.0f;
     {   // control: west tile to north-west tile, solid all the way
-        Walker w(&idx);
-        float pos[3] = {50, 150, -200};
-        w.reset(pos);
-        CHECK(w.snap_to_ground(pos));
-        const float d[2] = {0, 10};
-        StepResult r;
-        for (int k = 0; k < 10; ++k) r = w.step(pos, d, dt);
-        for (int k = 0; k < 5; ++k) r = w.step(pos, still, dt);
-        CHECK(r.grounded);
-        CHECK_NEAR(pos[1], 250.0f, 0.5f);
-        CHECK_NEAR(pos[2], 5.0f - 120.0f, 0.5f);
+        Walk k(idx);
+        CHECK(k.stand(50, 150, -200));
+        k.go(ahead(0, 1), 0.4f);
+        k.go({}, 0.3f);
+        CHECK(k.last.grounded);
+        CHECK(k.at[1] > 230.0f);
+        CHECK_NEAR(k.at[2], 5.0f - kGap, 0.02f);
     }
     {   // west tile into the hole: no ground under the walker there
-        Walker w(&idx);
-        float pos[3] = {50, 150, -200};
-        w.reset(pos);
-        CHECK(w.snap_to_ground(pos));
-        const float d[2] = {10, 0};
-        for (int k = 0; k < 10; ++k) w.step(pos, d, dt);
-        StepResult r;
-        for (int k = 0; k < 5; ++k) r = w.step(pos, still, dt);
-        CHECK(!r.grounded || r.recovered);
-        CHECK(pos[2] > 5.0f - 120.0f + 1.0f || r.recovered);
-        float probe[3] = {150, 150, -200};
-        CHECK(!w.snap_to_ground(probe));
+        Walk k(idx);
+        CHECK(k.stand(50, 150, -200));
+        k.go(ahead(1, 0), 0.5f);
+        CHECK(!k.last.grounded);
+        CHECK(k.at[2] > 5.0f + 1.0f);
+        CHECK(!k.stand(150, 150, -200));
     }
 }
 
@@ -587,10 +829,7 @@ CM_TEST(walk, cut_chunk_stops_at_its_edge) {
     const float inside[3] = {399.0f, 150.0f, -100}, outside[3] = {401.0f, 150.0f, -100};
     CHECK(idx.raycast(inside, kDown, 1000, kHitTerrain).has_value());
     CHECK(!idx.raycast(outside, kDown, 1000, kHitTerrain).has_value());
-    Walker w(&idx);
-    float pos[3] = {350, 150, -200};
-    w.reset(pos);
-    CHECK(w.snap_to_ground(pos));
-    float probe[3] = {450, 150, -200};
-    CHECK(!w.snap_to_ground(probe));
+    Walk k(idx);
+    CHECK(k.stand(350, 150, -200));
+    CHECK(!k.stand(450, 150, -200));
 }

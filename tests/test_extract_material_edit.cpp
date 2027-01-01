@@ -169,6 +169,30 @@ CM_TEST(material_edit, a_prjfall_uniform_takes_the_constant_decoded_as_prkfall) 
     CHECK_EQ(out[1].byteOff, 96);   // speccp
 }
 
+// A plant's `VegPara` has a constant of another name, `grvegp`: how far its leaves and branches swing.
+CM_TEST(material_edit, a_plants_sway_reaches_its_shader) {
+    const std::vector<GameShaderUniform> vs = {{"Wind", 2, 0, 0, 1}, {"VegPara", 2, 0, 16, 1}};
+    castlemist::model::MatConstant sway;
+    sway.name = 897151193u;
+    sway.value[0] = 14, sway.value[1] = 100, sway.value[2] = 0.2f, sway.value[3] = 1;
+    std::vector<GameConstOverride> out;
+    castlemist::extract::bind_material_constants({sway}, vs, 0, out);
+    CHECK_EQ(out.size(), size_t{1});
+    if (out.size() != 1) return;
+    CHECK_EQ(out[0].byteOff, 16);
+    CHECK_NEAR(out[0].value[1], 100, 1e-6f);
+
+    // Grass or tree: the code of a tree's shader has 1.975 in it.
+    std::vector<uint8_t> code = {'V', 'e', 'g', 'P', 'a', 'r', 'a', 0, 1, 2};
+    CHECK_EQ(int(castlemist::extract::plant_kind(code)), 1);
+    code.insert(code.end(), {0xCD, 0xCC, 0xFC, 0x3F});
+    CHECK_EQ(int(castlemist::extract::plant_kind(code)), 2);
+    CHECK_EQ(int(castlemist::extract::plant_kind(code, vs)), 2);
+    CHECK_EQ(int(castlemist::extract::plant_kind(code, {{"Wind", 2, 0, 0, 1}})), 0);
+    code[0] = 'v';
+    CHECK_EQ(int(castlemist::extract::plant_kind(code)), 0);
+}
+
 // The same through `zotile` (AMAT 728777 ps 12) fed by `xotile` (token 833957328),
 // and a constant that names no live uniform binds nothing.
 CM_TEST(material_edit, a_zotile_uniform_takes_the_constant_decoded_as_xotile) {

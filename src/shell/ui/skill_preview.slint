@@ -1,0 +1,800 @@
+// Tools > Skill preview: pick a skill and see a character do it (castlemist/ui/shell_skills.h).
+//
+// Left the skills, in the middle the 3D picture with the time bar, on the right what the skill is made of. The list
+// asks C++ (src/shell/skill_preview_window.cpp) for a row when it comes into view.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, TabStop, RowStop } from "widgets.slint";
+import { PButton, PCheck, PCombo, PScroll, PLabel, Volume } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { CreaturePage, CrRow } from "creature_page.slint";
+import { Star, TitleStar } from "star.slint";
+import { FaceSides } from "spec_row.slint";
+import { GameBar, GameBarPanel, GameBarStrip, GameBarChooser, GameBarTraits } from "game_bar.slint";
+
+export { Theme, Wiki, Star, GameBar, FaceSides }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> row: 32px;
+}
+
+export struct SkPair {
+    a: string,
+    b: string,
+    higher: int,
+}
+
+component FactCell inherits Rectangle {
+    in property <string> value;
+    in property <bool> higher;
+    in property <bool> alone;
+    background: root.alone ? Theme.selected : Theme.panel;
+    min-height: max(36px, content.preferred-height + 16px);
+    content := Text {
+        x: 12px;
+        width: parent.width - 24px;
+        text: root.value == "" ? "—" : (root.higher ? "↑  " : root.alone ? "•  " : "") + root.value;
+        color: root.value == "" ? Theme.muted : Theme.text;
+        font-weight: root.higher ? 600 : 400;
+        font-size: Theme.body;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+}
+
+export struct SkRow {
+    name: string,
+    about: string,     // "Guardian, greatsword 3"
+    icon: image,
+    has-icon: bool,
+}
+
+export struct SkMark {
+    at: float,         // 0..1 of the whole
+    kind: int,         // 0 fires, 1 hits, 2 the shot arrives, 3 an effect, 4 a sound, 5 the cast ends
+}
+
+export struct SkPart {
+    time: string,
+    what: string,
+    can-open: bool,
+    shown: bool,
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component SkillTable inherits Rectangle {
+    in property <[SkRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    callback picked(int);
+    property <length> row-h: 42px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    // Down in the search box.
+    public function from-box() { keys.focus(); root.move-to(root.current + 1); }
+    clip: true;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Skills";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.about;
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { keys.focus(); root.picked(i); } }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                if row.has-icon : Image { x: 10px; y: 5px; width: Drawn.row; height: Drawn.row; source: row.icon; image-fit: contain; }
+                if !row.has-icon : Rectangle { x: 10px; y: 5px; width: Drawn.row; height: Drawn.row; border-radius: 4px; background: Theme.raised; }
+                Text {
+                    x: 52px;
+                    y: row.about == "" ? 12px : 4px;
+                    width: parent.width - 64px;
+                    text: row.name;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    overflow: elide;
+                }
+                if row.about != "" : Text {
+                    x: 52px;
+                    y: 22px;
+                    width: parent.width - 64px;
+                    text: row.about;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+    if root.empty-text != "" : EmptyText { text: root.empty-text; }
+}
+
+// The time bar with its marks.
+component TimeBar inherits Rectangle {
+    in property <float> value;
+    in property <[SkMark]> marks;
+    in property <string> time-text;
+    in property <bool> enabled;
+    callback sought(float);
+    height: 34px;
+    property <length> pad: 8px;
+    property <length> wide: max(1px, root.width - 2 * root.pad);
+    accessible-role: slider;
+    accessible-label: "Time in the skill";
+    accessible-value: root.time-text;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1;
+    Rectangle {
+        x: root.pad;
+        y: 20px;
+        width: root.wide;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.edge(22%);
+        Rectangle { x: 0; width: parent.width * clamp(root.value, 0, 1); border-radius: 2px; background: Theme.accent; }
+    }
+    for m in root.marks : Rectangle {
+        property <length> size: m.kind == 5 ? 1px : m.kind == 3 || m.kind == 4 ? 5px : 9px;
+        x: root.pad + root.wide * clamp(m.at, 0, 1) - self.size / 2;
+        y: m.kind == 5 ? 6px : m.kind == 4 ? 28px : m.kind == 3 ? 12px : 4px;
+        width: self.size;
+        height: m.kind == 5 ? 24px : self.size;
+        border-radius: self.size / 2;
+        background: m.kind == 0 ? Theme.accent : m.kind == 1 || m.kind == 2 ? Theme.warning : m.kind == 5 ? Theme.muted : m.kind == 4 ? Theme.cat-color(7) : Theme.cat-color(4);
+    }
+    Rectangle {
+        x: root.pad + root.wide * clamp(root.value, 0, 1) - 6px;
+        y: 16px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: touch.pressed || touch.has-hover ? Theme.text : Theme.muted.brighter(20%);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.sought(clamp((self.mouse-x - root.pad) / root.wide, 0, 1));
+            }
+        }
+        moved => { root.sought(clamp((self.mouse-x - root.pad) / root.wide, 0, 1)); }
+    }
+}
+
+component Heading inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+export component SkillPreviewWindow inherits Window {
+    title: "Skill preview";
+    preferred-width: 1240px;
+    preferred-height: 760px;
+    min-width: 1100px;
+    // The row under the picture needs 616px: the two sides share what is left.
+    property <length> sides: root.width - 620px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+
+    in property <[SkRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <[string]> who-items;
+    in-out property <int> who;
+    in property <[string]> weapon-items;
+    in-out property <int> weapon;
+    in property <string> count-text;
+    in property <bool> scanning;
+    in property <bool> has-facts;
+    in property <[string]> choices;
+    property <int> choice-at;            // where the keys are in them
+    in property <[string]> chosen;
+    in-out property <int> category: 3;
+    in-out property <bool> filtering;
+    in property <bool> comparing;
+    in property <bool> has-second;
+    in property <bool> can-compare;
+    in property <string> first-name;
+    in property <string> second-name;
+    in property <[SkPair]> pairs;
+    callback stop-scan();
+    callback toggle-compare();
+    callback group-changed();
+    callback add-filter(int);
+    callback drop-filter(int);
+
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <bool> ready;
+    in property <bool> busy;
+    in property <string> status;
+    in property <string> error;
+    in property <float> at;
+    in property <string> time-text;
+    in property <[SkMark]> marks;
+    in property <bool> playing;
+    in property <bool> looping: true;
+    in property <int> speed: 3;             // a place in speed-items
+    in property <[string]> speed-items;
+    in property <int> look: 3;
+    in property <bool> sound: true;
+    in property <float> volume: 0.5;
+
+    in property <bool> picked;
+    in property <string> name;
+    in property <string> about;
+    in property <[string]> notes;
+    in property <[string]> chain;
+    in property <int> hit: -1;              // the one that plays now
+    in property <bool> is-creature;
+    in property <[string]> people;
+    in property <int> person;
+    in property <bool> whole-chain: true;
+    in property <bool> can-chain;
+    in property <bool> foe;                 // as an enemy sees it
+    in property <bool> two-sides;
+    in property <bool> rings: true;         // the circle you aim with
+    in property <bool> has-rings;
+    in property <bool> shake;               // the camera shakes with the skill
+    in property <bool> has-shake;
+    in property <bool> critical;            // every hit is a critical one
+    in property <bool> has-critical;
+    in property <[SkPart]> parts;
+
+    // A creature's own page, in place of the list.
+    in property <bool> has-page;
+    in property <string> page-name;
+    in property <[CrRow]> page-rows;
+    in property <int> page-row: -1;
+    in property <string> page-note;
+    in property <[string]> page-ranks;
+    in property <int> page-rank;
+    in property <[string]> page-stages;
+    in property <int> page-stage;
+    in property <bool> page-fights;
+    in property <bool> fighting;
+    in property <string> fight-now;         // "Runs closer", or the skill that plays
+    in property <bool> page-hides;
+    in property <bool> page-appears;
+    in property <int> page-own;             // 1 it hides, 2 it appears
+    in property <[string]> page-acts;
+    in property <string> ring-words;
+    in property <bool> home-rings;
+    callback page-back();
+    callback page-asked();
+    callback page-picked(int);
+    callback page-rank-picked(int);
+    callback page-stage-picked(int);
+    callback fight-pressed();
+    callback fight-next();
+    callback page-own-picked(int);
+    callback home-rings-toggled();
+    callback show-link();
+    in property <bool> has-link;            // what plays is a skill of the game
+
+    callback search-edited(string);
+    callback filters-changed();
+    callback row-picked(int);
+    callback resized(length, length);
+    callback turned(float, float);
+    callback zoomed(float);
+    callback camera-reset();
+    callback play-pressed();
+    callback start-pressed();
+    callback sought(float);
+    callback loop-toggled();
+    callback speed-picked(int);
+    callback look-picked(int);
+    callback sound-toggled();
+    callback volume-changed(float);
+    callback person-picked(int);
+    callback people-asked();
+    callback chain-toggled();
+    callback foe-picked(bool);
+    callback rings-toggled();
+    callback shake-toggled();
+    callback critical-toggled();
+    callback part-picked(int);
+    callback part-opened(int);
+    callback show-object();
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    public function to-top() { table.to-top(); }
+    public function reveal(row: int) { table.reveal(row); }
+    // For the picture tour.
+    public function scroll-side(y: length) { side.content-y = -y; }
+
+    // Each x: 0 keeps the window's size apart from what is in it: the parts below are sized by the window.
+    HorizontalLayout {
+        x: 0;
+        // ---- the skills
+        Rectangle {
+            width: clamp(min(root.width * 0.25, root.sides * 0.51), 240px, 340px);
+            background: Theme.panel;
+            if root.has-page : CreaturePage {
+                x: 0;
+                width: parent.width;
+                height: parent.height;
+                name: root.page-name;
+                rows: root.page-rows;
+                current: root.page-row;
+                list-note: root.page-note;
+                ranks: root.page-ranks;
+                rank: root.page-rank;
+                stages: root.page-stages;
+                stage: root.page-stage;
+                can-fight: root.page-fights;
+                fighting: root.fighting;
+                playing: root.playing;
+                hides: root.page-hides;
+                appears: root.page-appears;
+                own: root.page-own;
+                acts: root.page-acts;
+                ring-words: root.ring-words;
+                rings: root.home-rings;
+                back => { root.page-back(); }
+                picked(i) => { root.page-picked(i); }
+                rank-picked(i) => { root.page-rank-picked(i); }
+                stage-picked(i) => { root.page-stage-picked(i); }
+                watch => { root.fight-pressed(); }
+                next => { root.fight-next(); }
+                own-picked(i) => { root.page-own-picked(i); }
+                rings-toggled => { root.home-rings-toggled(); }
+            }
+            if GameBar.open && !root.has-page : GameBarPanel { x: 0; width: parent.width; height: parent.height; }
+            VerticalLayout {
+                visible: !root.has-page && !GameBar.open;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    search-box := SearchBox {
+                        text <=> root.search-text;
+                        placeholder: "Name, fact, number or chat link";
+                        name: "Search skills";
+                        key(e) => {
+                            if e.text == Key.DownArrow { table.from-box(); return accept; }
+                            reject
+                        }
+                        edited(t) => { root.search-edited(t); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PCombo {
+                            horizontal-stretch: 1;
+                            items: root.who-items;
+                            current: root.who;
+                            label: "Whose skills";
+                            selected(i) => { root.who = i; root.filters-changed(); }
+                        }
+                        PCombo {
+                            horizontal-stretch: 1;
+                            items: root.weapon-items;
+                            current: root.weapon;
+                            enabled: root.who != 10;
+                            label: "Weapon";
+                            selected(i) => { root.weapon = i; root.filters-changed(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.scanning : PButton { text: "Stop"; clicked => { root.stop-scan(); } }
+                        if !root.scanning : PButton {
+                            text: "Filter";
+                            active: root.filtering;
+                            enabled: root.has-facts;
+                            clicked => { root.filtering = !root.filtering; }
+                        }
+                        PButton { text: "Skill bar"; clicked => { GameBar.asked(); } }
+                    }
+                    Text { text: root.scanning ? "Reading facts…" : root.count-text; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                    if root.filtering && root.has-facts : VerticalLayout {
+                        spacing: 4px;
+                        PCombo {
+                            items: ["Actions and numbers", "Boons", "Conditions", "Fields and finishers", "Skill bar"];
+                            current: root.category;
+                            label: "Filter by";
+                            selected(i) => { root.category = i; options.content-y = 0; root.group-changed(); }
+                        }
+                        options := PScroll {
+                            height: min(140px, root.height * 0.2);
+                            background: Theme.bg;
+                            content-height: root.choices.length * 28px;
+                            if root.choices.length == 0 : PLabel { x: 8px; text: "No more here"; }
+                            for item[i] in root.choices : Rectangle {
+                                y: i * 28px;
+                                height: 28px;
+                                width: options.width - 10px;
+                                background: pick.has-hover ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: item;
+                                accessible-action-default => { root.add-filter(i); }
+                                RowStop { index: i; count: root.choices.length; at <=> root.choice-at; pressed => { root.add-filter(i); } }
+                                Text { x: 8px; width: parent.width - 12px; text: "+   " + item; color: Theme.text; font-size: Theme.body; overflow: elide; vertical-alignment: center; }
+                                pick := TouchArea { clicked => { root.add-filter(i); } }
+                            }
+                        }
+                    }
+                    if root.chosen.length > 0 : PScroll {
+                        height: min(90px, root.chosen.length * 30px);
+                        content-height: root.chosen.length * 30px;
+                        for item[i] in root.chosen : PButton {
+                            y: i * 30px;
+                            width: parent.width - 10px;
+                            text: "×   " + item;
+                            active: true;
+                            clicked => { root.drop-filter(i); }
+                        }
+                    }
+                }
+                Line { height: 1px; }
+                table := SkillTable {
+                    vertical-stretch: 1;
+                    rows: root.rows;
+                    current: root.current;
+                    empty-text: root.empty-text;
+                    picked(i) => { root.row-picked(i); }
+                }
+            }
+        }
+        Line { width: 1px; }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            Rectangle {
+                visible: !root.comparing;
+                HorizontalLayout {
+                    x: 0;
+                    // ---- the picture
+                    keys := FocusScope {
+                        horizontal-stretch: 1;
+                        key-pressed(e) => {
+                            if e.modifiers.control || e.modifiers.alt { return reject; }
+                            if e.text == " " { root.play-pressed(); return accept; }
+                            if e.text == Key.Home { root.start-pressed(); return accept; }
+                            if e.text == "l" || e.text == "L" { root.loop-toggled(); return accept; }
+                            if e.text == "m" || e.text == "M" { root.sound-toggled(); return accept; }
+                            reject
+                        }
+                        VerticalLayout {
+                            screen := Rectangle {
+                                vertical-stretch: 1;
+                                background: #101214;
+                                clip: true;
+                                init => { root.resized(self.width, self.height); }
+                                changed width => { root.resized(self.width, self.height); }
+                                changed height => { root.resized(self.width, self.height); }
+                                if root.has-picture : Image { width: parent.width; height: parent.height; source: root.picture; image-fit: contain; }
+                                TouchArea {
+                                    property <length> last-x;
+                                    property <length> last-y;
+                                    enabled: root.ready;
+                                    accessible-role: image;
+                                    accessible-label: "The skill in 3D";
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            keys.focus();
+                                            self.last-x = self.mouse-x;
+                                            self.last-y = self.mouse-y;
+                                        }
+                                    }
+                                    moved => {
+                                        root.turned((self.mouse-x - self.last-x) / 1px, (self.mouse-y - self.last-y) / 1px);
+                                        self.last-x = self.mouse-x;
+                                        self.last-y = self.mouse-y;
+                                    }
+                                    double-clicked => { root.camera-reset(); }
+                                    scroll-event(e) => { root.zoomed(e.delta-y / 1px); accept }
+                                }
+                                if !root.picked && !root.busy : Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: GameBar.open ? "Click a skill of the bar" : "Pick a skill on the left";
+                                    color: #9aa4ad;
+                                    font-size: 15px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                if root.error != "" : Text {
+                                    x: 40px;
+                                    width: parent.width - 80px;
+                                    height: parent.height;
+                                    text: root.error;
+                                    color: #d8c08a;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                if root.status != "" : Rectangle {
+                                    x: 12px;
+                                    y: parent.height - self.height - 12px;
+                                    width: min(parent.width - 24px, says.preferred-width + 24px);
+                                    height: 28px;
+                                    border-radius: 14px;
+                                    background: #000000a0;
+                                    says := Text { x: 12px; height: parent.height; text: root.status; color: #dfe5ea; font-size: Theme.small; vertical-alignment: center; }
+                                }
+                                if root.fighting && root.fight-now != "" : Rectangle {
+                                    x: 12px;
+                                    y: 10px;
+                                    width: min(parent.width - 24px, now.preferred-width + 24px);
+                                    height: 24px;
+                                    border-radius: 12px;
+                                    background: root.page-row >= 0 ? Theme.accent : #000000a0;
+                                    now := Text { x: 12px; width: parent.width - 24px; height: parent.height; text: root.fight-now; color: root.page-row >= 0 ? Theme.bg : #dfe5ea; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                }
+                                if GameBar.open && GameBar.choosing >= 23 : GameBarTraits { room-w: screen.width; room-h: screen.height; }
+                                if GameBar.open && GameBar.choosing >= 0 && GameBar.choosing != 23 : GameBarChooser { room-w: screen.width; room-h: screen.height; }
+                                if root.chain.length > 1 : HorizontalLayout {
+                                    x: 12px;
+                                    y: 10px;
+                                    width: parent.width - 24px;
+                                    height: 24px;
+                                    alignment: start;
+                                    spacing: 6px;
+                                    for c[i] in root.chain : Rectangle {
+                                        border-radius: 12px;
+                                        background: i == root.hit ? Theme.accent : #000000a0;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text { text: (i + 1) + "  " + c; color: i == root.hit ? Theme.bg : #dfe5ea; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                        }
+                                    }
+                                }
+                            }
+                            if GameBar.open : GameBarStrip { }
+                            Rectangle {
+                                height: 2px;
+                                ProgressBar { visible: root.busy; width: parent.width; height: parent.height; progress: -1; }
+                            }
+                            Rectangle {
+                                background: Theme.panel;
+                                height: bar.preferred-height;
+                                bar := VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    TimeBar {
+                                        value: root.at;
+                                        marks: root.marks;
+                                        time-text: root.time-text;
+                                        enabled: root.ready;
+                                        sought(v) => { root.sought(v); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        PButton { glyph: "\u{E892}"; enabled: root.ready; clicked => { root.start-pressed(); } }
+                                        PButton {
+                                            text: root.playing ? "Pause" : "Play";
+                                            glyph: root.playing ? "\u{E769}" : "\u{E768}";
+                                            primary: true;
+                                            enabled: root.ready;
+                                            clicked => { root.play-pressed(); keys.focus(); }
+                                        }
+                                        PButton { glyph: "\u{E8EE}"; active: root.looping; clicked => { root.loop-toggled(); } }
+                                        Rectangle {
+                                            width: 92px;
+                                            PCombo { width: 100%; items: root.speed-items; current: root.speed; label: "Speed"; selected(i) => { root.speed-picked(i); } }
+                                        }
+                                        Text { text: root.time-text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; min-width: 96px; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        PButton { glyph: root.sound ? "\u{E767}" : "\u{E74F}"; active: root.sound; clicked => { root.sound-toggled(); } }
+                                        Volume { value: root.volume; enabled: root.sound; changed-to(v) => { root.volume-changed(v); } }
+                                        Rectangle {
+                                            width: 112px;
+                                            PCombo { width: 100%; items: ["Geometry", "Materials", "Shader", "In-game"]; current: root.look; label: "Look"; selected(i) => { root.look-picked(i); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Line { width: 1px; }
+
+                    // ---- what it is made of
+                    side := PScroll {
+                        width: clamp(min(root.width * 0.24, root.sides * 0.49), 230px, 320px);
+                        content-height: facts.preferred-height;
+                        background: Theme.panel;
+                        facts := VerticalLayout {
+                            width: side.width;
+                            padding: 14px;
+                            spacing: 10px;
+                            alignment: start;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                TitleStar { }
+                                Text { horizontal-stretch: 1; text: root.picked ? root.name : "No skill picked"; color: Theme.text; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                            }
+                            PButton {
+                                text: "Compare";
+                                enabled: root.can-compare;
+                                clicked => { root.toggle-compare(); }
+                            }
+                            if root.about != "" : Text { text: root.about; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            VerticalLayout {
+                                spacing: 4px;
+                                Heading { text: "Who does it"; }
+                                if root.is-creature : Text { text: root.people.length > 0 ? root.people[0] : ""; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                                if root.is-creature && !root.has-page : HorizontalLayout {
+                                    alignment: start;
+                                    PButton { text: "All its skills"; clicked => { root.page-asked(); } }
+                                }
+                                if !root.is-creature : PCombo {
+                                    items: root.people;
+                                    current: root.person;
+                                    label: "Who does it";
+                                    selected(i) => { root.person-picked(i); }
+                                }
+                            }
+                            if root.can-chain : PCheck { text: "Play the whole chain"; checked: root.whole-chain; toggled => { root.chain-toggled(); } }
+                            if root.two-sides : VerticalLayout {
+                                spacing: 4px;
+                                Heading { text: "Who sees it"; }
+                                PCombo {
+                                    items: ["You and your friends", "Your enemies"];
+                                    current: root.foe ? 1 : 0;
+                                    label: "Who sees it";
+                                    selected(i) => { root.foe-picked(i == 1); }
+                                }
+                            }
+                            if root.has-critical : PCheck { text: "Critical hits"; checked: root.critical; toggled => { root.critical-toggled(); } }
+                            if root.has-rings : PCheck { text: "Show the aiming circle"; checked: root.rings; toggled => { root.rings-toggled(); } }
+                            if root.has-shake : PCheck { text: "Shake the camera"; checked: root.shake; toggled => { root.shake-toggled(); } }
+                            if root.notes.length > 0 : VerticalLayout {
+                                spacing: 6px;
+                                Heading { text: "Good to know"; }
+                                for n in root.notes : Text { text: n; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                            }
+                            if root.parts.length > 0 : VerticalLayout {
+                                spacing: 2px;
+                                Heading { text: root.fighting ? "What it does" : GameBar.open && GameBar.five ? "The five" : "Its parts"; }
+                                for p[i] in root.parts : Rectangle {
+                                    height: 26px;
+                                    border-radius: 4px;
+                                    background: hit.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: p.time + ", " + p.what;
+                                    accessible-action-default => { root.part-picked(i); }
+                                    TabStop { pressed => { root.part-picked(i); } }
+                                    hit := TouchArea { clicked => { root.part-picked(i); } }
+                                    Text { x: 4px; width: 46px; height: parent.height; text: p.time; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                    Text {
+                                        x: 54px;
+                                        width: parent.width - 54px - (p.can-open ? 50px : 4px);
+                                        height: parent.height;
+                                        text: p.what + (p.shown ? "" : " (not shown)");
+                                        color: p.shown ? Theme.text : Theme.muted;
+                                        font-size: Theme.small;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if p.can-open : Text {
+                                        x: parent.width - 46px;
+                                        width: 42px;
+                                        height: parent.height;
+                                        text: "Open";
+                                        color: open.has-hover ? Theme.accent.brighter(20%) : Theme.accent;
+                                        font-size: Theme.small;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        accessible-role: button;
+                                        accessible-label: "Open this effect";
+                                        accessible-action-default => { root.part-opened(i); }
+                                        TabStop { pressed => { root.part-opened(i); } }
+                                        open := TouchArea { mouse-cursor: pointer; clicked => { root.part-opened(i); } }
+                                    }
+                                }
+                            }
+                            if root.picked && root.has-link : HorizontalLayout {
+                                alignment: start;
+                                PButton { text: "Show in All chat links"; clicked => { root.show-link(); } }
+                            }
+                            if root.picked : HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if root.has-link : PButton { text: "Show in object tree"; clicked => { root.show-object(); } }
+                                WikiButton { }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.comparing : VerticalLayout {
+                x: 0;
+                padding: 18px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Compare skills"; color: Theme.text; font-size: 20px; font-weight: 600; vertical-alignment: center; }
+                    PButton { text: "Back to preview"; clicked => { root.toggle-compare(); } }
+                }
+                PLabel { text: "PvE   ·   Level 80   ·   1,000 Power   ·   0 Healing Power   ·   0 Condition Damage"; }
+                HorizontalLayout {
+                    spacing: 2px;
+                    for title in [root.first-name, root.second-name] : Rectangle {
+                        min-width: 0px;         // two equal halves, without asking the list below for its width
+                        preferred-width: 0px;
+                        horizontal-stretch: 1;
+                        height: 50px;
+                        background: Theme.raised;
+                        Text { x: 12px; width: parent.width - 24px; text: title; font-size: 16px; font-weight: 600; color: Theme.text; overflow: elide; vertical-alignment: center; }
+                    }
+                }
+                panel := PScroll {
+                    vertical-stretch: 1;
+                    content-height: comparison.preferred-height;
+                    comparison := VerticalLayout {
+                        width: panel.width;
+                        spacing: 2px;
+                        alignment: start;
+                        for pair in root.pairs : HorizontalLayout {
+                            spacing: 2px;
+                            FactCell { width: (panel.width - 2px) / 2; value: pair.a; higher: pair.higher < 0; alone: pair.b == "" && root.has-second; }
+                            FactCell { width: (panel.width - 2px) / 2; value: pair.b; higher: pair.higher > 0; alone: pair.a == ""; }
+                        }
+                    }
+                }
+                PLabel { text: "↑   Higher number          •   Only on this skill          —   No line shown"; }
+            }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+}

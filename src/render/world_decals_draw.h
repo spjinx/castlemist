@@ -6,6 +6,7 @@
 
 #include "castlemist/render/world_decals.h"
 
+#include "detail/shader_compile.h"
 #include "world_materials.h"
 
 #include <d3d11.h>
@@ -21,6 +22,8 @@ class WorldDecals {
 public:
     /// The shaders and states; false when one cannot be made (no decals then, nothing else suffers).
     bool create(ID3D11Device* dev);
+    /// The shaders create() takes, for compile_ahead().
+    static std::vector<ShaderText> shader_texts();
     /// Drops the last map and takes @p s's terrain parts.
     void set_world(const castlemist::world::WorldScene& s, const std::vector<DecalPart>& ground);
     void add(const std::vector<DecalPart>& parts);
@@ -35,6 +38,8 @@ public:
         const float* camPos;
         float farD;
         bool terrain, props;              ///< which layers are shown
+        double clock = 0;                 ///< the map's own time, for pictures that move
+        const std::vector<uint8_t>* there = nullptr;   ///< per prop of the scene: 0 = it is not on the map now; empty: all are
     };
     /// Draws the parts in view whose textures are ready: tested against the depth, not written, over the
     /// opaque scene. Leaves the blend, depth and raster state as it found them. Returns the draw calls.
@@ -45,16 +50,18 @@ public:
     std::vector<Near> near_textures(const float from[3], float reach) const;
 
     int parts_drawn() const { return drawn_; }     ///< last draw()
+    bool moving() const { return moving_; }        ///< last draw(): one of them moves its picture
     int parts() const { return parts_; }
 
 private:
-    struct Range { uint32_t first = 0, count = 0; float centre[3] = {}, radius = 0; bool terrain = false; };
+    struct Range { uint32_t first = 0, count = 0; float centre[3] = {}, radius = 0; bool terrain = false; uint32_t prop = UINT32_MAX; };
     /// One material: the decals that share textures and rules, in draw order.
     struct Group {
         uint8_t sortOrder = 0;
         uint32_t material = 0, colour = 0, mask = 0;
         castlemist::world::DecalBlend blend{};
         castlemist::world::DecalAlpha alpha{};
+        castlemist::world::DecalMotion motion;
         bool lit = true, dirty = false;
         std::vector<DecalVtx> verts;
         std::vector<uint32_t> idx;
@@ -66,6 +73,7 @@ private:
     std::vector<Key> looks_;      ///< per scene decal
     std::vector<Group> groups_;   ///< by sort order, then the order they came in
     int drawn_ = 0, parts_ = 0;
+    bool moving_ = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> il_;

@@ -72,8 +72,9 @@ drops them and keeps the plain form.
 | Map files they use | 289 |
 | Map files with a name | 278 |
 
-One file, 184799 (`Dummy`), stands in for 307 maps without a file of their own, so it
-is not called after any of them. The other files without a name are 1796999, 1956299,
+One file, 184799 (`Dummy`), stands in for 307 maps without a file of their own. Lists and
+titles show it under the first of their names (`Test Map - Programmer 2`) with how many more
+there are; export folders do not take that name. The other files without a name are 1796999, 1956299,
 2224545, 2257438, 2644298, 2649061, 2689589 and 3323396, which have none, and 1262460 and
 1885693, whose names are packed.
 

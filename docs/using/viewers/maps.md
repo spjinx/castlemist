@@ -14,7 +14,7 @@ Click a map. The preview shows its placed props. Drag and zoom like a model.
 
 | Button | Does |
 | --- | --- |
-| **Open in Map Window** | load the whole map to fly over or walk on. See [Map Window](../tools/map-window.md). |
+| **Open in Map Window** | load the whole map to fly over or walk on. There you can also [export a piece](../tools/map-window.md#export-a-piece) of it. See [Map Window](../tools/map-window.md). |
 | **World summary** | what the map holds, and anything Castlemist can't read yet |
 | **Export...** | a world, a skybox, or a `.glb`. See [Exporting](../exports.md). |
 
@@ -25,7 +25,7 @@ The **Map metadata** file is under **Maps**. It lists every map the game knows.
 | Column | Shows |
 | --- | --- |
 | **Map ID** | the map's number, as the game and its web API use it (15 is Queensdale) |
-| **Name** | the map's name. In a wide window, the grey word beside it is the developers' own word. It tells maps with the same name apart. |
+| **Name** | the map's name. In a wide window, the gray word beside it is the developers' own word. It tells maps with the same name apart. |
 | **Type** | the game's number for the kind of map |
 | **Type name** | what that number means, where we are sure. If not, it says "not known". |
 | **File** | the map's file. Click it to open the map. |

@@ -8,7 +8,7 @@
 #include <cmath>
 #include <string>
 
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/native/granny_anim.hpp"
 
 namespace castlemist::extract {
@@ -75,6 +75,12 @@ bool clips_touch_materials(const std::vector<castlemist::model::AnimClip>& clips
     for (const castlemist::model::AnimClip& c : clips)
         if (!c.uvAnims.empty() || !c.matConstAnims.empty()) return true;
     return false;
+}
+
+const ModelMatConstAnimCPU* clip_constant(const std::vector<ModelMatConstAnimCPU>& consts, uint32_t materialId, std::string_view name) {
+    for (const ModelMatConstAnimCPU& k : consts)
+        if (k.materialId == materialId && castlemist::model::decodeToken23(k.constToken) == name) return &k;
+    return nullptr;
 }
 
 std::vector<ModelUvAnimBinding> uv_anim_bindings(const castlemist::model::Material& m) {

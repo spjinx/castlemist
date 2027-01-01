@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,7 +37,8 @@ namespace castlemist::ui::shell {
 
 // ---------------------------------------------------------------- labels --
 
-/// "BGFX v3 · 4 techniques · 169 shaders · 8 samplers".
+/// "BGFX v3 · 4 techniques · 169 programs · 8 samplers". What a shader file holds are its
+/// programs: "shader" is the file.
 std::string material_summary(const castlemist::extract::AmatView& doc);
 
 /// One line of the facts block: "Sort order" "1".
@@ -103,7 +105,7 @@ struct MaterialInfoRow {
     MaterialInfoKind kind = MaterialInfoKind::Row;
     std::string a, b, c;
 };
-/// "Shader #2" title and its facts line ("vertex · vs_5_0 · 48 instructions · bgfx VSH
+/// "Program #2" title and its facts line ("vertex · vs_5_0 · 48 instructions · bgfx VSH
 /// v11 · DXBC · 3,227 bytes").
 std::string material_shader_title(const castlemist::extract::AmatView& doc, int index);
 std::string material_shader_facts(const castlemist::extract::AmatView& doc, int index);
@@ -147,7 +149,8 @@ struct MaterialState {
     std::shared_ptr<const castlemist::extract::AmatView> doc;
     uint64_t serial = 0;         ///< document changes, independent of the preview
     std::shared_ptr<const MaterialModels> models;  ///< null if the index cannot answer
-    std::string usage;
+    std::string usage;           ///< "Used by 37 materials on 1,204 models"
+    std::optional<size_t> materials;   ///< how many different materials use it; not set: the index has none
     int preview_row = -1;
     bool previewing = false;
     ImagePixels preview;
@@ -163,6 +166,7 @@ struct MaterialState {
     MaterialPicture picture;
     bool has_models = false;
     bool can_preview = false;                      ///< false: there is only picture.note to show
+    int picture_slot = -1;                         ///< the slot of the model on show the pictures wear; -1: not known
 };
 
 class MaterialSession {
@@ -174,6 +178,7 @@ public:
         // Optional overrides for tests. By default the worker uses the open index
         // and its own archive source. Each loaded model belongs to the session.
         std::function<std::optional<MaterialModels>(uint32_t)> models;
+        std::function<std::optional<size_t>(uint32_t)> materials;
         std::function<std::shared_ptr<ModelPreview>(uint32_t)> load;
         /// Worker: the game shaders of material @p index of model file @p model, or with
         /// model 0 of the bare material @p base.
@@ -183,6 +188,8 @@ public:
                            std::vector<uint8_t>& rgba)> draw;
         /// UI thread: the colour (RGB, 0..1) of the box the picture sits in. Empty: dark grey.
         std::function<std::array<float, 3>()> backdrop;
+        /// What the notes speak of: a shader file, or one material (its page).
+        bool of_material = false;
     };
     explicit MaterialSession(Env env);
     ~MaterialSession();
@@ -190,7 +197,10 @@ public:
     MaterialSession& operator=(const MaterialSession&) = delete;
 
     const MaterialState& state() const;
-    void open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path = {});
+    /// @p models: those to show it on, when they are known (a material's own); else every
+    /// model the index says uses the shader.
+    void open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path = {},
+              std::shared_ptr<const MaterialModels> models = nullptr);
     /// A row of state().models. A newer pick or entry supersedes any pending result.
     void preview(int row);
     /// Picks the shape, for this material and the ones opened after it.

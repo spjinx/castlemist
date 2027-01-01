@@ -1,0 +1,142 @@
+// "Paths" of the Map window's Tools (shell_map_paths.cpp; castlemist/ui/shell_map_paths.h): you click points on the
+// ground, and a creature walks through them.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { ChoiceButton, ToolButton } from "viewer.slint";
+
+export struct PathRow {
+    name: string,        // "1. Wolf"
+    words: string,       // "3 points, 41 m, it walks there and back."
+    trouble: bool,       // the words say what is wrong
+}
+
+export global MapPathsUi {
+    in property <bool> ready;             // a path can be drawn
+    in property <string> who;             // who walks the next one
+    in-out property <string> file-text;
+    in property <bool> drawing;
+    in property <bool> can-take-back;
+    in property <bool> full;
+    in property <string> words;           // what to do next
+    in property <[PathRow]> rows;
+    in property <int> chosen: -1;
+    in property <bool> run;               // of the chosen one
+    in property <bool> round;
+
+    callback pick-who(length, length);    // a native menu there
+    callback type-file;
+    callback leave;
+    callback draw(bool);
+    callback take-back;
+    callback clear;
+    callback go(int);
+    callback pick-run(bool);
+    callback pick-round(bool);
+    callback remove;
+}
+
+export component PathsTab inherits VerticalLayout {
+    VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        spacing: 7px;
+        ChoiceButton {
+            text: MapPathsUi.who;
+            tip: "Who walks the next path";
+            open(x, y) => { MapPathsUi.pick-who(x, y); }
+        }
+        SearchBox {
+            placeholder: "Or the file number of a model, then Enter";
+            name: "File number of who walks";
+            text <=> MapPathsUi.file-text;
+            key(e) => {
+                if e.text == Key.Return { MapPathsUi.type-file(); return accept; }
+                if e.text == Key.Escape && self.text == "" { MapPathsUi.leave(); return accept; }
+                reject
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ToolButton {
+                text: MapPathsUi.drawing ? "Done" : "New path";
+                checked: MapPathsUi.drawing;
+                enabled: MapPathsUi.ready && (MapPathsUi.drawing || !MapPathsUi.full);
+                clicked => { MapPathsUi.draw(!MapPathsUi.drawing); }
+            }
+            if MapPathsUi.drawing : ToolButton {
+                text: "Take back";
+                tip: "Take back the last point";
+                enabled: MapPathsUi.can-take-back;
+                clicked => { MapPathsUi.take-back(); }
+            }
+            ToolButton {
+                text: "Clear all";
+                tip: "Take all paths away";
+                enabled: MapPathsUi.rows.length > 0;
+                clicked => { MapPathsUi.clear(); }
+            }
+        }
+        Text { text: MapPathsUi.words; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+    }
+    Rectangle { height: 1px; background: Theme.hairline; }
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Paths on this map";
+            for r[i] in MapPathsUi.rows : Rectangle {
+                height: lines.preferred-height;
+                background: i == MapPathsUi.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.words;
+                accessible-item-selected: i == MapPathsUi.chosen;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { MapPathsUi.go(i); } }
+                if i == MapPathsUi.chosen : Rectangle { x: 0; width: 3px; background: Theme.accent; }
+                lines := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    padding-top: 5px;
+                    padding-bottom: 6px;
+                    Text { text: r.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                    Text { width: parent.width - 26px; text: r.words; color: r.trouble ? Theme.text : Theme.muted; font-size: 11px; font-weight: r.trouble ? 600 : 400; wrap: word-wrap; }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 1px;
+            height: parent.height;
+            content-y <=> list.content-y;
+            content-height: list.content-height;
+            visible-height: list.height;
+        }
+    }
+    if MapPathsUi.chosen >= 0 : Rectangle { height: 1px; background: Theme.hairline; }
+    if MapPathsUi.chosen >= 0 : VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        padding-top: 7px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ToolButton { text: "Walk"; checked: !MapPathsUi.run; clicked => { MapPathsUi.pick-run(false); } }
+            ToolButton { text: "Run"; checked: MapPathsUi.run; clicked => { MapPathsUi.pick-run(true); } }
+            Rectangle { width: 6px; }
+            ToolButton { text: "Remove"; tip: "Take this path away"; clicked => { MapPathsUi.remove(); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ToolButton { text: "There and back"; checked: !MapPathsUi.round; clicked => { MapPathsUi.pick-round(false); } }
+            ToolButton { text: "Round and round"; tip: "From the last point on to the first"; checked: MapPathsUi.round; clicked => { MapPathsUi.pick-round(true); } }
+        }
+    }
+}

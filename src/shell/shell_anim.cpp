@@ -6,8 +6,11 @@
 #include "shell_anim.h"
 
 #include "shell_app.h"
+#include "shell_move.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
+#include "castlemist/ui/model_sounds.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
 #include "castlemist/ui/shell_controls.h"
@@ -28,7 +31,7 @@ namespace ex = castlemist::extract;
 
 const char kSep[] = "  \xC2\xB7  ";  // the row builders' middle dot
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::string speed_label(float speed) {
@@ -39,7 +42,12 @@ std::string speed_label(float speed) {
 
 } // namespace
 
-AnimViewer::AnimViewer(App& app) : app_(app) { wire(); }
+AnimViewer::AnimViewer(App& app)
+    : app_(app), move_(std::make_unique<MovePanel>(app, [this](bool on) { run_clock(on); })) {
+    skill_ = std::make_unique<SkillBar>(app_, [this] { return static_cast<double>(clock_.time); },
+                                        [this](double seconds) { skill_changed(seconds); });
+    wire();
+}
 
 AnimViewer::~AnimViewer() { shutdown(); }
 
@@ -48,6 +56,7 @@ void AnimViewer::shutdown() {
     clock_timer_.stop();
     clip_rest_.stop();
     speeds_timer_.stop();
+    move_->shutdown();
     session_.reset();  // joins the worker
 }
 
@@ -147,6 +156,8 @@ void AnimViewer::close() {
     speeds_timer_.stop();
     clock_ = {};
     host_on_show_ = false;
+    if (skill_->play().has()) cm::set_model_speed(speed_);  // not the skill's, for the next model
+    skill_->hide();
     if (session_ && session_->state().kind) session_->close();
 }
 
@@ -162,6 +173,7 @@ void AnimViewer::entry_applied(uint32_t base) {
             if (!files.empty()) last_model_file_ = files.front();
         }
         close();
+        model_base_ = base;
         open_model_clips();
         return;
     }
@@ -223,9 +235,16 @@ void AnimViewer::open_model_clips() {
     v.set_pick_open(false);
     rebuild_clip_rows();
     sync_tree();
+    open_move();
+}
+
+void AnimViewer::open_move() {
+    if (move_on_ && model_state_.kind)
+        move_->open(cm::file_ids_of_base(model_base_), graph_base(), to_utf8(cm::archive_path()));
 }
 
 void AnimViewer::close_model_clips() {
+    move_->close();
     model_seen_ = nullptr;
     model_clips_seen_ = 0;
     if (!model_state_.kind) return;
@@ -252,6 +271,7 @@ void AnimViewer::follow_model() {
     const int clip = cm::control_state(cm::Control::AnimClip).value - 1;
     if (clip == full_clip_) return;
     full_clip_ = clip;
+    if (clip >= 0 && move_->active()) set_clip_mode(0);   // a clip was picked in the strip: it plays, not the panel
     mark_clip_row();
     playing_ = {};
     if (clip >= 0) {
@@ -312,6 +332,7 @@ void AnimViewer::sync() {
         if (current && s.host) {
             cm::anim_show_host(s.host, s.host_file);
             host_on_show_ = true;
+            cm::follow_sought_sounds(false, 1.0f);
             clip_seen_ = 0;  // the model that just went up carries no clip of the session's yet
         }
         app_.refresh_controls();
@@ -365,8 +386,8 @@ void AnimViewer::sync() {
                        !s.file->imports.empty() && !s.host_full);
     v.set_has_stances(!s.stances.empty());
     if (!s.host_full) {
-        v.set_has_clip(s.clip != nullptr);
-        v.set_clip_name(ss(s.clip ? s.clip_name : std::string()));
+        v.set_has_clip(s.clip != nullptr || skill_on());
+        v.set_clip_name(ss(s.clip || skill_on() ? s.clip_name : std::string()));
     }
 }
 
@@ -388,15 +409,16 @@ void AnimViewer::apply_clip() {
         return;
     }
     if (host_on_show_) cm::anim_set_clips(s.clip.get());
-    duration_ = s.clip ? s.duration : 0.0f;
-    push_timeline(s.clip ? s.events : std::vector<ex::AnimEvent>());
+    skill_->show(s);
+    duration_ = skill_on() ? static_cast<float>(skill_->play().total()) : s.clip ? s.duration : 0.0f;
+    push_timeline(skill_on() ? skill_->play().events() : s.clip ? s.events : std::vector<ex::AnimEvent>());
     if (s.kind == 1) {
         int row = -1;
         for (size_t i = 0; i < clip_rows_.size(); ++i)
             if (s.clip && clip_rows_[i].clip == s.clip_index) row = static_cast<int>(i);
         if (s.clip || row >= 0) v.set_current_clip(row);
     }
-    if (s.clip) {
+    if (s.clip || skill_on()) {
         clock_.playing = true;
         run_clock(true);
     }
@@ -527,7 +549,17 @@ void AnimViewer::click_clip(int row) {
     if ((s.kind != 1 && s.kind != 3) || clip < 0) return;  // a stance's heading plays nothing
     app_.ui->global<AnimView>().set_current_clip(row);
     if (s.kind == 3) play_model_clip(clip);
-    else if (s.host_full) play_full_clip(clip);
+    else play_file_clip(clip);
+}
+
+int AnimViewer::file_clip() const {
+    const cm::AnimState* s = state();
+    return !s || s->kind != 1 ? -1 : s->host_full ? full_clip_ : s->clip ? s->clip_index : -1;
+}
+
+void AnimViewer::play_file_clip(int clip) {
+    if (!state() || state()->kind != 1 || clip < 0) return;
+    if (state()->host_full) play_full_clip(clip);
     else session_->play_clip(clip);
 }
 
@@ -612,16 +644,19 @@ void AnimViewer::set_graph_mode(int mode) {
 }
 
 void AnimViewer::set_clip_mode(int mode) {
-    if (clip_tree_ == (mode == 1)) return;
+    if (clip_tree_ == (mode == 1) && move_on_ == (mode == 2)) return;
     clip_tree_ = mode == 1;
+    move_on_ = mode == 2;
+    move_->close();
     const auto& v = app_.ui->global<AnimView>();
     tree_asked_ = false;
-    v.set_clip_mode(clip_tree_ ? 1 : 0);
+    v.set_clip_mode(move_on_ ? 2 : clip_tree_ ? 1 : 0);
     v.set_graph_scroll_y(0);
     if (!state()) return;
     sync_tree();
     rebuild_graph_rows();
     rebuild_clip_rows();
+    open_move();
 }
 
 bool AnimViewer::tree_on() const {
@@ -716,7 +751,7 @@ void AnimViewer::set_graph_filter(const std::string& text) {
 // --------------------------------------------------------------- transport --
 
 void AnimViewer::push_timeline(const std::vector<ex::AnimEvent>& events) {
-    timeline_ = cm::anim_timeline(events, duration_);
+    timeline_ = cm::anim_timeline(events, duration_, skill_on() ? "skill" : "clip");
     std::vector<AnimMarkerItem> marks;
     for (const cm::AnimMarker& m : timeline_.markers) {
         AnimMarkerItem it{};
@@ -751,6 +786,7 @@ void AnimViewer::push_position() {
         if (timeline_.rows[i].seconds <= clock_.time + 1e-4f) current = static_cast<int>(i);
     v.set_current_event(v.get_has_clip() ? current : -1);
     v.set_playing(clock_.playing);
+    if (host_on_show_) cm::follow_sought_sounds(clock_.playing && !scrubbing_, cm::model_speed());
 }
 
 void AnimViewer::run_clock(bool on) {
@@ -759,7 +795,7 @@ void AnimViewer::run_clock(bool on) {
         return;
     }
     last_tick_ = Clock::now();
-    clock_timer_.start(slint::TimerMode::Repeated, milliseconds(16), [this] { tick(); });
+    clock_timer_.run(app_.top);
 }
 
 void AnimViewer::tick() {
@@ -767,12 +803,43 @@ void AnimViewer::tick() {
     // A stalled loop (a menu, a dialog) is not played through in one jump.
     const float dt = std::min(0.1f, std::chrono::duration<float>(now - last_tick_).count());
     last_tick_ = now;
+    if (move_->active()) return move_->tick(dt * cm::model_speed());
     if (scrubbing_ || !clock_.playing) return;
-    clock_ = cm::anim_advance(clock_, dt, speed_, duration_, loop_);
-    cm::set_model_speed(speed_);   // the effects at the clip's speed; the clip is sought, not played
-    if (host_on_show_) cm::anim_seek(clock_.time);
+    // The effects at the clip's speed; the clip is sought, not played.
+    if (skill_on()) {
+        cm::SkillPlay& play = skill_->play();
+        clock_ = play.advance(clock_, dt, speed_, loop_);
+        cm::set_model_speed(static_cast<float>(play.effect_speed(clock_.time)) * speed_);
+        if (play.take_moved()) {
+            push_timeline(play.events());
+            skill_->push();
+        }
+    } else {
+        clock_ = cm::anim_advance(clock_, dt, speed_, duration_, loop_);
+        cm::set_model_speed(speed_);
+    }
+    show_pose();
     push_position();
     if (!clock_.playing) run_clock(false);
+}
+
+void AnimViewer::show_pose() {
+    if (!host_on_show_) return;
+    const float at = skill_on() ? static_cast<float>(skill_->play().clip_time(clock_.time)) : clock_.time;
+    if (session_ && !session_->state().parts.empty()) cm::anim_seek_parts(session_->state().parts, at);
+    else cm::anim_seek(at);
+}
+
+void AnimViewer::skill_changed(double seconds) {
+    if (!session_ || !skill_->play().has()) return;
+    const cm::AnimState& s = session_->state();
+    const bool on = skill_on();
+    duration_ = on ? static_cast<float>(skill_->play().total()) : s.duration;
+    clock_.time = std::clamp(static_cast<float>(seconds), 0.0f, duration_);
+    app_.ui->global<AnimView>().set_has_clip(on || s.clip);
+    push_timeline(on ? skill_->play().events() : s.events);
+    show_pose();
+    push_position();
 }
 
 void AnimViewer::toggle_play() {
@@ -782,7 +849,10 @@ void AnimViewer::toggle_play() {
         return;
     }
     if (!app_.ui->global<AnimView>().get_has_clip() || duration_ <= 0.0f) return;
-    if (!clock_.playing && !loop_ && clock_.time >= duration_ - 1e-4f) clock_.time = 0.0f;  // from the top again
+    if (!clock_.playing && !loop_ && clock_.time >= duration_ - 1e-4f) {  // from the top again
+        clock_.time = 0.0f;
+        if (skill_on()) skill_->play().restart();
+    }
     clock_.playing = !clock_.playing;
     run_clock(clock_.playing);
     push_position();
@@ -792,7 +862,7 @@ void AnimViewer::seek(float position, bool final) {
     if (!app_.ui->global<AnimView>().get_has_clip() || duration_ <= 0.0f) return;
     scrubbing_ = !final;
     clock_.time = std::clamp(position, 0.0f, 1.0f) * duration_;
-    if (host_on_show_) cm::anim_seek(clock_.time);
+    show_pose();
     push_position();
 }
 

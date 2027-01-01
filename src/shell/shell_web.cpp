@@ -7,6 +7,7 @@
 #include "image_view.h"
 #include "shell_app.h"
 #include "shell_pane_viewers.h"
+#include "shown_text.h"
 #include "text_view.h"
 
 #include <algorithm>
@@ -23,7 +24,7 @@ using std::chrono::milliseconds;
 
 const char kSep[] = "  \xC2\xB7  ";
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 /// What a pick produces on the worker, for the UI thread to hand on.

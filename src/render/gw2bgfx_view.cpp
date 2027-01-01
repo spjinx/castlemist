@@ -13,6 +13,8 @@
 /// castlemist::render is untouched by this file.
 
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/render/character_camera.h"
+#include "castlemist/render/portrait_view.h"
 
 #ifndef CASTLEMIST_HAVE_BGFX
 
@@ -25,8 +27,8 @@ bool initialize(HWND) { return false; }
 bool device_lost() { return false; }
 void shutdown() {}
 bool on_resize(int, int) { return false; }
-bool set_model(Gw2Dat&, uint32_t, std::string& error, DecodedTextures*) { error = kUnavailable; return false; }
-std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat&, uint32_t, const std::atomic<bool>*) { return nullptr; }
+bool set_model(Gw2Dat&, uint32_t, std::string& error, DecodedTextures*, uint64_t) { error = kUnavailable; return false; }
+std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat&, uint32_t, const std::atomic<bool>*, uint64_t) { return nullptr; }
 bool upload_decoded(DecodedTextures&) { return false; }
 void drop_decoded(DecodedTextures&) {}
 void set_atlas_textures(const ModelTextureCPU*, const ModelTextureCPU*) {}
@@ -38,6 +40,10 @@ void zoom(float) {}
 void reset_view() {}
 ViewTurn view_turn() { return {}; }
 void set_view_turn(const ViewTurn&) {}
+void place_portrait(const castlemist::extract::PortraitCamera&) {}
+bool at_portrait() { return false; }
+std::optional<PortraitNow> portrait() { return std::nullopt; }
+void place_character(const castlemist::render::CharacterPlace&) {}
 void copy_main_look() {}
 void set_rig_turn(float, float) {}
 void set_rotation_trim(float, float, float) {}
@@ -50,12 +56,27 @@ int skeleton_bone_count() { return 0; }
 int animation_count() { return 0; }
 const char* animation_name(int) { return ""; }
 float animation_duration(int) { return 0.0f; }
+uint64_t animation_token(int) { return 0; }
+float animation_move_speed(int) { return 0.0f; }
 uint32_t animation_bank_file(int) { return 0; }
 int malformed_clip_count() { return 0; }
 const std::string& malformed_clip_message(int) { return kUnavailable; }
 void set_animation(int) {}
+void play_clip_run(const castlemist::render::ClipRun&) {}
+const castlemist::render::ClipRun& clip_run() {
+    static const castlemist::render::ClipRun none;
+    return none;
+}
 int current_animation() { return -1; }
 void set_anim_time(float) {}
+void begin_pose_mix(castlemist::granny::PoseMixer::Clips, std::shared_ptr<const std::vector<castlemist::extract::ClipVisTracks>>) {}
+void set_pose_mix(const std::vector<castlemist::granny::MixLayer>&, float, float, float) {}
+void end_pose_mix() {}
+void set_ground_offset(float, float) {}
+void set_hand_pose(std::vector<castlemist::granny::PoseXform>) {}
+bool set_riders(Gw2Dat&, std::shared_ptr<const castlemist::extract::RiderScene>, std::string& error) { error = kUnavailable; return false; }
+bool has_riders() { return false; }
+bool rider_holds_pose() { return false; }
 float anim_time() { return 0.0f; }
 void set_playing(bool) {}
 bool is_playing() { return false; }
@@ -63,9 +84,15 @@ void set_playback_speed(float) {}
 float playback_speed() { return 1.0f; }
 void set_part_shown(uint32_t, bool) {}
 void reset_parts() {}
+bool has_clip_shapes() { return false; }
+void hold_shape(const std::string&, float) {}
+void release_shapes() {}
+float shape_weight(const std::string&) { return 0.0f; }
 bool set_effects(const ModelPreview&) { return false; }
 void set_show_effects(bool) {}
 size_t effect_sprites() { return 0; }
+void set_ground(const castlemist::extract::SlopedGround&) {}
+bool can_stand_on_ground() { return false; }
 bool effect_origin(size_t, float[3]) { return false; }
 bool moves_by_itself() { return false; }
 int part_state(uint32_t) { return -1; }
@@ -85,8 +112,16 @@ bool character_has_morph(uint64_t) { return false; }
 void set_character_bounds(const float[3], float) {}
 bool equip(Gw2Dat&, const EquipItem&, std::string& error) { error = kUnavailable; return false; }
 void unequip(int) {}
+void set_in_combat(bool) {}
+bool in_combat() { return false; }
+bool has_combat_look() { return false; }
+void advance_worn(double) {}
+void set_worn_more(Gw2Dat&, std::shared_ptr<const castlemist::extract::WornMore>) {}
 bool set_part_atlas(int, const ModelTextureCPU*, const ModelTextureCPU*) { return false; }
 void set_part_atlases(const std::vector<int>&, const ModelTextureCPU*, const ModelTextureCPU*) {}
+void set_character_glow(const ModelTextureCPU*) {}
+void set_character_emblem(std::shared_ptr<const std::vector<uint8_t>>) {}
+void set_character_uniform(const std::string&, const std::array<float, 4>&) {}
 std::vector<PartInfo> equipped_parts() { return {}; }
 std::vector<std::string> character_bone_names() { return {}; }
 std::vector<std::string> part_bone_names(int) { return {}; }
@@ -114,6 +149,7 @@ int view_count() { return 0; }
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -124,12 +160,14 @@ int view_count() { return 0; }
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -142,8 +180,15 @@ int view_count() { return 0; }
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "castlemist/extract/aim_pose.h"
+#include "castlemist/extract/billboard_pose.h"
+#include "castlemist/extract/ground_pass.h"
+#include "castlemist/extract/grounded_rig.h"
+#include "castlemist/extract/spring_bones.h"
+#include "castlemist/render/spring_view.h"
 #include "castlemist/extract/clip_material_anim.h"
 #include "castlemist/extract/back_item.h"
+#include "castlemist/extract/clip_shapes.h"
 #include "castlemist/extract/clip_visibility.h"
 #include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
@@ -161,7 +206,11 @@ int view_count() { return 0; }
 #include "castlemist/native/gw2_atex.hpp"
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/render/model_view.h"
+#include "castlemist/render/plant_view.h"
+#include "castlemist/extract/rider_scene.h"
 #include "castlemist/render/character_rig.h"
+#include "castlemist/extract/weapon_place.h"
+#include "castlemist/world/surface_rules.h"
 
 #include "amat_load.h"
 #include "detail/atlas_resample.h"
@@ -170,10 +219,17 @@ int view_count() { return 0; }
 #include "detail/game_light_axes.h"
 #include "detail/game_uniforms.h"
 #include "detail/mesh_bake.h"
+#include "detail/shaders.h"
 #include "bgfx_draw.h"
 #include "gr_fvf.h"
 #include "gr_token.h"
+#include "castlemist/extract/trail.h"
+#include "castlemist/extract/worn_live.h"
 #include "gw2bgfx_effects.h"
+#include "detail/trail_sprites.h"
+#include "stage_fx_run.h"
+#include "world_plants.h"
+#include "gw2bgfx_own_shader.h"
 #include "gw2bgfx_order.h"
 #include "gw2bgfx_trace.h"
 #include "gw2bgfx_uniforms.h"
@@ -185,6 +241,12 @@ namespace atlas_bake = castlemist::render::atlas_bake;
 
 namespace castlemist::gw2bgfxview {
 namespace {
+
+/// Milliseconds for playback. Not GetTickCount64: that moves in steps of 15.6 ms, so at 60 frames a
+/// second some frames stood still and others took two steps.
+double clockMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 struct Vec4 {
     float v[4];
@@ -198,15 +260,15 @@ struct Vec4 {
 ///
 /// That was survivable while the surface only painted on demand: one blocked
 /// frame per mouse-drag step is invisible. It stopped being survivable once
-/// animation playback started driving a repaint every 16 ms from TIMER_ANIM,
+/// animation playback started driving a repaint per screen refresh,
 /// because then the UI thread is inside `frame()` essentially all the time. The
 /// whole window goes treacly: dragging to rotate stutters or appears to stop
 /// outright, and clicking a different entry in the list feels dead.
 ///
-/// The animation timer already paces playback at ~60 fps, so vsync was only
-/// adding a blocking wait on top of a cadence that existed anyway. Dropping it
+/// A thread of its own waits for the screen (castlemist/ui/frame_pacer.h), so vsync
+/// only adds a blocking wait on top of a cadence that exists anyway. Dropping it
 /// gives the message loop its thread back. Tearing is not a concern for a
-/// composited child window presenting at the timer's rate.
+/// composited child window presenting at the screen's rate.
 ///
 /// `BGFX_RESET_MAXANISOTROPY`: without it bgfx's D3D11 backend builds every sampler with
 /// MaxAnisotropy 1, so the `BGFX_SAMPLER_*_ANISOTROPIC` flags on the asset textures did
@@ -216,19 +278,28 @@ constexpr uint32_t kResetFlags = BGFX_RESET_MAXANISOTROPY;
 
 /// @name bgfx views
 /// The model is view 0. The bakes' offscreen passes have their own, untouched by it, and so
-/// does the copy of the opaque scene that glass reads, which has to be drawn before the model:
-/// initialize() orders it first (bgfx runs views by number otherwise). The create_view()
-/// surfaces come after them; each renders in frames of its own, so they share the copy's view.
+/// does the copy of the opaque scene that glass and soft edges read, which has to be drawn before
+/// the model: initialize() orders it first, then the pass that turns its depth buffer into what
+/// the game's shaders read (bgfx runs views by number otherwise). The create_view()
+/// surfaces come after them; each renders in frames of its own, so they share these two.
 /// @{
 constexpr bgfx::ViewId kBakeView = 1;
 constexpr bgfx::ViewId kBakeBlitView = 2;
 constexpr bgfx::ViewId kSceneCopyView = 3;
-constexpr bgfx::ViewId kFirstViewId = 4;   ///< of create_view()
+constexpr bgfx::ViewId kSceneDepthView = 4;
+constexpr bgfx::ViewId kFirstViewId = 5;   ///< of create_view()
 constexpr int kMaxViews = 8;
 /// @}
 
 /// AMAT texture role 36: the scene behind the surface, which refracting glass samples.
 constexpr uint32_t kRoleSceneColour = 36;
+/// AMAT texture role 35: how far the scene behind it is, for a soft edge, or a stipple's noise
+/// (shader_recipe.h reads_scene_depth).
+constexpr uint32_t kRoleSceneDepth = 35;
+/// "stereoparams", for a picture of two eyes.
+constexpr uint32_t kRoleTwoEyes = 38;
+/// That distance where nothing solid is drawn (game_shader.cpp kRoleSceneDepth).
+constexpr float kFarSceneDepth = 1.0e6f;
 /// The background, as setViewClear takes it. The scene copy clears to the same colour with
 /// alpha 0 (State::sceneTex).
 constexpr uint32_t kClearColour = 0x20242bff;
@@ -342,17 +413,34 @@ struct Draw {
     bgfx::ProgramHandle program = BGFX_INVALID_HANDLE;
     std::vector<BgfxBlobUniform> vsU, psU;
     std::vector<std::pair<uint8_t, bgfx::TextureHandle>> textures;
+    /// bgfx sampler flags by register: what the AMAT says a texture shows outside 0-1 (clamped,
+    /// mirrored). UINT32_MAX: the texture's own flags, which repeat.
+    std::array<uint32_t, 16> samplerFlags = [] { std::array<uint32_t, 16> a; a.fill(UINT32_MAX); return a; }();
     /// The register that samples role 36 (kRoleSceneColour), -1 for none. `textures` holds a
     /// grey stand-in for it, which the bakes read and render() swaps for the scene copy.
     int sceneSlot = -1;
     /// Draws of a geoset that samples the scene stay out of the copy: the glass must not see itself.
     bool inSceneCopy = true;
+    /// The register that reads the scene's depth (kRoleSceneDepth), -1 for none or a stipple.
+    /// `textures` holds the far stand-in for it, which render() swaps for the depth of the copy.
+    int depthSlot = -1;
+    /// The register that reads how far two eyes are apart (kRoleTwoEyes), -1 for none: nothing, on a ground.
+    int eyeSlot = -1;
+    /// Leaves its depth in the copy. Not the solid pass of a geoset that itself reads the depth: a
+    /// glow lies on its own mesh and would fade out all over.
+    bool laysDepth = true;
     std::map<std::string, Vec4> matConsts;
     /// Its shaders, followed for `Time` (detail/time_use.h); null when neither declares it.
     /// Shared by the draws of one shader pair.
     std::shared_ptr<const castlemist::render::TimeUse> timeUse;
+    /// How fast the material moves each UV set by itself, in turns a second (MODL texTransforms):
+    /// what TexTransform<n>A and B add over time. `scrolls`: some set its shaders read moves.
+    std::array<std::array<float, 2>, castlemist::render::kGameTexTransforms> scroll{};
+    bool scrolls = false;
     /// The clock alone changes what it draws (refreshTimeMoves).
     bool movesByTime = false;
+    /// The model's own part of a plant: its VegPara, what the wind does to it. Without wind it is drawn as if it had none.
+    std::optional<Vec4> sway;
     /// @name Clip-driven material state (clip_material_anim.h)
     /// @{
     /// clipMat: this draw's entry in State::clipMats (its MODL material's plan and current
@@ -434,6 +522,9 @@ struct Draw {
     /// with more than 255 bone bindings, which is exactly the point at which a
     /// uint8 slot index would stop addressing a 255-entry `mat4[255]` palette.
     std::vector<int> boneSlots;
+    /// A back item on the body with a pose of its own (Part::onBody, and Part::hasClip or springs): the bone of Part::rig
+    /// behind each binding slot, or -1. It poses there first, then moves with the body's bone in boneSlots.
+    std::vector<int> ownSlots;
 
     /// True when the game would skin this draw: the FVF carries both weights and
     /// indices, a rig resolved, and the slot count fits the palette. Drives the
@@ -492,15 +583,32 @@ struct Part {
     int grip = -1;           ///< bone in `rig`, -1 = the item's origin
     /// A cape's own bones, by token -> the bone of State::skel each moves with (bonesOnBody).
     std::unordered_map<uint64_t, int> onBody;
+    /// Turns and moves a cape so that its file's back holster is where this body's is (alignToHolster), before
+    /// any bone moves it.
+    std::optional<std::array<float, 16>> align;
     std::string how;         ///< pair_bones' answer: "auto", "socket only", "manual"
     /// The item's own rig, when it has one (weapons often do): its draws skin and
     /// attach to this, and it is posed by `clip` (its Drawn / Stowed pose) or bind.
     mdl::Skeleton rig;
     std::vector<castlemist::granny::PoseBone> poseBones;
     std::vector<castlemist::granny::PoseXform> pose;
+    castlemist::extract::BillboardRig billboards;   ///< of `rig`; turned when it hangs from a socket
+    castlemist::extract::SpringRig springs;         ///< of `rig`, the same; of a cape on the body, the bones only it has
+    int springBone = -1;                            ///< that cape's: the body's bone it hangs on
+    std::vector<mdl::SpringBone> springOverrides;   ///< a piece on the body: its own say on the body's
+    castlemist::extract::SpringState springState;
     castlemist::granny::Anim clip;
     bool hasClip = false;
     std::unordered_map<std::string, int> trackByName;
+    int hidden = 0;          ///< PartInfo::hidden
+    std::vector<castlemist::extract::ItemVersion> versions;   ///< PartInfo::versions
+    std::vector<mdl::BoneOffset> pushes;   ///< worn armor: the character's sockets it moves
+    /// A piece whose own bones move by themselves: its place in WornSet::play (-1: none), and by clip of it the track of
+    /// each bone. It is posed by that in place of `clip`.
+    int motion = -1;
+    std::shared_ptr<const castlemist::extract::WornLive> live;
+    std::vector<std::unordered_map<std::string, int>> motionTracks;
+    bool moves() const { return live && !live->motions.empty(); }
     /// @}
     /// The part's atlas stand-ins (equip()); part 0 uses State::atlasDiffuse / atlasNormal.
     std::optional<ModelTextureCPU> atlasDiffuse, atlasNormal;
@@ -512,8 +620,31 @@ struct Part {
     std::map<uint32_t, uint64_t> infused;
     /// Counts for the status line.
     int geosets = 0, skipped = 0, brokenPasses = 0, missingTextures = 0, hiddenDraws = 0;
+    bool emblem = false;   ///< a material has a place for a guild's emblem
     int skinned = 0, rigid = 0;
+    /// The rider's: a texture of its own in place of the material's @p texture'th (invalid = none).
+    std::function<bgfx::TextureHandle(uint32_t material, uint32_t texture)> given;
 };
+
+/// A model drawn beside the one on show (buildGuest). Kept apart from State::draws and parts, so that nothing which
+/// lists or bakes the model meets it.
+struct Guest {
+    Part part;
+    std::vector<Draw> draws;
+    std::vector<uint32_t> order;
+};
+
+/// The people on the model (set_riders): one body's draws, submitted once per seat.
+struct RiderSet : Guest {
+    std::vector<bgfx::TextureHandle> textures;   ///< the body's own; its files' are State::texByFileId's
+    std::unique_ptr<castlemist::extract::RiderStage> stage;
+    std::vector<std::array<float, 16>> world;    ///< by seat, for this frame
+    double seconds = 0, tickMs = 0;
+};
+
+struct WornSet;
+
+constexpr float kHalfTan = 0.57735027f;   ///< of half the view's own lens: 60 degrees up and down
 
 struct State {
     bool inited = false;
@@ -528,6 +659,11 @@ struct State {
 
     /// Part 0 always exists while a model is loaded; equip() appends.
     std::vector<Part> parts;
+    std::shared_ptr<RiderSet> riders;
+    std::shared_ptr<WornSet> worn;   ///< what of the armor lives; null: nothing
+    std::shared_ptr<const castlemist::extract::WornMore> wornMore;   ///< set_worn_more()
+    Gw2Dat* wornDat = nullptr;
+    bool inCombat = false;           ///< set_in_combat
     /// Character mode (load_character_rig): part 0 is a race's rig, which may draw
     /// nothing of its own; the rig is posed (bind) even with no clip, so a socketed
     /// item sits in the hand.
@@ -558,17 +694,22 @@ struct State {
     /// set_atlas_textures(): the armor atlas stand-ins, uploaded on demand into
     /// texByFileId (see atlasTexture in set_model).
     std::optional<ModelTextureCPU> atlasDiffuse, atlasNormal;
+    std::optional<ModelTextureCPU> glowMask;   ///< set_character_glow()
+    std::shared_ptr<const std::vector<uint8_t>> emblem;   ///< set_character_emblem()
     /// set_uniform_overrides(): values that win over every draw's own material
     /// constants (the viewer's shader dyes). Not tied to a model.
     std::map<std::string, Vec4> overrides;
     bgfx::TextureHandle texWhite = BGFX_INVALID_HANDLE;
+    /// A bare coat's colour and normals, which the client paints per character: grey with the
+    /// alpha that neither glows (below 0.5) nor shines (above), and flat.
+    bgfx::TextureHandle texBareColour = BGFX_INVALID_HANDLE, texBareNormal = BGFX_INVALID_HANDLE, texClear = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle texCube = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle texLightBuf = BGFX_INVALID_HANDLE;
     /// The same light with alpha 0, no lamp's highlight. An infusion's shaders for cloth and armour
     /// add that highlight; the usual ones of a character never read this buffer.
     bgfx::TextureHandle texLightNoSpec = BGFX_INVALID_HANDLE;
-    /// AMAT role 35 (gSs12): scene depth for the soft-particle fade, or a
-    /// stipple dither. One R32F texel holding a far depth -- see
+    /// AMAT role 35 (gSs12) with nothing solid behind it: scene depth for the soft-particle
+    /// fade, or a stipple dither. One R32F texel holding a far depth -- see
     /// game_shader.cpp kRoleSceneDepth for why that is right for both readers.
     bgfx::TextureHandle texFarDepth = BGFX_INVALID_HANDLE;
     /// What role 36 samples: the model's opaque draws, drawn by kSceneCopyView into a target
@@ -577,8 +718,15 @@ struct State {
     /// what our opaque passes would write is not one. The map's water makes the same choice
     /// (world_view.cpp). Idea from upstream 07266b5 by Ridwan Hidayatullah.
     bgfx::TextureHandle sceneTex = BGFX_INVALID_HANDLE;
-    bgfx::FrameBufferHandle sceneFb = BGFX_INVALID_HANDLE;   ///< owns sceneTex and its depth
+    bgfx::TextureHandle sceneDepthTex = BGFX_INVALID_HANDLE;   ///< the copy's depth buffer
+    bgfx::FrameBufferHandle sceneFb = BGFX_INVALID_HANDLE;   ///< owns sceneTex and sceneDepthTex
     int sceneW = 0, sceneH = 0;
+    /// What role 35 reads: the copy's depth buffer as the game's shaders expect it (detail/shaders.h
+    /// PSDepth), made when a mesh on show first needs it (ensureDepthTarget).
+    bgfx::TextureHandle depthTex = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle depthFb = BGFX_INVALID_HANDLE;   ///< owns depthTex
+    bool depthTried = false;    ///< at this size
+    bool readsDepth = false;    ///< some draw of the model has a depthSlot
     /// bgfx dedupes uniforms by name internally, but the host still needs a
     /// handle per name to call setUniform. One per name the loaded model's shaders
     /// declare, made by set_model() before it creates any shader (reserveUniform) and
@@ -613,6 +761,19 @@ struct State {
     /// Camera distance as a multiple of the bounding radius, like
     /// castlemist::render's g_dist, so zoom feels the same in both views.
     float distMul = 3.0f;
+    /// place_character(): the lens, how far off the frame's middle it looks (clip space), and the
+    /// point it looks at, off the centre in units. At these values everywhere else.
+    float halfTan = kHalfTan, shiftY = 0.0f, look[3] = {0, 0, 0};
+    void ownLens() {
+        halfTan = kHalfTan;
+        shiftY = look[0] = look[1] = look[2] = 0.0f;
+        portrait = {};
+        portraitStill = false;
+    }
+    /// place_portrait(): how the lights stand then, and whether nobody turned or zoomed since.
+    castlemist::render::PortraitLight portrait;
+    bool portraitStill = false;
+    bool drawing = false;   ///< in render(): a bake takes its light from the rig alone
 
     /// Draw every surface two-sided instead of honouring the effect's cull bits.
     ///
@@ -643,8 +804,14 @@ struct State {
     /// The resolved rig. Owns the bone names and float arrays that `poseBones`
     /// points into, so it must not be reassigned while `poseBones` is alive.
     mdl::Skeleton skel;
+    float gearSize = 1.0f;   ///< how much bigger this character carries weapons and back items (mdl::gearSizeOfBody)
     /// Views into `skel.bones`, built once per model (see granny_pose.hpp).
     std::vector<castlemist::granny::PoseBone> poseBones;
+    castlemist::extract::BillboardRig billboards;   ///< the bones of `skel` that turn to the camera
+    castlemist::extract::SpringRig springs;         ///< the bones of `skel` that swing
+    std::vector<std::shared_ptr<const mdl::SpringBone>> bodySprings;   ///< as the body has them, by bone, while a piece has its own say
+    castlemist::extract::SpringState springState;
+    double springTickMs = 0;   ///< clockMs()
     /// Decoded clips. Filtered to the valid ones, in file order -- the SAME
     /// filter castlemist::render's ModelPreview applies, so clip N means the
     /// same clip in both views and one UI selection can drive both.
@@ -662,7 +829,11 @@ struct State {
     castlemist::gw2bgfxview::Effects effects;
     bool showEffects = true;
     size_t effectSprites = 0;       ///< of the last frame
-    uint64_t effectsTickMs = 0;     ///< their own clock: they run without a clip too
+    double effectsTickMs = 0;       ///< clockMs(); their own clock: they run without a clip too
+    bool effectsLate = true;        ///< they stood still while the bones went on
+    castlemist::fxsim::ClipWay clipWay;
+    castlemist::fxsim::Came came = castlemist::fxsim::Came::Put;   ///< how the bones came to where this frame has them
+    double bodyTickMs = 0;          ///< clockMs() of that
     /// The clip the materials' rest state reads first (extract::rest_clip_index), -1 = none.
     int restClip = -1;
     /// One per MODL material (by ModelMaterialData index) the clips animate: its plan,
@@ -682,11 +853,24 @@ struct State {
         std::vector<ModelUvAnimBinding> bindings;
     };
     std::unordered_map<uint32_t, ClipSource> clipSources;
+    /// The model's own blend shapes (clip_shapes.h), one entry a geoset; empty without any. A geoset
+    /// whose shapes were ever on is drawn from its own buffer, made then.
+    struct ShapedMesh {
+        std::vector<uint8_t> rest, now;
+        bgfx::VertexLayout layout;
+        castlemist::extract::ShapeVertexLayout at;
+        bgfx::DynamicVertexBufferHandle vb = BGFX_INVALID_HANDLE;
+    };
+    castlemist::extract::ModelShapes shapes;
+    std::vector<ShapedMesh> shapedMeshes;
+    castlemist::extract::ClipShapeWeights shapeWeights;
     /// A frame got new values since refreshTimeMoves last read them.
     bool clipFramesMoved = false;
     /// Parallel to `clips`: 0 = the model's own ANIM chunk, else the fileId of
     /// the imported animation bank the clip came from.
     std::vector<uint32_t> clipBank;
+    std::vector<uint64_t> clipToken;   ///< parallel to `clips` too, as is the next
+    std::vector<float> clipMove;
     /// Clips whose blob decoded Malformed, one line each (granny::describe: token,
     /// bank, fault). They are not in `clips`, so indices stay compact and match
     /// the preview's; this is where the reason they are missing is kept.
@@ -695,13 +879,26 @@ struct State {
     /// frame (a 400-track rig would otherwise rehash every name every frame).
     std::unordered_map<std::string, int> trackByName;
     int clipIndex = -1;   ///< -1 = bind pose.
+    castlemist::granny::PoseMixer mix;   ///< several clips at once in place of `clipIndex`'s pose
+    std::vector<castlemist::granny::PoseXform> handPose;   ///< the user's own (set_hand_pose), before both
     float animTime = 0.0f;
     bool playing = false;
+    castlemist::render::ClipRun run;   ///< clips in a row (play_clip_run); empty = `clipIndex` goes round
     /// Frame clock for `playing`. bgfx has no per-frame delta of its own here.
-    uint64_t lastTickMs = 0;
+    double lastTickMs = 0;   ///< clockMs()
     /// Per-bone model-space pose, recomputed once per frame and shared by every
     /// draw -- the rig is posed once, not once per geoset.
     std::vector<castlemist::granny::PoseXform> pose;
+    /// The turn to the camera (set_look_at_camera), and what each clip asks for.
+    castlemist::extract::AimPose aim;
+    castlemist::extract::GroundedRig stand;   ///< the feet on a sloping ground (set_ground)
+    castlemist::extract::GroundPass groundPass;   ///< under a body that walks in place, for what effects leave behind
+    double standTickMs = 0;                   ///< clockMs()
+    double windSeconds = 0, windTickMs = 0;   ///< the plants' own clock, which can stop; clockMs(), 0: it stood
+    bool rigPosed = false;                    ///< the last frame's rig had another pose than its bind
+    std::vector<uint64_t> clipAims;
+    double aimTickMs = 0;   ///< clockMs()
+    bool aimAtOnce = false;
     int skinnedDraws = 0;
     int rigidDraws = 0;
     /// @}
@@ -722,6 +919,49 @@ struct State {
     std::string status;
 };
 State g;   // the current surface's (create_view, ViewScope)
+
+/// The model of an armor's effect.
+struct EffectModel : Guest {
+    std::shared_ptr<const ModelPreview> model;     ///< its clips, and what its particles are made of
+    std::vector<State::ClipMat> clipMats;
+    castlemist::extract::PartVisibility vis;
+    Effects sprites;                               ///< their materials
+};
+
+/// What lives on the character: every piece's (EquipItem::live) together.
+struct WornSet {
+    castlemist::extract::WornPlay play;
+    std::map<std::pair<uint32_t, uint64_t>, std::unique_ptr<EffectModel>> models;   ///< by file and dyes
+    struct Shown {
+        size_t effect = 0;                                     ///< into the play's effects
+        EffectModel* model = nullptr;
+        int slot = -1;                                         ///< of its piece, -1: of none
+        int bone = -1;                                         ///< of State::skel
+        std::shared_ptr<const castlemist::render::StageEffect> fx;
+        std::optional<castlemist::render::StageRun> run;
+        uint64_t id = 0;                                       ///< of the run
+        castlemist::render::StageClip clip;
+        bool on = false;
+        float strength = 1;                                    ///< Trail::Left::strength
+        std::array<float, 16> world{};                         ///< for this frame, as partWorld
+        std::vector<castlemist::granny::PoseXform> pose;
+    };
+    std::vector<Shown> shown;                                  ///< by effect of play
+    std::vector<Shown> left;                                   ///< by run of `trail`
+    castlemist::extract::Trail trail;
+    castlemist::extract::WornBeside beside;
+    std::shared_ptr<const castlemist::extract::WornLive> own;  ///< of the pieces; the play has more
+    std::shared_ptr<const castlemist::extract::WornPrints> printsOf;
+    Effects prints;                                            ///< their picture
+    double seconds = 0;                                        ///< since the last frame
+    template <class F>
+    bool anyShown(F&& f) const {
+        return std::any_of(shown.begin(), shown.end(), f) || std::any_of(left.begin(), left.end(), f);
+    }
+    std::vector<std::pair<int, castlemist::extract::WornGlow>> glows;   ///< by the slot of their piece
+    double tickMs = 0;
+    bool glowing = false;                                      ///< the glow of a fight is on
+};
 
 void BgfxUniforms::flush() {
     if (g.viewId == 0) bgfx::touch(0);   // another view's load must not clear the main surface
@@ -812,13 +1052,16 @@ void releaseUniforms() {
 const std::map<std::string, Vec4>& engineUniforms() {
     static std::map<std::string, Vec4> plain, character;
     static castlemist::render::RigTurn made;   // the turn the two were made for; each surface has its own
-    if (plain.empty() || !(made == g.rigTurn)) {
+    static castlemist::render::PortraitLight posed;
+    const castlemist::render::PortraitLight portrait = g.drawing ? g.portrait : castlemist::render::PortraitLight{};
+    if (plain.empty() || !(made == g.rigTurn) || !(posed == portrait)) {
         made = g.rigTurn;
+        posed = portrait;
         plain = kEngineUniforms;
         for (auto& [name, value] : plain) {
             if (!castlemist::render::is_light_vector(name)) continue;
             const Vec4 game = value;
-            castlemist::render::game_light_to_view(game.v, value.v);
+            castlemist::render::rig_light_to_view(posed, name == "BacklightDirection", game.v, value.v);
             castlemist::render::turn_light(made, value.v);
         }
         character = plain;
@@ -841,8 +1084,8 @@ void setUniformValue(bgfx::UniformHandle h, const BgfxBlobUniform& u, const std:
 /// overrides, textures and what the clip gives it where it stands now (render() raises
 /// State::clipFramesMoved when that changes). What the camera changes is taken as not known.
 void refreshTimeMoves(Draw& d) {
-    d.movesByTime = false;
-    if (!d.timeUse) return;
+    d.movesByTime = d.scrolls;
+    if (d.scrolls || !d.timeUse) return;
     castlemist::render::TimeInputs in;
     const State::ClipMat* cm = d.clipMat >= 0 ? &g.clipMats[size_t(d.clipMat)] : nullptr;
     const castlemist::extract::ClipMaterialFrame* clipFrame =
@@ -865,11 +1108,12 @@ void refreshTimeMoves(Draw& d) {
         return c < v.num * 4 ? v.data[c] : 0.0f;
     };
     in.texel = [&](int slot, int c) -> std::optional<float> {
-        if (slot == d.sceneSlot) return std::nullopt;
+        if (slot == d.sceneSlot || slot == d.depthSlot) return std::nullopt;
         for (const auto& [s, h] : d.textures) {
             if (s != slot) continue;
             if (h.idx == g.texWhite.idx) return 1.0f;
-            if (h.idx == g.texFarDepth.idx) return c == 0 ? 1.0e6f : c == 3 ? 1.0f : 0.0f;
+            if (h.idx == g.texBareColour.idx) return c == 3 ? 128.0f / 255.0f : 110.0f / 255.0f;
+            if (h.idx == g.texFarDepth.idx) return c == 0 ? kFarSceneDepth : c == 3 ? 1.0f : 0.0f;
             if (h.idx == g.texLightNoSpec.idx) return c == 3 ? 0.0f : 64.0f / 255.0f;
             if (h.idx == g.texCube.idx || h.idx == g.texLightBuf.idx) return c == 3 ? 1.0f : 64.0f / 255.0f;
             if (const auto it = g.flatChannels.find(h.idx); it != g.flatChannels.end()) return it->second[size_t(c)];
@@ -888,8 +1132,41 @@ void refreshTimeMoves(Draw& d) {
     d.movesByTime = d.timeUse->moves(in);
 }
 
+void freeDraw(Draw& d) {
+    if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
+    if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
+    if (bgfx::isValid(d.ibSplit)) bgfx::destroy(d.ibSplit);
+    if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
+}
+
+/// Without giving back the uniforms and file textures only they used (releaseUnused).
+void dropRiders() {
+    if (!g.riders) return;
+    for (Draw& d : g.riders->draws) freeDraw(d);
+    for (const bgfx::TextureHandle h : g.riders->textures)
+        if (bgfx::isValid(h)) bgfx::destroy(h);
+    g.riders.reset();
+}
+
+void dropEffectModel(EffectModel& m) {
+    for (Draw& d : m.draws) freeDraw(d);
+    m.sprites.clear();
+}
+
+/// The same: without what only it used.
+void dropWorn() {
+    if (!g.worn) return;
+    for (auto& [file, m] : g.worn->models) dropEffectModel(*m);
+    g.worn->prints.clear();
+    g.worn.reset();
+}
+
 void destroyDraws() {
     g.trace.reset();
+    dropRiders();
+    dropWorn();
+    g.wornMore = nullptr;
+    g.wornDat = nullptr;
     for (Draw& d : g.draws) {
         if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
         if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
@@ -897,6 +1174,10 @@ void destroyDraws() {
         if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
     }
     g.draws.clear();
+    for (State::ShapedMesh& m : g.shapedMeshes)
+        if (bgfx::isValid(m.vb)) bgfx::destroy(m.vb);
+    g.shapedMeshes.clear();
+    g.shapes.clear();
     g.drawOrder.clear();
     g.parts.clear();
     g.characterMode = false;
@@ -911,6 +1192,8 @@ void destroyDraws() {
     for (auto& kv : g.texByFileId)
         if (bgfx::isValid(kv.second) && kv.second.idx != g.texWhite.idx) bgfx::destroy(kv.second);
     g.texByFileId.clear();
+    g.glowMask.reset();
+    g.emblem.reset();
     g.cubeTextures.clear();
     g.whiteTextures.clear();
     g.flatChannels.clear();
@@ -919,6 +1202,10 @@ void destroyDraws() {
     // model swap cannot leave the next one posed by the previous one's clips, or
     // leave `poseBones` pointing into a freed bone array.
     g.poseBones.clear();
+    g.billboards = {};
+    g.springs = {};
+    g.bodySprings.clear();
+    g.springState.clear();
     g.skel = mdl::Skeleton{};
     g.clips.clear();
     g.clipUvs.clear();
@@ -930,12 +1217,20 @@ void destroyDraws() {
     g.clipMats.clear();
     g.clipSources.clear();
     g.clipBank.clear();
+    g.clipToken.clear();
+    g.clipMove.clear();
+    g.groundPass.set_model({}, {});
     g.clipFaults.clear();
     g.trackByName.clear();
     g.pose.clear();
+    g.handPose.clear();
+    g.aim.set_rig(nullptr, {}, {});
+    g.stand.set_rig({}, nullptr, {});
+    g.clipAims.clear();
     g.clipIndex = -1;
     g.animTime = 0.0f;
     g.playing = false;
+    g.run = {};
     g.skinnedDraws = 0;
     g.rigidDraws = 0;
 }
@@ -992,32 +1287,34 @@ void buildBase() {
 /// Which of each draw's uniforms the clips in State::clips drive: one plan per MODL material,
 /// shared by its draws (passes), and which uniforms of a draw take what of its frame. Run when
 /// the draws are built and again when the clips are replaced (set_model_clips).
-void bindClipMaterials() {
-    g.clipMats.clear();
-    for (Draw& d : g.draws) {
+void bindClipMaterials(std::vector<Draw>& draws, int part, const std::unordered_map<uint32_t, State::ClipSource>& sources,
+                       const std::vector<std::vector<ModelUvAnimCPU>>& clipUvs, const std::vector<std::vector<ModelMatConstAnimCPU>>& clipConsts,
+                       int restClip, std::vector<State::ClipMat>& clipMats) {
+    clipMats.clear();
+    for (Draw& d : draws) {
         d.clipMat = -1;
         d.vsClip.clear();
         d.psClip.clear();
-        if (d.part != 0) continue;   // an equipped item: the clips and the plans are the model's
-        const auto src = g.clipSources.find(d.materialIndex);
-        if (src == g.clipSources.end()) continue;
+        if (d.part != part) continue;   // an equipped item: the clips and the plans are the model's
+        const auto src = sources.find(d.materialIndex);
+        if (src == sources.end()) continue;
         const State::ClipSource& mat = src->second;
-        if (castlemist::extract::material_has_clip_anims(g.clipUvs, g.clipConsts, mat.materialId, mat.bindings)) {
-            for (size_t ci = 0; ci < g.clipMats.size(); ++ci)
-                if (g.clipMats[ci].materialIndex == d.materialIndex) { d.clipMat = (int)ci; break; }
+        if (castlemist::extract::material_has_clip_anims(clipUvs, clipConsts, mat.materialId, mat.bindings)) {
+            for (size_t ci = 0; ci < clipMats.size(); ++ci)
+                if (clipMats[ci].materialIndex == d.materialIndex) { d.clipMat = (int)ci; break; }
             if (d.clipMat < 0) {
                 State::ClipMat cm;
                 cm.materialIndex = d.materialIndex;
-                cm.plan = castlemist::extract::build_clip_material_plan(g.clipUvs, g.clipConsts, g.restClip,
+                cm.plan = castlemist::extract::build_clip_material_plan(clipUvs, clipConsts, restClip,
                                                                        mat.materialId, mat.bindings);
                 if (cm.plan.animated()) {
-                    d.clipMat = (int)g.clipMats.size();
-                    g.clipMats.push_back(std::move(cm));
+                    d.clipMat = (int)clipMats.size();
+                    clipMats.push_back(std::move(cm));
                 }
             }
         }
         if (d.clipMat >= 0) {
-            const castlemist::extract::ClipMaterialPlan& plan = g.clipMats[(size_t)d.clipMat].plan;
+            const castlemist::extract::ClipMaterialPlan& plan = clipMats[(size_t)d.clipMat].plan;
             std::vector<std::string> constNames;   // decoded once per draw, by frame index
             for (const auto& c : plan.rest.consts) constNames.push_back(tokenDecode32(c.token));
             auto codes = [&](const std::vector<BgfxBlobUniform>& us, std::vector<int16_t>& out) {
@@ -1071,15 +1368,52 @@ void buildWorld() {
     bx::mtxMul(g.world, g.base, spin);
 }
 
+/// One texel as it is: a near and a far depth must not blend.
+constexpr uint64_t kExactTexel = BGFX_SAMPLER_POINT | BGFX_SAMPLER_UVW_CLAMP;
+
+/// The pass that turns the copy's depth buffer into what role 35 reads. The device's, shared by
+/// every surface; made with the first ensureDepthTarget().
+struct DepthPass {
+    bgfx::ProgramHandle program = BGFX_INVALID_HANDLE;
+    bgfx::ProgramHandle stands = BGFX_INVALID_HANDLE;   ///< PSStands
+    bgfx::UniformHandle sampler = BGFX_INVALID_HANDLE, planes = BGFX_INVALID_HANDLE, ground = BGFX_INVALID_HANDLE;
+    bool tried = false;
+
+    bool make() {
+        if (!tried) {
+            tried = true;
+            const char* const hlsl = castlemist::render::shaders::kPost;
+            sampler = bgfx::createUniform("s_depthBuffer", bgfx::UniformType::Sampler);
+            planes = bgfx::createUniform("u_depthPlanes", bgfx::UniformType::Vec4);
+            ground = bgfx::createUniform("u_depthGround", bgfx::UniformType::Vec4);
+            program = own_program(own_shader(hlsl, "VSPost", true, {}),
+                                  own_shader(hlsl, "PSDepth", false, {{"u_depthPlanes", bgfx::UniformType::Vec4, 0}, {"u_depthGround", bgfx::UniformType::Vec4, 16}}));
+            stands = own_program(own_shader(hlsl, "VSPost", true, {}), own_shader(hlsl, "PSStands", false, {{"u_depthGround", bgfx::UniformType::Vec4, 16}}));
+        }
+        return bgfx::isValid(program) && bgfx::isValid(sampler) && bgfx::isValid(planes) && bgfx::isValid(ground);
+    }
+    void release() {
+        if (bgfx::isValid(program)) bgfx::destroy(program);
+        if (bgfx::isValid(stands)) bgfx::destroy(stands);
+        if (bgfx::isValid(sampler)) bgfx::destroy(sampler);
+        if (bgfx::isValid(planes)) bgfx::destroy(planes);
+        if (bgfx::isValid(ground)) bgfx::destroy(ground);
+        *this = {};
+    }
+};
+DepthPass g_depthPass;
+
 void destroySceneTarget() {
     if (bgfx::isValid(g.sceneFb)) bgfx::destroy(g.sceneFb);
-    g.sceneFb = BGFX_INVALID_HANDLE;
-    g.sceneTex = BGFX_INVALID_HANDLE;
+    if (bgfx::isValid(g.depthFb)) bgfx::destroy(g.depthFb);
+    g.sceneFb = g.depthFb = BGFX_INVALID_HANDLE;
+    g.sceneTex = g.sceneDepthTex = g.depthTex = BGFX_INVALID_HANDLE;
     g.sceneW = g.sceneH = 0;
+    g.depthTried = false;
 }
 
 /// The scene copy's target at the surface's size. False when it cannot be made: the glass then
-/// keeps its grey stand-in. A size that failed is not tried again on every frame.
+/// keeps its grey stand-in, and the soft edges their far one. A size that failed is not tried again on every frame.
 bool ensureSceneTarget() {
     if (g.sceneW == g.width && g.sceneH == g.height) return bgfx::isValid(g.sceneFb);
     destroySceneTarget();
@@ -1089,7 +1423,7 @@ bool ensureSceneTarget() {
     bgfx::TextureHandle tex[2] = {
         bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::RGBA8,
                               BGFX_TEXTURE_RT | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP),
-        bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_WRITE_ONLY)};
+        bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT | kExactTexel)};
     if (bgfx::isValid(tex[0]) && bgfx::isValid(tex[1])) g.sceneFb = bgfx::createFrameBuffer(2, tex, true);
     if (!bgfx::isValid(g.sceneFb)) {
         for (bgfx::TextureHandle t : tex)
@@ -1098,6 +1432,25 @@ bool ensureSceneTarget() {
         return false;
     }
     g.sceneTex = tex[0];
+    g.sceneDepthTex = tex[1];
+    return true;
+}
+
+/// What role 35 reads, at the size of the scene copy that ensureSceneTarget() made. False when it
+/// cannot be made: the soft edges keep their far stand-in.
+bool ensureDepthTarget() {
+    if (g.depthTried) return bgfx::isValid(g.depthFb);
+    g.depthTried = true;
+    if (!g_depthPass.make()) return false;
+    bgfx::TextureHandle tex = bgfx::createTexture2D(uint16_t(g.sceneW), uint16_t(g.sceneH), false, 1, bgfx::TextureFormat::R32F,
+                                                    BGFX_TEXTURE_RT | kExactTexel);
+    if (bgfx::isValid(tex)) g.depthFb = bgfx::createFrameBuffer(1, &tex, true);
+    if (!bgfx::isValid(g.depthFb)) {
+        if (bgfx::isValid(tex)) bgfx::destroy(tex);
+        std::fprintf(stderr, "[gw2bgfx] no %dx%d scene depth: soft edges are hard\n", g.sceneW, g.sceneH);
+        return false;
+    }
+    g.depthTex = tex;
     return true;
 }
 
@@ -1172,7 +1525,7 @@ bool initialize(HWND target_window) {
     bgfx::setViewClear(kSceneCopyView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, kClearColour & 0xffffff00u, 1.0f, 0);
     bgfx::setViewMode(kSceneCopyView, bgfx::ViewMode::Sequential);
     {
-        const bgfx::ViewId order[] = {kSceneCopyView, 0, kBakeView, kBakeBlitView};
+        const bgfx::ViewId order[] = {kSceneCopyView, kSceneDepthView, 0, kBakeView, kBakeBlitView};
         bgfx::setViewOrder(0, uint16_t(std::size(order)), order);
     }
     g.pinnedTime = -1.0f;   // a pin from an earlier initialize does not outlive its shutdown
@@ -1190,6 +1543,12 @@ bool initialize(HWND target_window) {
         const bgfx::Memory* mem = bgfx::alloc(4);
         mem->data[0] = mem->data[1] = mem->data[2] = 255; mem->data[3] = 255;
         g.texWhite = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, mem);
+
+        const uint8_t bareColour[4] = {110, 110, 110, 128}, bareNormal[4] = {128, 128, 255, 255};
+        g.texBareColour = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(bareColour, 4));
+        g.texBareNormal = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(bareNormal, 4));
+        const uint8_t clear[4] = {0, 0, 0, 0};
+        g.texClear = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(clear, 4));
 
         const bgfx::Memory* cube = bgfx::alloc(6 * 4);
         for (int f = 0; f < 6; ++f) {
@@ -1218,7 +1577,7 @@ bool initialize(HWND target_window) {
         const uint8_t noSpec[4] = {64, 64, 64, 0};
         g.texLightNoSpec = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0,
                                                  bgfx::copy(noSpec, sizeof noSpec));
-        const float farDepth = 1.0e6f;
+        const float farDepth = kFarSceneDepth;
         g.texFarDepth = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::R32F, 0,
                                               bgfx::copy(&farDepth, sizeof farDepth));
     }
@@ -1239,12 +1598,16 @@ void shutdown() {
     destroyDraws();
     g.effects.shutdown();
     destroySceneTarget();
+    g_depthPass.release();
     if (bgfx::isValid(g.texWhite)) bgfx::destroy(g.texWhite);
+    if (bgfx::isValid(g.texBareColour)) bgfx::destroy(g.texBareColour);
+    if (bgfx::isValid(g.texBareNormal)) bgfx::destroy(g.texBareNormal);
+    if (bgfx::isValid(g.texClear)) bgfx::destroy(g.texClear);
     if (bgfx::isValid(g.texCube)) bgfx::destroy(g.texCube);
     if (bgfx::isValid(g.texLightBuf)) bgfx::destroy(g.texLightBuf);
     if (bgfx::isValid(g.texLightNoSpec)) bgfx::destroy(g.texLightNoSpec);
     if (bgfx::isValid(g.texFarDepth)) bgfx::destroy(g.texFarDepth);
-    g.texWhite = BGFX_INVALID_HANDLE;
+    g.texWhite = g.texBareColour = g.texBareNormal = g.texClear = BGFX_INVALID_HANDLE;
     g.texCube = BGFX_INVALID_HANDLE;
     g.texLightBuf = BGFX_INVALID_HANDLE;
     g.texLightNoSpec = BGFX_INVALID_HANDLE;
@@ -1271,7 +1634,53 @@ bool on_resize(int width, int height) {
     g.width = width;
     g.height = height;
     g.sizeDirty = true;
+    if (g.portraitStill) g.halfTan = castlemist::render::portrait_half_tan(float(width) / float(height));
     return true;
+}
+
+void place_portrait(const castlemist::extract::PortraitCamera& c) {
+    if (!g.inited) return;
+    const float* const axes[3] = {c.right, c.up, c.look};
+    float turned[16];   // the model's axes as the picture's: what base and rot make together
+    bx::mtxIdentity(turned);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) turned[row * 4 + col] = axes[col][row];
+    float unbase[16];
+    bx::mtxTranspose(unbase, g.base);   // a turn: this is its way back
+    bx::mtxMul(g.rot, unbase, turned);
+    const bx::Vec3 at(c.eye[0] + c.look[0] * c.distance, c.eye[1] + c.look[1] * c.distance, c.eye[2] + c.look[2] * c.distance);
+    const bx::Vec3 based = bx::mul(at, g.base);
+    const bx::Vec3 off = bx::mul(bx::Vec3(based.x - g.centre[0], based.y - g.centre[1], based.z - g.centre[2]), g.rot);
+    g.look[0] = off.x;
+    g.look[1] = off.y;
+    g.look[2] = off.z;
+    g.distMul = c.distance / g.radius;
+    g.halfTan = castlemist::render::portrait_half_tan(float(g.width) / float(std::max(1, g.height)));
+    g.shiftY = 0.0f;
+    g.portrait = castlemist::render::portrait_light(c);
+    g.portraitStill = true;
+    buildWorld();
+}
+
+bool at_portrait() { return g.inited && g.portraitStill; }
+
+std::optional<PortraitNow> portrait() {
+    if (!g.inited || !g.portrait.on) return std::nullopt;
+    PortraitNow now;
+    now.light = g.portrait;
+    float turned[16], back[16], unbase[16];
+    bx::mtxMul(turned, g.base, g.rot);
+    bx::mtxTranspose(back, turned);
+    bx::mtxTranspose(unbase, g.base);
+    float* const axes[3] = {now.camera.right, now.camera.up, now.camera.look};
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) axes[col][row] = turned[row * 4 + col];
+    const bx::Vec3 at = bx::mul(bx::Vec3(g.look[0], g.look[1], g.look[2]), back);
+    const bx::Vec3 centre = bx::mul(bx::Vec3(g.centre[0], g.centre[1], g.centre[2]), unbase);
+    const float to[3] = {at.x + centre.x, at.y + centre.y, at.z + centre.z};
+    now.camera.distance = g.distMul * g.radius;
+    for (int i = 0; i < 3; ++i) now.camera.eye[i] = to[i] - now.camera.look[i] * now.camera.distance;
+    return now;
 }
 
 void clear_model() {
@@ -1293,12 +1702,36 @@ void orbit(float d_yaw, float d_pitch) {
     bx::mtxMul(inc, ry, rx);
     bx::mtxMul(out, g.rot, inc);
     std::memcpy(g.rot, out, sizeof(out));
+    const bx::Vec3 look = bx::mul(bx::Vec3(g.look[0], g.look[1], g.look[2]), inc);   // about the point looked at
+    g.look[0] = look.x;
+    g.look[1] = look.y;
+    g.look[2] = look.z;
+    g.portraitStill = false;
     buildWorld();
 }
 
-void zoom(float factor) { g.distMul = std::clamp(g.distMul * factor, 0.2f, 20.0f); }
+void zoom(float factor) {
+    g.portraitStill = false;
+    g.distMul = std::clamp(g.distMul * factor, std::min(0.2f, g.distMul), 20.0f);   // a portrait may start nearer
+}
+
+void place_character(const castlemist::render::CharacterPlace& p) {
+    if (!g.inited) return;
+    g.ownLens();
+    bx::mtxRotateY(g.rot, -p.turn);   // this view turns the other way than castlemist::render's (chooseStartView)
+    const bx::Vec3 at = bx::mul(bx::Vec3(0.0f, 0.0f, -p.level), g.base);
+    const bx::Vec3 off = bx::mul(bx::Vec3(at.x - g.centre[0], at.y - g.centre[1], at.z - g.centre[2]), g.rot);
+    g.look[0] = off.x;
+    g.look[1] = off.y;
+    g.look[2] = off.z;
+    g.distMul = p.distance / g.radius;
+    g.halfTan = p.half_tan();
+    g.shiftY = p.shift();
+    buildWorld();
+}
 
 void reset_view() {
+    g.ownLens();
     std::memcpy(g.rot, g.startRot, sizeof g.rot);
     g.distMul = 3.0f;
     buildWorld();
@@ -1312,6 +1745,7 @@ ViewTurn view_turn() {
 }
 
 void set_view_turn(const ViewTurn& turn) {
+    g.ownLens();
     std::memcpy(g.rot, turn.rot, sizeof g.rot);
     g.distMul = turn.distance;
     buildWorld();
@@ -1350,6 +1784,8 @@ const char* animation_name(int i) {
 float animation_duration(int i) {
     return (i >= 0 && i < (int)g.clips.size()) ? g.clips[i].duration : 0.0f;
 }
+uint64_t animation_token(int i) { return (i >= 0 && i < (int)g.clipToken.size()) ? g.clipToken[i] : 0u; }
+float animation_move_speed(int i) { return (i >= 0 && i < (int)g.clipMove.size()) ? g.clipMove[i] : 0.0f; }
 uint32_t animation_bank_file(int i) {
     return (i >= 0 && i < (int)g.clipBank.size()) ? g.clipBank[i] : 0u;
 }
@@ -1360,16 +1796,38 @@ const std::string& malformed_clip_message(int i) {
 }
 int current_animation() { return g.clipIndex; }
 
-void set_animation(int clip_index) {
-    if (clip_index < -1 || clip_index >= (int)g.clips.size()) clip_index = -1;
+/// The next picture has the swinging parts at rest.
+static void stillSprings() {
+    g.springState.clear();
+    for (Part& p : g.parts) p.springState.clear();
+}
+
+/// The clip on show; @p clip_index is a clip of the model, or -1.
+static void showClip(int clip_index) {
+    if (!g.playing && clip_index != g.clipIndex) stillSprings();   // a still pose: hanging
     g.clipIndex = clip_index;
-    g.animTime = 0.0f;
-    g.lastTickMs = GetTickCount64();
     // Cache the clip's track lookup here rather than in render(): a 400-track rig
     // would otherwise rehash every track name on every frame.
     g.trackByName.clear();
     if (clip_index >= 0) g.trackByName = castlemist::granny::trackIndexByName(g.clips[clip_index]);
 }
+
+void set_animation(int clip_index) {
+    if (clip_index < -1 || clip_index >= (int)g.clips.size()) clip_index = -1;
+    g.handPose.clear();
+    g.run = {};
+    g.animTime = 0.0f;
+    g.lastTickMs = clockMs();
+    showClip(clip_index);
+}
+
+void play_clip_run(const castlemist::render::ClipRun& run) {
+    set_animation(run.on() ? run.clips.front() : -1);
+    if (g.clipIndex < 0) return;
+    g.run = run;
+    set_playing(true);
+}
+const castlemist::render::ClipRun& clip_run() { return g.run; }
 
 void set_model_clips(const ModelPreview& model) {
     if (g.draws.empty()) return;
@@ -1378,6 +1836,11 @@ void set_model_clips(const ModelPreview& model) {
     g.clipUvs = model.animClipUvs;
     g.clipConsts = model.animClipConsts;
     g.clipBank = model.animClipBank;
+    g.clipToken = model.animClipTokens;
+    g.clipMove = model.animClipMoveSpeed;
+    g.groundPass.set_model(g.clips, g.clipMove);
+    g.clipAims = model.animClipAims;
+    g.stand.set_clips(model.rigProps, model.animClipTokens, model.animClips);
     g.clipUvs.resize(n);
     g.clipConsts.resize(n);
     g.clipBank.resize(n);
@@ -1387,18 +1850,38 @@ void set_model_clips(const ModelPreview& model) {
                                              g.clips.size(), [](size_t i) { return g.clips[i].name; }));
     g.playing = false;
     set_animation(-1);
-    bindClipMaterials();
+    bindClipMaterials(g.draws, 0, g.clipSources, g.clipUvs, g.clipConsts, g.restClip, g.clipMats);
     for (Draw& d : g.draws) refreshTimeMoves(d);
 }
 
-void set_anim_time(float seconds) { g.animTime = seconds; }
+void set_anim_time(float seconds) {
+    if (seconds != g.animTime) g.handPose.clear();
+    if (!g.playing && seconds != g.animTime) stillSprings();   // a held frame: hanging, and it holds
+    g.animTime = seconds;
+}
+void set_hand_pose(std::vector<castlemist::granny::PoseXform> pose) { g.handPose = std::move(pose); }
+void begin_pose_mix(castlemist::granny::PoseMixer::Clips clips,
+                    std::shared_ptr<const std::vector<castlemist::extract::ClipVisTracks>> parts) {
+    g.mix.begin(std::move(clips));
+    g.vis.begin_mix(std::move(parts));
+}
+void set_pose_mix(const std::vector<castlemist::granny::MixLayer>& layers, float yaw, float pitch, float roll) {
+    g.vis.set_mix(castlemist::extract::clip_shares(layers));
+    if (!g.poseBones.empty()) g.mix.update(g.poseBones, layers, yaw, pitch, roll);
+}
+void end_pose_mix() {
+    g.mix.end();
+    g.vis.begin_mix(nullptr);
+}
+void set_ground_offset(float x, float y) { g.groundPass.come(x, y); }
 float anim_time() { return g.animTime; }
 
 void set_playing(bool playing) {
+    if (playing) g.handPose.clear();
     g.playing = playing;
     // Reset the clock on every transition, so a pause does not bank elapsed wall
     // time and jump the pose forward when playback resumes.
-    g.lastTickMs = GetTickCount64();
+    g.lastTickMs = clockMs();
 }
 bool is_playing() { return g.playing; }
 
@@ -1407,9 +1890,19 @@ float playback_speed() { return g.speed; }
 
 void set_part_shown(uint32_t slot, bool on) { g.vis.pick_slot(slot, on); }
 void reset_parts() { g.vis.clear_picks(); }
+bool has_clip_shapes() { return g.shapes.any(); }
+void hold_shape(const std::string& name, float weight) { g.shapes.hold(name, weight); }
+void release_shapes() { g.shapes.release(); }
+float shape_weight(const std::string& name) { return g.shapes.weight(name); }
+/// A far copy that the Parts list has ticked on.
+static bool tickedOn(const Draw& d) {
+    return d.part == 0 && g.vis.far_copy(d.meshIndex) && g.vis.ticked_on(d.meshIndex);
+}
 int part_state(uint32_t slot) {
     for (const Draw& d : g.draws)
-        if (!d.hidden && d.part == 0 && d.meshIndex < g.vis.size() && g.vis.slot(d.meshIndex) == slot) return g.vis.shown(d.meshIndex) ? 1 : 0;
+        if (d.part == 0 && d.meshIndex < g.vis.size() && g.vis.slot(d.meshIndex) == slot &&
+            (!d.hidden || g.vis.far_copy(d.meshIndex)))
+            return (d.hidden ? tickedOn(d) : g.vis.shown(d.meshIndex)) ? 1 : 0;
     return -1;
 }
 
@@ -1422,7 +1915,7 @@ bool clip_moves_materials(int clip) {
 
 bool is_animating() {
     return g.playing && g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size() &&
-           (!g.poseBones.empty() || clip_moves_materials(g.clipIndex) ||
+           (g.run.more() || !g.poseBones.empty() || clip_moves_materials(g.clipIndex) || g.shapes.moved_by(g.clips[g.clipIndex]) ||
             g.vis.clip_toggles(g.clipIndex, g.clips[g.clipIndex].duration, g.effects.any()));
 }
 
@@ -1431,20 +1924,105 @@ bool set_effects(const ModelPreview& model) {
     g.effectsTickMs = 0;
     return g.effects.set(model, g.poseBones.size(), [](size_t i) { return g.poseBones[i].name; });
 }
+void set_aim_rig(const ModelPreview& model) {
+    if (g.draws.empty() || model.joints.size() != g.poseBones.size()) return;
+    std::vector<uint64_t> joints;
+    std::vector<int> parents;
+    for (const castlemist::granny::PoseBone& b : g.poseBones) {
+        joints.push_back(mdl::tokenizeBoneName(b.name));
+        parents.push_back(b.parent);
+    }
+    g.aim.set_rig(model.aimSettings, joints, std::move(parents));
+    g.clipAims = model.animClipAims;
+    g.aimTickMs = 0;
+    g.stand.set_rig(model.rigProps, model.aimSettings, g.poseBones);
+    g.stand.set_clips(model.rigProps, model.animClipTokens, model.animClips);
+}
+void set_ground(const castlemist::extract::SlopedGround& ground) { g.stand.set_ground(ground); }
+bool can_stand_on_ground() { return g.stand.can_stand(); }
+/// One step of the feet on the ground, with g.pose as this frame has it.
+static void standOnGround(int clip) {
+    const double now = clockMs();
+    const float seconds = g.standTickMs > 0 ? std::min(float((now - g.standTickMs) * 0.001), 0.05f) : 0.0f;
+    g.standTickMs = now;
+    g.stand.step(g.pose, clip, g.animTime, g.playing, seconds, g.pinnedTime >= 0.0f);
+    g.stand.apply(g.pose);
+}
+void set_look_at_camera(bool on, bool at_once) {
+    if (at_once) g.aimAtOnce = true;
+    g.aim.set_on(on);
+}
+/// A bone of the model or of an item swings, or could: the switch is on.
+static bool swings() {
+    return castlemist::render::springs_swing() &&
+           (g.springs.any() || std::any_of(g.parts.begin(), g.parts.end(), [](const Part& p) { return p.springs.any(); }));
+}
+static bool swinging() {
+    return swings() && (g.springState.moving() || std::any_of(g.parts.begin(), g.parts.end(), [](const Part& p) { return p.springState.moving(); }));
+}
+/// The seconds of this frame the bones swing on.
+static float swingSeconds() {
+    const double now = clockMs();
+    // At rest nothing was drawn: that wait was no time to swing in.
+    float seconds = swinging() && g.springTickMs > 0 ? float((now - g.springTickMs) * 0.001) : 1.0f / 60;
+    g.springTickMs = now;
+    return g.pinnedTime >= 0.0f ? 0.0f : g.playing ? seconds * g.speed : seconds;
+}
+/// Moves the swinging bones of @p pose on by the frame's time and lays them over it.
+static void swing(const castlemist::extract::SpringRig& rig, castlemist::extract::SpringState& state,
+                  std::vector<castlemist::granny::PoseXform>& pose, const castlemist::extract::SpringFrame& frame) {
+    if (!castlemist::render::springs_swing() || !rig.any()) return state.clear();
+    if (rig.advance(state, pose, frame) && g.pinnedTime >= 0.0f) {   // the clock stands still: hanging, the same on every run
+        state.clear();
+        rig.advance(state, pose, frame);
+    }
+    rig.apply(state, pose);
+}
+/// Turns g.pose, this frame's, toward the camera at @p eye.
+static void lookAtCamera(const float eye[3], bool clipOn) {
+    const double now = clockMs();
+    const float seconds = g.aimTickMs > 0 && g.pinnedTime < 0.0f ? std::min(float((now - g.aimTickMs) * 0.001), 0.05f) : 0.0f;
+    g.aimTickMs = now;
+    float back[16];
+    bx::mtxInverse(back, g.world);
+    const bx::Vec3 target = bx::mul(bx::Vec3(eye[0], eye[1], eye[2]), back);
+    const uint64_t asked = clipOn && (size_t)g.clipIndex < g.clipAims.size() ? g.clipAims[(size_t)g.clipIndex] : 0;
+    if (std::exchange(g.aimAtOnce, false)) g.aim.settle(g.pose, &target.x, asked);
+    else g.aim.advance(g.pose, &target.x, asked, seconds);
+    g.aim.apply(g.pose);
+}
 void set_show_effects(bool on) {
     g.showEffects = on;
     g.effectsTickMs = 0;
 }
 size_t effect_sprites() { return g.effectSprites; }
 bool effect_origin(size_t emitter, float out[3]) { return g.effects.origin(emitter, out); }
-/// Not drawn: a LOD stand-in over the full-detail geosets, a draw hidden by hand
+/// Whether part @p i is a back item under a shield or a weapon that hangs on the middle of the back. The game does not
+/// draw it then; a cape hangs from no bone and stays. The Ripper's rule too.
+static bool underShield(int i) {
+    if (i < 1 || i >= (int)g.parts.size() || g.parts[(size_t)i].slot != (int)castlemist::render::character::Slot::Back || g.parts[(size_t)i].socket < 0) return false;
+    for (size_t p = 1; p < g.parts.size(); ++p)
+        if ((int)p != i && g.parts[p].socket == g.parts[(size_t)i].socket &&
+            std::any_of(g.draws.begin(), g.draws.end(), [&](const Draw& d) { return d.part == (int)p && !d.userHidden; }))
+            return true;
+    return false;
+}
+/// Not drawn: a back item under a shield, a LOD stand-in over the full-detail geosets, a draw hidden by hand
 /// (set_draw_user_hidden), and, of the model itself (part 0), a mesh the clip hides at
 /// the playhead or the user hid. An equipped item's meshes are no meshes of that list.
 static bool drawShown(const Draw& d) {
-    return !d.hidden && !d.userHidden && (d.part != 0 || g.vis.shown(d.meshIndex));
+    return (!d.hidden || tickedOn(d)) && !d.userHidden && (d.part != 0 || g.vis.shown(d.meshIndex)) && !underShield(d.part);
 }
+/// A part of a plant the wind moves. Under a pose, one with several bones follows those alone.
+static bool swaying(const Draw& d) { return d.sway && castlemist::render::plants_in_wind() && !(d.skinned && g.rigPosed); }
+/// A plant sways, with nothing paused.
+static bool plantsMoving() {
+    return g.pinnedTime < 0.0f && (g.playing || g.clipIndex < 0) &&
+           std::any_of(g.draws.begin(), g.draws.end(), [](const Draw& d) { return swaying(d) && drawShown(d); });
+}
+static bool wornMoving() { return g.worn && (g.worn->play.moving() || g.worn->trail.any() || g.worn->glowing != g.inCombat); }
 bool moves_by_itself() {
-    if (is_animating() || (g.showEffects && g.effects.moving(g.vis))) return true;
+    if (is_animating() || wornMoving() || (g.riders && g.riders->stage->moves_alone()) || g.aim.moving() || g.stand.moving() || swinging() || plantsMoving() || (g.showEffects && g.effects.moving(g.vis))) return true;
     if (g.pinnedTime >= 0.0f) return false;   // the clock stands still
     if (std::exchange(g.clipFramesMoved, false))
         for (Draw& d : g.draws)
@@ -1456,6 +2034,10 @@ const std::string& last_status() { return g.status; }
 
 // texByFileId keys of the set_atlas_textures() stand-ins; no real fileId uses them.
 constexpr uint32_t kAtlasDiffuseKey = 0xFFFFFFF0u, kAtlasNormalKey = 0xFFFFFFF1u;
+// The character's glow mask (set_character_glow).
+constexpr uint32_t kGlowMaskKey = 0xFFFFFFF2u;
+// The guild emblem (set_character_emblem).
+constexpr uint32_t kEmblemKey = 0xFFFFFFF3u;
 
 /// An RGBA8 image and every smaller level of it.
 static std::vector<std::vector<uint8_t>> mipLevels(const ModelTextureCPU& src) {
@@ -1475,6 +2057,26 @@ static void uploadLevels(bgfx::TextureHandle h, int width, int height, const std
 }
 
 // Fills every level of a mipped RGBA8 texture from level-0 pixels.
+void uploadWithMips(bgfx::TextureHandle h, const ModelTextureCPU& src);
+
+/// State::glowMask, or one as large that glows nowhere, so a later one can go into its texture.
+ModelTextureCPU glowMaskOrBlack() {
+    if (g.glowMask) return *g.glowMask;
+    ModelTextureCPU t;
+    t.width = t.height = kGlowMaskSide;
+    t.rgba.assign((size_t)t.width * t.height * 4, 0);
+    return t;
+}
+
+/// State::emblem, or a clear one as large, so a later one can go into its texture.
+ModelTextureCPU emblemOrClear() {
+    ModelTextureCPU t;
+    t.width = t.height = kEmblemSide;
+    if (g.emblem) t.rgba = *g.emblem;
+    t.rgba.resize((size_t)kEmblemSide * kEmblemSide * 4, 0);
+    return t;
+}
+
 void uploadWithMips(bgfx::TextureHandle h, const ModelTextureCPU& src) {
     uploadLevels(h, src.width, src.height, mipLevels(src));
 }
@@ -1507,18 +2109,30 @@ namespace {
 void rebuildDrawOrder() {
     std::vector<uint8_t> rank;
     std::vector<uint32_t> program;
-    std::set<std::pair<int, uint32_t>> glassMeshes;   // part and mesh: each part counts its own from 0
-    for (const Draw& d : g.draws)
+    std::set<std::pair<int, uint32_t>> glassMeshes, softMeshes;   // part and mesh: each part counts its own from 0
+    for (const Draw& d : g.draws) {
         if (d.sceneSlot >= 0) glassMeshes.insert({d.part, d.meshIndex});
-    for (Draw& d : g.draws) {
+        if (d.depthSlot >= 0) softMeshes.insert({d.part, d.meshIndex});
+    }
+    g.readsDepth = !softMeshes.empty();
+    // By slot, not by which piece was put on last: a see-through one is drawn over what is there, and the same
+    // clothes are to look the same whatever came on or off before.
+    std::vector<uint32_t> by_slot(g.draws.size());
+    std::iota(by_slot.begin(), by_slot.end(), 0u);
+    const auto slot_of = [](const Draw& d) { return d.part > 0 && d.part < (int)g.parts.size() ? g.parts[(size_t)d.part].slot : -1; };
+    std::stable_sort(by_slot.begin(), by_slot.end(), [&](uint32_t a, uint32_t b) { return slot_of(g.draws[a]) < slot_of(g.draws[b]); });
+    for (const uint32_t at : by_slot) {
+        Draw& d = g.draws[at];
         const uint8_t blend = castlemist::render::gw2bgfx_blend_rank(
             (uint8_t)((d.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT),
             (uint8_t)((d.state & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT));
         rank.push_back(castlemist::render::gw2bgfx_order_rank(blend, d.sceneSlot >= 0));
         program.push_back(d.program.idx);
         d.inSceneCopy = castlemist::render::gw2bgfx_opaque_rank(blend) && !glassMeshes.count({d.part, d.meshIndex});
+        d.laysDepth = d.inSceneCopy && !softMeshes.count({d.part, d.meshIndex});
     }
     g.drawOrder = castlemist::render::gw2bgfx_draw_order(rank, program);
+    for (uint32_t& at : g.drawOrder) at = by_slot[at];
 }
 
 /// A model's clips, decoded (State::clips and what is parallel to it).
@@ -1527,6 +2141,8 @@ struct Clips {
     std::vector<std::vector<ModelUvAnimCPU>> uvs;
     std::vector<std::vector<ModelMatConstAnimCPU>> consts;
     std::vector<uint32_t> bank;
+    std::vector<uint64_t> token;
+    std::vector<float> move;
     std::vector<std::string> faults;
     std::vector<castlemist::extract::ClipVisTracks> vis;
     int rest = -1;
@@ -1549,11 +2165,12 @@ void followAnimBanks(Gw2Dat& dat, const nlohmann::json& tpl, mdl::Model& model) 
 
 /// Follows @p model's animation banks and decodes its clips (with their material tracks,
 /// banks and faults), as set_model() describes: only when it is @p rigged, or when a clip
-/// moves a material. Touches no view.
+/// moves a material or a blend shape. Touches no view.
 Clips readClips(Gw2Dat& dat, const nlohmann::json& tpl, mdl::Model& model, bool rigged) {
     Clips out;
     if (rigged || !model.anim.imports.empty()) followAnimBanks(dat, tpl, model);
-    if (rigged || castlemist::extract::clips_touch_materials(model.anim.clips)) {
+    if (rigged || castlemist::extract::clips_touch_materials(model.anim.clips) ||
+        castlemist::extract::clips_touch_shapes(model.anim.clips)) {
         // granny::decodeClips is the decode ModelPreview uses too (decodeClip per
         // clip, malformed ones split out), so the playable list and its order are
         // the same in both views. A malformed clip is not dropped silently: its
@@ -1568,6 +2185,8 @@ Clips readClips(Gw2Dat& dat, const nlohmann::json& tpl, mdl::Model& model, bool 
             out.consts.push_back(std::move(consts));
             out.clips.push_back(std::move(decoded.playable[i]));
             out.bank.push_back(src.bankFileId);
+            out.token.push_back(src.token);
+            out.move.push_back(src.moveSpeed);
             castlemist::extract::ClipVisTracks vis;
             for (const auto& track : src.visTracks) vis.emplace_back(track.bone, track.keys);
             out.vis.push_back(std::move(vis));
@@ -1587,12 +2206,71 @@ void takeClips(Clips&& from, const std::vector<mdl::GeosetRaw>& geosets) {
     g.clipUvs = std::move(from.uvs);
     g.clipConsts = std::move(from.consts);
     g.clipBank = std::move(from.bank);
+    g.clipToken = std::move(from.token);
+    g.clipMove = std::move(from.move);
+    g.groundPass.set_model(g.clips, g.clipMove);
     g.clipFaults = std::move(from.faults);
     g.restClip = from.rest;
     g.vis.set_clips(std::move(from.vis), from.restVis);
     for (size_t gi = 0; gi < geosets.size(); ++gi)
         g.vis.add(geosets[gi].sourceIndex >= 0 ? (uint32_t)geosets[gi].sourceIndex : (uint32_t)gi, geosets[gi].visBone,
                     castlemist::extract::mesh_flags_lod_proxy(geosets[gi].flags));
+}
+
+/// The blend shapes of @p model for the draws of its @p geosets.
+void takeShapes(const mdl::Model& model, const std::vector<mdl::GeosetRaw>& geosets) {
+    std::vector<std::shared_ptr<const castlemist::extract::FileShapes>> found(geosets.size());
+    for (size_t gi = 0; gi < geosets.size(); ++gi)
+        for (const mdl::Mesh& mesh : model.meshes)
+            if (geosets[gi].sourceIndex >= 0 && mesh.sourceIndex == geosets[gi].sourceIndex && !mesh.morphTargets.empty() &&
+                mesh.vertexCount == geosets[gi].vertexCount) {
+                found[gi] = castlemist::extract::file_shapes(mesh);
+                break;
+            }
+    if (std::none_of(found.begin(), found.end(), [](const auto& s) { return s != nullptr; })) return;
+    for (size_t gi = 0; gi < geosets.size(); ++gi) {
+        const mdl::GeosetRaw& gs = geosets[gi];
+        State::ShapedMesh& m = g.shapedMeshes.emplace_back();
+        m.layout = grFvfBuildVertexLayout(gs.fvf);
+        const bool fits = found[gi] && grFvfStrideMatches(gs.fvf, m.layout) && (gs.fvf & (GR_FVF_POSITION | GR_FVF_POSITION4)) &&
+                          gs.vertexBytes.size() == (size_t)gs.vertexCount * m.layout.getStride() &&
+                          found[gi]->vertices.back() < gs.vertexCount;
+        g.shapes.add(fits ? found[gi] : nullptr);
+        if (!fits) continue;
+        m.at.stride = m.layout.getStride();
+        m.at.place = m.layout.getOffset(bgfx::Attrib::Position);
+        if (gs.fvf & GR_FVF_TANGENT_FRAME) m.at.packedFrame = m.layout.getOffset(bgfx::Attrib::Normal);
+        else if (gs.fvf & GR_FVF_NORMAL) m.at.normal = m.layout.getOffset(bgfx::Attrib::Normal);
+        m.rest = m.now = gs.vertexBytes;
+    }
+}
+
+/// Moves the shapes to where the clip (or the mix) has them at @p seconds; @p clip null: at rest.
+void updateShapes(const castlemist::granny::Anim* clip, float seconds) {
+    if (!g.shapes.any()) return;
+    g.shapeWeights.clear();
+    if (g.mix.on()) {
+        for (const castlemist::granny::MixLayer& l : g.mix.layers())
+            if (l.clip >= 0 && (size_t)l.clip < g.mix.clips().size()) g.shapeWeights.add(g.mix.clips()[(size_t)l.clip], l.time, l.weight);
+    } else if (clip) {
+        g.shapeWeights.add(*clip, seconds);
+    }
+    for (const size_t mi : g.shapes.update(g.shapeWeights)) {
+        State::ShapedMesh& m = g.shapedMeshes[mi];
+        const std::vector<uint32_t>& vertices = g.shapes.shapes(mi)->vertices;
+        const std::vector<castlemist::extract::ShapeOffset>& add = g.shapes.offsets(mi);
+        for (size_t i = 0; i < add.size(); ++i) {
+            const size_t at = (size_t)vertices[i] * m.at.stride;
+            std::memcpy(m.now.data() + at, m.rest.data() + at, m.at.stride);
+            castlemist::extract::shape_raw_vertex(m.now.data() + at, m.at, add[i]);
+        }
+        if (!bgfx::isValid(m.vb)) {   // out of buffer handles: it is drawn at rest
+            m.vb = bgfx::createDynamicVertexBuffer(bgfx::copy(m.now.data(), (uint32_t)m.now.size()), m.layout);
+            continue;
+        }
+        const size_t from = vertices.front() * m.at.stride, to = (vertices.back() + size_t{1}) * m.at.stride;
+        bgfx::update(m.vb, vertices.front(), bgfx::copy(m.now.data() + from, (uint32_t)(to - from)));
+    }
 }
 
 /// The atlas stand-in's texByFileId key for part @p partIndex: part 0's are the
@@ -1607,6 +2285,13 @@ void poseRow(const castlemist::granny::PoseXform& w, float out[16]) {
     const float m[16] = {w.lin[0], w.lin[3], w.lin[6], 0, w.lin[1], w.lin[4], w.lin[7], 0,
                          w.lin[2], w.lin[5], w.lin[8], 0, w.pos[0],  w.pos[1],  w.pos[2],  1};
     std::memcpy(out, m, sizeof m);
+}
+
+/// poseRow() the other way round.
+void setRow(castlemist::granny::PoseXform& w, const float m[16]) {
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) w.lin[c * 3 + r] = m[r * 4 + c];
+    for (int c = 0; c < 3; ++c) w.pos[c] = m[12 + c];
 }
 
 /// Moves a posed rig onto the character's shape (set_character_shape): each bone's own
@@ -1640,14 +2325,74 @@ void shapePose(const std::vector<castlemist::granny::PoseBone>& bones, const std
     }
 }
 
+/// The posed rig with its sockets where the worn pieces push them (native/bone_offset.hpp), for what hangs on
+/// them. Before the character's shape: the game adds the move to the bone's own place on its parent.
+void pushSockets(const std::vector<castlemist::granny::PoseBone>& bones, const std::vector<mdl::BoneOffset>& pushes,
+                 std::vector<castlemist::granny::PoseXform>& pose) {
+    std::vector<std::array<float, 16>> was(pose.size()), now(pose.size());
+    std::vector<char> moved(pose.size(), 0);
+    for (size_t i = 0; i < pose.size() && i < bones.size(); ++i) {
+        poseRow(pose[i], was[i].data());
+        now[i] = was[i];
+        const int p = bones[i].parent;
+        const bool child = p >= 0 && (size_t)p < i;
+        const mdl::BoneOffset* own = nullptr;
+        const uint64_t token = mdl::tokenizeBoneName(bones[i].name);
+        for (const mdl::BoneOffset& o : pushes)
+            if (o.bone == token) own = &o;
+        if (!own && !(child && moved[(size_t)p])) continue;
+        moved[i] = 1;
+        float place[16];
+        std::copy(was[i].begin(), was[i].end(), place);
+        if (child) {
+            float inv[16];
+            bx::mtxInverse(inv, was[(size_t)p].data());
+            bx::mtxMul(place, was[i].data(), inv);
+        }
+        if (own) {
+            // The turn as a matrix for row vectors: its rows are the turned axes.
+            const float *q = own->turn, x = q[0], y = q[1], z = q[2], w = q[3];
+            const float turn[16] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+                                    2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+                                    2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0, 0, 0, 0, 1};
+            const float at[3] = {place[12], place[13], place[14]};
+            place[12] = place[13] = place[14] = 0;
+            float turned[16];
+            bx::mtxMul(turned, turn, place);
+            for (int c = 0; c < 3; ++c) turned[12 + c] = at[c] + own->move[c];
+            std::copy(turned, turned + 16, place);
+        }
+        if (child) bx::mtxMul(now[i].data(), place, now[(size_t)p].data());
+        else std::copy(place, place + 16, now[i].begin());
+        setRow(pose[i], now[i].data());
+    }
+}
+
+/// @p sockets, made from the pose @p was, on the pose @p now: each goes along with its own bone.
+void carrySockets(const std::vector<castlemist::granny::PoseXform>& was, const std::vector<castlemist::granny::PoseXform>& now,
+                  std::vector<castlemist::granny::PoseXform>& sockets) {
+    for (size_t i = 0; i < sockets.size() && i < was.size() && i < now.size(); ++i) {
+        float from[16], to[16], at[16], back[16], change[16], out[16];
+        poseRow(was[i], from);
+        poseRow(now[i], to);
+        if (std::memcmp(from, to, sizeof from) == 0) continue;
+        poseRow(sockets[i], at);
+        bx::mtxInverse(back, from);
+        bx::mtxMul(change, back, to);
+        bx::mtxMul(out, at, change);
+        setRow(sockets[i], out);
+    }
+}
+
 /// A cloth mesh as the archive stores a geoset, so it goes the way of the others: the game's
 /// shaders, its own material, the rig's bones. @p bones: the token64 of each bone its vertices name.
 mdl::GeosetRaw geosetOf(const ModelMeshCPU& mesh, const std::vector<uint64_t>& bones) {
     mdl::GeosetRaw gs;
     gs.sourceIndex = mesh.sourceIndex;
     gs.visBone = mesh.visBone;
-    gs.fvf = GR_FVF_POSITION | GR_FVF_WEIGHTS | GR_FVF_GROUP | GR_FVF_NORMAL | GR_FVF_COLOR | GR_FVF_TANGENT |
-             GR_FVF_BITANGENT | GR_FVF_TEXCOORD_BITS;
+    // The frame in bytes, as the archive's skinned meshes have it: their vertex shader unpacks it
+    // whatever the format says, and plain floats would come out leaning (Draw::packedFrame).
+    gs.fvf = GR_FVF_POSITION | GR_FVF_WEIGHTS | GR_FVF_GROUP | GR_FVF_COLOR | GR_FVF_TANGENT_FRAME | GR_FVF_TEXCOORD_BITS;
     if (mesh.vertices.size() > 0xFFFF)
         std::fprintf(stderr, "[gw2bgfx] a cloth mesh of %zu vertices is not drawn: over 65535\n", mesh.vertices.size());
     if (mesh.vertices.empty() || mesh.vertices.size() > 0xFFFF) return gs;
@@ -1675,11 +2420,13 @@ mdl::GeosetRaw geosetOf(const ModelMeshCPU& mesh, const std::vector<uint64_t>& b
         put(&v.px, 12);
         put(weight, 4);
         put(slot, 4);
-        put(&v.nx, 12);
         const uint8_t bgra[4] = {v.col[2], v.col[1], v.col[0], v.col[3]};
         put(bgra, 4);
-        put(&v.tx, 12);
-        put(&v.bx, 12);
+        for (const float* n : {&v.nx, &v.tx, &v.bx}) {
+            const auto byte = [](float c) { return (uint8_t)std::lround(std::clamp(c * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f); };
+            const uint8_t zyx[4] = {byte(n[2]), byte(n[1]), byte(n[0]), 0};
+            put(zyx, 4);
+        }
         put(&v.u, 8);
         put(v.uv1, sizeof v.uv1);
         for (int k = 0; k < 3; ++k) {
@@ -1710,7 +2457,7 @@ void appendCloth(const mdl::Model& model, const mdl::Skeleton& rig, std::vector<
 
 /// Where a back item goes on @p body: the Ripper's rule (extract/back_item.h).
 castlemist::BackPlace placeOfBack(const std::vector<mdl::GeosetRaw>& geosets, const mdl::Skeleton& item,
-                                  const mdl::Skeleton& body) {
+                                  const mdl::Skeleton& body, std::optional<bool> onBody) {
     std::set<std::string_view> bodyBones;
     for (const mdl::Bone& b : body.bones) bodyBones.insert(b.name);
     std::set<uint64_t> bound;
@@ -1718,7 +2465,48 @@ castlemist::BackPlace placeOfBack(const std::vector<mdl::GeosetRaw>& geosets, co
     std::vector<castlemist::BackJoint> joints;
     for (const mdl::Bone& b : item.bones)
         joints.push_back({b.name, b.parent < 0, bound.count(mdl::tokenizeBoneName(b.name)) != 0});
-    return castlemist::back_place(joints, [&](std::string_view name) { return bodyBones.count(name) != 0; });
+    return castlemist::back_place(joints, [&](std::string_view name) { return bodyBones.count(name) != 0; }, onBody);
+}
+
+/// The Ripper's is_cape(): made on the body's cape bone, with no stow point.
+bool isCape(const mdl::Skeleton& item) {
+    const auto has = [&](std::string_view name) {
+        return std::any_of(item.bones.begin(), item.bones.end(), [&](const mdl::Bone& b) { return b.name == name; });
+    };
+    return has("bone:COGCape") && !has(castlemist::kBackStowPoint);
+}
+
+/// Row-vector matrix that turns and moves, never resizes, @p item so that its back holster lands on @p body 's:
+/// the Ripper's merge_aligned(). A file can have its body lying down (12625). None when they agree already.
+std::optional<std::array<float, 16>> alignToHolster(const mdl::Skeleton& item, const mdl::Skeleton& body) {
+    const auto holster = [](const mdl::Skeleton& s) -> const float* {
+        for (const mdl::Bone& b : s.bones)
+            if (b.name == castlemist::kBackHolsterPoint) return b.invWorld;
+        return nullptr;
+    };
+    const float *from = holster(item), *to = holster(body);
+    if (!from || !to) return std::nullopt;
+    float place[16], was[16];
+    bx::mtxInverse(place, to);
+    bx::mtxInverse(was, from);
+    std::array<float, 16> m;
+    bx::mtxMul(m.data(), from, place);
+    for (int r = 0; r < 3; ++r) {
+        float* a = &m[(size_t)r * 4];
+        for (int q = 0; q < r; ++q) {
+            const float* b = &m[(size_t)q * 4];
+            const float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            for (int c = 0; c < 3; ++c) a[c] -= b[c] * dot;
+        }
+        const float len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (!(len > 1e-6f) || !std::isfinite(len)) return std::nullopt;
+        for (int c = 0; c < 3; ++c) a[c] /= len;
+    }
+    for (size_t c = 0; c < 3; ++c) m[12 + c] = place[12 + c] - (was[12] * m[c] + was[13] * m[4 + c] + was[14] * m[8 + c]);
+    float off = 0;
+    for (int k = 0; k < 16; ++k) off = std::max(off, std::fabs(m[(size_t)k] - (k % 5 == 0 ? 1.0f : 0.0f)));
+    if (off < 1e-3f) return std::nullopt;
+    return m;
 }
 
 /// The bones only the item has (a cape's), by token: each moves with its nearest ancestor that
@@ -1749,6 +2537,7 @@ mdl::Skeleton resolveRig(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Mode
         if (rigBase && rigBase - 1 < dat.mft_data_list.size()) {
             std::vector<uint8_t> rigBytes = decomp(dat, rigBase - 1);
             mdl::Model ext = mdl::Extractor(rigBytes, tpl).extract();
+            mdl::applySpringOverrides(ext.skeleton, model.skeleton.springOverrides);
             if (!ext.skeleton.bones.empty()) return ext.skeleton;
         }
     } catch (const std::exception&) { /* no rig */ }
@@ -1763,6 +2552,53 @@ std::vector<castlemist::granny::PoseBone> poseBonesOf(const mdl::Skeleton& skel)
         out[i] = {b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld};
     }
     return out;
+}
+
+castlemist::extract::BillboardRig billboardsOf(const mdl::Skeleton& skel) {
+    std::vector<uint8_t> kinds;
+    std::vector<int> parents;
+    for (const mdl::Bone& b : skel.bones) {
+        kinds.push_back(castlemist::extract::billboard_kind(b.flags));
+        parents.push_back(b.parent);
+    }
+    return {kinds, parents};
+}
+
+castlemist::extract::SpringRig springsOf(const mdl::Skeleton& skel) {
+    return castlemist::extract::SpringRig::of(skel.bones, [](const auto& name) { return mdl::tokenizeBoneName(name); });
+}
+
+/// The body's springs with what the pieces it wears say about them.
+void dressSprings() {
+    const bool any = std::any_of(g.parts.begin(), g.parts.end(), [](const Part& p) { return !p.springOverrides.empty(); });
+    if (!any && g.bodySprings.size() != g.skel.bones.size()) return;
+    if (g.bodySprings.size() != g.skel.bones.size()) {
+        g.bodySprings.clear();
+        for (const mdl::Bone& b : g.skel.bones) g.bodySprings.push_back(b.spring);
+    }
+    for (size_t i = 0; i < g.skel.bones.size(); ++i) g.skel.bones[i].spring = g.bodySprings[i];
+    for (const Part& p : g.parts) mdl::applySpringOverrides(g.skel, p.springOverrides);
+    if (!any) g.bodySprings.clear();
+    g.springs = springsOf(g.skel);
+    g.springState.clear();
+}
+
+/// What a cape on the body swings by itself: the bones the body has are the body's to swing.
+/// Returns the body's bone it hangs on, or -1 when nothing of it swings.
+int keepOwnSprings(mdl::Skeleton& item, const mdl::Skeleton& body, const std::unordered_map<uint64_t, int>& onBody) {
+    std::unordered_set<std::string> has;
+    for (const mdl::Bone& b : body.bones) has.insert(b.name);
+    int on = -1;
+    for (mdl::Bone& b : item.bones) {
+        if (!b.spring) continue;
+        if (has.count(b.name)) {
+            b.spring = nullptr;
+            continue;
+        }
+        if (on >= 0 || b.parent < 0 || (size_t)b.parent >= item.bones.size()) continue;
+        if (const auto it = onBody.find(mdl::tokenizeBoneName(item.bones[(size_t)b.parent].name)); it != onBody.end()) on = it->second;
+    }
+    return on;
 }
 
 /// Reads the MODL with fileId @p fileId. False + @p error when it is not one.
@@ -1794,11 +2630,17 @@ bool readModl(Gw2Dat& dat, const nlohmann::json& tpl, uint32_t fileId, mdl::Mode
 void releaseUnused() {
     std::set<std::string> names;
     std::set<uint16_t> textures;
-    for (const Draw& d : g.draws) {
-        for (const auto* us : {&d.vsU, &d.psU})
-            for (const BgfxBlobUniform& u : *us) names.insert(u.name);
-        for (const auto& [slot, h] : d.textures) textures.insert(h.idx);
-    }
+    const auto uses = [&](const std::vector<Draw>& draws) {
+        for (const Draw& d : draws) {
+            for (const auto* us : {&d.vsU, &d.psU})
+                for (const BgfxBlobUniform& u : *us) names.insert(u.name);
+            for (const auto& [slot, h] : d.textures) textures.insert(h.idx);
+        }
+    };
+    uses(g.draws);
+    if (g.riders) uses(g.riders->draws);
+    if (g.worn)
+        for (const auto& [file, m] : g.worn->models) uses(m->draws);
     BgfxUniforms dev;
     g.uniforms.release_unused(dev, names);
     const uint32_t atlases = atlasKey((int)g.parts.size(), false);   // the stand-ins go with their part
@@ -2052,7 +2894,7 @@ AmatPackage readAmat(Gw2Dat& dat, const nlohmann::json& tpl, uint32_t fileId) {
             pkg = convertAmat(mdl::Extractor(amatBytes, tpl).extractAmatTree());
         } catch (const std::exception& e) { pkg.error = e.what(); }
     } else {
-        pkg.error = "material has no AMAT file";
+        pkg.error = "material has no shader file";
     }
     return pkg;
 }
@@ -2076,6 +2918,9 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
     for (size_t i = 0; i < rig.bones.size(); ++i)
         tokMap[mdl::tokenizeBoneName(rig.bones[i].name)] = (int)i;
     tokMap.insert(part.onBody.begin(), part.onBody.end());
+    std::unordered_map<uint64_t, int> ownMap;   // for Draw::ownSlots
+    if (part.socket < 0 && (part.hasClip || part.springBone >= 0 || part.moves()))
+        for (size_t i = 0; i < part.rig.bones.size(); ++i) ownMap[mdl::tokenizeBoneName(part.rig.bones[i].name)] = (int)i;
 
     // Textures. Which archive row to load is the same decision the D3D views
     // make (texture_entry, texture_source.cpp): GW2 ships most textures as a
@@ -2113,11 +2958,32 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
         return h;
     };
 
+    // Every place for a guild's emblem reads the one texture.
+    auto emblemTexture = [&]() -> bgfx::TextureHandle {
+        const auto [it, fresh] = g.texByFileId.try_emplace(kEmblemKey, bgfx::TextureHandle BGFX_INVALID_HANDLE);
+        if (fresh) {
+            it->second = bgfx::createTexture2D(kEmblemSide, kEmblemSide, true, 1, bgfx::TextureFormat::RGBA8,
+                                               BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC);
+            if (bgfx::isValid(it->second)) uploadWithMips(it->second, emblemOrClear());
+        }
+        return bgfx::isValid(it->second) ? it->second : g.texClear;
+    };
+
     // A `diffuse` / `normal` slot naming fileId 0 is the character armor atlas
     // the game composites at runtime: the set_atlas_textures() stand-in, when
     // there is one. Cached in texByFileId under keys no real fileId uses, so a
     // model swap frees it with the rest.
-    auto atlasTexture = [&](uint64_t token) -> bgfx::TextureHandle {
+    auto atlasTexture = [&](const mdl::MatTexture& t) -> bgfx::TextureHandle {
+        if (mdl::is_empty_glow_mask(t)) {
+            const auto [it, fresh] = g.texByFileId.try_emplace(kGlowMaskKey, bgfx::TextureHandle BGFX_INVALID_HANDLE);
+            if (fresh) {
+                const ModelTextureCPU mask = glowMaskOrBlack();
+                it->second = bgfx::createTexture2D((uint16_t)mask.width, (uint16_t)mask.height, true, 1, bgfx::TextureFormat::RGBA8);
+                if (bgfx::isValid(it->second)) uploadWithMips(it->second, mask);
+            }
+            return it->second;
+        }
+        const uint64_t token = t.token;
         const std::string role = castlemist::model::detokenizeName64(token);
         const bool diffuse = role == "diffuse";
         if (!diffuse && role != "normal") return BGFX_INVALID_HANDLE;
@@ -2206,12 +3072,15 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
         // uint8 index, which is the same limit the engine enforces by dropping
         // GROUP -- that cap belongs to the vertex-indexed path only, so it is
         // applied below rather than here.
-        std::vector<int> boneSlots;
+        std::vector<int> boneSlots, ownSlots;
         if (!rig.bones.empty() && !gs.boneBindings.empty()) {
             boneSlots.assign(gs.boneBindings.size(), -1);
+            if (!ownMap.empty()) ownSlots.assign(gs.boneBindings.size(), -1);
             for (size_t k = 0; k < gs.boneBindings.size(); ++k) {
-                auto it = tokMap.find(mdl::bindingToken(gs, k, geosets));
+                const uint64_t token = mdl::bindingToken(gs, k, geosets);
+                auto it = tokMap.find(token);
                 if (it != tokMap.end()) boneSlots[k] = it->second;
+                if (auto own = ownMap.find(token); own != ownMap.end()) ownSlots[k] = own->second;
             }
         }
         // An unresolvable rig means the palette would be all identity, so ask
@@ -2227,8 +3096,12 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
         // both surfaces agree on which pieces follow the rig.
         int rigidBone = -1;
         if (!skinned)
-            for (int bi : boneSlots)
-                if (bi >= 0) { rigidBone = bi; break; }
+            for (size_t k = 0; k < boneSlots.size(); ++k)
+                if (boneSlots[k] >= 0) {
+                    rigidBone = boneSlots[k];
+                    if (!ownSlots.empty()) ownSlots = {ownSlots[k]};
+                    break;
+                }
         // The skinned feed is the one the draw loop reaches via bits 0x2|0x4
         // (weights + indices) -- variant 1, the ONLY variant whose vertex shader
         // declares `grbones`. A rigid mesh opts out of it (surface flag 2) and gets
@@ -2302,16 +3175,23 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
                     const auto& mt = mat->textures[s.textureIndex];
                     fileId = mt.fileId;
                     source = "material";
-                    if (mt.fileId == 0) {
-                        h = atlasTexture(mt.token);
+                    if (part.given) h = part.given(gs.materialIndex, s.textureIndex);
+                    if (!bgfx::isValid(h) && mt.fileId == 0) {
+                        h = atlasTexture(mt);
                         if (bgfx::isValid(h)) source = "composite atlas";
+                        else {
+                            const std::string role = castlemist::model::detokenizeName64(mt.token);
+                            if (role == "diffuse") h = g.texBareColour, source = "bare coat";
+                            else if (role == "normal") h = g.texBareNormal, source = "bare coat normal";
+                            else if (role.starts_with("emblem")) h = emblemTexture(), source = "guild emblem", part.emblem = true;   // clear without one, as the client has it
+                        }
                     }
                     if (!bgfx::isValid(h)) {
                         h = loadTexture(mt.fileId);
                         if (mt.fileId != 0 && h.idx == g.texWhite.idx) ++part.missingTextures;
                     }
                 }
-                else if (s.textureIndex == 35)             h = g.texFarDepth, source = "far depth R32F";   // scene depth / stipple
+                else if (s.textureIndex == kRoleSceneDepth) h = g.texFarDepth, source = "scene depth (role 35)";   // or a stipple
                 else if (s.textureIndex == kRoleSceneColour) h = g.texLightBuf, source = "scene copy (role 36)";
                 else if (s.textureSlot == 13)              h = g.texCube, source = "grey cube stand-in";
                 else if (s.textureSlot == 14 && infused != part.infused.end())
@@ -2329,20 +3209,27 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
                 const bool texIsCube = h.idx == g.texCube.idx || g.cubeTextures.count(h.idx) != 0;
                 if (slotIsCube && !texIsCube) h = g.texCube, source = "grey cube stand-in (cube slot)";
                 else if (slotIsFlat && texIsCube) h = g.texWhite, source = "white 2D stand-in (2D slot)";
+                if (s.textureIndex == kRoleTwoEyes) d.eyeSlot = s.textureSlot;
                 if (s.textureIndex == kRoleSceneColour && h.idx == g.texLightBuf.idx) d.sceneSlot = s.textureSlot;
+                const bool stand = h.idx == g.texWhite.idx || h.idx == g.texCube.idx ||
+                                   h.idx == g.texLightBuf.idx || h.idx == g.texLightNoSpec.idx ||
+                                   h.idx == g.texFarDepth.idx || h.idx == g.texBareColour.idx ||
+                                   h.idx == g.texBareNormal.idx || h.idx == g.texClear.idx;
+                const uint32_t amatFlags =
+                    s.stateIndex < pkg.samplerStates.size() ? pkg.samplerStates[s.stateIndex] : 0;
+                // The client hands the file's flags to bgfx::setTexture as they are.
+                const uint32_t wrap = amatFlags & (BGFX_SAMPLER_U_MASK | BGFX_SAMPLER_V_MASK);
+                if (!stand && wrap && s.textureSlot < d.samplerFlags.size())
+                    d.samplerFlags[s.textureSlot] = wrap | BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC;
+                if (h.idx == g.texFarDepth.idx && castlemist::extract::reads_scene_depth(d.psU)) d.depthSlot = s.textureSlot;
                 if (g.trace) {
-                    const bool stand = h.idx == g.texWhite.idx || h.idx == g.texCube.idx ||
-                                       h.idx == g.texLightBuf.idx || h.idx == g.texLightNoSpec.idx ||
-                                       h.idx == g.texFarDepth.idx;
-                    const uint32_t amatFlags =
-                        s.stateIndex < pkg.samplerStates.size() ? pkg.samplerStates[s.stateIndex] : 0;
                     // Every texture made from a file samples anisotropic (the bgfx creation
                     // flags); the 1x1 engine stand-ins keep bgfx's default, 0.
                     traceWrite("  PS slot %u texture index %u %s%s file %u%s sampler 0x%X AMAT sampler state %u = 0x%X\n",
                                (unsigned)s.textureSlot, (unsigned)s.textureIndex, source,
                                std::strcmp(source, "material") == 0 && h.idx == g.texWhite.idx ? " (failed: white)" : "",
                                fileId, g.cubeTextures.count(h.idx) ? " cube" : "",
-                               stand ? 0u : (unsigned)(BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC),
+                               stand ? 0u : (unsigned)(wrap | BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC),
                                (unsigned)s.stateIndex, amatFlags);
                 }
                 if (castlemist::render::backlight_mask_slot(s.textureSlot) && s.textureIndex + 1 == mat->textures.size() &&
@@ -2365,6 +3252,12 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
                     for (const auto& u : *us)
                         if (mdl::canonicalTokenName23(u.name) == name) d.matConsts[u.name] = v;
             }
+            if (partIndex == 0 && std::any_of(d.vsU.begin(), d.vsU.end(), [](const BgfxBlobUniform& u) { return u.name == "VegPara"; })) {
+                d.sway = Vec4{};   // grass leans without values of its own
+                for (const auto& cst : mat->constants)
+                    if (tokenDecode32(cst.name) == castlemist::extract::constant_of_uniform("VegPara"))
+                        d.sway = Vec4{{cst.value[0], cst.value[1], cst.value[2], cst.value[3]}};
+            }
             if (unmaskedBacklight)
                 if (const auto it = d.matConsts.find("blint"); it != d.matConsts.end())
                     it->second.v[0] = std::min(it->second.v[0], castlemist::render::kHeldBlint);
@@ -2373,6 +3266,21 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
             // Only part 0's: the clips are its model's, and the plans are keyed by its material indices.
             if (partIndex == 0)
                 g.clipSources.try_emplace(gs.materialIndex, State::ClipSource{mat->materialId, castlemist::extract::uv_anim_bindings(*mat)});
+
+            // The UV sets the material scrolls by itself, as in the Shader view (game_uv_scrolls):
+            // the first moving entry of a set counts.
+            for (const mdl::MatTexTransform& t : mat->texTransforms) {
+                const ModelTexTransformCPU c{t.flags, t.uvIndex, t.columns, t.rows, t.count, t.fps,
+                                             {t.scroll[0], t.scroll[1]}, {t.scrollFreq[0], t.scrollFreq[1]},
+                                             {t.scale[0], t.scale[1]}, {t.scaleFreq[0], t.scaleFreq[1]}, t.rotate, t.rotate2};
+                if (t.uvIndex >= d.scroll.size() || !castlemist::world::tex_transform_animates(c)) continue;
+                auto& rate = d.scroll[t.uvIndex];
+                if (rate[0] != 0 || rate[1] != 0) continue;
+                rate = {t.scroll[0], t.scroll[1]};
+                const std::string name = "TexTransform" + std::to_string(t.uvIndex);
+                for (const auto* us : {&d.vsU, &d.psU})
+                    for (const auto& u : *us) d.scrolls = d.scrolls || u.name == name + "A" || u.name == name + "B";
+            }
 
             if (TimeUse::declares_time(vsBin.data) || TimeUse::declares_time(psBin.data)) {
                 std::shared_ptr<const TimeUse>& use = timeUses[{&vsBin, &psBin}];
@@ -2418,6 +3326,7 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
 
             d.skinned = skinned;
             d.rigidBone = rigidBone;
+            d.ownSlots = ownSlots;   // a rigid draw's: its one bone's
             // Only the vertex-indexed path reads the slot table; a rigid draw has
             // its bone in rigidBone and must not also upload a palette.
             if (skinned) {
@@ -2500,7 +3409,7 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
         return false;
     }
 
-    if (partIndex == 0) bindClipMaterials();
+    if (partIndex == 0) bindClipMaterials(g.draws, 0, g.clipSources, g.clipUvs, g.clipConsts, g.restClip, g.clipMats);
     for (Draw& d : g.draws) refreshTimeMoves(d);   // all parts': each looks at the others' blending
 
     // Which draws the model view's default level shows (extract/model_lod_view.h): the
@@ -2528,7 +3437,7 @@ bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& 
 }
 } // namespace
 
-std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat& dat, uint32_t mft_index, const std::atomic<bool>* cancel) {
+std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat& dat, uint32_t mft_index, const std::atomic<bool>* cancel, uint64_t materials) {
     auto out = std::make_shared<DecodedTextures>();
     std::vector<uint32_t> todo;
     try {
@@ -2536,7 +3445,7 @@ std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat& dat, uint32_t mft
         if (!tpl || mft_index >= dat.mft_data_list.size()) return out;
         const std::vector<uint8_t> bytes = decomp(dat, mft_index);
         mdl::Extractor ex(bytes, *tpl);
-        const mdl::Model model = ex.extract();
+        const mdl::Model model = ex.extract(materials);
         std::set<uint32_t> seen;
         std::vector<mdl::GeosetRaw> geosets = ex.extractGeosetsRaw();
         appendCloth(model, model.skeleton, geosets);
@@ -2587,7 +3496,7 @@ void drop_decoded(DecodedTextures& decoded) {
     decoded.files.clear();
 }
 
-bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextures* decoded) {
+bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextures* decoded, uint64_t materials) {
     if (!usable()) { error = "the graphics device is not there"; return false; }
     struct UseDecoded {
         explicit UseDecoded(DecodedTextures* d) { g_decoded = d; }
@@ -2623,7 +3532,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextu
     try {
         std::vector<uint8_t> modlBytes = decomp(dat, mft_index);
         mdl::Extractor ex(modlBytes, tpl);
-        model = ex.extract();
+        model = ex.extract(materials);
         geosets = ex.extractGeosetsRaw();
     } catch (const std::exception& e) {
         error = std::string("model load failed: ") + e.what();
@@ -2648,6 +3557,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextu
             if (rigBase && rigBase - 1 < dat.mft_data_list.size()) {
                 std::vector<uint8_t> rigBytes = decomp(dat, rigBase - 1);
                 extRig = mdl::Extractor(rigBytes, tpl).extract();
+                mdl::applySpringOverrides(extRig.skeleton, model.skeleton.springOverrides);
                 if (!extRig.skeleton.bones.empty()) srcSkel = &extRig.skeleton;
             }
         } catch (const std::exception&) { /* no rig: draw unskinned */ }
@@ -2659,6 +3569,8 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextu
         const mdl::Bone& b = g.skel.bones[i];
         g.poseBones[i] = {b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld};
     }
+    g.billboards = billboardsOf(g.skel);
+    g.springs = springsOf(g.skel);
 
     // Decode the embedded clips. `ptrSize` is per clip and must be passed
     // through: a 64-bit packfile's blob reads Duration out of the Name
@@ -2693,6 +3605,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextu
         g.status = error;
         return false;
     }
+    if (!decoded) takeShapes(model, geosets);
 
     // Bounding sphere, for framing: every geoset but the stand-ins hidden above. A stand-in
     // can reach well past the meshes it replaces (2598334's: 1.28 times the radius), which
@@ -2725,6 +3638,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextu
     chooseStartView(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
     std::memcpy(g.rot, g.startRot, sizeof g.rot);
     g.distMul = 3.0f;
+    g.ownLens();
     buildWorld();
 
     const int skipped = g.parts[0].skipped, brokenPasses = g.parts[0].brokenPasses, hiddenDraws = g.parts[0].hiddenDraws;
@@ -2761,6 +3675,7 @@ struct CharacterRig {
     std::vector<mdl::GeosetRaw> geosets;
     mdl::Skeleton skel;
     Clips clips;
+    castlemist::extract::RigProps props;
 };
 
 std::shared_ptr<CharacterRig> read_character_rig(Gw2Dat& dat, uint32_t rig_file_id, std::string& error) {
@@ -2778,6 +3693,8 @@ std::shared_ptr<CharacterRig> read_character_rig(Gw2Dat& dat, uint32_t rig_file_
         return nullptr;
     }
     rig->clips = readClips(dat, *tpl, rig->model, true);
+    rig->props = castlemist::extract::read_rig_props(dat, rig_file_id);
+    if (!rig->props.found) rig->props = castlemist::extract::read_rig_props(dat, rig->model.skeleton.externalRef);
     return rig;
 }
 
@@ -2803,7 +3720,11 @@ bool load_character_rig(Gw2Dat& dat, CharacterRig& rig, std::string& error) {
     GW2BGFX_TRACE("character rig file %u\n", rig_file_id);
     g.skel = std::move(rig.skel);
     rig.skel = {};
+    g.gearSize = model.gearSize;
     g.poseBones = poseBonesOf(g.skel);
+    g.billboards = billboardsOf(g.skel);
+    g.stand.set_rig(rig.props, nullptr, g.poseBones);
+    g.springs = springsOf(g.skel);
     takeClips(std::move(rig.clips), geosets);
 
     // Framing from the bind pose's body bones (a rig file may draw nothing), and the
@@ -2836,6 +3757,7 @@ bool load_character_rig(Gw2Dat& dat, CharacterRig& rig, std::string& error) {
     chooseStartView(1.0f, 1.0f, 1.0f);
     std::memcpy(g.rot, g.startRot, sizeof g.rot);
     g.distMul = 3.0f;
+    g.ownLens();
     buildWorld();
 
     g.parts.emplace_back();
@@ -2953,6 +3875,405 @@ bool character_has_morph(uint64_t token) {
     return false;
 }
 
+bool has_riders() { return g.riders != nullptr; }
+bool rider_holds_pose() { return g.riders && g.riders->stage->missing(); }
+
+namespace {
+
+/// Builds a model as a part of its own among no other draws, then takes it out of the lists.
+bool buildGuest(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& model, const std::vector<mdl::GeosetRaw>& geosets,
+                Part&& part, Guest& out, std::string& error) {
+    std::vector<Draw> models;
+    models.swap(g.draws);
+    const int skinned = g.skinnedDraws, rigid = g.rigidDraws;
+    const size_t index = g.parts.size();
+    g.parts.push_back(std::move(part));
+    const bool drawn = appendModelDraws(dat, tpl, model, geosets, (int)index, g.parts[index].rig, error);
+    out.part = std::move(g.parts[index]);
+    out.part.given = nullptr;
+    out.part.poseBones = poseBonesOf(out.part.rig);
+    out.part.billboards = billboardsOf(out.part.rig);
+    g.parts.pop_back();
+    out.draws.swap(g.draws);
+    out.order = g.drawOrder;
+    g.draws.swap(models);
+    g.skinnedDraws = skinned;
+    g.rigidDraws = rigid;
+    rebuildDrawOrder();
+    return drawn;
+}
+
+/// The model of an armor's effect: its meshes with the game's shaders, its particles with the view's.
+std::unique_ptr<EffectModel> buildEffect(Gw2Dat& dat, const nlohmann::json& tpl, const castlemist::extract::WornEffect& e) {
+    auto out = std::make_unique<EffectModel>();
+    out->model = e.model;
+    out->sprites.set_materials(*e.model, g.effects);
+    mdl::Model model;
+    std::vector<mdl::GeosetRaw> geosets;
+    std::string why;
+    if (e.model->meshes.empty() || !readModl(dat, tpl, e.file, model, geosets, why) || geosets.empty()) return out;
+    Part part;
+    part.fileId = e.file;
+    part.rig = resolveRig(dat, tpl, model);
+    if (!buildGuest(dat, tpl, model, geosets, std::move(part), *out, why)) {
+        GW2BGFX_TRACE(" effect %u not drawn: %s\n", e.file, why.c_str());
+        for (Draw& d : out->draws) freeDraw(d);
+        out->draws.clear();
+        out->order.clear();
+        return out;
+    }
+    std::unordered_map<uint32_t, State::ClipSource> sources;
+    for (const mdl::Material& m : model.materials) sources.try_emplace(m.index, State::ClipSource{m.materialId, castlemist::extract::uv_anim_bindings(m)});
+    const ModelPreview& p = *e.model;
+    const int part_of = out->draws.empty() ? 0 : out->draws.front().part;
+    bindClipMaterials(out->draws, part_of, sources, p.animClipUvs, p.animClipConsts, castlemist::extract::rest_clip_index(p.animClips), out->clipMats);
+    out->vis.set_clips(p.animClipVis, castlemist::extract::rest_visibility_clip(p.animClips.size(), [&](size_t i) { return p.animClips[i].name; }));
+    for (size_t gi = 0; gi < geosets.size(); ++gi)
+        out->vis.add(geosets[gi].sourceIndex >= 0 ? (uint32_t)geosets[gi].sourceIndex : (uint32_t)gi, geosets[gi].visBone,
+                     castlemist::extract::mesh_flags_lod_proxy(geosets[gi].flags));
+    return out;
+}
+
+/// The glow of the armor as it is now: at rest or in a fight.
+void putWornGlow() {
+    WornSet& w = *g.worn;
+    for (const auto& [slot, glow] : w.glows) {
+        const int part = partIndexOf(slot);
+        const std::array<float, 4>& v = g.inCombat ? glow.fight : glow.calm;
+        for (Draw& d : g.draws)
+            if (part > 0 && d.part == part) d.matConsts["glow"] = Vec4{{v[0], v[1], v[2], v[3]}};
+    }
+    w.glowing = g.inCombat;
+}
+
+/// Gathers what lives of the pieces that are on now. What was on before and still is goes on; a new effect's model is read
+/// from @p dat (null: nothing is new).
+void dressAll(Gw2Dat* dat);
+
+void dressWorn(Gw2Dat* dat) {
+    namespace ex = castlemist::extract;
+    auto all = std::make_shared<ex::WornLive>();
+    std::vector<std::pair<int, ex::WornGlow>> glows;
+    for (Part& p : g.parts) {
+        p.motion = -1;
+        if (!p.live) continue;
+        const std::string slot = std::to_string(p.slot);
+        if (p.moves()) {
+            p.motion = (int)all->motions.size();
+            all->motions.push_back(p.live->motions.front());
+            all->motions.back().piece = slot;
+        }
+        for (ex::WornEffect e : p.live->effects) {
+            e.piece = slot;
+            all->effects.push_back(std::move(e));
+        }
+        for (const ex::WornGlow& glow : p.live->glows) {
+            glows.emplace_back(p.slot, glow);
+            all->glows.push_back(glow);
+        }
+    }
+    all->more = g.wornMore;
+    if (all->empty()) {
+        if (g.worn) {
+            dropWorn();
+            releaseUnused();
+        }
+        return;
+    }
+    if (!g.worn) g.worn = std::make_shared<WornSet>();
+    WornSet& w = *g.worn;
+    w.glows = std::move(glows);
+    w.own = std::move(all);
+    w.beside.follow(g.wornMore, 0, false);
+    dressAll(dat);
+    w.play.step(0, 0, 0, g.inCombat);
+    putWornGlow();
+}
+
+WornSet::Shown showEffect(WornSet& w, size_t effect, const std::vector<std::string>& bones) {
+    const castlemist::extract::WornEffect& e = w.play.live()->effects[effect];
+    WornSet::Shown s;
+    s.effect = effect;
+    if (const auto it = w.models.find({e.file, e.dyed}); it != w.models.end()) s.model = it->second.get();
+    s.slot = e.piece.empty() ? -1 : std::stoi(e.piece);
+    s.bone = castlemist::extract::effect_bone(bones, e.at);
+    s.fx = castlemist::render::StageEffect::make(e.model, e.clips);
+    return s;
+}
+
+/// The pieces' own and what a clip brought, together.
+void dressAll(Gw2Dat* dat) {
+    namespace ex = castlemist::extract;
+    WornSet& w = *g.worn;
+    const std::shared_ptr<const ex::WornLive> was = w.play.live(), all = w.beside.with(w.own);
+    std::vector<WornSet::Shown> old = std::move(w.shown);
+    w.shown.clear();
+    w.left.clear();
+    w.play.set(all);
+    w.trail.set(all);
+    w.trail.forget_clips();
+    const size_t before = w.models.size();
+    std::erase_if(w.models, [&](auto& m) {
+        if (std::any_of(all->effects.begin(), all->effects.end(), [&](const ex::WornEffect& e) { return std::pair(e.file, e.dyed) == m.first; })) return false;
+        dropEffectModel(*m.second);
+        return true;
+    });
+    if (w.models.size() != before) releaseUnused();
+    const auto tpl = dat ? castlemist::tpl::get_or_auto_load() : nullptr;
+    std::vector<std::string> bones;
+    for (const mdl::Bone& b : g.skel.bones) bones.push_back(b.name);
+    for (size_t i = 0; i < all->effects.size(); ++i) {
+        const ex::WornEffect& e = all->effects[i];
+        const std::pair key(e.file, e.dyed);
+        if (!w.models.count(key) && tpl) w.models.emplace(key, buildEffect(*dat, *tpl, e));
+        const auto same = std::find_if(old.begin(), old.end(), [&](const WornSet::Shown& s) {
+            return was && ex::same_effect(was->effects[s.effect], e) && was->effects[s.effect].model == e.model;
+        });
+        if (same != old.end()) w.shown.push_back(std::move(*same)), old.erase(same);
+        else w.shown.push_back(showEffect(w, i, bones));
+        w.shown.back().effect = i;
+    }
+    if (all->prints != w.printsOf) {
+        w.printsOf = all->prints;
+        w.prints.clear();
+        if (w.printsOf) w.prints.set_materials(*w.printsOf->picture, g.effects);
+    }
+}
+
+std::vector<castlemist::extract::TrailClip> clipsPlaying() {
+    std::vector<castlemist::extract::TrailClip> out;
+    if (g.mix.on()) {
+        for (const castlemist::granny::MixLayer& l : g.mix.layers())
+            if (l.clip >= 0 && (size_t)l.clip < g.mix.clips().size() && !l.additive) out.push_back({&g.mix.clips()[(size_t)l.clip], l.time, l.weight});
+    } else if (g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size() && g.handPose.empty()) {
+        out.push_back({&g.clips[(size_t)g.clipIndex], g.animTime, 1});
+    }
+    return out;
+}
+
+/// Some of the piece is drawn: armor under an outfit stays on, hidden.
+bool pieceSeen(int slot) {
+    const int part = partIndexOf(slot);
+    return part > 0 && std::any_of(g.draws.begin(), g.draws.end(), [&](const Draw& d) { return d.part == part && !d.userHidden; });
+}
+
+/// Moves the armor's own play on by this frame's time.
+void stepWorn(bool clipOn) {
+    if (!g.worn) return;
+    WornSet& w = *g.worn;
+    const double now = clockMs();
+    // With the clock pinned every frame is one 60th, as for the model's effects.
+    const double seconds = g.pinnedTime >= 0.0f ? 1.0 / 60 : w.tickMs > 0 ? std::clamp((now - w.tickMs) * 0.001, 0.0, 0.25) : 0.0;
+    w.tickMs = now;
+    w.seconds += seconds * g.speed;
+    const std::vector<castlemist::extract::TrailClip> playing = clipsPlaying();
+    if (g.wornDat && w.beside.follow(g.wornMore, clipOn && !g.mix.on() ? animation_token(g.clipIndex) : 0,
+                                     std::any_of(playing.begin(), playing.end(), [](const auto& c) { return !c.clip->marks.empty(); })))
+        dressAll(g.wornDat);
+    w.play.step(seconds * g.speed, clipOn && !g.playing ? 0.0 : seconds * g.speed, clipOn ? animation_token(g.clipIndex) : 0, g.inCombat);
+    if (w.glowing != g.inCombat) putWornGlow();
+}
+
+/// Puts one run of an effect at @p at, and lets its particles run there.
+/// @param drift  how far the ground under it went: its particles stay on the ground
+void runEffect(WornSet::Shown& s, const castlemist::extract::WornEffect& e, const castlemist::granny::PoseXform& at,
+               castlemist::render::StageFxDraw d, const std::array<float, 3>& drift, const float world[16],
+               const castlemist::extract::BillboardView& facing) {
+    std::array<float, 16> place;
+    poseRow(at, place.data());
+    bx::mtxMul(s.world.data(), place.data(), world);
+    s.clip = castlemist::render::stage_clip(e.lengths, d.age * e.speed, d.loop, d.stop >= 0 ? d.stop * e.speed : -1);
+    if (!s.model->part.poseBones.empty()) {
+        const std::vector<castlemist::granny::Anim>& clips = s.model->model->animClips;
+        const int c = s.clip.clip >= 0 ? e.clips[(size_t)s.clip.clip] : -1;
+        castlemist::granny::composePose(s.model->part.poseBones, c >= 0 ? &clips[(size_t)c] : nullptr, (float)s.clip.seconds, s.pose, nullptr);
+        if (s.model->part.billboards.any()) s.model->part.billboards.turn(s.pose, castlemist::extract::billboard_in(facing, place.data()));
+    }
+    if (!s.fx) return;
+    if (!s.run || s.id != d.run) s.run.emplace(s.fx, std::vector<castlemist::render::StageTie>{}, d.run);
+    s.id = d.run;
+    d.effect = s.fx;
+    d.speed = e.speed;
+    for (size_t k = 0; k < 3; ++k) place[12 + k] -= drift[k];
+    d.at = [place](double) { return place; };   // the same 16 numbers, column-major
+    s.run->set_wind(castlemist::render::effects_wind(d.age));
+    s.run->go(d);
+}
+
+/// Puts the effects where the posed character has their bones, and lets their particles run there.
+/// @param world  the character's, as render() parks it
+void placeWorn(const float world[16], const castlemist::extract::BillboardView& facing) {
+    namespace ex = castlemist::extract;
+    if (!g.worn) return;
+    WornSet& w = *g.worn;
+    const auto live = w.play.live();
+    for (size_t i = 0; i < w.shown.size(); ++i) {
+        const ex::WornEffect& e = live->effects[i];
+        const ex::WornPlay::Run& run = w.play.effect(i);
+        WornSet::Shown& s = w.shown[i];
+        s.on = run.on && s.model && g.showEffects && (s.slot < 0 || pieceSeen(s.slot));
+        if (!s.on) {
+            s.run.reset();
+            continue;
+        }
+        castlemist::granny::PoseXform at;
+        if (s.bone >= 0 && (size_t)s.bone < g.pose.size()) at = g.pose[(size_t)s.bone];
+        for (float& v : at.lin) v *= e.scale;
+        castlemist::render::StageFxDraw d;
+        d.run = run.id;
+        d.age = run.age;
+        d.loop = !e.once();
+        d.stop = run.stop;
+        d.between = true;
+        d.came = g.came;
+        runEffect(s, e, at, d, {}, world, facing);
+    }
+    // What was left behind.
+    const std::vector<ex::TrailClip> playing = clipsPlaying();
+    ex::Trail::Now now;
+    now.seconds = std::exchange(w.seconds, 0.0);
+    now.playing = &playing;
+    now.body_clip = !g.mix.on() && g.clipIndex >= 0 ? animation_token(g.clipIndex) : 0;
+    now.rig = &g.poseBones;
+    now.pose = &g.pose;
+    now.slope = g.stand.ground();
+    now.ground = ex::step_ground();
+    w.trail.step(now);
+    std::vector<std::string> bones;
+    std::vector<WornSet::Shown> left;
+    for (const ex::Trail::Left& l : w.trail.left()) {
+        const auto was = std::find_if(w.left.begin(), w.left.end(), [&](const WornSet::Shown& s) { return s.id == l.id; });
+        left.push_back(was != w.left.end() ? std::move(*was) : showEffect(w, l.effect, bones));
+        WornSet::Shown& s = left.back();
+        s.on = s.model && g.showEffects;
+        s.id = s.on ? s.id : 0;
+        s.strength = l.strength;
+        if (!s.on) continue;
+        castlemist::render::StageFxDraw d;
+        d.run = l.id;
+        d.age = l.age;
+        d.loop = l.loop;
+        d.stop = l.stop;
+        runEffect(s, live->effects[l.effect], l.at, d, w.trail.travelled(), world, facing);
+        s.id = l.id;
+    }
+    w.left = std::move(left);
+}
+
+} // namespace
+
+void set_in_combat(bool on) { g.inCombat = on; }
+bool in_combat() { return g.inCombat; }
+void set_worn_more(Gw2Dat& dat, std::shared_ptr<const castlemist::extract::WornMore> more) {
+    g.wornMore = std::move(more);
+    g.wornDat = &dat;
+    dressWorn(&dat);
+}
+bool has_combat_look() {
+    return g.worn && std::any_of(g.parts.begin(), g.parts.end(), [](const Part& p) { return p.live && p.live->fights() && pieceSeen(p.slot); });
+}
+void advance_worn(double seconds) {
+    if (!g.worn || !(seconds > 0)) return;
+    const bool clipOn = g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size();
+    constexpr double kStep = 1.0 / 30;   // small: an effect ends and another begins on its way
+    for (double left = seconds; left > 1e-9; left -= kStep) {
+        const double dt = std::min(kStep, left);
+        g.worn->play.step(dt, dt, clipOn ? animation_token(g.clipIndex) : 0, g.inCombat);
+    }
+    g.worn->seconds += seconds;
+}
+
+bool set_riders(Gw2Dat& dat, std::shared_ptr<const castlemist::extract::RiderScene> scene, std::string& error) {
+    error.clear();
+    if (g.riders) {
+        dropRiders();
+        releaseUnused();
+    }
+    if (!usable() || g.draws.empty() || !scene || !scene->body || scene->places.empty()) return true;
+    const auto tpl = castlemist::tpl::get_or_auto_load();
+    if (!tpl) { error = "no struct template loaded"; return false; }
+    const ModelPreview& body = *scene->body;
+    auto riders = std::make_shared<RiderSet>();
+    Part part;
+    part.rig.present = true;
+    std::vector<uint64_t> tokens;
+    for (const ModelJoint& j : body.joints) {
+        mdl::Bone b;
+        b.name = j.name;
+        b.parent = j.parent;
+        std::copy(std::begin(j.localPos), std::end(j.localPos), b.localPos);
+        std::copy(std::begin(j.localQuat), std::end(j.localQuat), b.localQuat);
+        std::copy(std::begin(j.localScale), std::end(j.localScale), b.scaleShear);
+        std::copy(std::begin(j.invWorld), std::end(j.invWorld), b.invWorld);
+        std::copy(std::begin(j.pos), std::end(j.pos), b.worldPos);
+        tokens.push_back(mdl::tokenizeBoneName(b.name));
+        part.rig.bones.push_back(std::move(b));
+    }
+
+    // The file's own materials, by their place in the body, with the body's pictures (its atlas, the
+    // dyed hair) where it has one: a slot is told by its role and file.
+    mdl::Model model;
+    std::map<std::pair<uint32_t, uint32_t>, int> pictures;   // material, texture -> the body's texture
+    for (size_t i = 0; i < body.gameMaterials.size(); ++i) {
+        const GameMaterial& gm = body.gameMaterials[i];
+        if (!gm.source) continue;
+        mdl::Material m = *gm.source;
+        m.index = (uint32_t)i;
+        for (uint32_t t = 0; t < m.textures.size(); ++t) {
+            const std::string token = mdl::detokenizeName64(m.textures[t].token), role = token.substr(0, token.find('_'));
+            const bool mask = mdl::is_empty_glow_mask(m.textures[t]);
+            for (const GameSamplerCPU& s : gm.samplers) {
+                if (s.gameTex < 0 || s.gameTex >= (int)body.textures.size() || s.glowMask != mask || s.role != role ||
+                    s.fileId != m.textures[t].fileId || body.textures[(size_t)s.gameTex].rgba.empty())
+                    continue;
+                pictures[{(uint32_t)i, t}] = s.gameTex;
+                m.textures[t].fileId = 0;   // nothing to read
+                break;
+            }
+        }
+        model.materials.push_back(std::move(m));
+    }
+    std::map<int, bgfx::TextureHandle> made;
+    part.given = [&](uint32_t material, uint32_t texture) -> bgfx::TextureHandle {
+        const auto it = pictures.find({material, texture});
+        if (it == pictures.end()) return BGFX_INVALID_HANDLE;
+        const auto [at, fresh] = made.try_emplace(it->second, bgfx::TextureHandle BGFX_INVALID_HANDLE);
+        if (fresh) {
+            const ModelTextureCPU& t = body.textures[(size_t)it->second];
+            if (t.width <= 0 || t.height <= 0 || t.rgba.size() < (size_t)t.width * (size_t)t.height * 4) return at->second;
+            at->second = bgfx::createTexture2D((uint16_t)t.width, (uint16_t)t.height, true, 1, bgfx::TextureFormat::RGBA8,
+                                               BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC);
+            if (bgfx::isValid(at->second)) {
+                uploadWithMips(at->second, t);
+                riders->textures.push_back(at->second);
+            }
+        }
+        return at->second;
+    };
+    std::vector<mdl::GeosetRaw> geosets;
+    for (const ModelMeshCPU& mesh : body.meshes) {
+        if (mesh.uvDiscarded || mesh.materialIndex >= body.gameMaterials.size()) continue;
+        ModelMeshCPU shaped = mesh;
+        if (!mesh.morphs.empty()) shaped.vertices = shaped_vertices(mesh);
+        mdl::GeosetRaw gs = geosetOf(shaped, tokens);
+        if (!gs.vertexCount) continue;
+        gs.flags = mesh.meshFlags;
+        geosets.push_back(std::move(gs));
+    }
+
+    const bool drawn = buildGuest(dat, *tpl, model, geosets, std::move(part), *riders, error);
+    if (scene->glow[3] != 0.0f || scene->glow[0] != 0.0f || scene->glow[1] != 0.0f || scene->glow[2] != 0.0f)
+        for (Draw& d : riders->draws) d.matConsts["sylglow"] = Vec4{{scene->glow[0], scene->glow[1], scene->glow[2], scene->glow[3]}};
+    riders->stage = std::make_unique<castlemist::extract::RiderStage>(std::move(scene));
+    riders->world.resize(riders->stage->riders().size());
+    g.riders = std::move(riders);
+    if (!drawn) {
+        dropRiders();
+        releaseUnused();
+    }
+    return drawn;
+}
+
 bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
     namespace ch = castlemist::render::character;
     error.clear();
@@ -2998,19 +4319,27 @@ bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
     }
     const ch::Slot slot = (ch::Slot)item.slot;
     const ch::Wield wield = (ch::Wield)item.wield;
+    if (ch::is_socket_slot(slot) || !item.socket.empty()) cand.rig = resolveRig(dat, tpl, model);
     // A cape is weighted to the body, as armour is: no bone to hang it from.
-    bool worn = false;
-    if (slot == ch::Slot::Back && item.socket.empty() && item.grip.empty()) {
-        const mdl::Skeleton own = resolveRig(dat, tpl, model);
-        if (!own.bones.empty() && placeOfBack(geosets, own, g.skel) == castlemist::BackPlace::Body) cand.onBody = bonesOnBody(own, g.skel);
-        worn = !cand.onBody.empty();
+    if (slot == ch::Slot::Back && item.socket.empty() && item.grip.empty() && !cand.rig.bones.empty() &&
+        placeOfBack(geosets, cand.rig, g.skel, item.backOnBody) == castlemist::BackPlace::Body)
+        cand.onBody = bonesOnBody(cand.rig, g.skel);
+    if (!cand.onBody.empty() && isCape(cand.rig)) cand.align = alignToHolster(cand.rig, g.skel);
+    if (item.live && (ch::is_socket_slot(slot) || item.socket.empty())) {
+        cand.live = item.live;
+        if (cand.moves()) {   // its own bones go along with the body's, each by its own clip first
+            cand.rig = resolveRig(dat, tpl, model);
+            cand.onBody = bonesOnBody(cand.rig, g.skel);
+            for (const castlemist::granny::Anim& clip : cand.live->motions.front().clips) cand.motionTracks.push_back(castlemist::granny::trackIndexByName(clip));
+        }
     }
-    if (!worn && (ch::is_socket_slot(slot) || !item.socket.empty())) {
-        cand.rig = resolveRig(dat, tpl, model);
+    if (!cand.onBody.empty()) cand.springBone = keepOwnSprings(cand.rig, g.skel, cand.onBody);
+    if (cand.rig.bones.empty() || cand.moves()) cand.springOverrides = model.skeleton.springOverrides;
+    if (cand.onBody.empty() && (ch::is_socket_slot(slot) || !item.socket.empty())) {
         std::vector<std::string> charNames, itemNames;
         for (const mdl::Bone& b : g.skel.bones) charNames.push_back(b.name);
         for (const mdl::Bone& b : cand.rig.bones) itemNames.push_back(b.name);
-        const ch::Pairing pr = ch::pair_bones(slot, wield, charNames, itemNames, item.socket, item.grip);
+        const ch::Pairing pr = ch::pair_bones(slot, wield, charNames, itemNames, item.socket, item.grip, item.weaponType, item.weaponPlace);
         if (pr.how.empty() || pr.socket < 0) {
             error = !item.grip.empty() && pr.socket >= 0 ? "the item has no bone \"" + item.grip + "\""
                     : !item.socket.empty()               ? "the character has no bone \"" + item.socket + "\""
@@ -3021,31 +4350,46 @@ bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
         cand.socket = pr.socket;
         cand.grip = pr.grip;
         cand.how = pr.how;
-        // The item's own Drawn / Stowed pose, when it has a rig and one.
-        if (!cand.rig.bones.empty() && item.itemPose) {
-            // Eight back skins (2328, 2330 to 2335, 2337) keep their clips in a file of their own.
-            if (slot == ch::Slot::Back) followAnimBanks(dat, tpl, model);
-            castlemist::granny::DecodedClips decoded = castlemist::granny::decodeClips(model.anim.clips);
-            int pose = -1;
-            if (slot == ch::Slot::Back) {   // the Ripper's rule (extract/back_item.h)
-                pose = castlemist::back_worn_clip(decoded.playable.size(), [&](size_t i) { return std::string_view(decoded.playable[i].name); });
-            } else {
-                const std::string_view want = wield == ch::Wield::Stowed ? "Stowed" : "Drawn";
-                for (size_t i = 0; pose < 0 && i < decoded.playable.size(); ++i)
-                    if (std::string_view(decoded.playable[i].name).substr(0, want.size()) == want) pose = (int)i;
-            }
-            if (pose >= 0) {
-                cand.clip = std::move(decoded.playable[(size_t)pose]);
-                cand.hasClip = true;
-            }
-            if (cand.hasClip) cand.trackByName = castlemist::granny::trackIndexByName(cand.clip);
+    }
+    // The item's own Drawn / Stowed clip, when it has a rig and one: what shows of it, and its pose.
+    if (!cand.rig.bones.empty()) {
+        // Eight back skins (2328, 2330 to 2335, 2337) keep their clips in a file of their own.
+        if (slot == ch::Slot::Back) followAnimBanks(dat, tpl, model);
+        castlemist::granny::DecodedClips decoded = castlemist::granny::decodeClips(model.anim.clips);
+        const auto name = [&](size_t i) { return std::string_view(decoded.playable[i].name); };
+        const castlemist::Carry carry = slot == ch::Slot::Back || wield == ch::Wield::Stowed ? castlemist::Carry::PutAway : castlemist::Carry::InHand;
+        std::vector<castlemist::extract::ClipVisTracks> vis(decoded.playable.size());
+        for (size_t i = 0; i < vis.size(); ++i)
+            for (const auto& track : model.anim.clips[decoded.source[i]].visTracks) vis[i].emplace_back(track.bone, track.keys);
+        std::vector<uint64_t> partBones;
+        for (const mdl::GeosetRaw& gs : geosets) partBones.push_back(gs.visBone);
+        const int pose = item.itemPose ? castlemist::carried_clip(vis, name, carry, partBones, item.version) : -1;
+        if (ch::is_socket_slot(slot)) {   // what the game hides while it is carried so: the Ripper's rule
+            std::vector<std::string> names;
+            for (const auto& clip : decoded.playable) names.push_back(clip.name);
+            cand.versions = castlemist::extract::item_versions(vis, names, partBones);
+            if (const int look = castlemist::carried_look_clip(vis, name, carry, partBones, item.version); look >= 0)
+                cand.hidden = (int)std::erase_if(geosets, [&](const mdl::GeosetRaw& gs) {
+                    return !castlemist::back_part_shown(vis[(size_t)look], gs.visBone, item.backParts);
+                });
+        }
+        if (pose >= 0) {
+            cand.clip = std::move(decoded.playable[(size_t)pose]);
+            cand.hasClip = true;
+            cand.trackByName = castlemist::granny::trackIndexByName(cand.clip);
         }
     }
     const size_t index = g.parts.size();
     g.parts.push_back(std::move(cand));
     Part& part = g.parts.back();
     part.poseBones = poseBonesOf(part.rig);   // after the move: the views point into part.rig
+    part.billboards = billboardsOf(part.rig);
+    part.springs = springsOf(part.rig);
     const mdl::Skeleton& bindTo = part.socket >= 0 ? part.rig : g.skel;
+    if (!ch::is_socket_slot(slot) && part.socket < 0) {
+        part.pushes = model.boneOffsets;
+        std::erase_if(part.pushes, [](const mdl::BoneOffset& o) { return !mdl::moves_bone(o); });
+    }
     if (!appendModelDraws(dat, tpl, model, geosets, (int)index, bindTo, error)) {
         removePart(index);
         g.trace.reset();
@@ -3078,6 +4422,8 @@ bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
         return -1;
     }();
     if (old > 0) removePart((size_t)old);
+    dressSprings();
+    dressWorn(&dat);
     const Part& p = g.parts[(size_t)partIndexOf(item.slot)];
     int drawn = 0;
     for (const Draw& d : g.draws) drawn += d.part == partIndexOf(item.slot);
@@ -3086,10 +4432,11 @@ bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
     if (p.socket >= 0) {
         g.status += ", " + (p.grip >= 0 ? p.rig.bones[(size_t)p.grip].name : std::string("item origin")) + " -> " +
                     g.skel.bones[(size_t)p.socket].name + " (" + p.how + ")";
-        if (p.hasClip) g.status += ", pose " + p.clip.name;
     } else {
         g.status += ", " + std::to_string(p.skinned) + " skinned / " + std::to_string(p.rigid) + " rigid on the character";
     }
+    if (p.hasClip) g.status += ", pose " + p.clip.name;
+    if (p.hidden) g.status += ", " + std::to_string(p.hidden) + " hidden while worn";
     GW2BGFX_TRACE(" equipped: %s\n", g.status.c_str());
     return true;
 }
@@ -3097,6 +4444,8 @@ bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
 void unequip(int slot) {
     const int i = partIndexOf(slot);
     if (i > 0) removePart((size_t)i);
+    dressSprings();
+    dressWorn(nullptr);
 }
 
 bool infuse(Gw2Dat& dat, int slot, std::shared_ptr<const castlemist::infusion::Effects> infusion, std::string& error) {
@@ -3128,6 +4477,36 @@ bool set_part_atlas(int slot, const ModelTextureCPU* diffuse, const ModelTexture
     if (partIndexOf(slot) <= 0) return false;
     set_part_atlases({slot}, diffuse, normal);
     return true;
+}
+
+void set_character_glow(const ModelTextureCPU* mask) {
+    if (!mask && !g.glowMask) return;
+    g.glowMask = mask ? std::optional<ModelTextureCPU>(*mask) : std::nullopt;
+    const auto it = g.texByFileId.find(kGlowMaskKey);
+    if (it == g.texByFileId.end()) return;   // no skin that glows is on yet
+    if (bgfx::isValid(it->second)) uploadWithMips(it->second, glowMaskOrBlack());
+}
+
+void set_character_emblem(std::shared_ptr<const std::vector<uint8_t>> rgba) {
+    if (rgba && rgba->size() != (size_t)kEmblemSide * kEmblemSide * 4) rgba.reset();
+    if (rgba == g.emblem) return;
+    g.emblem = std::move(rgba);
+    const auto it = g.texByFileId.find(kEmblemKey);
+    if (it != g.texByFileId.end() && bgfx::isValid(it->second)) uploadWithMips(it->second, emblemOrClear());
+}
+
+void set_character_uniform(const std::string& name, const std::array<float, 4>& value) {
+    for (Part& p : g.parts)
+        if (p.item) {   // what infuse() equips again
+            auto item = std::make_shared<EquipItem>(*p.item);
+            item->uniforms[name] = value;
+            p.item = std::move(item);
+        }
+    for (Draw& d : g.draws)
+        if (d.part > 0) {
+            d.matConsts[name] = Vec4{{value[0], value[1], value[2], value[3]}};
+            refreshTimeMoves(d);
+        }
 }
 
 void set_part_atlases(const std::vector<int>& slots, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal) {
@@ -3162,12 +4541,16 @@ std::vector<PartInfo> equipped_parts() {
         info.skipped = p.skipped;
         info.brokenPasses = p.brokenPasses;
         info.missingTextures = p.missingTextures;
+        info.emblem = p.emblem;
         info.skinned = p.skinned;
         info.rigid = p.rigid;
         if (p.socket >= 0 && p.socket < (int)g.skel.bones.size()) info.socket = g.skel.bones[(size_t)p.socket].name;
         if (p.grip >= 0 && p.grip < (int)p.rig.bones.size()) info.grip = p.rig.bones[(size_t)p.grip].name;
         info.how = p.how;
         if (p.hasClip) info.pose = p.clip.name;
+        info.hidden = p.hidden;
+        info.versions = p.versions;
+        info.underShield = underShield((int)i);
         out.push_back(std::move(info));
     }
     return out;
@@ -3182,7 +4565,7 @@ std::vector<std::string> character_bone_names() {
 std::vector<std::string> part_bone_names(int slot) {
     std::vector<std::string> out;
     const int i = partIndexOf(slot);
-    if (i > 0)
+    if (i > 0 && g.parts[(size_t)i].socket >= 0)
         for (const mdl::Bone& b : g.parts[(size_t)i].rig.bones) out.push_back(b.name);
     return out;
 }
@@ -3219,6 +4602,10 @@ float speed() { return g.speed; }
 
 void render() {
     if (!usable()) return;
+    struct Drawing {
+        Drawing() { g.drawing = true; }
+        ~Drawing() { g.drawing = false; }
+    } const drawing;
 
     if (g.sizeDirty) {
         openTrace();   // a resize dumps its first frame too
@@ -3248,19 +4635,28 @@ void render() {
     // castlemist::render does, and it is why the up vector can be a constant --
     // there is no pole for it to flip across.
     const float camDist = g.radius * g.distMul;
-    const float eye[3] = {g.centre[0], g.centre[1], g.centre[2] - camDist};
+    const float at[3] = {g.centre[0] + g.look[0], g.centre[1] + g.look[1], g.centre[2] + g.look[2]};
+    const float eye[3] = {at[0], at[1], at[2] - camDist};
     const float up[3] = {0.0f, 1.0f, 0.0f};
 
     float view[16], proj[16], viewProj[16];
     bx::mtxLookAt(view, bx::Vec3(eye[0], eye[1], eye[2]),
-                  bx::Vec3(g.centre[0], g.centre[1], g.centre[2]), bx::Vec3(up[0], up[1], up[2]));
+                  bx::Vec3(at[0], at[1], at[2]), bx::Vec3(up[0], up[1], up[2]));
     // Near/far bracketed to the model so the depth buffer keeps its precision.
     // Generous on the far side: the trackball can swing a long model's far end
     // well past the centre, and clipping it looks like geometry going missing.
-    const float zn = std::max(camDist - g.radius * 2.0f, g.radius * 0.02f);
-    const float zf = camDist + g.radius * 6.0f;
+    const float zf = camDist - g.look[2] + g.radius * 6.0f;
+    float zn = std::max(camDist - g.look[2] - g.radius * 2.0f, g.radius * 0.02f);
+    // A soft edge is measured in clip z, which runs far / (far - near) faster than the distance:
+    // the game's near plane is close by, so its edges are as wide as their materials say.
+    const bool wornSoft = g.showEffects && g.worn && g.worn->anyShown([](const WornSet::Shown& s) {
+        return s.on && s.model && (s.model->sprites.soft() || std::any_of(s.model->draws.begin(), s.model->draws.end(), [](const Draw& d) { return d.depthSlot >= 0; }));
+    });
+    if (g.readsDepth || wornSoft) zn = std::min(zn, zf * 0.02f);
+    if (g.portrait.on) zn = std::min(zn, castlemist::extract::kPortraitNear);
     const float aspect = float(g.width) / float(g.height > 0 ? g.height : 1);
-    bx::mtxProj(proj, 60.0f, aspect, zn, zf, bgfx::getCaps()->homogeneousDepth);
+    bx::mtxProj(proj, bx::toDeg(2.0f * std::atan(g.halfTan)), aspect, zn, zf, bgfx::getCaps()->homogeneousDepth);
+    proj[9] += g.shiftY;
     bx::mtxMul(viewProj, view, proj);
     GW2BGFX_TRACE(" frame viewport %dx%d near %g far %g two-sided %s time %s\n", g.width, g.height, zn, zf,
                   g.forceTwoSided ? "forced" : "per material", g.pinnedTime >= 0.0f ? "pinned" : "wall clock");
@@ -3319,28 +4715,97 @@ void render() {
     const bool clipOn = g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size();
     // Character mode poses the rig even with no clip (bind): a socketed item takes its
     // place from the socket's posed matrix.
-    const bool posed = (clipOn || g.characterMode) && !g.poseBones.empty();
+    const bool aims = (g.aim.on() && g.aim.can_aim()) || g.aim.active();
+    const bool mixed = g.mix.on() && g.mix.pose().size() == g.poseBones.size();
+    const bool byHand = !g.handPose.empty() && g.handPose.size() == g.poseBones.size();
+    const bool stands = g.stand.on() || g.stand.active();
+    const bool posed = (clipOn || mixed || byHand || g.characterMode || aims || stands || g.billboards.any() || (g.springs.any() && castlemist::render::springs_swing())) && !g.poseBones.empty();
+    g.rigPosed = posed;
     float clipT = g.animTime;   // the playhead: poses the rig and drives the clip's material state
     if (clipOn) {
         const castlemist::granny::Anim& clip = g.clips[g.clipIndex];
         if (g.playing) {
-            const uint64_t now = GetTickCount64();
-            if (g.lastTickMs != 0 && now > g.lastTickMs)
+            const double now = clockMs();
+            if (g.lastTickMs != 0 && now > g.lastTickMs) {
                 g.animTime += float(now - g.lastTickMs) * 0.001f * g.speed;
+                if (!mixed) g.groundPass.play(g.clipIndex, (now - g.lastTickMs) * 0.001 * g.speed);
+            }
             g.lastTickMs = now;
             // Playing wraps, so a clip loops instead of freezing on its last key.
             // granny_anim.hpp's sampler replicates boundary knots and does not loop
             // by itself -- that is a playback decision, not a curve one. Wrapped in
             // place (as the Shader view does), so a pause keeps a time inside the clip.
-            if (clip.duration > 1e-6f && g.animTime > clip.duration) g.animTime = std::fmod(g.animTime, clip.duration);
+            if (!g.run.on() && clip.duration > 1e-6f && g.animTime > clip.duration) g.animTime = std::fmod(g.animTime, clip.duration);
+            if (g.run.on()) {
+                const castlemist::render::ClipStep s = castlemist::render::step_clip_run(g.run, g.animTime, animation_duration);
+                if (s.clip != g.clipIndex) showClip(s.clip);
+                g.animTime = s.time;
+                if (s.ended) g.playing = false;
+            }
         }
         // A scrubbed time is held in range: its end (the last key) stays reachable.
-        clipT = std::clamp(g.animTime, 0.0f, std::max(clip.duration, 0.0f));
+        clipT = std::clamp(g.animTime, 0.0f, std::max(g.clips[g.clipIndex].duration, 0.0f));
     }
-    if (posed)
+    updateShapes(clipOn ? &g.clips[g.clipIndex] : nullptr, clipT);
+    if (byHand) g.pose = g.handPose;
+    else if (mixed) g.pose = g.mix.pose();
+    else if (posed && !clipOn && !g.characterMode && !aims) {   // only to turn what faces the camera: the rest stays on the skin's bind
+        g.pose.resize(g.poseBones.size());
+        for (size_t i = 0; i < g.pose.size(); ++i) g.pose[i] = castlemist::extract::bind_pose(g.poseBones[i].invWorld);
+    } else if (posed)
         castlemist::granny::composePose(g.poseBones, clipOn ? &g.clips[g.clipIndex] : nullptr, clipT, g.pose,
                                         clipOn ? &g.trackByName : nullptr);
+    // The client's order: the feet, the look, the legs of a creature with many. A character's own shape
+    // moves its feet, so they are put on the ground after it. What swings hangs on the pose before the shape.
+    const bool ownShape = !g.shapeLocal.empty();
+    const int standClip = clipOn && !mixed ? g.clipIndex : -1;
+    if (posed && stands && !byHand && !ownShape) standOnGround(standClip);
+    if (posed && aims && !byHand) lookAtCamera(eye, clipOn);
+    if (posed && stands && !byHand && !ownShape) g.stand.apply_chains(g.pose);
+    castlemist::extract::SpringFrame swung;
+    if (swings()) swung.seconds = swingSeconds();
+    if (byHand) g.springState.clear();   // a pose made by hand holds
+    else if (posed) {
+        std::vector<castlemist::extract::SpringClip> playing;
+        if (mixed) playing = castlemist::extract::spring_clips(g.mix);
+        else if (clipOn) playing = {{&g.clips[g.clipIndex], clipT, 1.0f}};
+        castlemist::extract::SpringFrame own = swung;
+        own.clips = playing.data();
+        own.clip_count = playing.size();
+        swing(g.springs, g.springState, g.pose, own);
+    }
+    // The sockets of the pieces in view: a hidden coat holds nothing out.
+    std::vector<mdl::BoneOffset> pushes;
+    for (size_t pi = 1; posed && pi < g.parts.size(); ++pi)
+        if (!g.parts[pi].pushes.empty() && std::any_of(g.draws.begin(), g.draws.end(), [&](const Draw& d) { return d.part == (int)pi && !d.userHidden; }))
+            mdl::join_bone_offsets(pushes, g.parts[pi].pushes, [](uint64_t bone) -> const float* {
+                for (const mdl::Bone& b : g.skel.bones)
+                    if (castlemist::is_gear_socket(b.name) && mdl::tokenizeBoneName(b.name) == bone) return b.localPos;
+                return nullptr;
+            });
+    std::vector<castlemist::granny::PoseXform> socketPose;
+    if (!pushes.empty()) {
+        socketPose = g.pose;
+        pushSockets(g.poseBones, pushes, socketPose);
+        shapePose(g.poseBones, g.shapeLocal, g.shapePlace, socketPose);
+    }
     if (posed) shapePose(g.poseBones, g.shapeLocal, g.shapePlace, g.pose);
+    if (posed && stands && !byHand && ownShape) {
+        const std::vector<castlemist::granny::PoseXform> before = pushes.empty() ? decltype(g.pose){} : g.pose;
+        standOnGround(standClip);
+        g.stand.apply_chains(g.pose);
+        if (!pushes.empty()) carrySockets(before, g.pose, socketPose);
+    }
+    // Bones that turn to the camera, last of all. The trackball turns the model, so from the model's side
+    // (up is -Z) it is the camera that goes round it: its axes, +Z ahead and +Y up here, taken back.
+    castlemist::extract::BillboardView facing;
+    if (g.billboards.any() || g.worn || std::any_of(g.parts.begin(), g.parts.end(), [](const Part& p) { return p.billboards.any(); })) {
+        const float* m = g.world;
+        const float ahead[3] = {m[2], m[6], m[10]}, camUp[3] = {m[1], m[5], m[9]};
+        facing = castlemist::extract::billboard_view(ahead, camUp);
+        if (posed) g.billboards.turn(g.pose, facing);
+    }
+    const std::vector<castlemist::granny::PoseXform>& sockets = pushes.empty() ? g.pose : socketPose;
     const bool shaped = posed && g.shapeSkin.size() == g.pose.size();
     // A bone's skinning matrix, with the character's shape when the bone is the character's.
     auto boneMatrix = [&](const std::vector<castlemist::granny::PoseBone>& bones,
@@ -3355,26 +4820,96 @@ void render() {
     // Each socketed part's world (row-vector, parked like `world`): its model carried
     // onto the socket's posed matrix through its grip (render/character_rig.h), and its
     // own rig posed by its Drawn / Stowed clip, or bind.
+    stepWorn(clipOn);
     std::vector<std::array<float, 16>> partWorld(g.parts.size());
     std::vector<char> attached(g.parts.size(), 0);
     for (size_t pi = 1; pi < g.parts.size(); ++pi) {
         Part& part = g.parts[pi];
-        if (!part.poseBones.empty()) {
-            const float pt = part.hasClip && part.clip.duration > 1e-6f ? std::fmod(std::max(clipT, 0.0f), part.clip.duration)
-                                                                         : 0.0f;
-            castlemist::granny::composePose(part.poseBones, part.hasClip ? &part.clip : nullptr, pt, part.pose,
-                                            part.hasClip ? &part.trackByName : nullptr);
+        const castlemist::granny::Anim* clip = part.hasClip ? &part.clip : nullptr;
+        const std::unordered_map<std::string, int>* tracks = &part.trackByName;
+        float pt = clip && clip->duration > 1e-6f ? std::fmod(std::max(clipT, 0.0f), clip->duration) : 0.0f;
+        if (part.motion >= 0 && g.worn) {
+            const castlemist::extract::WornPlay::At at = g.worn->play.motion((size_t)part.motion);
+            clip = at.clip >= 0 && (size_t)at.clip < part.motionTracks.size() ? &part.live->motions.front().clips[(size_t)at.clip] : nullptr;
+            if (clip) tracks = &part.motionTracks[(size_t)at.clip];
+            pt = at.time;
+        }
+        if (!part.poseBones.empty()) castlemist::granny::composePose(part.poseBones, clip, pt, part.pose, clip ? tracks : nullptr);
+        const castlemist::extract::SpringClip worn{clip, pt, 1.0f};
+        castlemist::extract::SpringFrame own = swung;
+        own.clips = &worn;
+        own.clip_count = clip ? 1 : 0;
+        if (part.springBone >= 0 && posed && part.springBone < (int)g.pose.size()) {   // a cape: placed as its draws are (drawBone)
+            float onBody[16], place[16];
+            boneMatrix(g.poseBones, g.pose, part.springBone, onBody);
+            if (part.align) bx::mtxMul(place, part.align->data(), onBody);
+            else std::memcpy(place, onBody, sizeof place);
+            own.placement = place;
+            swing(part.springs, part.springState, part.pose, own);
         }
         if (part.socket < 0 || !posed || part.socket >= (int)g.pose.size()) continue;
         float socketRow[16], onSocket[16];
-        poseRow(g.pose[(size_t)part.socket], socketRow);
+        poseRow(sockets[(size_t)part.socket], socketRow);
+        for (int k = 0; k < 12; ++k) socketRow[k] *= g.gearSize;   // as the Ripper's size_sockets()
         const float* inverseGrip = part.grip >= 0 && part.grip < (int)part.poseBones.size()
                                        ? part.poseBones[(size_t)part.grip].invWorld
                                        : nullptr;
         castlemist::render::character::socket_matrix(inverseGrip, socketRow, onSocket);
+        if (part.springs.any()) {   // the character's own movement swings them too
+            own.placement = onSocket;
+            swing(part.springs, part.springState, part.pose, own);
+        }
+        if (part.billboards.any()) part.billboards.turn(part.pose, castlemist::extract::billboard_in(facing, onSocket));
         bx::mtxMul(partWorld[pi].data(), onSocket, world);
         attached[pi] = 1;
     }
+    if (g.riders) {
+        RiderSet& r = *g.riders;
+        const double now = clockMs();
+        if (r.tickMs != 0 && g.pinnedTime < 0.0f) r.seconds += std::clamp((now - r.tickMs) * 0.001, 0.0, 0.25) * g.speed;
+        r.tickMs = now;
+        std::vector<castlemist::granny::PoseXform> still;
+        if (!posed)
+            for (const castlemist::granny::PoseBone& b : g.poseBones) still.push_back(castlemist::extract::bind_pose(b.invWorld));
+        castlemist::extract::RiderHost host;
+        host.bones = &g.poseBones;
+        host.pose = posed ? &g.pose : &still;
+        host.clips = &g.clips;
+        host.clip = clipOn ? g.clipIndex : -1;
+        host.time = clipT;
+        host.playing = g.playing;
+        host.mix = mixed ? &g.mix : nullptr;
+        host.seconds = r.seconds;
+        r.stage->step(host);
+        for (size_t i = 0; i < r.world.size(); ++i) {
+            float place[16];
+            castlemist::extract::row_matrix(r.stage->riders()[i].at, place);
+            bx::mtxMul(r.world[i].data(), place, world);
+        }
+    }
+    if (const auto by = g.groundPass.take(); by[0] != 0.0f || by[1] != 0.0f) {   // what effects left behind stays with the ground
+        g.effects.drift(by[0], by[1]);
+        if (g.worn)
+            for (WornSet::Shown& s : g.worn->shown)   // these run in the character's space, too
+                if (s.run) s.run->drift({by[0], by[1], 0.0f});
+    }
+    {
+        const double now = clockMs();
+        const double gone = g.pinnedTime >= 0.0f ? 1.0 / 60 : g.bodyTickMs > 0 ? (now - g.bodyTickMs) * 0.001 : 0.0;
+        g.bodyTickMs = now;
+        g.came = g.clipWay.at(clipOn ? g.clipIndex : -1, clipOn ? clipT : 0.0f, clipOn && g.playing ? gone * g.speed : 0.0);
+        if (g.mix.on()) g.came = gone > 0.25 ? castlemist::fxsim::Came::Put : castlemist::fxsim::Came::Moving;   // it has no one playhead
+    }
+    if (posed) placeWorn(world, facing);
+    // The one being drawn beside the model, a rider or an armor's effect; null = the model itself.
+    struct GuestNow {
+        const Part* part;
+        const float* world;
+        const std::vector<castlemist::granny::PoseXform>* pose;
+        const std::vector<State::ClipMat>* clipMats;
+        float strength = 1;   ///< of an effect that fades. What is see-through by itself stays as it is until the end
+    };
+    const GuestNow* guest = nullptr;
     // Each clip-animated material's state at the playhead, evaluated once here for all of its
     // draws, and only when the clip or the playhead moved since the last frame (orbiting and
     // effect repaints keep the cached frame).
@@ -3395,21 +4930,82 @@ void render() {
     std::vector<float> palette;
 
     g.vis.update(clipOn ? g.clipIndex : -1, clipOn ? clipT : 0.0f);
-    // Glass samples the opaque scene behind it: drawn first, into the copy's own target, and
-    // only when some glass is on screen.
-    const bool sceneCopy = std::any_of(g.draws.begin(), g.draws.end(),
-                                       [](const Draw& d) { return d.sceneSlot >= 0 && drawShown(d); }) &&
-                           ensureSceneTarget();
+    if (g.showEffects) {
+        const double now = clockMs();
+        // A gap between frames (a drag, a hidden window) is not played through in one jump.
+        // With the clock pinned every frame is one 60th, so a test's frames repeat.
+        const float gone = g.pinnedTime >= 0.0f ? 1.0f / 60.0f : g.effectsTickMs ? float(now - g.effectsTickMs) * 0.001f : 0.0f;
+        g.effectsTickMs = now;
+        g.effects.set_air(!clipOn && !g.mix.on());
+        g.effects.step(std::min(gone, 0.05f) * g.speed, g.vis, posed && g.pose.size() == g.poseBones.size() ? &g.pose : nullptr,
+                       std::exchange(g.effectsLate, false) ? castlemist::fxsim::Came::Put : g.came, gone * g.speed);
+    } else {
+        g.effectsLate = true;
+    }
+    // Glass samples the opaque scene behind it, and a soft edge how far it is: drawn first, into
+    // the copy's own target, and only when something on screen reads it.
+    const auto shown = [](int Draw::*slot) {
+        return std::any_of(g.draws.begin(), g.draws.end(), [&](const Draw& d) { return d.*slot >= 0 && drawShown(d); }) ||
+               (g.worn && g.worn->anyShown([&](const WornSet::Shown& s) {
+                    return s.on && s.model && std::any_of(s.model->draws.begin(), s.model->draws.end(), [&](const Draw& d) { return d.*slot >= 0 && !d.hidden; });
+                }));
+    };
+    const bool glassShown = shown(&Draw::sceneSlot), softShown = shown(&Draw::depthSlot);
+    const bool wornSprites = g.worn && g.worn->anyShown([](const WornSet::Shown& s) { return s.on && s.run && s.model->sprites.soft(); });
+    const bool softEffects = g.showEffects && (g.effects.reads_depth() || wornSprites);
+    const bool sceneCopy = (glassShown || softShown || softEffects) && ensureSceneTarget();
+    const bool sceneDepth = sceneCopy && softShown && ensureDepthTarget();
+    // What of a character lies on the ground reads it there, though nobody draws it: as in worn_view.cpp.
+    float ground[4] = {0, 0, 0, 0};
+    const bool onGround = sceneDepth && g.worn && g.worn->anyShown([](const WornSet::Shown& s) {
+        return s.on && s.model && std::any_of(s.model->draws.begin(), s.model->draws.end(), [](const Draw& d) { return d.depthSlot >= 0 && !d.hidden; });
+    });
+    if (onGround) {
+        castlemist::render::Mat4 body;
+        bx::mtxMul(body.m, worldView, proj);
+        castlemist::render::ground_in_depth(g.stand.ground(), body, ground);
+    }
+
+    // The wind of this moment. It blows in the model's space, so turning the view leaves a plant's bend as it is.
+    if (plantsMoving()) {
+        const double now = clockMs();
+        if (g.windTickMs > 0) g.windSeconds += std::min((now - g.windTickMs) * 0.001, 0.1);
+        g.windTickMs = now;
+    } else g.windTickMs = 0;
+    const double windSeconds = g.pinnedTime >= 0.0f ? double(g.pinnedTime) : g.windSeconds;
+    castlemist::world::WindNow windNow = castlemist::world::wind_at(castlemist::render::kLightWind, windSeconds);
+    const std::array<float, 3> blows = {windNow.dir[0], windNow.dir[1], windNow.dir[2]};
+    for (int k = 0; k < 3; ++k) windNow.dir[k] = blows[0] * g.world[k] + blows[1] * g.world[4 + k] + blows[2] * g.world[8 + k];
+    const castlemist::render::PlantCB wind = castlemist::render::plant_wind(windNow, windSeconds);
 
     // Submits one draw to @p viewId, with the state bits of @p keepState only.
     auto submitDraw = [&](const Draw& d, bgfx::ViewId viewId, uint64_t keepState) {
         // The world, rig and pose this draw follows: a socketed part's own, or the model's.
-        const bool onSocket = d.part > 0 && (size_t)d.part < attached.size() && attached[(size_t)d.part];
-        const Part* own = onSocket ? &g.parts[(size_t)d.part] : nullptr;
-        const float* dWorld = onSocket ? partWorld[(size_t)d.part].data() : world;
+        const bool onSocket = guest || (d.part > 0 && (size_t)d.part < attached.size() && attached[(size_t)d.part]);
+        const Part* own = guest ? guest->part : onSocket ? &g.parts[(size_t)d.part] : nullptr;
+        const float* dWorld = guest ? guest->world : onSocket ? partWorld[(size_t)d.part].data() : world;
         const std::vector<castlemist::granny::PoseBone>& dBones = own ? own->poseBones : g.poseBones;
-        const std::vector<castlemist::granny::PoseXform>& dPose = own ? own->pose : g.pose;
-        const bool dPosed = own ? !own->pose.empty() : posed;
+        const std::vector<castlemist::granny::PoseXform>& dPose =
+            guest ? *guest->pose : own ? own->pose : g.pose;
+        const bool dPosed = own ? !dPose.empty() : posed;
+        // The matrix of the draw's bone @p bone, behind its binding slot @p slot: a back item on the body is
+        // posed by its own bone first (Draw::ownSlots), then put where this body is (Part::align).
+        auto drawBone = [&](int bone, size_t slot, float out[16]) {
+            boneMatrix(dBones, dPose, bone, out);
+            if (own || d.part <= 0) return;
+            const Part& item = g.parts[(size_t)d.part];
+            const auto before = [&](const float* m) {
+                float both[16];
+                bx::mtxMul(both, m, out);
+                std::memcpy(out, both, sizeof both);
+            };
+            if (item.align) before(item.align->data());
+            const int mine = slot < d.ownSlots.size() ? d.ownSlots[slot] : -1;
+            if (mine < 0 || (size_t)mine >= item.pose.size() || item.pose.size() != item.poseBones.size()) return;
+            float first[16];
+            castlemist::granny::skinMatrix(item.poseBones[(size_t)mine], item.pose[(size_t)mine], first);
+            before(first);
+        };
         // --------------------------------------------------------------
         // This draw's own world matrix.
         //
@@ -3423,13 +5019,14 @@ void render() {
         // to plain `g.world` and nothing moves.
         // --------------------------------------------------------------
         // The draw's clip-driven values (TexTransform<n>A/B, animated constants), or null.
+        const std::vector<State::ClipMat>& clipMats = guest && guest->clipMats ? *guest->clipMats : g.clipMats;
         const castlemist::extract::ClipMaterialFrame* clipFrame =
-            d.clipMat >= 0 && d.clipMat < (int)g.clipMats.size() ? &g.clipMats[(size_t)d.clipMat].frame : nullptr;
+            d.clipMat >= 0 && d.clipMat < (int)clipMats.size() ? &clipMats[(size_t)d.clipMat].frame : nullptr;
 
         float drawWorldT[16], drawWorldViewT[16];
         if (dPosed && d.rigidBone >= 0 && d.rigidBone < (int)dPose.size()) {
             float sk[16], dw[16], dwv[16];
-            boneMatrix(dBones, dPose, d.rigidBone, sk);
+            drawBone(d.rigidBone, 0, sk);
             bx::mtxMul(dw, sk, dWorld);
             bx::mtxMul(dwv, dw, view);
             bx::mtxTranspose(drawWorldT, dw);
@@ -3442,6 +5039,21 @@ void render() {
         } else {
             std::memcpy(drawWorldT, worldT, sizeof drawWorldT);
             std::memcpy(drawWorldViewT, worldViewT, sizeof drawWorldViewT);
+        }
+
+        // A plant takes its own moment from where it stands: kPlantPlace, for the camera that sees it there.
+        const bool sways = !guest && swaying(d);
+        float plantVpT[16], plantViewT[16], plantEye[4] = {0, 0, 0, 1};
+        if (sways) {
+            float away[16], there[16];
+            const float* at = castlemist::render::kPlantPlace;
+            const float by[3] = {at[0] - drawWorldT[3], at[1] - drawWorldT[7], at[2] - drawWorldT[11]};
+            bx::mtxTranslate(away, -by[0], -by[1], -by[2]);
+            bx::mtxMul(there, away, viewProj);
+            bx::mtxTranspose(plantVpT, there);
+            bx::mtxMul(there, away, view);
+            bx::mtxTranspose(plantViewT, there);
+            for (int k = 0; k < 3; ++k) drawWorldT[4 * k + 3] = at[k], plantEye[k] = parkedEye[k] + by[k];
         }
 
         if (g.trace) {
@@ -3485,6 +5097,26 @@ void render() {
                 auto traceMat = [&](const char* source) {
                     GW2BGFX_TRACE("  %s %s byte %u %s\n", stage, u.name.c_str(), (unsigned)u.regIndex, source);
                 };
+                if (sways) {
+                    const float* v = u.name == "ViewProjection"   ? plantVpT
+                                     : u.name == "View"           ? plantViewT
+                                     : u.name == "CameraPosition" ? plantEye
+                                     : u.name == "Wind"           ? wind.wind
+                                     : u.name == "WindGust"       ? wind.gust
+                                     : u.name == "VegPara"        ? d.sway->v
+                                                                  : nullptr;
+                    if (v) {
+                        bgfx::setUniform(h, v);
+                        traceVec("wind", v);
+                        continue;
+                    }
+                    if (u.name == "Time") {
+                        const std::vector<float> t = castlemist::render::game_time(windSeconds);
+                        bgfx::setUniform(h, t.data());
+                        traceVec("wind time", t.data());
+                        continue;
+                    }
+                }
                 if (u.name == "ViewProjection") { bgfx::setUniform(h, viewProjT); traceMat("camera matrix"); continue; }
                 if (u.name == "World")          { bgfx::setUniform(h, drawWorldT); traceMat("draw world matrix"); continue; }
                 if (u.name == "WorldView")      { bgfx::setUniform(h, drawWorldViewT); traceMat("draw world-view matrix"); continue; }
@@ -3526,9 +5158,10 @@ void render() {
                         float combined[16];
                         if (!dPosed || bone < 0 || bone >= (int)dPose.size()) {
                             std::memcpy(combined, dWorld, sizeof combined);
+                            if (sways) std::copy_n(castlemist::render::kPlantPlace, 3, combined + 12);
                         } else {
                             float sk[16];
-                            boneMatrix(dBones, dPose, bone, sk);
+                            drawBone(bone, s, sk);
                             bx::mtxMul(combined, sk, dWorld);
                         }
                         // Transposed last, because GW2's HLSL multiplies
@@ -3541,38 +5174,60 @@ void render() {
                                   posed ? "posed" : "bind pose");
                     continue;
                 }
+                if (onGround && u.name == "WorldViewProjectionInv") {   // not transposed: model_renderer.cpp
+                    castlemist::render::Mat4 there;
+                    float dwv[16];
+                    bx::mtxTranspose(dwv, drawWorldViewT);
+                    bx::mtxMul(there.m, dwv, proj);
+                    bgfx::setUniform(h, castlemist::render::inverse(there).m);
+                    traceMat("back from the picture");
+                    continue;
+                }
+                if (onGround && u.name == "TexelOffset") {
+                    const float v[4] = {0, 0, 1, 0};
+                    bgfx::setUniform(h, v);
+                    traceVec("on a ground", v);
+                    continue;
+                }
                 if (u.name == "CameraPosition") {
                     const float v[4] = {parkedEye[0], parkedEye[1], parkedEye[2], 1.0f};
                     bgfx::setUniform(h, v);
                     traceVec("camera", v);
                     continue;
                 }
-                // (1/w, 1/h, w, h), reciprocals first -- measured, see
+                // (1/w, 1/h, near, far), reciprocals first -- see
                 // gw2-engine-uniform-values.md. Left unset it was zero, which
                 // zeroed every screen-space fetch and every soft-particle depth.
                 if (u.name == "ScreenDims") {
-                    const float sd[4] = {1.0f / float(g.width), 1.0f / float(g.height), float(g.width), float(g.height)};
+                    const float sd[4] = {1.0f / float(g.width), 1.0f / float(g.height), zn, zf};
                     bgfx::setUniform(h, sd);
                     traceVec("viewport", sd);
                     continue;
                 }
                 if (u.name == "Time") {
-                    const double s = g.pinnedTime >= 0.0f ? double(g.pinnedTime) : double(GetTickCount64()) * 0.001;
-                    const float t = float(std::fmod(s, 100.0));
-                    // z and w swing between -1 and 1: the glow shaders dim by (z + 1) (w + 1) / 2, kept
-                    // within 0..1, which the bare seconds held at black. Sine and cosine, as the
-                    // Unity ports read them; the client's own rate is not proven. y is a wave too:
-                    // the shaders only take (y + 1) / 2 of it or multiply by it, and none scrolls
-                    // by it (60671 pulses by (y + 1) (z + 1) / 4). Half z's rate is a guess.
-                    const float v[4] = {t, float(std::sin(s * 0.5)), float(std::sin(s)), float(std::cos(s))};
-                    bgfx::setUniform(h, v);
-                    traceVec(g.pinnedTime >= 0.0f ? "pinned time" : "frame time", v);
+                    const std::vector<float> v =
+                        castlemist::render::game_time(g.pinnedTime >= 0.0f ? double(g.pinnedTime) : clockMs() * 0.001);
+                    bgfx::setUniform(h, v.data());
+                    traceVec(g.pinnedTime >= 0.0f ? "pinned time" : "frame time", v.data());
                     continue;
                 }
+                // A set that scrolls by itself, and by the clip on top. A = (1, 0, offU, 0), B = (0, 1,
+                // offV, 0): the identity kEngineUniforms holds, moved (render/detail/game_uniforms.h
+                // game_uv_transform_consts).
+                if (d.scrolls && u.name.size() == 14 && u.name.starts_with("TexTransform") && !g.overrides.count(u.name)) {
+                    const size_t n = size_t(u.name[12] - '0'), axis = u.name[13] == 'B';
+                    if (n < d.scroll.size() && (d.scroll[n][0] != 0 || d.scroll[n][1] != 0)) {
+                        const double now = g.pinnedTime >= 0.0f ? double(g.pinnedTime) : clockMs() * 0.001;
+                        float off = castlemist::render::game_uv_scroll_offset(d.scroll[n][axis], now, 1.0f);
+                        if (clipFrame && ui < clipCodes.size() && clipCodes[ui] >= 0) off += clipFrame->uvOffset[n][axis];
+                        const float v[4] = {axis ? 0.0f : 1.0f, axis ? 1.0f : 0.0f, off, 0};
+                        bgfx::setUniform(h, v);
+                        traceVec("scrolling UV transform", v);
+                        continue;
+                    }
+                }
                 // The clip's value wins over a live edit and the material's own, as in the
-                // Shader view (game_update_mat_cbs). A = (1, 0, offU, 0), B = (0, 1, offV, 0):
-                // the identity kEngineUniforms holds, moved (render/detail/game_uniforms.h
-                // game_uv_transform_consts; this surface has no static scroll).
+                // Shader view (game_update_mat_cbs).
                 if (clipFrame && ui < clipCodes.size() && clipCodes[ui] >= 0) {
                     const int code = clipCodes[ui];
                     if (code < 16) {
@@ -3612,18 +5267,29 @@ void render() {
             for (const auto& u : d.psU) {
                 if (!u.isSampler() || u.regIndex != slot) continue;
                 if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
-                    bgfx::setTexture(slot, sh, sceneCopy && slot == d.sceneSlot ? g.sceneTex : d.textures[i].second);
+                    bgfx::setTexture(slot, sh, sceneCopy && slot == d.sceneSlot    ? g.sceneTex
+                                               : sceneDepth && slot == d.depthSlot ? g.depthTex
+                                               : onGround && slot == d.eyeSlot     ? g.texClear
+                                                                                   : d.textures[i].second,
+                                     slot < d.samplerFlags.size() ? d.samplerFlags[slot] : UINT32_MAX);
                 break;
             }
         }
 
-        bgfx::setVertexBuffer(0, d.vb);
+        const auto setState = [&](uint64_t state) {
+            const auto weak = static_cast<uint32_t>(255 * (guest ? guest->strength : 1.0f) + 0.5f);
+            const bool fades = weak < 255 && !(state & BGFX_STATE_BLEND_MASK);
+            bgfx::setState(state | (fades ? BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_FACTOR, BGFX_STATE_BLEND_INV_FACTOR) : 0), weak * 0x01010101u);
+        };
+        if (d.part == 0 && d.meshIndex < g.shapedMeshes.size() && bgfx::isValid(g.shapedMeshes[d.meshIndex].vb))
+            bgfx::setVertexBuffer(0, g.shapedMeshes[d.meshIndex].vb);
+        else bgfx::setVertexBuffer(0, d.vb);
         if (!g.forceTwoSided || d.pairedIndexCount == 0 || !bgfx::isValid(d.ibSplit)) {
             // Not split: no pairs (forced two-sided as usual), or every triangle is
             // paired (the material's own cull for all of them).
             const bool allPaired = g.forceTwoSided && d.pairedIndexCount > 0;
             bgfx::setIndexBuffer(d.ib, 0, d.indexCount);
-            bgfx::setState((g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state) & keepState);
+            setState((g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state) & keepState);
             bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_ALL);
             return;
         }
@@ -3633,47 +5299,124 @@ void render() {
         // vertex buffer, textures, uniforms and transform for the lone-triangle
         // half; only the index range and the state change.
         bgfx::setIndexBuffer(d.ibSplit, 0, d.pairedIndexCount);
-        bgfx::setState(d.state & keepState);
+        setState(d.state & keepState);
         bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_INDEX_BUFFER);
         bgfx::setIndexBuffer(d.ibSplit, d.pairedIndexCount, d.indexCount - d.pairedIndexCount);
-        bgfx::setState(d.stateTwoSided & keepState);
+        setState(d.stateTwoSided & keepState);
         bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_ALL);
+    };
+
+    // The riders' draws, before the model's: what of it is see-through goes over them.
+    const auto submitRiders = [&](bgfx::ViewId viewId, uint64_t keepState, auto&& wanted) {
+        if (!g.riders) return;
+        for (size_t seat = 0; seat < g.riders->world.size(); ++seat) {
+            const GuestNow now{&g.riders->part, g.riders->world[seat].data(), &g.riders->stage->riders()[seat].pose, nullptr};
+            guest = &now;
+            for (const uint32_t di : g.riders->order)
+                if (const Draw& d = g.riders->draws[di]; !d.hidden && wanted(d)) submitDraw(d, viewId, keepState);
+        }
+        guest = nullptr;
+    };
+    // The meshes of the armor's effects, after the model's: they are glow, for the most part.
+    const auto submitWorn = [&](bgfx::ViewId viewId, uint64_t keepState, auto&& wanted) {
+        if (!g.worn) return;
+        const size_t worn = g.worn->shown.size();
+        for (size_t i = 0; i < worn + g.worn->left.size(); ++i) {
+            WornSet::Shown& s = i < worn ? g.worn->shown[i] : g.worn->left[i - worn];
+            if (!s.on || s.clip.over || s.model->draws.empty()) continue;
+            EffectModel& m = *s.model;
+            const int clip = s.clip.clip >= 0 ? g.worn->play.live()->effects[s.effect].clips[(size_t)s.clip.clip] : -1;
+            for (State::ClipMat& cm : m.clipMats)
+                castlemist::extract::eval_clip_material(cm.plan, m.model->animClipUvs, m.model->animClipConsts, clip, (float)s.clip.seconds, cm.frame);
+            m.vis.update(clip, (float)s.clip.seconds);
+            const GuestNow now{&m.part, s.world.data(), &s.pose, &m.clipMats, s.strength};
+            guest = &now;
+            for (const uint32_t di : m.order)
+                if (const Draw& d = m.draws[di]; !d.hidden && m.vis.shown(d.meshIndex) && wanted(d)) submitDraw(d, viewId, keepState);
+        }
+        guest = nullptr;
     };
 
     if (sceneCopy) {
         // bgfx::reset forgets a view's target, so it is named on every frame.
         bgfx::setViewFrameBuffer(kSceneCopyView, g.sceneFb);
         bgfx::setViewRect(kSceneCopyView, 0, 0, uint16_t(g.width), uint16_t(g.height));
-        bgfx::touch(kSceneCopyView);   // cleared even when nothing opaque is behind the glass
+        bgfx::touch(kSceneCopyView);   // cleared even when nothing opaque is behind it
         auto trace = std::move(g.trace);   // the same draws are traced again below
         g.trace.reset();
         int copied = 0;
+        submitRiders(kSceneCopyView, ~uint64_t(BGFX_STATE_WRITE_A), [](const Draw& d) { return d.laysDepth; });
         for (const uint32_t di : g.drawOrder)
-            if (const Draw& d = g.draws[di]; d.inSceneCopy && drawShown(d)) {
+            if (const Draw& d = g.draws[di]; d.laysDepth && drawShown(d)) {
                 submitDraw(d, kSceneCopyView, ~uint64_t(BGFX_STATE_WRITE_A));
                 ++copied;
             }
+        submitWorn(kSceneCopyView, ~uint64_t(BGFX_STATE_WRITE_A), [](const Draw& d) { return d.laysDepth; });
+        // The solid passes that lay no depth, for the glass alone: over the others, which are done.
+        if (glassShown)
+            for (const uint32_t di : g.drawOrder)
+                if (const Draw& d = g.draws[di]; d.inSceneCopy && !d.laysDepth && drawShown(d)) {
+                    submitDraw(d, kSceneCopyView, ~uint64_t(BGFX_STATE_WRITE_A | BGFX_STATE_WRITE_Z));
+                    ++copied;
+                }
+        if (ground[3] > 0 && bgfx::isValid(g_depthPass.stands)) {   // what stands before the ground, for what lies on it
+            bgfx::setUniform(g_depthPass.ground, ground);
+            bgfx::setVertexCount(3);
+            bgfx::setState(BGFX_STATE_WRITE_A | BGFX_STATE_DEPTH_TEST_GREATER);
+            bgfx::submit(kSceneCopyView, g_depthPass.stands, 0, BGFX_DISCARD_ALL);
+        }
         g.trace = std::move(trace);
         GW2BGFX_TRACE(" scene copy (role 36) in view %u: %d opaque draws, alpha 0\n", (unsigned)kSceneCopyView, copied);
     }
+    if (sceneDepth) {
+        bgfx::setViewFrameBuffer(kSceneDepthView, g.depthFb);
+        bgfx::setViewRect(kSceneDepthView, 0, 0, uint16_t(g.width), uint16_t(g.height));
+        const float planes[4] = {zn, zf, kFarSceneDepth, 0};
+        bgfx::setUniform(g_depthPass.planes, planes);
+        bgfx::setUniform(g_depthPass.ground, ground);
+        bgfx::setTexture(0, g_depthPass.sampler, g.sceneDepthTex);
+        bgfx::setVertexCount(3);
+        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+        bgfx::submit(kSceneDepthView, g_depthPass.program, 0, BGFX_DISCARD_ALL);
+        GW2BGFX_TRACE(" scene depth (role 35) in view %u: near %g far %g\n", (unsigned)kSceneDepthView, zn, zf);
+    }
     // In State::drawOrder, which is the draw order (the view is Sequential): as bgfx's default
     // sort puts the draws on a fresh device.
+    submitRiders(g.viewId, ~uint64_t(0), [](const Draw&) { return true; });
     for (const uint32_t di : g.drawOrder)
         if (drawShown(g.draws[di])) submitDraw(g.draws[di], g.viewId, ~uint64_t(0));
+    submitWorn(g.viewId, ~uint64_t(0), [](const Draw&) { return true; });
 
     g.effectSprites = 0;
     if (g.showEffects) {
-        const uint64_t now = GetTickCount64();
-        // A gap between frames (a drag, a hidden window) is not played through in one jump.
-        // With the clock pinned every frame is one 60th, so a test's frames repeat.
-        const float dt = g.pinnedTime >= 0.0f ? 1.0f / 60.0f
-                         : g.effectsTickMs    ? std::min(float(now - g.effectsTickMs) * 0.001f, 0.05f) : 0.0f;
-        g.effectsTickMs = now;
-        g.effects.step(dt * g.speed, g.vis, posed && g.pose.size() == g.poseBones.size() ? &g.pose : nullptr);
         // The model's box is not parked for them: `worldView` is the product either way.
         float mvp[16];
         bx::mtxMul(mvp, worldView, proj);
-        g.effectSprites = g.effects.draw(g.viewId, worldView, mvp);
+        SceneDepth behind;
+        if (sceneCopy && softEffects) behind = {g.sceneDepthTex, zn, zf};
+        g.effectSprites = g.effects.draw(g.viewId, worldView, mvp, behind);
+        if (g.worn) {
+            const auto axis = [&](int k, float sign) {   // the camera's axes in the character's space
+                const castlemist::render::Vec3 v{worldView[k], worldView[4 + k], worldView[8 + k]};
+                const float n = sign / std::max(std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z), 1e-6f);
+                return castlemist::render::Vec3{v.x * n, v.y * n, v.z * n};
+            };
+            g.effectSprites += g.worn->prints.draw_sprites(g.viewId, mvp, {}, castlemist::render::print_sprites(g.worn->trail.prints()));
+            // What was left behind lies on the ground, which goes on under the character.
+            float back[16], moved[16];
+            const std::array<float, 3>& drift = g.worn->trail.travelled();
+            bx::mtxTranslate(back, drift[0], drift[1], drift[2]);
+            bx::mtxMul(moved, back, mvp);
+            for (const std::vector<WornSet::Shown>* all : {&g.worn->shown, &g.worn->left})
+                for (const WornSet::Shown& s : *all)
+                    if (s.on && s.run && s.run->live()) {
+                        const bool left = all == &g.worn->left;
+                        castlemist::render::SpriteSet sprites = s.run->sprites(axis(0, 1), axis(1, 1), axis(2, -1), castlemist::render::kSpriteIntensity);
+                        if (left) castlemist::render::hide_below_ground(sprites, g.stand.ground(), drift);
+                        castlemist::render::weaken(sprites, s.strength);
+                        g.effectSprites += s.model->sprites.draw_sprites(g.viewId, left ? moved : mvp, behind, sprites);
+                    }
+        }
     }
 
     bgfx::frame();
@@ -3928,7 +5671,8 @@ bool bake_model_textures(ModelPreview& model) {
                 for (const auto& u : d.psU) {
                     if (!u.isSampler() || u.regIndex != slot) continue;
                     if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
-                        bgfx::setTexture(slot, sh, d.textures[i].second);
+                        bgfx::setTexture(slot, sh, d.textures[i].second,
+                                         slot < d.samplerFlags.size() ? d.samplerFlags[slot] : UINT32_MAX);
                     break;
                 }
             }
@@ -4429,7 +6173,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                                 if (shot != BakeShot::Game && tex.idx == g.texCube.idx)
                                     tex = shot == BakeShot::Mirror ? cubeWhite : cubeBlack;
                                 if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
-                                    bgfx::setTexture(slot, sh, tex);
+                                    bgfx::setTexture(slot, sh, tex, slot < pass->samplerFlags.size() ? pass->samplerFlags[slot] : UINT32_MAX);
                                 break;
                             }
                         }
@@ -4810,7 +6554,8 @@ void release_view() {
     destroySceneTarget();
     dropWindow();
     // The device's, shared with the main surface.
-    g.texWhite = g.texCube = g.texLightBuf = g.texLightNoSpec = g.texFarDepth = BGFX_INVALID_HANDLE;
+    g.texWhite = g.texBareColour = g.texBareNormal = g.texClear = BGFX_INVALID_HANDLE;
+    g.texCube = g.texLightBuf = g.texLightNoSpec = g.texFarDepth = BGFX_INVALID_HANDLE;
     g.inited = false;
 }
 
@@ -4827,6 +6572,9 @@ void revive_views() {
     for (View* v : g_views) {
         State& s = v->state;
         s.texWhite = g.texWhite;
+        s.texBareColour = g.texBareColour;
+        s.texBareNormal = g.texBareNormal;
+        s.texClear = g.texClear;
         s.texCube = g.texCube;
         s.texLightBuf = g.texLightBuf;
         s.texLightNoSpec = g.texLightNoSpec;
@@ -4858,6 +6606,9 @@ View* create_view(HWND window, std::string& error) {
     s.height = std::max<int>(16, rc.bottom - rc.top);
     s.viewId = id;
     s.texWhite = g.texWhite;
+    s.texBareColour = g.texBareColour;
+    s.texBareNormal = g.texBareNormal;
+    s.texClear = g.texClear;
     s.texCube = g.texCube;
     s.texLightBuf = g.texLightBuf;
     s.texLightNoSpec = g.texLightNoSpec;

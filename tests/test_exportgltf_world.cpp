@@ -1321,6 +1321,16 @@ CM_TEST(world_manifest, environment_block) {
     CHECK_EQ(fx["clutLayout"]["size"].get<int>(), 16);
     CHECK_EQ(env["zones"].size(), size_t(1));
     CHECK(env["zones"][0]["boundsUnity"] == json({-5.0f, -1.0f, 30.0f, 40.0f}));
+    // Round shapes (no corners, only a centre and radii) are not exported: a zone keeps its outlines, and one that has
+    // only round shapes is left out.
+    X::MapEnvZone::ShapeInfo ball;
+    ball.fadeInner = 100; ball.fadeOuter = 200;
+    X::MapEnvZone round = z;
+    round.shapes = {{}};
+    round.shapeInfo = {ball};
+    sky.zones[0].shapes.emplace_back();
+    sky.zones.push_back(round);
+    CHECK(world_manifest_json(m.in)["environment"]["zones"] == env["zones"]);
     // A CLUT of another file is not named.
     m.in.environmentClut["fileId"] = 78;
     const json man2 = world_manifest_json(m.in);
@@ -3284,6 +3294,33 @@ CM_TEST(world_lods, stand_in_meshes) {
     CHECK(model_lods_json(m, "77")["farMeshes"] == json({"lod_1"}));
 }
 
+// A stand-in known by its name only is the far level when it covers the model. One of a single
+// part is drawn at no level: as the far level it would make the rest vanish (3135489).
+CM_TEST(world_lods, a_named_stand_in_of_one_part_is_no_far_level) {
+    ModelPreview m = tw::static_cube();
+    ModelMeshCPU copy = m.meshes[0];
+    copy.meshFlags = kMeshFlagLodProxy | castlemist::extract::kMeshFlagLodByName;
+    copy.meshName = "lod";
+    m.meshes.push_back(copy);
+    CHECK(named_far_copies_cover(m));
+    CHECK(model_lods_json(m, "77")["farMeshes"] == json({"lod_1"}));
+    CHECK(model_lod_triangles(m, 3) == std::vector<uint64_t>({12, 8, 4}));
+
+    ModelMeshCPU top = m.meshes[0];
+    for (GVertex& v : top.vertices) v.pz += 100.0f;
+    m.meshes.push_back(top);
+    CHECK_FALSE(named_far_copies_cover(m));
+    json j = model_lods_json(m, "77");
+    CHECK(j["farMeshes"] == json::array());
+    CHECK(j["farTriangles"] == json(0));
+    CHECK(j["hiddenMeshes"] == json({"lod_1"}));
+    CHECK(model_lod_triangles(m, 1) == std::vector<uint64_t>({24}));
+
+    m.meshes[1].meshFlags = kMeshFlagLodProxy;   // the file's own mark is taken at its word
+    CHECK(named_far_copies_cover(m));
+    CHECK(model_lods_json(m, "77")["farMeshes"] == json({"lod_1"}));
+}
+
 // What a placement draws up close: no far stand-in over the real mesh, no part its clip hides.
 CM_TEST(world_lods, placed_parts_leave_out_stand_ins_and_hidden_parts) {
     const ModelMeshCPU one = tw::static_cube().meshes[0];
@@ -3411,14 +3448,14 @@ CM_TEST(world_lods, standins_only_model_export) {
         CHECK(pa["cells"][k]["budget"]["triangles"] == pb["cells"][k]["budget"]["triangles"]);
 }
 
-// Cloth pieces become static meshes ("cloth"), normals turned to agree with the winding.
+// Cloth pieces become static meshes ("cloth") with the frame the reader gave them: it already runs with the faces.
 CM_TEST(world_lods, cloth_pieces_as_meshes) {
     ModelPreview m;
     ClothPieceCPU cp;
     cp.materialIndex = 2;
     GVertex v{};
-    v.nz = -1.0f;   // against the counter-clockwise winding below (face normal +z)
-    v.tx = 1.0f;    // +u and +v: they stay when the normal turns
+    v.nz = -1.0f;
+    v.tx = 1.0f;
     v.by = 1.0f;
     cp.vertices = {v, v, v};
     cp.vertices[1].px = 1.0f;
@@ -3430,7 +3467,7 @@ CM_TEST(world_lods, cloth_pieces_as_meshes) {
     CHECK_EQ(m.meshes.size(), size_t(1));
     CHECK(m.meshes[0].meshName == "cloth");
     CHECK_EQ(m.meshes[0].materialIndex, 2u);
-    CHECK(m.meshes[0].vertices[0].nz > 0.0f);
+    CHECK_EQ(m.meshes[0].vertices[0].nz, -1.0f);
     CHECK_EQ(m.meshes[0].vertices[0].tx, 1.0f);
     CHECK_EQ(m.meshes[0].vertices[0].by, 1.0f);
     CHECK_FALSE(m.meshes[0].hasColor);   // no pins: no wave mask

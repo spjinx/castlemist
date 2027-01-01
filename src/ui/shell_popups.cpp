@@ -7,6 +7,7 @@
 /// dye_dialog.cpp, uv_map_dialog.cpp, sky_preview_dialog.cpp,
 /// bake_select_dialog.cpp); the Materials view-model is shell_materials.cpp.
 
+#include "castlemist/core/problem_report.h"
 #include "castlemist/ui/shell_popups.h"
 
 #include "detail/app_state.h"
@@ -125,6 +126,7 @@ void post_popup_call(std::function<void()> fn) {
 }
 
 void popup_notice(HWND owner, const std::wstring& text, const wchar_t* caption, UINT type) {
+    report::notice(text, type);
     if (g_host.notice && (type & MB_TYPEMASK) == MB_OK) {
         g_host.notice(text, caption ? caption : L"castlemist", type);
         return;
@@ -251,17 +253,17 @@ void popup_set_slider(Popup p, int key, int value) {
 
 const std::vector<PopupControl>& popup_controls(Popup p) {
     static const std::vector<PopupControl> kToken = {
-        {td_ctl::kShaderLabel, "Shader/material token (hex, 32- or 64-bit", "td-shader-label", nullptr},
+        {td_ctl::kShaderLabel, "Shader or setting token", "td-shader-label", nullptr},
         {td_ctl::kShaderIn, "token or name box", "td-shader-in", nullptr},
-        {td_ctl::kShaderDecode, "Decode -> name", "td-shader-decode", nullptr},
-        {td_ctl::kShaderEncode, "Encode -> hex", "td-shader-encode", nullptr},
-        {td_ctl::kBoneLabel, "Bone name (e.g. bone:COG", "td-bone-label", nullptr},
+        {td_ctl::kShaderDecode, "To a name", "td-shader-decode", nullptr},
+        {td_ctl::kShaderEncode, "To a token", "td-shader-encode", nullptr},
+        {td_ctl::kBoneLabel, "Bone name, like bone:COG", "td-bone-label", nullptr},
         {td_ctl::kBoneIn, "bone name box", "td-bone-in", nullptr},
-        {td_ctl::kBoneEncode, "Encode -> token64", "td-bone-encode", nullptr},
-        {td_ctl::kFidLabel, "Filename record, 8 hex bytes", "td-fid-label", nullptr},
+        {td_ctl::kBoneEncode, "To a token", "td-bone-encode", nullptr},
+        {td_ctl::kFidLabel, "File name bytes", "td-fid-label", nullptr},
         {td_ctl::kFidIn, "filename bytes box", "td-fid-in", nullptr},
-        {td_ctl::kFidDecode, "Decode -> fileId", "td-fid-decode", nullptr},
-        {td_ctl::kLogLabel, "Log (most recent on top):", "td-log-label", nullptr},
+        {td_ctl::kFidDecode, "To a file ID", "td-fid-decode", nullptr},
+        {td_ctl::kLogLabel, "Results, newest first:", "td-log-label", nullptr},
         {td_ctl::kOutput, "log", "td-log", nullptr},
         {td_ctl::kClose, "Close", "td-close", nullptr},
     };
@@ -315,16 +317,16 @@ const std::vector<PopupControl>& popup_controls(Popup p) {
     };
     static const std::vector<PopupControl> kGallery = {
         {tg_ctl::kKindsLabel, "Kinds:", "tg-kinds-label", nullptr},
-        {tg_ctl::kKind0 + 0, "UI (ATEU)", "tg-kind", nullptr},
-        {tg_ctl::kKind0 + 1, "World (ATEX/ATEP)", "tg-kind", nullptr},
-        {tg_ctl::kKind0 + 2, "Web / launcher", "tg-kind", nullptr},
-        {tg_ctl::kKind0 + 3, "DDS", "tg-kind", nullptr},
+        {tg_ctl::kKind0 + 0, "Interface", "tg-kind", nullptr},
+        {tg_ctl::kKind0 + 1, "World", "tg-kind", nullptr},
+        {tg_ctl::kKind0 + 2, "Web and launcher", "tg-kind", nullptr},
+        {tg_ctl::kKind0 + 3, "DDS files", "tg-kind", nullptr},
         {tg_ctl::kSideLabel, "Longest side:", "tg-side-label", nullptr},
         {tg_ctl::kMin, "longest side, at least", "tg-min", nullptr},
         {tg_ctl::kToLabel, "to", "tg-to-label", nullptr},
         {tg_ctl::kMax, "longest side, at most", "tg-max", nullptr},
-        {tg_ctl::kIcons, "Exclude square icon sizes (16-128)", "tg-icons", nullptr},
-        {tg_ctl::kAlpha, "Has alpha", "tg-alpha", nullptr},
+        {tg_ctl::kIcons, "No small square icons (16 to 128)", "tg-icons", nullptr},
+        {tg_ctl::kAlpha, "See-through", "tg-alpha", nullptr},
         {tg_ctl::kIdsLabel, "IDs:", nullptr, "the id box's caption; the shell's box says it in its placeholder"},
         {tg_ctl::kSearch, "id box (an id, a range or a pasted list)", "tg-search", nullptr},
         {tg_ctl::kSize, "thumbnail size (64, 96, 128 px)", "tg-size", nullptr},

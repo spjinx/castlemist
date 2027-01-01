@@ -124,8 +124,9 @@ CM_TEST(shell_content, types_have_honest_names_and_counts) {
     CHECK(sh::content_type_label(66).proven);
     CHECK(sh::content_type_label(1).proven);
     CHECK(sh::content_type_label(27).proven);
-    CHECK(sh::content_type_label(12).known);
-    CHECK_FALSE(sh::content_type_label(12).proven);   // from another tool's list
+    CHECK(sh::content_type_label(12).proven);
+    CHECK(sh::content_type_label(109).known);
+    CHECK_FALSE(sh::content_type_label(109).proven);
 }
 
 CM_TEST(shell_content, titles_use_the_best_name_there_is) {
@@ -178,9 +179,9 @@ CM_TEST(shell_content, item_rows_say_what_each_value_means) {
     const sh::ContentDb db = sample();
     const auto rows = sh::content_field_rows(db, key_of(db, 0, 0));
     const auto* type = row(rows, "Item type");
-    CHECK(type && type->value == "24" && type->note == "Weapon");
+    CHECK(type && type->value == "Weapon (24)");
     const auto* rarity = row(rows, "Rarity");
-    CHECK(rarity && rarity->value == "7" && rarity->note == "Legendary");
+    CHECK(rarity && rarity->value == "Legendary (7)");
     CHECK(row(rows, "Level") && row(rows, "Level")->value == "80");
     CHECK(row(rows, "API ID") && row(rows, "API ID")->value == "76158");
     // The slot holds an index into the shared table; the row shows the file.
@@ -200,6 +201,25 @@ CM_TEST(shell_content, item_rows_say_what_each_value_means) {
         if (r.kind == Kind::Unknown) unknown = true;
         else CHECK_FALSE(unknown);
     }
+}
+
+CM_TEST(shell_content, texts_come_in_after_the_rows) {
+    sh::ContentDb db = sample();
+    cntc::Pack a = *db.packs[0];
+    put(a, 132, 4711);   // the item's description
+    db.packs[0] = std::make_shared<const cntc::Pack>(std::move(a));
+    auto rows = sh::content_field_rows(db, key_of(db, 0, 0));
+    const auto at = [&] { return row(rows, "Description"); };
+    CHECK(at() && at()->text == 4711 && at()->value == "…");
+    CHECK(sh::put_content_texts(rows, {}) == std::vector<uint32_t>{4711});
+    CHECK(at()->value == "…");
+    auto locked = rows, none = rows;
+    CHECK(sh::put_content_texts(rows, {{4711, {"A sharp thing.", false}}}).empty());
+    CHECK_EQ(at()->value, std::string("A sharp thing."));
+    CHECK(sh::put_content_texts(locked, {{4711, {"", true}}}).empty());
+    CHECK(row(locked, "Description")->value == "Locked" && !row(locked, "Description")->note.empty());
+    CHECK(sh::put_content_texts(none, {{4711, {}}}).empty());
+    CHECK_EQ(row(none, "Description")->value, std::string("None"));
 }
 
 CM_TEST(shell_content, a_link_is_a_skin_only_when_it_leads_to_one) {

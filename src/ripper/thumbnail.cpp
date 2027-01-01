@@ -5,7 +5,11 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <string>
 #include <vector>
+
+#include "castlemist/extract/portrait_camera.h"
+#include "castlemist/ripper/riders.h"
 
 namespace castlemist::ripper {
 namespace {
@@ -185,13 +189,18 @@ Frame frame_of_triangles(const ModelPreview& model, const ThumbnailView& view) {
     return out;
 }
 
-ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView& view, const Frame& frame) {
+using Moved = std::vector<std::vector<GVertex>>;   // each mesh's vertices in a pose
+
+/// @p moved: in place of the meshes' own.
+ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView& view, const Frame& frame,
+                        const Moved* moved = nullptr) {
     ImageRgba img{size, size, std::vector<uint8_t>(static_cast<size_t>(size) * size * 4)};
     for (size_t i = 0; i < img.px.size(); i += 4)
         for (int c = 0; c < 4; ++c) img.px[i + c] = view.background[static_cast<size_t>(c)];
 
     float x0 = frame.x0, x1 = frame.x1, y0 = frame.y0, y1 = frame.y1;
-    if (x1 <= x0 || y1 <= y0) return img;
+    const bool lens = view.half_tan > 0;
+    if (!lens && (x1 <= x0 || y1 <= y0)) return img;
     const float span = std::max(x1 - x0, y1 - y0);
     const float scale = size * (1 - 2 * view.margin) / span;
     const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
@@ -206,10 +215,17 @@ ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView
     const float ll = std::sqrt(light[0] * light[0] + light[1] * light[1] + light[2] * light[2]);
     for (float& c : light) c /= ll;
 
-    for (const ModelMeshCPU& m : model.meshes) {
+    for (size_t mesh = 0; mesh < model.meshes.size(); ++mesh) {
+        const ModelMeshCPU& m = model.meshes[mesh];
+        const std::vector<GVertex>& vertices = moved ? (*moved)[mesh] : m.vertices;
         const ModelTextureCPU* tex = nullptr;
+        std::array<float, 4> plain{200, 200, 200, 255};   // a mesh without a texture
+        bool holes = view.alpha_test;
         if (m.materialIndex < model.materials.size()) {
-            const int t = model.materials[m.materialIndex].diffuseTex;
+            const ModelMaterialCPU& material = model.materials[m.materialIndex];
+            holes = holes && !material.neverCut;
+            for (size_t c = 0; c < 3; ++c) plain[c] *= std::clamp(material.tint[c], 0.0f, 1.0f);
+            const int t = material.diffuseTex;
             if (t >= 0 && static_cast<size_t>(t) < model.textures.size() && model.textures[static_cast<size_t>(t)].width > 0)
                 tex = &model.textures[static_cast<size_t>(t)];
         }
@@ -218,16 +234,25 @@ ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView
             bool ok = true;
             for (int k = 0; k < 3; ++k) {
                 const uint32_t idx = m.indices[i + static_cast<size_t>(k)];
-                if (idx >= m.vertices.size()) { ok = false; break; }
-                v[k] = &m.vertices[idx];
+                if (idx >= vertices.size()) { ok = false; break; }
+                v[k] = &vertices[idx];
             }
             if (!ok) continue;
             std::array<float, 2> p[3];
             float z[3];
             for (int k = 0; k < 3; ++k) {
+                if (lens) {
+                    const float x = v[k]->px - view.eye[0], y = v[k]->py - view.eye[1], away = v[k]->pz - view.eye[2];
+                    z[k] = dot(view.forward, x, y, away);
+                    if (!(z[k] >= castlemist::extract::kPortraitNear)) { ok = false; break; }
+                    const float to = 0.5f * size / (view.half_tan * z[k]);
+                    p[k] = {0.5f * size + dot(view.right, x, y, away) * to, 0.5f * size - dot(view.up, x, y, away) * to};
+                    continue;
+                }
                 p[k] = to_px(dot(view.right, v[k]->px, v[k]->py, v[k]->pz), dot(view.up, v[k]->px, v[k]->py, v[k]->pz));
                 z[k] = dot(view.forward, v[k]->px, v[k]->py, v[k]->pz);
             }
+            if (!ok) continue;
             const float area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
             if (std::fabs(area) < 1e-6f) continue;
             const int bx0 = std::max(0, static_cast<int>(std::floor(std::min({p[0][0], p[1][0], p[2][0]}))));
@@ -237,21 +262,27 @@ ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView
             for (int y = by0; y <= by1; ++y)
                 for (int x = bx0; x <= bx1; ++x) {
                     const float px = x + 0.5f, py = y + 0.5f;
-                    const float w0 = ((p[1][0] - px) * (p[2][1] - py) - (p[2][0] - px) * (p[1][1] - py)) / area;
-                    const float w1 = ((p[2][0] - px) * (p[0][1] - py) - (p[0][0] - px) * (p[2][1] - py)) / area;
-                    const float w2 = 1 - w0 - w1;
+                    float w0 = ((p[1][0] - px) * (p[2][1] - py) - (p[2][0] - px) * (p[1][1] - py)) / area;
+                    float w1 = ((p[2][0] - px) * (p[0][1] - py) - (p[0][0] - px) * (p[2][1] - py)) / area;
+                    float w2 = 1 - w0 - w1;
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                    const float zz = w0 * z[0] + w1 * z[1] + w2 * z[2];
+                    float zz = w0 * z[0] + w1 * z[1] + w2 * z[2];
+                    if (lens) {   // even steps across the picture are not even across the triangle
+                        zz = 1 / (w0 / z[0] + w1 / z[1] + w2 / z[2]);
+                        w0 *= zz / z[0];
+                        w1 *= zz / z[1];
+                        w2 *= zz / z[2];
+                    }
                     float& zb = depth[static_cast<size_t>(y) * size + x];
-                    if (zz >= zb) continue;
-                    std::array<float, 4> col{200, 200, 200, 255};
+                    if (zz > zb) continue;   // of two in one place the later, as in the 3D views
+                    std::array<float, 4> col = plain;
                     if (tex) {
                         const float u = wrap01(w0 * v[0]->u + w1 * v[1]->u + w2 * v[2]->u);
                         const float vv = wrap01(w0 * v[0]->v + w1 * v[1]->v + w2 * v[2]->v);
                         const int tx = std::min(tex->width - 1, static_cast<int>(u * tex->width));
                         const int ty = std::min(tex->height - 1, static_cast<int>(vv * tex->height));
                         const uint8_t* t = tex->rgba.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4;
-                        if (view.alpha_test && t[3] < 64) continue;  // the export's alpha cut-out
+                        if (holes && t[3] < 64) continue;  // the export's alpha cut-out
                         col = {float(t[0]), float(t[1]), float(t[2]), 255};
                     }
                     // Normal (two-sided), lambert + ambient.
@@ -274,7 +305,90 @@ ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView
     return img;
 }
 
+/// The model's vertices at the start of @p clip.
+Moved posed(const ModelPreview& model, const std::vector<castlemist::granny::PoseXform>& pose) {
+    Moved out;
+    out.reserve(model.meshes.size());
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        out.push_back(mesh.vertices);
+        if (!mesh.hasSkin) continue;
+        for (GVertex& v : out.back()) {
+            const float at[3] = {v.px, v.py, v.pz}, n[3] = {v.nx, v.ny, v.nz};
+            float p[3] = {0, 0, 0}, normal[3] = {0, 0, 0}, total = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (!(v.bwt[k] > 0) || v.bidx[k] >= pose.size()) continue;
+                const float* inv = model.joints[v.bidx[k]].invWorld;
+                const castlemist::granny::PoseXform& to = pose[v.bidx[k]];
+                float a[3], b[3];
+                for (int c = 0; c < 3; ++c) {
+                    a[c] = at[0] * inv[c] + at[1] * inv[4 + c] + at[2] * inv[8 + c] + inv[12 + c];
+                    b[c] = n[0] * inv[c] + n[1] * inv[4 + c] + n[2] * inv[8 + c];
+                }
+                for (int c = 0; c < 3; ++c) {
+                    p[c] += v.bwt[k] * (to.lin[c * 3] * a[0] + to.lin[c * 3 + 1] * a[1] + to.lin[c * 3 + 2] * a[2] + to.pos[c]);
+                    normal[c] += v.bwt[k] * (to.lin[c * 3] * b[0] + to.lin[c * 3 + 1] * b[1] + to.lin[c * 3 + 2] * b[2]);
+                }
+                total += v.bwt[k];
+            }
+            if (!(total > 0)) continue;
+            v.px = p[0] / total; v.py = p[1] / total; v.pz = p[2] / total;
+            v.nx = normal[0]; v.ny = normal[1]; v.nz = normal[2];
+        }
+    }
+    return out;
+}
+
+/// Every 2 x 2 pixels to one.
+ImageRgba half(const ImageRgba& big) {
+    ImageRgba out{big.w / 2, big.h / 2, std::vector<uint8_t>(static_cast<size_t>(big.w / 2) * (big.h / 2) * 4)};
+    for (int y = 0; y < out.h; ++y)
+        for (int x = 0; x < out.w; ++x)
+            for (size_t c = 0; c < 4; ++c) {
+                const auto at = [&](int dx, int dy) {
+                    return int(big.px[(static_cast<size_t>(2 * y + dy) * big.w + 2 * x + dx) * 4 + c]);
+                };
+                out.px[(static_cast<size_t>(y) * out.w + x) * 4 + c] =
+                    static_cast<uint8_t>((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4);
+            }
+    return out;
+}
+
 } // namespace
+
+ImageRgba render_portrait(const ModelPreview& model, int size, int index, ThumbnailView view) {
+    namespace ex = castlemist::extract;
+    const ex::PortraitBones bones = ex::portrait_bones(model);
+    if (bones.spots.empty() || size <= 0) return {};
+    const auto pose = ex::pose_of(model, ex::portrait_clip(model, false));
+    const auto camera = ex::portrait_camera(bones, std::min(index, bones.count() - 1), pose, 0, model.center);
+    if (!camera) return {};
+    std::copy_n(camera->right, 3, view.right.begin());
+    std::copy_n(camera->up, 3, view.up.begin());
+    std::copy_n(camera->look, 3, view.forward.begin());
+    std::copy_n(camera->eye, 3, view.eye.begin());
+    view.half_tan = ex::portrait_half_tan();
+    const Moved moved = posed(model, pose);
+    return half(render_framed(model, 2 * size, view, {}, &moved));
+}
+
+ImageRgba render_list_picture(const ModelPreview& model, int size, ListHead head) {
+    ThumbnailView view = three_quarter_top_view();
+    view.frame_drawn = true;
+    const auto seat = [&] {
+        std::vector<std::string> bones;
+        for (const ModelJoint& j : model.joints) bones.push_back(j.name);
+        return may_have_seat(bones);
+    };
+    if (size > 0 && (head == ListHead::All || (head == ListHead::NotMounts && !seat()))) {
+        ImageRgba img = render_portrait(model, size, 0, view);
+        size_t drawn = 0, all = 0;   // in the middle half, where the head is
+        for (int y = img.h / 4; y < img.h - img.h / 4; ++y)
+            for (int x = img.w / 4; x < img.w - img.w / 4; ++x, ++all)
+                drawn += !std::equal(view.background.begin(), view.background.end(), img.px.begin() + (static_cast<ptrdiff_t>(y) * img.w + x) * 4);
+        if (drawn * 3 > all) return img;
+    }
+    return render_thumbnail(model, size, view);
+}
 
 ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailView& view) {
     if (!view.frame_drawn) return render_framed(model, size, view, frame_of_vertices(model, view));

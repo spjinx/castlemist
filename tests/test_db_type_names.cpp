@@ -45,7 +45,7 @@ CM_TEST(type_names, names_confirmed_containers) {
     CHECK_EQ(std::string(castlemist::db::container_type_name("ASND")), std::string("Sound"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("ABNK")), std::string("Audio Bank"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("ABIX")), std::string("Bank Index"));
-    CHECK_EQ(std::string(castlemist::db::container_type_name("AMAT")), std::string("Material"));
+    CHECK_EQ(std::string(castlemist::db::container_type_name("AMAT")), std::string("Shader"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("mapc")), std::string("Map"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("mpsd")), std::string("Map Shadow"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("PIMG")), std::string("Image Atlas"));

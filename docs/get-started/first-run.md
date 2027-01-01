@@ -6,12 +6,12 @@ does it for you.
 ## Use the setup window
 
 1. Start `castlemist.exe`. The setup window opens by itself while nothing is
-   set up. If it doesn't, click **Tools > Set up castlemist...**.
+   set up. If it doesn't, click **Help > Set up castlemist**.
 2. It finds your Guild Wars 2 folder. If it can't, pick the folder yourself.
 3. Click **Do everything**. Then wait.
 
-It runs four steps. Each one shows **Done**, **Missing**, **Stale**,
-**Running...** or **Failed**.
+It runs four steps. Each one shows **Done**, **Missing**, **Not open yet**,
+**Stale**, **Running...** or **Failed**.
 
 | Step | What it unlocks | Time |
 | --- | --- | --- |
@@ -55,10 +55,18 @@ Each step is also in the menus:
 | Open the archive | **File > Open .dat...** (Ctrl+O) |
 | Struct template | **File > Load Struct JSON (gw2_packfile.json)...**, or [`gw2dat_cli gen-template`](../cli/template-index.md#make-the-struct-template) |
 | Index | **File > Build Index DB from .dat...**, or [`gw2index`](../cli/template-index.md#build-the-index) |
-| More game names (optional) | **Tools > Download all game names (GW2 API, optional)** |
+| More game names (optional) | **Help > Download all game names** |
 
 Save the index as `dumps\index\gw2_index.db` in the Castlemist folder, so it
 opens by itself next time.
+
+## Update the index
+
+After a game patch, or with a new Castlemist, some lists say that the index is
+old. Click **Update the index** there, or choose **File > Update the Index**. It
+updates the index you have, in its place. You can go on working, and **Stop** at
+the bottom of the window stops it. The old index works until the new one is
+ready, and what you did so far is kept for the next time.
 
 **Next:** [The main window](../using/main-window.md), or
 [rip your character](../using/tools/character-ripper.md).

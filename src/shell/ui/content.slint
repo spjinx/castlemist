@@ -11,6 +11,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
 import { Badge, ScrollThumb, SearchBox, TextButton } from "widgets.slint";
+import { TipView, TipPanel } from "tooltip_card.slint";
+import { WikiButton } from "wiki.slint";
 
 export struct ContentTypeItem {
     label: string,
@@ -447,11 +449,20 @@ component ObjectBody inherits Rectangle {
                     }
                     Small { text: ContentView.subtitle; }
                 }
+                VerticalLayout {
+                    alignment: center;
+                    WikiButton { }
+                }
             }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        // A skill, trait or item: as the game shows it. The fields keep some room.
+        if TipView.state != 0 : TipPanel {
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
         }
         keys := FocusScope {
             vertical-stretch: 1;
+            min-height: TipView.state == 0 ? 0px : 170px;
             key-pressed(e) => {
                 if e.text == Key.UpArrow { root.move-to(ContentView.current-field - 1); return accept; }
                 if e.text == Key.DownArrow { root.move-to(ContentView.current-field + 1); return accept; }

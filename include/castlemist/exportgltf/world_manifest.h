@@ -78,6 +78,9 @@ struct WorldFolderOptions {
     FoliageExport foliage = FoliageExport::All;
     /// The unityTerrain tiles (world-foliage spec D7, world_unity_terrain.h); CLI --no-unity-terrain clears it.
     bool unityTerrain = true;
+    /// With unityTerrain: the painted ground layers too (world_splats.h), in terrain-splats~/ (Unity skips a folder whose name
+    /// ends in ~), for the Unity importer's MicroSplat ground; CLI --no-ground-layers clears it.
+    bool groundLayers = true;
     /// Model sounds (2026-10-25, sound_export.h): each model's sound script as a sounds sidecar
     /// and its audio files; CLI --no-sounds clears it.
     bool sounds = true;
@@ -252,6 +255,10 @@ nlohmann::json world_light_json(const castlemist::model::Extractor::MapEnvLight&
 ///   makes the cells' water null; a non-finite chunk size leaves terrain.chunkSize
 ///   out. The result always validates against the schema.
 nlohmann::json world_manifest_json(const WorldManifestInput& in);
+
+/// @brief The "piece" block of an exported piece of a map: `rect` and `mapBounds` (x0, y0, x1, y1) in the map's own
+///        numbers, `sizeMetres`, and `moved`: a place in the files plus this is its place in the map.
+nlohmann::json map_piece_json(const castlemist::world::MapPiece& p);
 
 /// @brief After the Blender FBX step (Task 11): sets `cells[].fbx`, `models[].fbx`
 ///        and `frameProbe.fbx` to the relative path of each .fbx that exists next

@@ -20,6 +20,11 @@ nlohmann::json manifest_to_json(const CharacterManifest& m);
 /// Throws std::runtime_error for anything but version 1, or a malformed document.
 CharacterManifest manifest_from_json(const nlohmann::json& j);
 
+/// {"background","foreground","colors":[3],"flips"}, the same in every file that keeps an emblem.
+nlohmann::json emblem_to_json(const GuildEmblem& e);
+/// Throws std::runtime_error when it is no emblem.
+GuildEmblem emblem_from_json(const nlohmann::json& j);
+
 } // namespace castlemist::character
 
 #endif // CASTLEMIST_CHARACTER_MANIFEST_JSON_H

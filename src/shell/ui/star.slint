@@ -1,0 +1,51 @@
+// The star before the title of what a window has on show. It keeps its room while there is nothing
+// to star, so nothing moves when it comes. Beside it, for what has one, the button to its page in
+// Tools > All about it. C++ (src/shell/star_join.h) fills the global.
+
+import { StarButton, TabStop } from "widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+
+export global Star {
+    in property <int> state;            // 0 nothing to star, 1 off, 2 on
+    callback clicked();
+    in property <bool> about;           // it has a page of its own
+    callback about-clicked();
+}
+
+// Opens the page with everything about the thing.
+export component AboutButton inherits Rectangle {
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: Theme.radius;
+    background: touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: "All about it: everything on one page";
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: Glyph.info;
+        font-family: Theme.icons;
+        font-size: 15px;
+        color: touch.has-hover ? Theme.accent : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    TabStop { pressed => { root.clicked(); } }
+}
+
+export component TitleStar inherits VerticalLayout {
+    in property <string> what: "";      // "the picked track" where a title does not say it
+    width: Star.about ? 54px : 26px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 2px;
+        alignment: start;
+        StarButton {
+            state: Star.state;
+            tip: Star.state == 2 ? "Take " + (root.what == "" ? "" : root.what + " ") + "out of Favorites" : "Add " + (root.what == "" ? "" : root.what + " ") + "to Favorites";
+            clicked => { Star.clicked(); }
+        }
+        if Star.about : AboutButton { clicked => { Star.about-clicked(); } }
+    }
+}

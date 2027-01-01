@@ -61,9 +61,8 @@ Scratch files of the survey (session scratchpad `amatfam/`, not kept in the repo
 
 ## Results in brief
 
-- **146 of 147 decompiled.** One failure: **46230** (mesh, 1 skin). `amat` selects no colour pass for it
-  (psIndex -1 of 40 shaders). Its material has no textures and only a `dcolor` constant (0.43, 0.60, 0.71),
-  so it is probably a flat-colour pass that the tool's selection does not handle. Not read.
+- **146 of 147 decompiled.** One failure then: **46230** (mesh, 1 skin). It paints light x one
+  colour, `dcolor` (0.43, 0.60, 0.71), without a texture, on a small helper sphere; read on 2026-12-29.
 - **43 families**: 15 lit mesh (M01-M15), 11 unlit mesh FX (X01-X11), 17 particle (P01-P17).
 - **17 AMATs are covered by the existing switches** (with the export's baked dye; the family table names them).
   **129 need at least one new mode or option.** Most of these are small additions to an existing block.
@@ -302,18 +301,16 @@ The "step" column above orders the work by the skin-uses each step unlocks. Skin
 = 63 of 64, if none of those maps reuse a slot. The reuse plans in the sections keep it at 56.
 
 Verification per step, the same as the worked example: the viewer's dyed Shader view
-(`GW2_DYES=...`) and in-game footage of a skin from the family. Until then every mode stays UNPROVEN.
+(`GW2_DYES=...`) and in-game footage of a skin from the family.
 
-## Open / UNPROVEN (cross-family)
+**Settled on 2026-12-29** in [gw2-proofs-materials.md](gw2-proofs-materials.md), and taken off the lists below: the dye
+rows (order, and that the client writes them on every material, particles too), which dye form a shader uses, `Time`,
+`TimeOfDay`, the light values, the v sign of scrolls, view shifts, ramps and screen maps in Unity, fog and glow, the
+highlight power, the 0.15 flow, the values clips could drive (none), and what fills uv1..uv3 of a particle.
 
-- The hsmnt row orientation (RGB↔BGR), as in the worked example.
-- Whether the client overwrites the stored hsmnt rows with the skin's dye rows for every one of these
-  materials, including the particles.
-- The `Time` vector layout (`.x` seconds; `.zw` read as sin / cos pulses by several families).
-- The v sign of the scrolls in Unity's flipped UVs.
-- Runtime-bound textures, such as 2261384's fileId-0 decal.
-- Runtime-driven constants (blndcol is 0 as stored in X09 / P07, probably clip-animated).
-- 46230: why no colour pass is selected.
+## Open (cross-family)
+
+- UNPROVEN: what the engine binds for 2261384's fileId-0 decal (the only such texture on mounts).
 
 # Families
 
@@ -409,11 +406,9 @@ specular colour `lerp(C, S.rgb, spcblnd)`, power `S.a*spcamt`. Floats: `_ReflClr
 
 ### UNPROVEN
 
-- Which dyemask layout implies sequential versus averaged was checked by instructions on 1749831, 1983561 and
-  2261384 only. For 2015391, 2015524 and 2127817 it is inferred from the hsmnt register grouping.
 - The legacy-spec lit stand-in (Unity BRDF) versus GW2's light buffer, blint and backlight: not compared with
   the game.
-- 2261384's fileId-0 texture and TimeOfDay semantics.
+- 2261384's fileId-0 texture.
 
 ## M02 Glow mask (gloover / gloptrb / glofade)
 
@@ -524,10 +519,6 @@ above in gamma, then to linear × `_EmissionColor` × `_EmissionStrength` (1 = G
 
 ### UNPROVEN
 
-- The ch4 tint on the glow has not been seen against the game for any dye. With the identity rows (undyed) it
-  is the glow map's own colour.
-- Gamma handling: GW2 adds the glow in gamma before fog. Converting the glow alone to linear differs from
-  GW2's sum (the same caveat as mode 1).
 - 2197952's subsurface reading (the view and sun dot products) comes from the instruction order only.
 
 ## M03 Scrolling dyed glow (glowsca / gscrolu / gscrolv / glowpow)
@@ -626,7 +617,7 @@ Proposed additions (no new texture properties):
    - In GW2 space (v down), as mode 1.
 2. **`_GlowMode 1` + `_GlowColMode 1` "glocol"** (2237384): the glow lines above. New property `_GloCol` (Vector).
 3. **2075813 (1 skin): `_GlowMode 3` "pulsed mask pair"**. Mask B is `_MaskTex` (free on lit bodies); floats `_MskA`
-   (scl, xsp, ysp), `_MskB`, `_GlwRange` (high, low). The pulse uses Time.zw as sin/cos, as the existing rim-glow
+   (scl, xsp, ysp), `_MskB`, `_GlwRange` (high, low). The pulse uses Time.zw (`CM_GW2Time`), as the existing rim-glow
    and volume-decal ports read them (UNPROVEN). ch4 uses the rows' xyz only (no offset). Defer this one.
 
 ### Per-material constants
@@ -641,9 +632,6 @@ Proposed additions (no new texture properties):
 
 ### UNPROVEN
 
-- The flow-phase direction and v sign in Unity UVs. 0.15 is a literal in the shader.
-- `glowsc` (the constant token) versus `glowsca` (the bgfx uniform): the importer must map one to the other
-  (finding 5; UNPROVEN as the same value).
 - Whether the export routes 2665504's slot 4 (mask, UV3) correctly. Its roles say "normal @uv3".
 
 ## M04 flow glow (flowspd)
@@ -698,7 +686,7 @@ lit += 2*glofade.x * rows4(G) * t7(uv0).r;          // rows4(G) = (hsmntl·(G,1)
 - **1876826** (1 skin): the roles swap: the *perturb* (t3 at uv0 + 0.1 Time, x mask(t7).r, x gloptrb) moves
   the surface UV; the *flow* (two-phase, flowspd) moves the **glow t4 and a glow dyemask t8**; the glow is dyed
   ch3 by K.r then ch4 by K.g (sequential), x `0.35 + 0.1((Time.z+1)/2 + (Time.w+1)/2)` (a slow pulse; Time.zw
-  UNPROVEN as sin/cos), x 2 x glofade x 2.
+  as `CM_GW2Time` gives them), x 2 x glofade x 2.
 - **2069557** (1 skin, transparent; ps 1 / vs 8): 2069558 with the shader lighting itself (shRed/Green/Blue SH +
   shSun, no light buffer), and alpha `saturate(1 - |N.V|·fresnel.x) · opacity.x · smooth(soft depth / depfade)`,
   discard below AlphaRef.
@@ -721,7 +709,7 @@ lit += 2*glofade.x * rows4(G) * t7(uv0).r;          // rows4(G) = (hsmntl·(G,1)
 |---|---|---|
 | diffuse, cut, normal, averaged dye | `_MainTex`, `_AlphaTest`, `_UseNormalMap`, `_UseDye` | |
 | **two-phase flow map on diffuse/normal/spec** | **MISSING** | `_UseSurfFlow` (below); `_FlowTex` reused |
-| spec x speccp | `_SpecularTint` = speccp.rgb (approx.) | exponent → smoothness (UNPROVEN mapping) |
+| spec x speccp | `_SpecularTint` = speccp.rgb (approx.) | exponent → smoothness: `1 - (2 / (n + 2))^(1/4)` |
 | reflection gl x envcp.w, tint envcp | `_ReflectionTint`, `_ReflectionStrength` | |
 | rim | `_UseRim` | |
 | glow: perturbed (scrolled), mask.g-gated perturb, mask.r gate | emission block: `_EmissionMap` glow, `_EmissionMask` mask (R), `_PerturbTex` perturb + `_PerturbScroll (1,1)`, `_EmissionPtrb` gloptrb | the perturb x mask.**g** gate exists only in `_GlowMode 1` |
@@ -756,9 +744,7 @@ lit += 2*glofade.x * rows4(G) * t7(uv0).r;          // rows4(G) = (hsmntl·(G,1)
 
 ### UNPROVEN
 
-- the 0.15 flow scale and phase convention against the game's motion; GW2 `Time` = `_Time.y`.
-- speccp.w → Unity smoothness; the ps 105 metal model → Unity metallic.
-- 1876826's pulse (Time.zw).
+- the ps 105 metal model → Unity metallic.
 
 ## M05 rim + subsurface (rimcp ssscol)
 
@@ -779,7 +765,7 @@ models, so raw UVs):
 | t13 / t14 / t15 | env cube / light buffer / VSM shadow (engine) | |
 
 Uniforms (cb0): LightBuffer 0, StencilId 1, ScreenDims 2, WorldToShadowD 3, **shSun 4** (engine: a sun
-direction xyz + w, UNPROVEN), shSunColor 5, shSunData 6, BacklightColor 7, BacklightDirection 8, TexelOffset 9;
+direction to the sun, xyz), shSunColor 5, shSunData 6, BacklightColor 7, BacklightDirection 8, TexelOffset 9;
 hsmnt grouped per output row: R rows a,d,g,l 12-15, G rows b,e,h,m 16-19, B rows c,f,i,n 20-23; **rimcp 24,
 ssscol 25, blint 26**.
 
@@ -864,7 +850,6 @@ No environment reflection term (no envcp) in this variant: the alpha-above-half 
 
 ### UNPROVEN
 
-- shSun's meaning (sun direction + offset) and its main-light stand-in.
 - `gl * C` as intended self-illumination.
 - the dither texture's addressing (unnormalised pixel coords) and the Bayer stand-in.
 - mod-before-dye order difference when `_UseDye` is used instead of the baked BaseColor.
@@ -977,7 +962,6 @@ gloss reflection; the grazing subsurface tint; the spec-gated rim.
 
 - that the decal-at-grazing-angle reads as a sheen in game (only the formula is read).
 - the env-normal perturb's visibility; the sss stand-in for shSun.
-- 2056412's TimeOfDay semantics (1 = day assumed).
 
 ## M07 Fur (parallax-marched fur layer, not shells)
 
@@ -1072,7 +1056,6 @@ Per-material constants (materials.json gw2Vectors): density, length (`lengtha` i
 - Dye rows: identity in the stored constants. The exporter bakes the dye into BaseColor; the marched fur colour samples that same baked map at `gd`, so the bake still serves.
 
 UNPROVEN:
-- The sign of the tangent view in Unity's UV space (GW2 v down) for the march direction.
 - `F.rgb * F.rgb * T` (the fur colour squared): read as written; perhaps a deliberate root darkening.
 - The `gloss x C` term on 2179689 is read as added after lighting (it is outside the light-buffer multiply).
 - Whether Unity needs all 8 steps (not checked).
@@ -1148,7 +1131,7 @@ out.rgb = col*(1-fog.w) + fog.rgb;
 **Proposed `_GlowMode 4` "pulse glow" (no new textures):** the pulse and glow lines above, in gamma, `_EmissionMap` =
 glow. The blend ramp goes in `_RampTex`, which is free on lit bodies (it is the unlit view-angle ramp); GW2's
 (blndcol, 1) in v-down is Unity v 0. New floats: `_GlwDye`, `_GlowBlend` (0 for the members without ramp and weight),
-`_BlndCol`, `_FadeGlo` (or reuse `_GloFade`). Time.zw stands as sin / cos of `_Time.y` (UNPROVEN). Use one shared pulse
+`_BlndCol`, `_FadeGlo` (or reuse `_GloFade`). Time.zw as `CM_GW2Time` gives them. Use one shared pulse
 helper, `CM_GW2Pulse(k)` = `saturate(1 - k ((Time.w+1)/2)(Time.z+1))`: the rim glow (0.3) and the volume decal (0.6)
 can use it too.
 
@@ -1164,8 +1147,6 @@ can use it too.
 
 ### UNPROVEN
 
-- Time.zw as sin/cos of time, and the period. The pulse floor is 0.1, not 0.
-- The blend ramp's v (GW2 samples v = 1) in Unity's flipped UV, and whether 1996489 is a 1-D strip.
 - 1190410's CharLightCurve overlay is not stood in by anything. It is a character-style lit core.
 
 ## M09 parallax decal (pardist decptrb)
@@ -1252,7 +1233,7 @@ under a dyed lit shell, with a perturbed ch4-dyed glow and a sun back-scatter.
 | backlight shadow map | Unity shadows | engine |
 
 **`_UseSss 2` "back-scatter"** (1947434, 2156028, 1875572): the k, spec-fade and sss lines above with L = the main
-light's direction, SS = `_SssTex` (or white). GW2 uses -sunDir and V (UNPROVEN sign).
+light's direction, SS = `_SssTex` (or white). GW2 uses -sunDir and V.
 
 Texture budget: `_SssTex` = **1 new texture** (the subsurface map, 3 families use it: M06's 2156028, M09, M04b via
 ssstint without a map). Everything else reuses existing samplers.
@@ -1271,8 +1252,6 @@ ssstint without a map). Everything else reuses existing samplers.
 
 ### UNPROVEN
 
-- the parallax sign / scale against Unity's tangent frame.
-- the back-scatter direction (shSunData vs main light) and whether the spec fade by k is visible.
 - the engine's backlight-shadow influence (ignored).
 
 ## M10 Zodiac (screen-space starfield behind a lit, dyed body)
@@ -1400,7 +1379,7 @@ col += rows4(G) * 2 * glofade * m.r;
 out = fog(col);
 ```
 
-**The essence:** the glow-mask body (as M02 / the eye), with a ch4-dyed glow, whose silhouette is a **dissolve**: the diffuse alpha is stepped by `stepmin..stepfad` and multiplied by a cutout map, cut at 0.5. `stepmin` / `stepfad` are the dissolve controls (a clip could animate them: none seen in the constants, UNPROVEN).
+**The essence:** the glow-mask body (as M02 / the eye), with a ch4-dyed glow, whose silhouette is a **dissolve**: the diffuse alpha is stepped by `stepmin..stepfad` and multiplied by a cutout map, cut at 0.5. `stepmin` / `stepfad` are the dissolve controls (no mount clip animates them).
 
 Members:
 - **3188517** (ps 96): the full engine core (VSM shadow, backlight, cube ambient x blint, N.H spec; as 1875310); maps on other UVs (table). Same step, cutout, averaged dye, ch4 glow.
@@ -1422,7 +1401,6 @@ Proposed: one small option on the cutout block, **`_CutoutStep`** (0 new texture
 Per-material constants (gw2Vectors): gloover, gloptrb, glofade, stepmin, stepfad, envcp, (blint); ch4 dye rows (hsmntl/m/n) from the player's dyes. Examples: 2677853 mat 10: gloover 0.14, gloptrb 0.015, glofade 1, stepmin 0, stepfad 1, envcp (1, 1, 1, 1); mats 12 / 13 envcp w 0. 3188517 mat 7: gloover 0.306, gloptrb 0.04, glofade 0.444, stepmin 0, stepfad 1, envcp (0.867, 0.867, 0.867, 1), blint 0.3. 2449464: gloptrb 0.165, glofade 0.5, stepmin 0.1, stepfad 1, envcp 0, blint 0.1. Note the stored hsmntm / hsmntn on 2677853 are (0,0,0,0): ch4 G and B rows zero, so undyed the glow is red only (as the nian particles).
 
 UNPROVEN:
-- Whether stepmin / stepfad are animated (a dissolve-in): not seen in the material constants; a model clip may drive them.
 - The ps 79 env direction `normalize(0.545 N + V)` reading.
 
 ## M12 Jade interior (flowed parallax interior, ramp-lit, translucent sun)
@@ -1789,7 +1767,7 @@ Coverage: lit transparent, dye, alpha test: existing (`_Mode` transparent + `_Al
 
 ### UNPROVEN (M15)
 - 2306900's second (unscrolled) noise set: channel/axis mapping summarised.
-- 2192104's rim mix and the `Time.y x Time.w` flicker: summarised, the Time vector's layout is not proven.
+- 2192104's rim mix and the `Time.y x Time.w` flicker: summarised.
 - 1876595's lava being lit rather than emissive.
 - 2281194's add maps belong to another pass.
 
@@ -1921,7 +1899,6 @@ MISSING, as proposed modes (no new texture properties):
 - The sign of GW2's view-space nz (`1 + nz` in ps 2 vs `1 - nz` in Castlemist's mode 0): taken to be the same left-handed flip as mode 0.
 - `inglow` / `edgepow` intent in 2109951.
 - Whether mode 4's source 2351649 also had the `(1-s)^30` contact term (it was ported with CM_SoftFade instead).
-- Time units (`_Time.y`) and the v sign, as for every fire port.
 
 ## X02 holo-like
 
@@ -2143,7 +2120,6 @@ The hsmnt rows as stored are not identity: for example 2286749 hsmntd .x 0.976, 
 - The noise channel picks (decoded from swizzled sample destinations).
 - 2286748's depth-tap list, and its `fa` reading (fresnel × noise "glass" falloff).
 - That 2286748 is a shell over 2286749 (inferred from shared models and textures).
-- The view-vector sign in the tangent frame (the same convention as CM_Void).
 
 ## X04 three-diffuse ramp (difacol)
 
@@ -2275,7 +2251,7 @@ glow 2, screenu 0, screenv 0.02, zotile (`xotile`) 3, uvss (0.02, 0.1, 1, 0), zo
 
 ### UNPROVEN
 
-- Screen uv orientation (GW2 v down vs Unity's) and how the tiling reads in VR (each eye gets its own screen uv: the field will not be stereo-consistent, as the particle nebula already is not).
+- How the tiling reads in VR (each eye gets its own screen uv: the field will not be stereo-consistent, as the particle nebula already is not).
 - The ramp is RGB (the ramp texture's channels used separately).
 
 ## X06 perturb ramp (diffade / difptrb)
@@ -2325,7 +2301,7 @@ out = float4(C * a * (1 - fog.w), a);                    // premultiplied, fog t
 
 - **2419094** (3 skins, ps 30, renderState 0, transparent flag off): perturb at UV1 × `perturb.x` ×
   **perturbmask(uv0).rg** (t4); colour = dyed T.rgb × **ramp.rgb** × T.a × diffade × **mask(uv0).rgb** (t5)
-  × soft (depdist 50); **alpha written 0** (an additive look; state 0 sets no blend; why alpha is 0 is UNPROVEN).
+  × soft (depdist 50); **alpha written 0** over the stored One / InvSrcAlpha blend: it only adds light.
 - **2789610** (1 skin, ps 30, no perturb, no depth fade): c = 2 × mod(uv1).rgb (t1) × T(uv0).rgb, dyed
   with the **sequential** chain (ch1, ch2 on the undyed colour; ch3, ch4 on the post-ch2 colour), then ×
   **saturate(4·lum(T.rgb))**, × ramp(|N.V|).r (t2, the 'diffuse' role 218011) × T.a × diffade; premultiplied.
@@ -2425,7 +2401,6 @@ The hsmnt rows in the materials are defaults (identity, or ch4 G/B rows zero in 
 
 ### UNPROVEN
 
-- 2419094 writes alpha 0 under renderState 0: read as additive, not checked.
 - The generic path's perturb has no GW2 v flip (`_FrMode` uses `(p.x, -p.y)`); which is right for these
   meshes is unchecked.
 - 2485852's t6 as a normal map and its `shSunData.xyz` as a light direction.
@@ -2559,7 +2534,6 @@ Proposed new mode `_UsePulseBand` (GW2.shader, unlit, SrcAlpha / InvSrcAlpha): t
 
 ### UNPROVEN
 
-- `Time` units and the v direction (GW2 v down assumed, so the band runs toward v = 1).
 - The meaning of `tail` (`saturate(f·floor(1 - v·f))`): read literally; it is 0 for f = 0.
 
 ## X09 blend / fresnel FX (a bag)
@@ -2567,10 +2541,10 @@ Proposed new mode `_UsePulseBand` (GW2.shader, unlit, SrcAlpha / InvSrcAlpha): t
 Members 1996480, 1996481, 2069377, 2508322. Kind: unlit transparent mesh FX. Skins: 51 (23 + 26 + 1 + 1).
 Three of them (1996480, 1996481, 2069377) read a **"blend" palette texture at (blndcol.x, 1)**: a colour
 picked from a gradient by a scalar constant. All three are roller-beetle materials (census: RB); blndcol is
-0 as stored, so the game probably drives it at runtime (a speed / boost colour; UNPROVEN, not traced).
+0 as stored, so the game probably drives it at runtime (but no clip does, and no code names it).
 
 Shared new mode proposed for 1996480 + 2508322 + 1996481: `_UseBlendPalette` with `_BpMode` 0 / 1 / 2
-(below). **0 new texture properties** (reuses `_MainTex`, `_SlFresnel`, `_TwirlRamp`, `_RampTex`, `_MaskTex`,
+(below). **0 new texture properties** (reuses `_MainTex`, `_SfRamp`, `_TwirlRamp`, `_RampTex`, `_MaskTex`,
 `_PerturbTex`, `_DissolveTex`, `_DyeMask`).
 
 ### X09.1 1996480 (23 skins): scrolled taps over a fresnel-blended palette rim
@@ -2600,7 +2574,7 @@ out = float4(o.rgb * (1 - fog.w) + fog.rgb, o.a);                       // fogge
 ```
 
 Proposed `_BpMode 0`: the formula above, scrolls in GW2 UV space as the fire ports. Palette in `_TwirlRamp` (GW2 v 1 =
-Unity 0), fresnel in `_SlFresnel`, uva / uvb in `_SlUvA` / `_SlUvB`, `_BpTexmod` = texmod, `_BpRim` = rima.
+Unity 0), fresnel in `_SfRamp`, uva / uvb in `_SlUvA` / `_SlUvB`, `_BpTexmod` = texmod, `_BpRim` = rima.
 
 Constants (1996517 mat 0): texmod 0.5, blndcol 0, uva (2, 1, 0.1, -0.75), uvb (3, 2, -0.5, -1), depth.x 0,
 rima (0.68, 0.68, 0.68, 1). Mat 2: texmod 1, uva (0.75, 0.375, 0, -0.05), uvb (0.5, 0.5, 0, 0.05), rima white.
@@ -2680,8 +2654,6 @@ Nothing covers them; the modes are above. New properties: `_UseBlendPalette`, `_
 
 ### UNPROVEN
 
-- What drives `blndcol` at runtime (0 as stored: the palette's left end). Watch the beetle in game.
-- The palette lookup v: GW2 samples v = 1; Unity's flipped import makes that v = 0 (assumed).
 - 1996480's `depth.x` = 0 as stored: the fade is a step (1 in front of geometry); the band then never
   shows. Possibly a runtime value.
 
@@ -2777,7 +2749,6 @@ and `distcol` constants the colour pass does not read (another pass: UNPROVEN, p
 
 ### UNPROVEN
 
-- `ripanim` is likely animated (a reveal): 1 as stored disables the ripple term.
 - The second pass (distort / distcol constants) is not read here.
 - Whether `difcol` red is meant to go through the dye (it does: the dye is applied last).
 
@@ -2946,7 +2917,6 @@ tuned with it.
 ### UNPROVEN
 
 - Which dye channels the real dyemasks 1861767 / 1861669 / 2191780 weight.
-- Row orientation (RGB↔BGR) as in gw2-mount-shaders.md.
 - 1891695's alpha (StencilId) is a G-buffer tag, not coverage; drawing it opaque is a reading.
 
 ## P02 Step dissolve, dyed (step + diffade)
@@ -3198,8 +3168,7 @@ stepcol, depfade as P04.
 
 ### UNPROVEN
 
-- The sign of shSun vs Unity's `_WorldSpaceLightPos0` (taken as mode 19 has it).
-- Whether the particle normal from GW2's VS is the camera-facing billboard normal (then mode 19 matches exactly).
+- Mode 19 uses a flat normal; the game's is a dome unless the emitter has flag 0x200000.
 
 ## P06 Refraction sprites (distort)
 
@@ -3310,12 +3279,6 @@ blndcol.x (0 in every material seen; .w 0 / 1), depdist.x (2 / 17), deptest.x 50
 blndmax 0.8. If materials.json `constAnims` animates blndcol (a beetle state), the importer must map it to `_PtcBlend.x`
 (the README lists animated particle constants as not played yet).
 
-### UNPROVEN
-
-- Whether blndcol is animated by the mount's clips (the constant is 0 at rest, so a static port shows the ramp's first
-  texel only).
-- The v = 1 row is the GW2-space bottom row; Unity's v flip has to be applied (CM_FIRE_TEX does so for other ramps).
-
 ## P08 Noise fire sprites, dyed (colorh, colorl, perturb, scale, speed)
 
 Representative **2191675** (ps 34 / vs 0, 96 instr). Members 2191675, 2109950, 1875133, 2376964. Kind particle. Skins
@@ -3384,7 +3347,6 @@ edge 0.444, inglow 0, depfade 17.
 
 - The literal 5.6 / 28 alpha scales as GW2's own tuning (read from the DXBC; their purpose is a guess).
 - `1 - 2 pa edgepow` can go negative; the UNORM target clamps it (assumed, as CM_FireCore saturates alpha).
-- uv1 / uv2 / uv3 per-particle phases: the stable-random stand-ins of CM_FireCore.
 
 ## P09 macro flow (macrouv modlpos)
 
@@ -3448,7 +3410,6 @@ Per-material constants (materials.json gw2Vectors): `colorl` → `_FlowEnd`, `co
 
 UNPROVEN:
 - The sign convention of `d` in Unity's view frame (GW2 view space is left-handed, z forward).
-- `uv1` (TEXCOORD1) as stable per-particle randoms (`i.uv01.zw`), as the other flow families assume.
 - That `modlpos` (0,0,0) means the model origin; the shader transforms it by `View` only, so it is a world-space point (0 = world origin?) or the emitter is in model space. Family 53 / 91 took it as the object origin, also UNPROVEN.
 - The `_PtcDye4` offset term is weighted by `sat(a) max(g)` in Castlemist; GW2 adds the row offset unconditionally (straight alpha). The red data is small (0.15-0.35), so the difference matters.
 
@@ -3512,7 +3473,6 @@ Proposed **`_PtcLitMode 20` "parallax subsurface"** in family 16 (no new texture
 Per-material constants: `dfsmult.x` (2.5 / 2.0), `parptrb.x` (0.165 / 0.417), `pardist.x` (0.2 / 0.472), `ssscolr` ((1, 0.325, 0.325, 1) / white), `sssmult.x` (3 / 2) from gw2Vectors; 1875571: family 62's set (`prsmspd` 0.5, `prsmfad` 0.38, `speccp` (1,1,1,8), `parcol` 0.118 grey, `parptrb` 0.165, `pardist` 0.2) as 1377175.
 
 UNPROVEN:
-- The sun direction sign (`-shSunData`) and so whether the wrap terms are front- or back-lit.
 - The parallax coordinate is absolute (no uv0 term): the parallax map tiles in view-dependent coordinates, read as transcribed.
 - The `v7.xy * 2 - 1` on an already normalised tangent-space view vector is as read; its range is odd.
 - The point-light SH (v1-v3) and the shadowless sun are not reproducible exactly; Unity's SH + main light stand in.
@@ -3573,7 +3533,7 @@ Per-material constants: 1862573 none but the dye rows (ch2 for 1861727 materials
 
 UNPROVEN:
 - 1862573: the VSM shadow and the vertex point lights are not ported (Unity's main light / SH stand in, as mode 2 does).
-- 866174: `shSunData.xyz` read as toward the sun; then `colshad` is the colour facing the light, which looks inverted. The raw-normalised normal map format is unread.
+- 866174: `shSunData.xyz` read as toward the sun; that is right, so `colshad` is the colour facing the light. The raw-normalised normal map format is unread.
 
 ## P12 sheen (nfallof surften)
 
@@ -3628,7 +3588,6 @@ Per-material constants (gw2Vectors): `nfallof.x` → `_PtcPert.x`, `opacity.x` �
 
 UNPROVEN:
 - The engine env cube (t13) is a GW2 runtime cube; the reflection probe stands in.
-- The binormal sign: family 81 flips GW2's raw y; the same flip is assumed for the dent and N2.
 - With nfallof = 1 (1876825) the band spans 3 units of alpha, i.e. the dent covers the whole sprite; looks unverified.
 
 ## P13 flow tint (vcolori)
@@ -3668,7 +3627,6 @@ One new texture property in `GW2 Particle` (10 → 11 of 64), shared with P01.
 Per-material constants: `vcolori` → `_PtcGlowA` (0.319 / 0.847 grey), `vcoloro` → `_PtcGlowB` (0.169 / 0.592 grey), `min.x`, `max.x` → `_FlowStep.xy` (0, 1), `perturb.x` 0.1, `pertpow.x` 1, `pscale.x` 1, `speedp.x` 0.2 → `_PtcPert`, `depfade.x` (17 / 5) → `_DepDist`. Dye rows: ch2 and ch3 from the skin's dyes (ch1 / ch4 identity is fine since R = A = 0).
 
 UNPROVEN:
-- uv1 = a stable per-particle random (as family 90 assumes).
 - Whether a skin's dye slots map to this effect's ch2 / ch3 the same way as the body's.
 
 ## P14 perturb glow step (glodif zotile)
@@ -3718,7 +3676,6 @@ Per-material constants (gw2Vectors): `zotile.x` 3 → `_ScreenTile`; `uvss` (0.1
 
 UNPROVEN:
 - `v0.zw` is TexTransform1 of TEXCOORD0 (not TEXCOORD1); with identity transforms both are uv0.
-- The screen uv origin / v direction against Unity's (family 8 has the same open point).
 
 ## P15 scroll abc
 
@@ -3759,9 +3716,7 @@ Proposed new family **"triple scroll"** (`_PtcShader 58`), the formula above + `
 Per-material constants (gw2Vectors): allscl 1, pertscl 2, pertamt 0.2, difspd (0.24, 0), aspd (0, 0.3), bspd (0, 0.48), cspd (0, 0), depfade 17. Dye: ch4 rows.
 
 UNPROVEN:
-- uv1.x as a per-particle phase (a stable random).
 - The role of t4 (token "normal", used as a plain mask .r).
-- All scroll speeds in GW2 UV space (v down): sign of v in Unity.
 
 ## P16 motion flip (backa frnta)
 
@@ -3823,4 +3778,4 @@ UNPROVEN:
 - `v1 + v2` read as a half vector (the VS was not traced in full).
 - The doubled `x 2 - 1` on the normal is as read.
 - With bckrnge (1, 1, 1, 0) the back band divides by zero (z = w = ... ) / gives a step: as transcribed, unverified.
-- 3796559 lives on model 3796590, which also holds the failed 46230 (no colour pass).
+- 3796559 lives on model 3796590, which also holds 46230 (a flat helper sphere).

@@ -1,6 +1,6 @@
 # Armor sets
 
-**Tools > Armor sets...**
+**Characters > Armor sets**
 
 Every armor set in the game, on a body you pick.
 

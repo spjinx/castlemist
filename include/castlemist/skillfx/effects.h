@@ -9,6 +9,8 @@
 #pragma once
 
 #include "castlemist/format/cntc_pack.h"
+#include "castlemist/skillfx/body_look.h"
+#include "castlemist/skillfx/effect_size.h"
 
 #include <array>
 #include <cstddef>
@@ -82,6 +84,12 @@ struct Effect {
     /// two-digit suffix is folded into the top nibble, so the clip is matched by token, not name).
     uint64_t attach_token = 0, clip_token = 0;
     std::string attach, clip;        ///< Their letters (detokenizeName64; no digit suffix).
+    /// How it is drawn, as the Skill preview does: its size, how fast its clip runs, when it starts, and
+    /// a decal's width, length and depth in inches.
+    EffectSize size;
+    float speed = 1.f;
+    uint32_t delay_ms = 0;
+    std::array<float, 3> decal{};
 };
 
 /// @brief fileId -> its container fourcc ("MODL", "AMSP", ...), "" when unknown (the index DB, injected).
@@ -108,7 +116,15 @@ struct EffectRow {
     uint32_t model = 0, sound = 0;
     uint32_t children = 0;     ///< refs to other effects (compound kinds)
     std::string codename;
+    EffectSize size;                 ///< of its model
+    std::array<float, 3> decal{};    ///< a decal's width, length and depth, inches
+    uint32_t plays = 0;              ///< the model to show for it: its own, or the first one of a group
+    /// The shakes of the view in it or in its group, each with its seconds from the start of that model.
+    std::vector<std::pair<CameraShake, float>> shakes;
 };
+
+/// @brief Its size as the list shows it: "1", "0.8 to 1.2", a decal's "200 x 200"; "" when it draws nothing.
+std::string size_text(const EffectRow& row);
 
 /// @brief Every type-183 object of every pack, in pack order.
 std::vector<EffectRow> effect_rows(const cntc::PackSet& s, const ContainerOf& container);

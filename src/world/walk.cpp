@@ -31,8 +31,10 @@ float intersect(const float* o, const float* d, const float* tri) {
     return (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
 }
 
-void add_terrain(const WorldScene& scene, std::vector<float>& out) {
+void add_terrain(const WorldScene& scene, std::vector<float>& out, std::vector<uint32_t>& things) {
+    uint32_t thing = static_cast<uint32_t>(scene.collision.instances.size());
     for (const TerrainChunk& c : scene.terrain.chunks) {
+        things.resize(out.size() / 9, thing++);
         const int n = c.samples;
         if (n < 2 || c.heights.size() < (size_t)n * (size_t)n) continue;
         const float dx = (c.rect[2] - c.rect[0]) / (n - 1), dy = (c.rect[3] - c.rect[1]) / (n - 1);
@@ -55,26 +57,31 @@ void add_terrain(const WorldScene& scene, std::vector<float>& out) {
             }
         }
     }
+    things.resize(out.size() / 9, thing);
 }
 
 } // namespace
 
 CollisionIndex CollisionIndex::build(const WorldScene& scene, bool includeTerrain) {
     CollisionIndex idx;
-    for (size_t i = 0; i < scene.collision.instances.size(); ++i)
-        collision_instance_triangles(scene, i, idx.tris_);
+    for (size_t i = 0; i < scene.collision.instances.size(); ++i) {
+        collision_instance_triangles(scene, i, idx.tris_, &idx.surfaces_);
+        idx.things_.resize(idx.tris_.size() / 9, static_cast<uint32_t>(i));
+    }
     idx.collisionCount_ = idx.tris_.size() / 9;
-    if (includeTerrain) add_terrain(scene, idx.tris_);
+    if (includeTerrain) add_terrain(scene, idx.tris_, idx.things_);
     idx.finish();
     return idx;
 }
 
 CollisionIndex CollisionIndex::from_triangles(const std::vector<float>& collisionTris,
-                                              const std::vector<float>& terrainTris) {
+                                              const std::vector<float>& terrainTris,
+                                              const std::vector<uint32_t>& things) {
     CollisionIndex idx;
     idx.tris_.assign(collisionTris.begin(), collisionTris.begin() + collisionTris.size() / 9 * 9);
     idx.collisionCount_ = idx.tris_.size() / 9;
     idx.tris_.insert(idx.tris_.end(), terrainTris.begin(), terrainTris.begin() + terrainTris.size() / 9 * 9);
+    idx.things_ = things;
     idx.finish();
     return idx;
 }
@@ -134,8 +141,32 @@ void CollisionIndex::bounds(float lo[3], float hi[3]) const {
     for (int a = 0; a < 3; ++a) { lo[a] = lo_[a]; hi[a] = hi_[a]; }
 }
 
+void CollisionIndex::triangles_in(const float lo[3], const float hi[3], std::vector<uint32_t>& out) const {
+    out.clear();
+    if (tris_.empty()) return;
+    int from[2], to[2];
+    const int cells[2] = {nx_, ny_};
+    for (int a = 0; a < 2; ++a) {
+        from[a] = std::max(0, static_cast<int>(std::floor((lo[a] - lo_[a]) / cell_)));
+        to[a] = std::min(cells[a] - 1, static_cast<int>(std::floor((hi[a] - lo_[a]) / cell_)));
+    }
+    for (int y = from[1]; y <= to[1]; ++y)
+        for (int x = from[0]; x <= to[0]; ++x) {
+            const size_t c = static_cast<size_t>(y) * nx_ + x;
+            for (uint32_t k = cellStart_[c]; k < cellStart_[c + 1]; ++k) {
+                const float* v = triangle(cellTris_[k]);
+                bool meets = true;
+                for (int a = 0; a < 3 && meets; ++a)
+                    meets = std::min({v[a], v[a + 3], v[a + 6]}) <= hi[a] && std::max({v[a], v[a + 3], v[a + 6]}) >= lo[a];
+                if (meets && !away(cellTris_[k])) out.push_back(cellTris_[k]);
+            }
+        }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
 std::optional<RayHit> CollisionIndex::raycast(const float origin[3], const float dir[3], float maxT,
-                                              uint8_t mask) const {
+                                              uint8_t mask, const std::vector<uint8_t>* through) const {
     if (tris_.empty() || !(maxT > 0)) return std::nullopt;
     const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (!(len > 0)) return std::nullopt;
@@ -148,7 +179,8 @@ std::optional<RayHit> CollisionIndex::raycast(const float origin[3], const float
         for (uint32_t k = cellStart_[c]; k < cellStart_[c + 1]; ++k) {
             const uint32_t t = cellTris_[k];
             const bool isColl = t < collisionCount_;
-            if (!(mask & (isColl ? kHitCollision : kHitTerrain))) continue;
+            if (!(mask & (isColl ? kHitCollision : kHitTerrain)) || away(t)) continue;
+            if (through && thing(t) < through->size() && (*through)[thing(t)]) continue;
             const float h = intersect(origin, d, &tris_[(size_t)t * 9]);
             if (h >= 0 && h <= bestT) { bestT = h; bestTri = (int)t; }
         }
@@ -202,6 +234,8 @@ std::optional<RayHit> CollisionIndex::raycast(const float origin[3], const float
     hit.t = bestT;
     for (int a = 0; a < 3; ++a) hit.point[a] = origin[a] + d[a] * bestT;
     hit.source = (size_t)bestTri < collisionCount_ ? HitSource::Collision : HitSource::Terrain;
+    hit.thing = thing((uint32_t)bestTri);
+    if ((size_t)bestTri < surfaces_.size()) hit.surface = surfaces_[(size_t)bestTri];
     const float* v = &tris_[(size_t)bestTri * 9];
     const float e1[3] = {v[3] - v[0], v[4] - v[1], v[5] - v[2]}, e2[3] = {v[6] - v[0], v[7] - v[1], v[8] - v[2]};
     float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
@@ -210,115 +244,6 @@ std::optional<RayHit> CollisionIndex::raycast(const float origin[3], const float
     if (n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0) for (float& c : n) c = -c;
     for (int a = 0; a < 3; ++a) hit.normal[a] = n[a];
     return hit;
-}
-
-// ---- Walker ----------------------------------------------------------------
-// Behaviour follows T3D's PhysicsController (explorer/src/scene/physics-controller.ts,
-// commit b3428b2; GPL-3, re-derived here, not copied), adapted from Y-up to up = -Z.
-
-Walker::Walker(const CollisionIndex* index, WalkParams p) : index_(index), p_(p) {}
-
-void Walker::reset(const float pos[3]) {
-    for (int a = 0; a < 3; ++a) fallback_[a] = pos[a];
-    hasSafe_ = false;
-    grounded_ = false;
-    jumpRequested_ = false;
-    vy_ = 0;
-}
-
-bool Walker::snap_to_ground(float pos[3]) {
-    if (!index_ || index_->empty()) return false;
-    float lo[3], hi[3];
-    index_->bounds(lo, hi);
-    const float o[3] = {pos[0], pos[1], lo[2] - 1.0f};
-    const float down[3] = {0, 0, 1};
-    const auto hit = index_->raycast(o, down, hi[2] - lo[2] + 2.0f, kHitAll);
-    if (!hit) return false;
-    pos[2] = hit->point[2] - p_.eyeHeight;
-    grounded_ = true;
-    vy_ = 0;
-    for (int a = 0; a < 3; ++a) safe_[a] = fallback_[a] = pos[a];
-    hasSafe_ = true;
-    return true;
-}
-
-bool Walker::blocked(const float pos[3], float mx, float my) const {
-    const float dist = std::sqrt(mx * mx + my * my);
-    if (!(dist > 0)) return false;
-    const float dir[3] = {mx, my, 0};
-    for (float off : p_.probeBelowEye) {
-        const float o[3] = {pos[0], pos[1], pos[2] + off};
-        if (index_->raycast(o, dir, dist + p_.padding, kHitCollision)) return true;
-    }
-    return false;
-}
-
-bool Walker::ground_check(float pos[3], float prevZ) {
-    // Deliberately differs from T3D's findGroundY: the ray starts at the eye, not
-    // eyeHeight above it, so a ceiling within eyeHeight above the eye is never
-    // taken for ground (T3D would teleport the walker onto it). Steps the wall
-    // probes allow lie between the eye and the feet, so step-ups still work.
-    // The ray is swept from the higher of the old/new eye so a fast fall cannot
-    // skip the floor; length = this frame's travel + 2*eyeHeight.
-    const float top = std::min(prevZ, pos[2]), bottom = std::max(prevZ, pos[2]);
-    const float o[3] = {pos[0], pos[1], top};
-    const float down[3] = {0, 0, 1};
-    const auto hit = index_->raycast(o, down, (bottom - top) + 2 * p_.eyeHeight, kHitAll);
-    if (!hit) return false;
-    const float target = hit->point[2] - p_.eyeHeight;
-    if (target - pos[2] > p_.groundSnap) return false;   // eye is still above the ground
-    pos[2] = target;                                     // standing, or snapped up/onto a step
-    return true;
-}
-
-StepResult Walker::step(float pos[3], const float horizontalDelta[2], float dt) {
-    StepResult res;
-    if (!index_) return res;
-    dt = std::clamp(dt, 0.0f, p_.maxDt);
-
-    // Horizontal: full delta, else each axis on its own (slide).
-    const float dx = horizontalDelta[0], dy = horizontalDelta[1];
-    if (dx != 0 || dy != 0) {
-        if (!blocked(pos, dx, dy)) { pos[0] += dx; pos[1] += dy; }
-        else {
-            if (dx != 0 && !blocked(pos, dx, 0)) pos[0] += dx;
-            if (dy != 0 && !blocked(pos, 0, dy)) pos[1] += dy;
-        }
-    }
-
-    // Vertical.
-    if (jumpRequested_ && grounded_) vy_ = p_.jumpVelocity;
-    jumpRequested_ = false;
-    const float prevZ = pos[2];
-    // maxFall doubles as terminal velocity (units/s): with dt <= maxDt a frame moves
-    // at most maxFall*maxDt, which the swept ground ray covers.
-    vy_ = std::max(vy_ - p_.gravity * dt, -p_.maxFall);
-    pos[2] -= vy_ * dt;
-
-    grounded_ = false;
-    if (vy_ <= 0 && ground_check(pos, prevZ)) {
-        grounded_ = true;
-        vy_ = 0;
-        for (int a = 0; a < 3; ++a) safe_[a] = pos[a];
-        hasSafe_ = true;
-    }
-
-    // Fall safety.
-    if (!grounded_) {
-        const float* ref = hasSafe_ ? safe_ : fallback_;
-        if (pos[2] > ref[2] + p_.maxFall) {
-            for (int a = 0; a < 3; ++a) pos[a] = ref[a];
-            vy_ = 0;
-            if (ground_check(pos, pos[2])) {
-                grounded_ = true;
-                res.recovered = true;
-            } else {
-                res.gaveUp = true;
-            }
-        }
-    }
-    res.grounded = grounded_;
-    return res;
 }
 
 } // namespace castlemist::world

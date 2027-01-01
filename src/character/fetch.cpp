@@ -1,4 +1,5 @@
 #include "castlemist/character/fetch.h"
+#include "castlemist/character/guild_emblem.h"
 
 #include <algorithm>
 #include <iterator>
@@ -17,7 +18,7 @@ std::vector<uint32_t> worn_infusions(const EquipmentTab& tab) {
 }
 
 FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<int> tab,
-                            const AssetLookup& assets) {
+                            const AssetLookup& assets, bool guild_emblem) {
     CharacterCore core = api.character_core(name);
     std::vector<EquipmentTab> tabs = api.equipment_tabs(name);
 
@@ -38,6 +39,8 @@ FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<
     auto colors = api.colors(collect_color_ids(*chosen, skins, &assets));
     r.manifest = resolve_character(core, *chosen, items, skins, colors, assets);
     r.infusions = worn_infusions(*chosen);
+    if (guild_emblem && !core.guild_id.empty() && shows_guild_emblem(r.manifest))
+        r.manifest.emblem = api.guild_emblem(core.guild_id).value_or(GuildEmblem{});
     return r;
 }
 

@@ -9,6 +9,7 @@
 // The layout was found by Ridwan Hidayatullah (the original Castlemist, MIT, commit ed2c257);
 // the name's text id, the race of a record and the middle of a slider were found here.
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <span>
@@ -34,6 +35,7 @@ struct Slider {
     std::string label;   ///< the name as the game shows it under `group` ("Bridge Width")
     std::string group;   ///< "Eyes", "Nose", ...
     uint32_t steps = 0;  ///< the game counts 0..steps (255)
+    uint32_t option = 0; ///< the game's number for it: where a saved look keeps it (format/saved_look.h)
     float low = 0, high = 0;
     uint64_t region = 0;    ///< a bone region, or 0
     uint64_t negative = 0;  ///< the shape below zero; with no `positive` the one shape for both sides
@@ -44,10 +46,20 @@ struct Slider {
     float value(float position) const { return low + (high - low) * position; }
 };
 
+/// A body the creator offers: a size of the bones and a bare-body style.
+struct Body {
+    std::string name;         ///< a name of CompositeRace::body_bone_scale_files
+    uint32_t number = 0;      ///< the number a saved look has for it
+    uint32_t skin_style = 0;  ///< index into CompositeRace::skin_styles
+};
+
 struct SliderSet {
     std::string race;             ///< "HumanFemale", as composite::CompositeRace::name
     std::vector<uint64_t> faces;  ///< the faces the creator offers (tokens)
     std::vector<Slider> sliders;  ///< in the game's order
+    std::vector<Body> bodies;     ///< in the game's order, which is not the numbers'
+    /// Ready-made looks the game comes with, 45 numbers each (format/saved_look.h).
+    std::vector<std::array<uint8_t, 45>> looks;
     const Slider* find(std::string_view name) const;
 };
 

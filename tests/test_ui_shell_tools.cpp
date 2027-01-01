@@ -316,6 +316,55 @@ void real_names_uses_and_voices(shell::NpcTool& t) {
     CHECK(heard > 0);
 }
 
+// The pages of known creatures, the filters with every creature in the list, and a skill's icon.
+void real_creature_pages(shell::NpcTool& t) {
+    const size_t all = t.npc_count();
+    const auto about = [&](const std::string& what) {
+        for (const auto& r : t.about())
+            if (r.what == what) return r.value;
+        return std::string();
+    };
+    const auto timed = [&](const char* what, const std::function<void()>& act) {
+        const double ms = ms_of(act);
+        std::fprintf(stderr, "  %s: %zu NPCs in %.1f ms\n", what, t.npc_count(), ms);
+        CHECK(ms < 1000);
+        return t.npc_count();
+    };
+    size_t ranks = 0;
+    for (int r = 0; r < castlemist::npc::kRanks; ++r)
+        ranks += timed(castlemist::npc::rank_name(static_cast<castlemist::npc::Rank>(r)), [&] { t.set_rank(r); });
+    CHECK_EQ(ranks, all);
+    t.set_rank(-1);
+    CHECK(timed("has skills", [&] { t.set_has_skills(true); }) > 20000);
+    t.set_has_skills(false);
+    CHECK(timed("has a body", [&] { t.set_has_model(true); }) > 13000);
+    t.set_has_model(false);
+    timed("families", [&] { t.set_by_family(true); });
+    CHECK(t.families_shown() && t.groups().size() > 100);
+    CHECK_EQ(t.groups().back().label, std::string("Family not known"));
+    int in_families = 0;
+    for (size_t g = 1; g < t.groups().size(); ++g) in_families += t.groups()[g].npcs;
+    CHECK_EQ(static_cast<size_t>(in_families), all);
+
+    t.set_filter("17094");   // a boss with a readable name
+    t.select_npc(0, true);
+    CHECK_EQ(about("Name"), std::string("Cairn the Queenslayer"));
+    CHECK_EQ(about("Rank"), std::string("Legendary"));
+    CHECK(t.skills().size() == 8 && about("Break bar") == "Yes");
+    CHECK(pump_until([&] { return t.skill_icon(0) != nullptr; }, 60000));
+    size_t icons = 0;
+    pump_until([&] { return t.skill_icon(static_cast<int>(t.skills().size()) - 1) != nullptr; }, 60000);
+    for (int i = 0; i < static_cast<int>(t.skills().size()); ++i) icons += t.skill_icon(i) && t.skill_icon(i)->width > 0;
+    std::fprintf(stderr, "  the boss: %zu rows on its page, %zu skills, %zu with an icon\n", t.about().size(), t.skills().size(), icons);
+    CHECK(icons > 0);
+    t.set_filter("20968");
+    t.select_npc(0, true);
+    CHECK_EQ(about("Name"), std::string("Polar Bear"));
+    CHECK_EQ(about("Family"), std::string("Bear"));
+    t.set_filter("");
+    t.set_by_family(false);
+}
+
 } // namespace
 
 // The list as the window makes it from the real archive. Its table of file kinds once held the
@@ -331,12 +380,14 @@ CM_TEST(shell_npc, the_windows_own_list_has_the_weapon_models_dat) {
     const std::filesystem::path map = ui::cmap_cache_path();
     const std::filesystem::path list = std::filesystem::path(map).replace_filename(L"npc_catalogue.json");
     const std::filesystem::path facts = std::filesystem::path(map).replace_filename(L"npc_facts.bin");
+    const std::filesystem::path book = std::filesystem::path(map).replace_filename(L"npc_book.bin");
     std::filesystem::remove(list);
     std::filesystem::remove(facts);
+    std::filesystem::remove(book);
     auto app = std::make_unique<ui::AppState>();
     ui::bind_app_state(app.get());
     struct Restore {
-        std::filesystem::path map, list, facts;
+        std::filesystem::path map, list, facts, book;
         ~Restore() {
             std::error_code ec;
             ui::bind_app_state(nullptr);
@@ -345,8 +396,9 @@ CM_TEST(shell_npc, the_windows_own_list_has_the_weapon_models_dat) {
             std::filesystem::remove(map, ec);
             std::filesystem::remove(list, ec);
             std::filesystem::remove(facts, ec);
+            std::filesystem::remove(book, ec);
         }
-    } restore{map, list, facts};
+    } restore{map, list, facts, book};
     load_dat_file(app->data_gw2, dat_path);
     std::string error;
     if (!db::open(std::filesystem::path(index_path).wstring(), error)) SKIP_NO_DATA("GW2_TEST_INDEX_DB did not open: " + error);
@@ -359,6 +411,16 @@ CM_TEST(shell_npc, the_windows_own_list_has_the_weapon_models_dat) {
         t.start();
         CHECK(pump_until([&] { return !t.busy() && !t.groups().empty(); }, 300000));
         real_names_uses_and_voices(t);
+    }
+    {   // only the book is gone, as after an update of this program: it is read again, and the facts stand
+        CHECK(std::filesystem::remove(book));
+        const auto written = std::filesystem::last_write_time(facts);
+        shell::NpcTool t(nullptr);
+        t.start();
+        CHECK(pump_until([&] { return !t.busy() && !t.groups().empty() && !t.reading(); }, 300000));
+        CHECK(std::filesystem::exists(book));
+        CHECK(std::filesystem::last_write_time(facts) == written);
+        real_creature_pages(t);
     }
     {   // the second time everything comes from the caches
         shell::NpcTool t(nullptr);

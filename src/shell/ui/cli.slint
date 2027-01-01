@@ -428,6 +428,7 @@ component CommandCard inherits Rectangle {
 }
 
 export component CliReference inherits Rectangle {
+    callback closed();
     public function focus-input() { find.focus-input(); }
     function reveal(y: length, h: length) {
         if y < -flick.content-y {
@@ -457,7 +458,7 @@ export component CliReference inherits Rectangle {
 
         keys := FocusScope {
             key-pressed(e) => {
-                if e.text == Key.Escape { Cli.reference-open = false; return accept; }
+                if e.text == Key.Escape { Cli.reference-open = false; root.closed(); return accept; }
                 reject
             }
 
@@ -493,7 +494,7 @@ export component CliReference inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         alignment: center;
-                        IconButton { glyph: Glyph.dismiss; tip: "Close (Esc)"; clicked => { Cli.reference-open = false; } }
+                        IconButton { glyph: Glyph.dismiss; tip: "Close (Esc)"; clicked => { Cli.reference-open = false; root.closed(); } }
                     }
                 }
 

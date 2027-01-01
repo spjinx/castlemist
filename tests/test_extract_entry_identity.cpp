@@ -196,7 +196,7 @@ CM_TEST(entry_identity, images_and_textures) {
 }
 
 CM_TEST(entry_identity, packfiles_by_container) {
-    EXPECT_ID(packfile("AMAT", "GRMT"), "packfile", "Materials", ".amat");
+    EXPECT_ID(packfile("AMAT", "GRMT"), "packfile", "Shaders", ".amat");
     EXPECT_ID(packfile("ABNK", "BKCK"), "packfile", "Sounds / Soundbanks", ".abnk");
     EXPECT_ID(packfile("mapc", "parm"), "packfile", "Maps / Maps (mapc)", ".mapc");
     EXPECT_ID(packfile("CINP", "CSCN"), "packfile", "Cinematics", ".cinp");

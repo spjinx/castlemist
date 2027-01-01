@@ -4,6 +4,7 @@
 #include "shell_tables.h"
 
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
@@ -17,13 +18,13 @@
 namespace castlemist::shell {
 namespace {
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::string count(size_t n) { return cm::portal_number(static_cast<int64_t>(n)); }
 
 const char kMapNote[] =
-    "Maps can share a name; the id and the type tell them apart. A wide window also shows the developers' word in grey. A type has a name only where the game's web API gives one. The API calls both 5 and 16 Public; the game keeps "
+    "Maps can share a name; the id and the type tell them apart. A wide window also shows the developers' word in gray. A type has a name only where the game's web API gives one. The API calls both 5 and 16 Public; the game keeps "
     "them apart.";
 
 } // namespace

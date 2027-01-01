@@ -42,7 +42,7 @@ What the client genuinely lacks is a *key generator* — see the bottom of this 
 TextDecode_DecodeString (0x1410DBD50)          TextDecode.cpp:217   <- start here
   |
   |-- TextParser_Validate            check the source buffer parses
-  |-- TextParser_FindEmbeddedKey     a parent string may carry the child's key inline
+  |-- TextParser_FindEmbeddedKey     a coded text (not a strs text) may carry the key inline
   |-- Arena_OpenAddrFindSlot         else look up the runtime key map at textContext+512
   |                                    24-byte entries { u32 id@0, u64 key8@8, u32 occupied@16 }
   v
@@ -112,7 +112,7 @@ are not SHA-1's. It has to be ported literally; no crypto library will reproduce
 Map lives at `textContext + 512`, header `{u32 size@0, u32 count@4, entries@8}`.
 
 **Every key the client ever learns passes through `TextKey_Insert`** — server messages,
-TextPack chunks, and control codes embedded in parent strings all converge there. That is
+TextPack chunks, and keys inside coded texts all converge there. That is
 what makes it the right hook.
 
 There is also a web-UI path: `GameWeb::CBrowserBindings::BindSetTextEncryptionKey`
@@ -138,7 +138,7 @@ where absolute addresses do not.
 
 Nothing here weakens the finding in [[gw2-strs-decrypt]] that the keys are not derivable.
 Every path in the client only ever *reads* a key as data — `TextKey_Insert` from a message,
-`TextKey_LoadFromChunk` from a chunk, `TextParser_FindEmbeddedKey` from a parent string.
+`TextKey_LoadFromChunk` from a chunk, `TextParser_FindEmbeddedKey` from a coded text.
 There is no key-derivation function anywhere in the pipeline, because generation happens
 server/build-side. Keys can only be captured.
 

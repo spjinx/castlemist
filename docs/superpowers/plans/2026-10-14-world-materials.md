@@ -10,6 +10,10 @@ status: active
 
 # World Materials and Motion Implementation Plan
 
+> **Note, 2026-12-31.** This is an old plan, kept as it was written. It compares
+> with T3D (Tyria3D), which showed these formats first. Today's code follows the
+> game's own files and program, and the comparison is gone. The current rules:
+> [gw2-world-frame.md](../../research/gw2-world-frame.md).
 
 **Goal:** The map window draws each map with its own look and movement: terrain painted from its blend pages and ground textures, props with their diffuse textures, water in its env-preset colours, UV scroll, and animated props playing the clip their placement names. Models also stream in faster.
 

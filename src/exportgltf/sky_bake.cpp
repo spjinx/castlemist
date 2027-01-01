@@ -105,10 +105,30 @@ bool image_ok(const Image& img) {
            img.rgba.size() >= static_cast<size_t>(img.width) * img.height * 4;
 }
 
-/// The three base textures of one mode and its Brightness.
+/// The base textures of one picture set and its Brightness: the three of the hemicube, or the six
+/// of the cube sky newer maps have in its place (gw2-sky.md §6). The client draws both with the
+/// same shaders, so everything after the texel is shared.
 struct Hemicube {
     Image ne, sw, t;
+    Image cube[6];             // E, W, N, S, B, T
+    bool sixSided = false;     // read `cube`, not ne / sw / t
     float brightness = 0;
+
+    /// The cube sky's texel at a GW2 direction, premultiplied. Each side is the client's own quad
+    /// (Gw2-64.exe 2026-12-20, builder 0x140c746b0), whole texture, no inset: over its u, v in
+    /// -1..1, E (1, -u, v), W (-1, u, v), N (u, 1, v), S (-u, -1, v), B (u, -v, 1), T (u, v, -1).
+    Rgba cube_base(const float d[3]) const {
+        const float ax = std::fabs(d[0]), ay = std::fabs(d[1]), az = std::fabs(d[2]);
+        const float m = std::max({ax, ay, az, 1e-20f});
+        const float x = d[0] / m, y = d[1] / m, z = d[2] / m;
+        int side;
+        float u, v;
+        if (az >= ax && az >= ay) { side = z > 0 ? 4 : 5; u = x; v = z > 0 ? -y : y; }
+        else if (ax >= ay)        { side = x > 0 ? 0 : 1; u = x > 0 ? -y : y; v = z; }
+        else                      { side = y > 0 ? 2 : 3; u = y > 0 ? x : -x; v = z; }
+        const Rgba c = lookup(cube[side], (u + 1) / 2, (v + 1) / 2);
+        return Rgba{c.r * c.a, c.g * c.a, c.b * c.a, c.a};
+    }
 
     /// Inset e = 1.4/W: the seam measurement's best fit (§2). The game's own
     /// inset is 25/F0 (§2, §7.1), which leaves the textures' authored ~1.4-texel
@@ -164,6 +184,7 @@ struct Hemicube {
     /// both sampled at d and blended linearly by the distance to the edge
     /// (texels of the owner), weight 0.5 on the edge itself.
     Rgba base(const float d[3]) const {
+        if (sixSided) return cube_base(d);
         float x = d[0], y = d[1];
         const float up = -d[2];
         float ax = std::fabs(x), ay = std::fabs(y);
@@ -645,6 +666,8 @@ void add_approx(Composite& out, BakeResult& res, const Extractor::MapSky& sky, s
         else res.warnings.push_back("sun glow: no sun colour / SH inputs; not baked");
     }
 
+    if (!in.overlays) return;
+
     // §9: every card in card order, texture and material cards alike.
     size_t drawnCards = 0;
     for (size_t i = 0; i < sky.cards.size(); ++i) {
@@ -663,7 +686,7 @@ void add_approx(Composite& out, BakeResult& res, const Extractor::MapSky& sky, s
         Card geo = place_card(at, F0);
         if (card.materialFile) {
             if (card.materialFile != kFlowFireMaterial) {
-                res.warnings.push_back(ci + " (material fileId " + std::to_string(card.materialFile) +
+                res.warnings.push_back(ci + " (shader file " + std::to_string(card.materialFile) +
                                        ") has no transcribed shader; not baked");
                 continue;
             }
@@ -705,7 +728,7 @@ void add_approx(Composite& out, BakeResult& res, const Extractor::MapSky& sky, s
             out.overlays.push_back(ff);
             ++drawnCards;
             res.warnings.push_back(ci + " (material " + std::to_string(card.materialFile) +
-                                   "): drawn with the transcribed PS 12 of that AMAT; quad UVs taken as "
+                                   "): drawn with the transcribed PS 12 of that shader file; quad UVs taken as "
                                    "textures[0].textureUV with identity TexTransforms and t_i = textures[i] "
                                    "(UNPROVEN: the material quad 0x140ca7740 and the sky path's effect choice "
                                    "0x140aab550 were not traced)");
@@ -866,9 +889,9 @@ BakeResult make_sky_sampler(const Extractor::MapSky& sky, size_t modeIndex, cons
             res.warnings.push_back("sun glow: inputs UNPROVEN (sun colour, SH, gw2-sky.md §4/§5); not baked");
     }
 
-    // §2: the base layer is the NE / SW / T hemicube.
-    if (!m.hasPanorama()) {
-        res.warnings.push_back(mode + ": no hemicube textures (NE/SW/T); base not baked");
+    // The base layer: the NE / SW / T hemicube (§2), or the six-sided cube (§6). A map stores one of them.
+    if (!m.hasPanorama() && !m.hasCube()) {
+        res.warnings.push_back(mode + ": no sky picture (NE/SW/T or the six cube sides); base not baked");
         return res;
     }
     auto find = [&](uint32_t id, const char* name, Image& out) {
@@ -884,16 +907,24 @@ BakeResult make_sky_sampler(const Extractor::MapSky& sky, size_t modeIndex, cons
     };
     auto sky_out = std::make_shared<Composite>();
     Hemicube& cube = sky_out->base;
-    bool have = find(m.ne, "NE", cube.ne);
-    have = find(m.sw, "SW", cube.sw) && have;
-    have = find(m.top, "T", cube.t) && have;
+    cube.sixSided = !m.hasPanorama();
+    bool have = true;
+    if (cube.sixSided) {
+        const char* const names[6] = {"E", "W", "N", "S", "B", "T"};
+        for (int k = 0; k < 6; ++k) have = find(m.cube[k], names[k], cube.cube[k]) && have;
+    } else {
+        have = find(m.ne, "NE", cube.ne);
+        have = find(m.sw, "SW", cube.sw) && have;
+        have = find(m.top, "T", cube.t) && have;
+    }
     if (!have) return res;
 
     // §5: Brightness = dayBrightness (modes 0, 2) / nightBrightness (modes 1, 3).
     cube.brightness = day ? p.dayBrightness : p.nightBrightness;
     res.layers.push_back("base");
-    res.warnings.push_back("seams cross-faded over 2 texels; the game draws the authored overlap as-is "
-                           "(gw2-sky.md §2)");
+    if (!cube.sixSided)
+        res.warnings.push_back("seams cross-faded over 2 texels; the game draws the authored overlap as-is "
+                               "(gw2-sky.md §2)");
 
     // §8: stars. The draw hides the mesh while StarDensity is 0 (§8.1).
     const float starDensity = day ? p.dayStarDensity : p.nightStarDensity;
@@ -950,7 +981,7 @@ BakeResult make_sky_sampler(const Extractor::MapSky& sky, size_t modeIndex, cons
         const Extractor::MapSkyCardAttr& at = day ? card.day : card.night;
         const std::string ci = "sky cards: card " + std::to_string(i);
         if (card.materialFile) {   // §9.6
-            res.warnings.push_back(ci + " (material fileId " + std::to_string(card.materialFile) +
+            res.warnings.push_back(ci + " (shader file " + std::to_string(card.materialFile) +
                                    ") is a material card, UNPROVEN for baking (gw2-sky.md §9.6); not baked");
             continue;
         }

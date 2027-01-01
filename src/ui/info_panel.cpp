@@ -6,6 +6,7 @@
 #include "castlemist/core/text.h"           // from_ascii
 #include "castlemist/native/gw2model.hpp" // castlemist::model::describeFvf
 #include "castlemist/db/index_db.h"   // pre-computed sizes/type from the gw2index SQLite
+#include "castlemist/ui/shell_windows.h"
 #include "detail/star_view.h"          // the star-field section (star_view_model.cpp)
 
 namespace castlemist::info {
@@ -128,14 +129,16 @@ void append_image_info(std::wstring& text, const ExtractedEntry& entry) {
         uint64_t(entry.preview_pitch) * entry.preview_height == entry.preview_pixels.size()) {
         unsigned lo = 255, hi = 0;
         size_t transparent = 0;
-        for (size_t i = 3; i < entry.preview_pixels.size(); i += 4) {
-            const unsigned a = entry.preview_pixels[i];
+        const std::vector<uint8_t>& stored = entry.map_water ? entry.stored_pixels : entry.preview_pixels;
+        for (size_t i = 3; i < stored.size(); i += 4) {
+            const unsigned a = stored[i];
             if (a < lo) lo = a;
             if (a > hi) hi = a;
             if (a == 0) ++transparent;
         }
-        swprintf(buf, 512, L"Alpha range: %u to %u / 255\r\nFully transparent: %zu of %zu pixels\r\n",
-                 lo, hi, transparent, entry.preview_pixels.size() / 4);
+        swprintf(buf, 512, entry.map_water ? L"Alpha range: %u to %u / 255 (the depth of the water)\r\nLand: %zu of %zu pixels\r\n"
+                                 : L"Alpha range: %u to %u / 255\r\nFully transparent: %zu of %zu pixels\r\n",
+                 lo, hi, transparent, stored.size() / 4);
         text += buf;
     }
 }
@@ -435,8 +438,8 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
         append_model_info(text, entry);
     } else if (entry.kind == PreviewKind::Map) {
         text += L"\r\n--- Map ---\r\n";
-        text += L"The preview shows the map's world_summary. Open it with Tools > Map Window...; "
-                L"export it with File > Export World (Map)...\r\n";
+        text += L"The preview shows the map's world_summary. Open it with " + castlemist::ui::shell::menu_place_w("tools.map-window") +
+                L"; export it with File > Export World (Map)...\r\n";
     } else if (entry.kind == PreviewKind::StarField) {
         text += castlemist::ui::stars::info_text(entry.star_field.field, entry.star_field.atlas_status);
         if (entry.star_field.field.ok())

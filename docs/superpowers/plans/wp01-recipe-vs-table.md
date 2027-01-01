@@ -10,7 +10,7 @@ status: active
 # WP01 exit test: ShaderRecipe vs the hand table (2026-11-19)
 
 The recipe was run with `build_shader_recipe` over every AMAT whose blobs are on disk:
-- the 13 dumps in `E:/cm_stage/amat`;
+- the 13 dumps in `STAGE/amat`;
 - the fixtures and spot checks the plan names (19910, 69623, 53858, 13822, 2449347, 3576632,
   3576633, 3121869, 3398800, 561567, 13843, 54632, 57634, 57224, 46230, 1465535);
 - the dead firs' 3374291 and 3413450.
@@ -23,7 +23,7 @@ tools, into the session scratch folder. They are not committed. Each set comes f
 ## Decoder gate
 
 - **Corpus:** every shader of the 31 raw AMATs, plus the loose `.bgfxsh` files on disk (the
-  `E:/cm_stage/amat` dumps and a few blobs of about five other AMATs found in other
+  `STAGE/amat` dumps and a few blobs of about five other AMATs found in other
   scratch folders), deduplicated by FNV: **1865 distinct shaders**. No census `.bgfxsh` folders existed on disk, and no
   dat-wide census was run.
 - **Decoding:** 1865 of 1865 decoded completely, with 0 unhandled opcodes and no custom-data blocks.

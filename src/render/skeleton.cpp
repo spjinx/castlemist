@@ -34,15 +34,41 @@ static std::vector<castlemist::granny::PoseBone> pose_bones() {
 // linear part (the skin palette then resolves to identity). Otherwise the shared
 // Granny composition walks the hierarchy, sampling each bone's track by name and
 // falling back to its bind local transform when the clip does not drive it.
-void compute_world(std::vector<BoneXform>& out) {
+void compute_clip_world(std::vector<BoneXform>& out) {
     const auto& J = g_joints;
+    if (g_guest_pose && g_guest_pose->size() == J.size()) {
+        out = *g_guest_pose;
+        return;
+    }
+    if (g_mix.on() && g_mix.pose().size() == J.size()) {
+        out = g_mix.pose();
+        return;
+    }
     const bool posed = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size()));
+    if (!posed && ((g_aim.on() && g_aim.can_aim()) || g_aim.active() || g_stand.on() || g_billboards.any() || springs_shown() || worn_moves_bones())) {   // turned, so with the bones' real axes
+        out.resize(J.size());
+        for (size_t i = 0; i < J.size(); ++i) out[i] = castlemist::extract::bind_pose(J[i].invWorld);
+        return;
+    }
     if (!posed) {
         out.assign(J.size(), BoneXform{});
         for (size_t i = 0; i < J.size(); ++i) std::memcpy(out[i].pos, J[i].pos, sizeof out[i].pos);
         return;
     }
     castlemist::granny::composePose(pose_bones(), &g_clips[g_clip_index], g_anim_time, out);
+}
+
+void compute_world(std::vector<BoneXform>& out) {
+    if (g_guest_pose) return compute_clip_world(out);
+    if (!by_hand(out)) {   // bent by the user: in place of the clip and the look at the camera
+        compute_clip_world(out);
+        g_stand.apply(out);   // the client's order: the feet, the look, the legs of a creature with many
+        g_aim.apply(out);
+        g_stand.apply_chains(out);
+        pose_worn(out);
+        if (springs_shown()) g_springs.apply(g_spring_state, out);
+    }
+    turn_billboards(out);
 }
 
 // Uploads the bone matrix palette (register b1). Each entry = InverseWorld(bind,
@@ -54,7 +80,7 @@ void update_bone_palette() {
     compute_world(W);
     std::vector<castlemist::granny::PoseBone> pb = pose_bones();
     int n = std::min<int>(static_cast<int>(g_joints.size()), static_cast<int>(g_bone_cap));
-    bool posed = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size()));
+    const bool posed = rig_posed();
     std::vector<float> pal(static_cast<size_t>(g_bone_cap) * 16, 0.0f);
     for (int b = 0; b < static_cast<int>(g_bone_cap); ++b) {
         float* m = pal.data() + b * 16;
@@ -151,12 +177,19 @@ void build_skeleton(const ModelPreview& model) {
     g_has_skeleton = false;
     g_joints = model.joints;
     g_joint_kinds = castlemist::extract::rig_node_kinds(model);
+    set_aim_rig(model);
+    set_spring_rig(model);
+    g_billboards = castlemist::extract::BillboardRig::of(model.joints);
+    forget_hand_pose();
     g_clips = model.animClips;
+    g_ground_pass.set_model(model.animClips, model.animClipMoveSpeed);
     g_clip_uvs = model.animClipUvs;
     g_clip_consts = model.animClipConsts;
     g_clip_index = -1;
     g_anim_time = 0.0f;
     g_anim_playing = false;
+    g_clip_run = {};
+    g_mix.end();
     if (g_dev) ensure_bone_palette(g_joints.size()); // dynamic, any rig size
     if (!g_dev || g_joints.empty()) return;
 
@@ -186,15 +219,44 @@ void build_skeleton(const ModelPreview& model) {
 // ~0.8 (moody, no white clip) rather than blowing out to a "lamp".
 
 void set_model_clips(const ModelPreview& model) {
+    ++g_edited_clips;
     set_part_clips(model);
     g_clips = model.animClips;
+    g_ground_pass.set_model(model.animClips, model.animClipMoveSpeed);
+    g_clip_aims = model.animClipAims;
+    g_stand.set_clips(model.rigProps, model.animClipTokens, model.animClips);
     g_clip_uvs = model.animClipUvs;
     g_clip_consts = model.animClipConsts;
     g_clip_index = -1;
     g_anim_time = 0.0f;
     g_anim_playing = false;
+    g_clip_run = {};
     rebuild_skel_lines();
     update_parts();
+}
+
+void begin_pose_mix(castlemist::granny::PoseMixer::Clips clips, ClipParts parts) {
+    g_mix.begin(std::move(clips));
+    g_parts.begin_mix(std::move(parts));
+    update_parts();
+}
+void set_pose_mix(const std::vector<castlemist::granny::MixLayer>& layers, float yaw, float pitch, float roll) {
+    g_parts.set_mix(castlemist::extract::clip_shares(layers));
+    update_parts();
+    if (g_joints.empty()) return;
+    g_mix.update(pose_bones(), layers, yaw, pitch, roll);
+    if (g_show_skeleton) rebuild_skel_lines();
+}
+bool pose_mixing() { return g_mix.on(); }
+void end_pose_mix() {
+    g_parts.begin_mix(nullptr);
+    update_parts();
+    if (!g_mix.on()) {
+        g_mix.end();
+        return;
+    }
+    g_mix.end();
+    rebuild_skel_lines();
 }
 
 void set_show_skeleton_helpers(bool show) {
@@ -246,7 +308,7 @@ static bool clip_moves_bones(int i, bool visibly = false) {
 }
 static bool clip_moves(int i) {
     if (i < 0 || i >= static_cast<int>(g_clips.size())) return false;
-    if (clip_moves_bones(i)) return true;
+    if (clip_moves_bones(i) || g_shapes.model.moved_by(g_clips[static_cast<size_t>(i)])) return true;
     const size_t c = static_cast<size_t>(i);
     static const std::vector<ModelUvAnimCPU> kNoUvs;
     static const std::vector<ModelMatConstAnimCPU> kNoConsts;
@@ -273,38 +335,53 @@ int current_animation() { return g_clip_index; }
 void set_animation(int clip_index) {
     if (clip_index < -1 || clip_index >= static_cast<int>(g_clips.size()))
         clip_index = -1;
+    g_clip_run = {};
+    end_hand_pose();
+    if (!g_anim_playing && clip_index != g_clip_index) g_spring_state.clear();   // a still pose: hanging
     g_clip_index = clip_index;
     g_anim_time = 0.0f;
     QueryPerformanceCounter(&g_qpc_last);
     rebuild_skel_lines();
     update_parts();
 }
+void play_clip_run(const ClipRun& run) {
+    set_animation(run.on() ? run.clips.front() : -1);
+    if (g_clip_index < 0) return;
+    g_clip_run = run;
+    set_playing(true);
+}
+const ClipRun& clip_run() { return g_clip_run; }
 void set_anim_time(float seconds) {
+    if (seconds != g_anim_time) end_hand_pose();
+    if (!g_anim_playing && seconds != g_anim_time) g_spring_state.clear();   // a held frame: hanging, and it holds
     g_anim_time = seconds;
     rebuild_skel_lines();
     update_parts();
 }
 float anim_time() { return g_anim_time; }
 void set_playing(bool playing) {
+    if (playing) end_hand_pose();
     g_anim_playing = playing;
     if (playing) QueryPerformanceCounter(&g_qpc_last);
 }
 bool is_playing() { return g_anim_playing; }
+void pass_ground_by_clip(double seconds) {
+    if (g_clip_index < 0 || static_cast<size_t>(g_clip_index) >= g_clips.size() || g_mix.on()) return;
+    g_ground_pass.play(g_clip_index, seconds);
+}
+
 void set_playback_speed(float factor) { g_playback_speed = std::clamp(factor, 0.05f, 8.0f); }
 float playback_speed() { return g_playback_speed; }
 
 
-bool cpu_skin_into(ID3D11Buffer* dst) {
-    if (!dst || g_cpu_verts.empty() || g_joints.empty()) return false;
+/// Writes the posed vertices, as many as g_cpu_verts has.
+static void skin_to(GVertex* out) {
     std::vector<BoneXform> W;
     compute_world(W);
     std::vector<castlemist::granny::PoseBone> pb = pose_bones();
     const int nb = static_cast<int>(g_joints.size());
     std::vector<std::array<float, 16>> S(nb); // per-bone SkinMat (row-major, row-vector)
     for (int b = 0; b < nb; ++b) castlemist::granny::skinMatrix(pb[b], W[b], S[b].data());
-    D3D11_MAPPED_SUBRESOURCE ms;
-    if (FAILED(g_ctx->Map(dst, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
-    GVertex* out = static_cast<GVertex*>(ms.pData);
     for (size_t i = 0; i < g_cpu_verts.size(); ++i) {
         const GVertex& s = g_cpu_verts[i];
         GVertex o = s;
@@ -337,8 +414,34 @@ bool cpu_skin_into(ID3D11Buffer* dst) {
         }
         out[i] = o;
     }
+}
+
+Mat4 posed_by_bone(size_t i) {
+    Mat4 m = identity();
+    if (i >= g_cpu_verts.size() || g_joints.empty() || !g_skin_ok || g_cpu_verts[i].bwt[0] < 0.999f) return m;
+    const size_t bone = g_cpu_verts[i].bidx[0];
+    std::vector<BoneXform> W;
+    compute_world(W);
+    const std::vector<castlemist::granny::PoseBone> pb = pose_bones();
+    if (bone < pb.size() && bone < W.size()) castlemist::granny::skinMatrix(pb[bone], W[bone], m.m);
+    return m;
+}
+
+bool cpu_skin_into(ID3D11Buffer* dst) {
+    if (!dst || g_cpu_verts.empty() || g_joints.empty()) return false;
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(g_ctx->Map(dst, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
+    skin_to(static_cast<GVertex*>(ms.pData));
     g_ctx->Unmap(dst, 0);
     return true;
+}
+
+std::vector<GVertex> posed_vertices() {
+    if (g_cloth_enabled && g_cloth_work.size() == g_cloth_rest.size()) return g_cloth_work;
+    if (g_cpu_verts.empty() || g_joints.empty() || !rig_posed()) return g_cloth_rest;
+    std::vector<GVertex> out(g_cpu_verts.size());
+    skin_to(out.data());
+    return out;
 }
 
 // Fullscreen relight pass: samples the offscreen game-shader render (g_sceneSRV)

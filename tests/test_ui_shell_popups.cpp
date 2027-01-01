@@ -206,7 +206,7 @@ CM_TEST(shell_popups, token_decoder_controls_match_the_map_and_answer) {
     CHECK(shell::popup_open(Popup::TokenDecoder));
     CHECK_EQ(host.presented.size(), size_t{1});
     check_children(Popup::TokenDecoder);
-    CHECK(shell::popup_caption(Popup::TokenDecoder) == L"Decode Token / Filename Bytes");
+    CHECK(shell::popup_caption(Popup::TokenDecoder) == L"Decode a token");
 
     // Typing and a click reach the classic code: the log gets its line.
     namespace td = shell::td_ctl;
@@ -216,7 +216,20 @@ CM_TEST(shell_popups, token_decoder_controls_match_the_map_and_answer) {
     shell::popup_click(Popup::TokenDecoder, td::kBoneEncode);
     const std::wstring log = shell::popup_control(Popup::TokenDecoder, td::kOutput).text;
     CHECK(log.find(L"BSpine01") != std::wstring::npos);
-    CHECK(shell::popup_control(Popup::TokenDecoder, td::kShaderLabel).text.rfind(L"Shader/material token", 0) == 0);
+    const auto last = [&](int box, const wchar_t* text, int button) {
+        shell::popup_set_text(Popup::TokenDecoder, box, text);
+        shell::popup_click(Popup::TokenDecoder, button);
+        const std::wstring all = shell::popup_control(Popup::TokenDecoder, td::kOutput).text;
+        return all.substr(0, all.find(L"\r\n"));
+    };
+    CHECK(last(td::kShaderIn, L"BEF8FD7F", td::kShaderDecode) == L"Token BEF8FD7F: \"gloover\"");
+    CHECK(last(td::kShaderIn, L"gloover", td::kShaderEncode) == L"\"gloover\": token BEF8FD7F");
+    CHECK(last(td::kShaderIn, L"Jazz", td::kShaderEncode) ==
+          L"\"Jazz\" has no token. Use only small letters, without j, q and z.");
+    CHECK(last(td::kFidIn, L"8F 03", td::kFidDecode) == L"Give 8 bytes, two digits each. You gave 2.");
+    CHECK(last(td::kFidIn, L"00 00 00 00 00 00 00 00", td::kFidDecode) == L"These bytes name no file.");
+    CHECK(last(td::kFidIn, L"8F 03 01 01 00 00 00 00", td::kFidDecode).rfind(L"File ID ", 0) == 0);
+    CHECK(shell::popup_control(Popup::TokenDecoder, td::kShaderLabel).text.rfind(L"Shader or setting token", 0) == 0);
 
     // Asked for again it is raised, not made twice; closing it tells the host.
     ui::open_token_decoder(nullptr);

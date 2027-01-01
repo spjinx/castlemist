@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -167,6 +168,8 @@ bool run_write_atomic(const std::string& target_shown, const void* data, size_t 
     TempGuard guard{ops, inj};
     const auto abandon = [&](const char* step, const std::error_code& ec) {
         fail(step, ec);
+        if (std::string_view(step) == "cannot replace" && ec == std::errc::permission_denied)
+            error += " (is it open in another program, or read-only?)";
         error += guard.cleanup();
         return false;
     };

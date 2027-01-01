@@ -11,6 +11,7 @@
 
 #include "castlemist/native/gw2dat.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -32,6 +33,7 @@ public:
 /// @throws DatIoError "file <id>: cannot read: ..." when reading the entry fails.
 /// @throws std::runtime_error (not DatIoError) when decompression fails: that
 ///         is bad data, which a caller may turn into a warning.
-std::optional<std::vector<uint8_t>> read_file_bytes(Gw2Dat& dat, uint32_t fileId);
+/// @p maxBytes: only the first bytes of the file, and only what they need is read.
+std::optional<std::vector<uint8_t>> read_file_bytes(Gw2Dat& dat, uint32_t fileId, size_t maxBytes = SIZE_MAX);
 
 } // namespace castlemist::world

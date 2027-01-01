@@ -20,14 +20,22 @@
 ///                                       and shoots what the model picker and the summary say (rig-<base>.png);
 ///                                       a model with meshes, which the viewer does not open, gets what
 ///                                       its decoded file would make them say in tour.txt
+///   CASTLEMIST_SHELL_TOUR_ANIM_PAD      base ids, comma separated: in place of the above, opens the Move
+///                                       panel for each model and shoots its round pad: the first standing,
+///                                       between walk and run, on a diagonal, to the side, in another stance
+///                                       and on a slope, dark and light; the others between two clips
 
 #include "shell_anim.h"
 
 #include "shell_app.h"
+#include "shell_move.h"
 #include "shell_win32.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_model_info.h"
+#include "castlemist/ui/shell_move.h"
+#include "castlemist/ui/theme.h"
 
 #include <algorithm>
 #include <chrono>
@@ -220,14 +228,109 @@ private:
         }
     }
 
-    bool build_rigs() {
-        std::vector<uint32_t> bases;
-        const std::string list = env("CASTLEMIST_SHELL_TOUR_ANIM_RIGS");
+    static std::vector<uint32_t> env_numbers(const char* name) {
+        std::vector<uint32_t> out;
+        const std::string list = env(name);
         for (size_t i = 0; i < list.size();) {
             const size_t j = std::min(list.find(',', i), list.size());
-            if (const uint32_t b = static_cast<uint32_t>(std::strtoul(list.substr(i, j - i).c_str(), nullptr, 10))) bases.push_back(b);
+            if (const uint32_t b = static_cast<uint32_t>(std::strtoul(list.substr(i, j - i).c_str(), nullptr, 10))) out.push_back(b);
             i = j + 1;
         }
+        return out;
+    }
+
+    /// The dot goes to a place of the pad; a while later the clips in use go to the log and into a picture.
+    void pad_shot(float right, float ahead, const std::string& name) {
+        steps.push_back([this, right, ahead, name](auto done) {
+            MovePanel& move = app.anim->move();
+            move.ask(right, ahead);
+            wait_ms(1500, [this, name, done] {
+                if (const auto* pad = app.anim->move().pad()) {
+                    log << name << ": " << cm::pad_speed_label(pad->right(), pad->ahead());
+                    for (size_t i = 0; i < pad->shares().size(); ++i)
+                        if (pad->shares()[i] > 0.005f)
+                            log << ", " << pad->tree().places[i].state << " " << static_cast<int>(pad->shares()[i] * 100.0f + 0.5f) << "%";
+                    log << "\n";
+                }
+                shot_named(name + ".png", done);
+            });
+        });
+    }
+    void pad_step(std::function<void()> f) {
+        steps.push_back([f = std::move(f)](auto done) {
+            f();
+            done();
+        });
+    }
+    void open_pad(uint32_t base) {
+        steps.push_back([this, base](auto done) {
+            log << "pad " << base << "\n";
+            app.anim->move().ask(0, 0);
+            open(base, done);
+        });
+        steps.push_back([this](auto done) { wait_until([this] { return app.anim->state() && app.anim->state()->kind == 3; }, done, 60000); });
+        steps.push_back([this](auto done) {
+            app.ui->set_inspector_open(true);
+            app.ui->set_inspector_tab(2);
+            app.anim->set_clip_mode(2);
+            const auto asked = Clock::now();
+            wait_until([this] { return app.anim->move().active() && !app.anim->move().busy(); }, [this, done, asked] {
+                log << "  read after " << std::chrono::duration_cast<milliseconds>(Clock::now() - asked).count() << " ms, "
+                    << (app.anim->move().pad() ? std::to_string(app.anim->move().pad()->tree().places.size()) + " places" : "no pad") << "\n";
+                app.anim->move().set_pad(true);
+                done();
+            }, 90000);
+        });
+    }
+    bool build_pads() {
+        const std::vector<uint32_t> bases = env_numbers("CASTLEMIST_SHELL_TOUR_ANIM_PAD");
+        if (bases.empty()) return false;
+        const auto theme = [this](castlemist::ui::ThemeMode mode) {
+            pad_step([mode] { castlemist::ui::apply_theme(mode); });
+        };
+        for (size_t i = 0; i < bases.size(); ++i) {
+            const std::string name = "pad-" + std::to_string(bases[i]);
+            open_pad(bases[i]);
+            if (i) {
+                pad_shot(0.0f, 1.5f, name);
+                continue;
+            }
+            pad_shot(0.0f, 0.0f, name + "-standing");
+            pad_shot(0.0f, 3.65f, name + "-walk-run");
+            pad_shot(2.6f, 2.6f, name + "-diagonal");
+            pad_shot(5.3f, 0.0f, name + "-side");
+            theme(castlemist::ui::ThemeMode::Light);
+            pad_shot(0.0f, 0.0f, name + "-standing-light");
+            pad_shot(0.0f, 3.65f, name + "-walk-run-light");
+            theme(castlemist::ui::ThemeMode::Dark);
+            // With the feet on a slope and the head to the camera; the loose parts swing already.
+            pad_step([] {
+                castlemist::extract::SlopedGround g;
+                g.on = true;
+                g.slope = 20.0f;
+                cm::set_ground_under(g);
+                cm::set_look_at_camera(true);
+            });
+            pad_shot(0.0f, 2.0f, name + "-slope");
+            pad_step([this] {
+                const cm::GroundUnder ground = cm::ground_under();
+                const cm::LookAtCamera look = cm::look_at_camera();
+                log << "  on the slope " << (ground.ok ? "yes" : "no") << " " << ground.note << ", looks at the camera "
+                    << (look.ok && look.on ? "yes" : "no") << " " << look.note << ", swinging " << (cm::swinging_parts().on ? "on" : "off") << (cm::plant_wind().ok ? cm::plant_wind().on ? ", wind on" : ", wind off" : "") << "\n";
+                cm::set_ground_under({});
+                cm::set_look_at_camera(false);
+            });
+            steps.push_back([this](auto done) {
+                app.anim->move().set_stance('s');
+                wait_until([this] { return !app.anim->move().busy(); }, done, 90000);
+            });
+            pad_shot(0.0f, 3.65f, name + "-staff");
+        }
+        return true;
+    }
+
+    bool build_rigs() {
+        const std::vector<uint32_t> bases = env_numbers("CASTLEMIST_SHELL_TOUR_ANIM_RIGS");
         for (const uint32_t base : bases) {
             steps.push_back([this, base](auto done) {
                 log << "rig " << base << "\n";
@@ -254,7 +357,7 @@ private:
     std::deque<std::string> names;  // shot() keeps the name's pointer until it fires
 
     void build() {
-        if (build_rigs()) return;
+        if (build_rigs() || build_pads()) return;
         // ---- 1. an animation file, a clip with events playing ----
         steps.push_back([this](auto done) {
             clip_base = env_number("CASTLEMIST_SHELL_TOUR_ANIM_CLIP");

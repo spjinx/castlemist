@@ -72,6 +72,19 @@ std::optional<DdsTexture2D> parse_texture_2d(const uint8_t* data, size_t size);
 /// texture or a level past the stored chain.
 std::vector<uint8_t> rgba8_mip(const uint8_t* data, size_t size, const DdsTexture2D& texture, size_t level);
 
+/// The stored levels of a cubemap: face after face (+X, -X, +Y, -Y, +Z, -Z), each with its
+/// whole mip chain, the order Direct3D 11 numbers its subresources in.
+struct DdsCube {
+    uint32_t dxgi_format = 0;
+    uint32_t size = 0;            ///< texels along an edge of the first level
+    uint32_t mip_count = 0;
+    std::vector<DdsMip> levels;   ///< 6 x mip_count, every one inside the file
+};
+
+/// Validates a "DDS " cubemap with all six faces, in any format parse_dds knows.
+/// std::nullopt for a flat texture, a missing face or a file too short for its levels.
+std::optional<DdsCube> parse_cube(const uint8_t* data, size_t size);
+
 } // namespace castlemist::dds
 
 #endif // GW2_DDS_H

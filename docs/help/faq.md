@@ -1,8 +1,24 @@
 # FAQ
 
 **Does Castlemist change my game?**
-No. It only reads your game files. Its only online parts use the public GW2
-API: names, and your characters with your own key.
+No. It only reads your game files.
+
+**What does it do online?**
+It works without the internet. These things go online:
+
+- **Names.** It asks the public GW2 API for names that are locked in your game
+  file, when you scroll to them or click **Help > Download all game names**.
+  [You can turn the first one off](../using/tools/settings.md#missing-names).
+- **Your characters**, with your own [key](../using/tools/api-keys.md), and the
+  emblem of a guild.
+- **Public lists**, when you turn one on in Collectibles or Recipes.
+- **The Guild Wars 2 Wiki.** When you pick a thing, it asks if the wiki has a page
+  about it. [You can turn it off](../using/tools/settings.md#wiki-pages).
+- **New versions.** Once a day it asks GitHub if there is a new Castlemist. It
+  downloads nothing, and
+  [you can turn it off](../using/tools/settings.md#new-versions).
+
+We get nothing from any of this.
 
 **Does it ship any game files?**
 No. It reads your own `Gw2.dat`.
@@ -16,8 +32,9 @@ Only to upload to VRChat. Plain Unity works. See
 [VRChat SDK](../compatibility/vrchat-sdk.md).
 
 **Do I need MicroSplat or Sylan's GM Menu?**
-No. Castlemist doesn't use MicroSplat. GM Menu is only for worlds with game
-masters. See [Compatibility](../compatibility/index.md).
+No. With [MicroSplat](../compatibility/microsplat.md) a map's ground can be
+sharper, but Castlemist has its own ground. GM Menu is only for worlds with
+game masters. See [Compatibility](../compatibility/index.md).
 
 **Which folders from `tools/unity` do I copy?**
 Only `Castlemist`, plus `CastlemistAvatar` for avatars. Or use the tarballs.

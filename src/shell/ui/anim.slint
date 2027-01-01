@@ -12,7 +12,9 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, SearchBox } from "widgets.slint";
-import { ControlItem, Ctl, VGlyph, ToolButton, ToolSep, ChoiceButton } from "viewer.slint";
+import { ControlItem, Ctl, VGlyph, ToolButton, ToolSep, ChoiceButton, Slider, ModelPlayView, SoundExtras } from "viewer.slint";
+import { MovePanel } from "move_panel.slint";
+import { GadgetStatesView, GadgetStatesBox } from "gadget_states.slint";
 
 export struct AnimClipItem {
     name: string,
@@ -83,7 +85,8 @@ export global AnimView {
     // The graph.
     in property <[AnimNodeItem]> nodes;
     in property <int> graph-mode;           // 0 machines, 1 sequences, 2 the proposed blend tree
-    in property <int> clip-mode;            // 0 the clips, 1 the proposed blend tree
+    in property <int> clip-mode;            // 0 the clips, 1 the proposed blend tree, 2 the Move panel
+    out property <bool> moving: root.kind == 3 && root.clip-mode == 2;
     in property <bool> tree-on;             // `nodes` is the blend tree
     in property <bool> tree-busy;
     in property <string> tree-summary;
@@ -372,8 +375,14 @@ component Track inherits Rectangle {
 
 // Under the 3D view: the transport, the track, and the events with their payloads.
 export component AnimTimeline inherits Rectangle {
-    property <int> shown-rows: min(AnimView.events.length, 5);
-    height: 46px + (AnimView.events.length > 0 ? 27px + root.shown-rows * 22px + 4px : 0px);
+    in property <int> most-rows: 5;     // fewer in a low window: the 3D view keeps the room
+    // The shell's width for it: its own would be a loop.
+    in property <length> room: 1000px;
+    property <int> shown-rows: min(AnimView.events.length, root.most-rows);
+    property <bool> sounds: ModelPlayView.has-sounds && ModelPlayView.sounds-on;
+    property <bool> sounds-below: root.sounds && root.room < 600px;   // no room beside the track: a line of their own
+    property <bool> extras: root.sounds && (ModelPlayView.weapon || ModelPlayView.steps);
+    height: 46px + (root.sounds-below ? 34px : 0px) + (root.extras ? 34px : 0px) + (AnimView.events.length > 0 ? 27px + root.shown-rows * 22px + 4px : 0px);
     min-width: 0px;
     clip: true;
     background: Theme.panel;
@@ -415,6 +424,30 @@ export component AnimTimeline inherits Rectangle {
                 tip: "Playback speed";
                 open(x, y) => { AnimView.speed-open(x, y); }
             }
+            if ModelPlayView.has-sounds : ToolButton {
+                y: 1px;
+                glyph: ModelPlayView.sounds-on ? VGlyph.volume : VGlyph.mute;
+                tip: !ModelPlayView.sounds-on ? "Play the clip's sounds" : ModelPlayView.note == "" ? "Turn the clip's sounds off" : ModelPlayView.note + ". Click to turn them off";
+                checked: ModelPlayView.sounds-on;
+                clicked => { ModelPlayView.sounds-toggled(); }
+            }
+            if root.sounds && !root.sounds-below : Rectangle {
+                width: 80px;
+                Slider {
+                    y: 4px;
+                    width: parent.width;
+                    value: ModelPlayView.volume;
+                    tip: "Sound volume";
+                    moved(v, f) => { ModelPlayView.volume-moved(v); }
+                }
+            }
+            if root.sounds && !root.sounds-below : ChoiceButton {
+                y: 1px;
+                width: 104px;
+                text: ModelPlayView.ground;
+                tip: "Ground: what it walks on";
+                open(x, y) => { ModelPlayView.ground-open(x, y); }
+            }
             Rectangle { width: 6px; }
             Track { horizontal-stretch: 1; }
             Text {
@@ -426,6 +459,45 @@ export component AnimTimeline inherits Rectangle {
                 horizontal-alignment: right;
                 vertical-alignment: center;
             }
+        }
+        if root.sounds-below : HorizontalLayout {
+            height: 34px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 6px;
+            spacing: 8px;
+            Rectangle {
+                width: 80px;
+                Slider {
+                    y: 3px;
+                    width: parent.width;
+                    value: ModelPlayView.volume;
+                    tip: "Sound volume";
+                    moved(v, f) => { ModelPlayView.volume-moved(v); }
+                }
+            }
+            ChoiceButton {
+                width: 104px;
+                text: ModelPlayView.ground;
+                tip: "Ground: what it walks on";
+                open(x, y) => { ModelPlayView.ground-open(x, y); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: ModelPlayView.note;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        if root.extras : HorizontalLayout {
+            height: 34px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 6px;
+            SoundExtras { }
         }
         if AnimView.events.length > 0 : Rectangle {
             Rectangle { y: 0; height: 1px; background: Theme.hairline; }
@@ -870,8 +942,8 @@ export component AnimSide inherits Rectangle {
             if AnimView.kind == 1 || AnimView.kind == 3 : HorizontalLayout {
                 alignment: start;
                 Segments {
-                    labels: ["Clips", "Blend tree"];
-                    current: AnimView.clip-mode;
+                    labels: AnimView.kind == 3 ? ["Clips", "Blend tree", "Move"] : ["Clips", "Blend tree"];
+                    current: AnimView.kind != 3 && AnimView.clip-mode == 2 ? 0 : AnimView.clip-mode;
                     selected(i) => { AnimView.clip-mode-selected(i); }
                 }
             }
@@ -881,7 +953,7 @@ export component AnimSide inherits Rectangle {
                 font-size: 11px;
                 wrap: word-wrap;
             }
-            if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on : SearchBox {
+            if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on && !AnimView.moving : SearchBox {
                 height: 30px;
                 text <=> AnimView.clip-filter;
                 placeholder: "Filter clips";
@@ -893,15 +965,17 @@ export component AnimSide inherits Rectangle {
                 placeholder: AnimView.tree-on ? "Filter clips and groups" : AnimView.graph-mode == 0 ? "Filter states" : "Filter sequences";
                 edited(t) => { AnimView.graph-filter-edited(t); }
             }
-            Text {
+            if !AnimView.moving : Text {
                 text: AnimView.tree-on && AnimView.tree-summary != "" ? AnimView.tree-summary : AnimView.summary;
                 color: Theme.muted;
                 font-size: 11px;
                 overflow: elide;
             }
         }
+        if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.moving && GadgetStatesView.states.length > 0 : GadgetStatesBox { }
         Rectangle { height: 1px; background: Theme.hairline; }
-        if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on : ClipList { vertical-stretch: 1; }
+        if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on && !AnimView.moving : ClipList { vertical-stretch: 1; }
+        if AnimView.moving : MovePanel { vertical-stretch: 1; }
         if AnimView.kind == 2 || AnimView.tree-on : GraphTree { vertical-stretch: 1; }
         if AnimView.kind < 1 || AnimView.kind > 3 : Rectangle { vertical-stretch: 1; }
         if AnimView.kind != 3 : Rectangle { height: 1px; background: Theme.hairline; }

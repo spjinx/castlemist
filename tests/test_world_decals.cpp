@@ -236,6 +236,43 @@ CM_TEST(world_decals, look_reads_colour_mask_and_uv_sets) {
     CHECK(l.ok && !l.lit && l.alpha == DecalAlpha::Twice && l.blend == DecalBlend::Additive);
 }
 
+// A picture that moves slides, turns about its middle and breathes, when its material has a way to move it.
+CM_TEST(world_decals, a_picture_slides_turns_and_breathes) {
+    MapDecal d;
+    d.textures = {11, 12};
+    d.flags = kDecalMoves;
+    d.animTranslation[0] = 0.25f; d.animTranslation[1] = -0.5f;
+    d.animScaleRangeX[0] = d.animScaleRangeX[1] = d.animScaleRangeY[0] = d.animScaleRangeY[1] = 1;
+    ShaderRecipe r;
+    r.decoded = true;
+    r.samplers = {sampler(0, {0}, {"lit"}, {}), sampler(1, {0}, {"opacity"}, {})};
+    CHECK_FALSE(decal_look(d, r, kAlpha, 0).motion.any());
+    r.samplers[0].uvTransforms = {"TexTransform0"};
+    DecalMotion m = decal_look(d, r, kAlpha, 0).motion;
+    CHECK(m.colour && !m.mask);
+    const auto check = [&m](double t, float u, float v, float wantU, float wantV) {
+        float x[6];
+        m.at(t, x);
+        CHECK_NEAR(x[0] * u + x[1] * v + x[2], wantU, 1e-5);
+        CHECK_NEAR(x[3] * u + x[4] * v + x[5], wantV, 1e-5);
+    };
+    check(0, 0.1f, 0.7f, 0.1f, 0.7f);
+    check(5, 0.1f, 0.7f, 0.35f, 0.2f);           // 1.25 and -2.5 pictures: a whole one is not seen
+    m.slide[0] = m.slide[1] = 0;
+    m.turn = 3.14159265f / 4;
+    check(2, 0.5f, 0.5f, 0.5f, 0.5f);
+    check(2, 1, 0.5f, 0.5f, 1);                  // a quarter turn, from u to v
+    m.turn = 0;
+    m.sizeU[0] = 0.5f;                           // between 0.5 and 1.5: sin(0.5 / 0.5 x t) x 0.5 + 1
+    m.sizeSpeed[0] = 0.5f;
+    check(3.14159265 / 2, 1, 1, 1.25f, 1);
+    d.flags = 0;
+    CHECK_FALSE(decal_look(d, r, kAlpha, 0).motion.any());
+    d.flags = kDecalMoves;
+    d.animRotation = NAN;
+    CHECK_FALSE(decal_look(d, r, kAlpha, 0).motion.any());
+}
+
 // What cannot be read is left out with a reason, never guessed.
 CM_TEST(world_decals, look_refuses_what_it_does_not_know) {
     MapDecal d;

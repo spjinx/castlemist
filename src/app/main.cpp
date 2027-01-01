@@ -10,6 +10,8 @@
 /// time) and for every GW2_* headless debug hook, which run in it unchanged.
 
 #include <windows.h>
+#include "castlemist/core/end_process.h"
+#include "castlemist/core/problem_report.h"
 
 #include "castlemist/ui/application.h"
 
@@ -19,10 +21,11 @@
 #endif
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_command) {
+    castlemist::report::install_crash_handler();
 #if defined(CASTLEMIST_HAVE_SLINT_SHELL)
     namespace bridge = castlemist::ui::shell;
     if (!bridge::headless_hook_requested() && !bridge::classic_requested())
-        return castlemist::shell::run(instance, show_command);
+        castlemist::core::end_process(castlemist::shell::run(instance, show_command));
 #endif
-    return castlemist::ui::run(instance, show_command);
+    castlemist::core::end_process(castlemist::ui::run(instance, show_command));
 }

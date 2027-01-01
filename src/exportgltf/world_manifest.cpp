@@ -11,6 +11,7 @@
 #include "castlemist/exportgltf/world_export.h"
 #include "castlemist/exportgltf/world_probe.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
+#include "castlemist/world/anim.h"
 #include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/frame.h"
 #include "castlemist/world/map_light.h"
@@ -384,9 +385,9 @@ json water_extra_json(const cw::WorldScene& s, std::vector<std::string>& notes) 
     return {{"rivers", rivers}, {"volumes", volumes}, {"shore", shore}, {"surfaceGuids", surfaceGuids},
             {"havkSurfaceZ", s.water.hasHavkSurfaceZ && std::isfinite(s.water.havkSurfaceZ) ? json(s.water.havkSurfaceZ) : json(nullptr)},
             {"unproven",
-             {{"rivers", "rive centrelines and raw properties bags (hash keys not decoded); the visible rivers are props"},
-              {"volumes", "havk waterVolumes: polygons with a vertical range; whether they are swim / underwater volumes is UNPROVEN"},
-              {"shore", "shor chains, field names after T3D's SHOR.ts"},
+             {{"rivers", "rive centrelines and raw properties bags; the game draws them as ribbons of water, and what its keys mean is in gw2-proofs-maps.md \xc2\xa7" "5"},
+              {"volumes", "havk waterVolumes: polygons with a vertical range: the bodies of water one can swim in (gw2-proofs-maps.md \xc2\xa7" "1)"},
+              {"shore", "shor chains, read by the game's own field names; no map of the archive has any"},
               {"surfaceGuids", "watr waterSurfaces[].guid, parallel to surfaces[]"}}}};
 }
 
@@ -476,10 +477,13 @@ json interest_points_json(const castlemist::model::Extractor::MapMission& M, std
     if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " interest points with a non-finite number left out");
     return {{"version", M.version}, {"points", pts}, {"status", "UNPROVEN"},
             {"note", "msn interestPoint[] as stored; what a point marks in game is UNPROVEN. Waypoints, vistas, hearts "
-                     "and hero points are not in the map file (server / API content)"}};
+                     "and hero points are not in the map file: the game's content packs have them (gw2dat_cli map-markers)"}};
 }
 
 /// WP13: the area chunk (top-level areas): token, type, floor, flags, polygon {points, height}, volume.
+/// The meaning is known since (docs/research/gw2-engine-world-map.md, section 4): an area says which floor
+/// of the world map its ground belongs to; the polygon goes up from its corners by the height. The status
+/// and note below still say UNPROVEN, so that exports keep their bytes.
 json areas_json(const castlemist::model::Extractor::MapAreas& A, std::vector<std::string>& notes) {
     if (!A.present) return nullptr;
     json areas = json::array();
@@ -579,15 +583,16 @@ json water_json(const cw::WorldScene& s, const json& waterTextures) {
         w["shallow"] = colour(p.surfaceShallowColor);
         w["deep"] = colour(p.surfaceDeepColor);
         w["depthAttenuation"] = p.depthAttenuation;
-        // 2026-10-25: the preset's surface for a water shader, as stored (units UNPROVEN: the
-        // client fills wtrprm* from them per frame, gw2-world-materials.md §6). textures[k] is
+        // 2026-10-25: the preset's surface for a water shader, as stored (units: gw2-proofs-maps.md §1:
+        // bumpTile repeats per tileUnit map units (32 ground cells), bumpSpeed x 32 units a second, angles in degrees). textures[k] is
         // textureFilenames[k]'s written file or null (0: the runtime reflection target).
         json tex = json::array();
         for (uint32_t id : p.textureFileIds) {
             const std::string key = std::to_string(id);
             tex.push_back(id && waterTextures.is_object() && waterTextures.contains(key) ? waterTextures[key] : json(nullptr));
         }
-        w["material"] = {{"amat", p.materialFileId}, {"textures", tex}, {"textureFileIds", p.textureFileIds},
+        const int cells = s.terrain.chunks.empty() ? 32 : std::max(1, s.terrain.chunks[0].samples - 1);
+        w["material"] = {{"amat", p.materialFileId}, {"tileUnit", 3072.0 * 32 / cells}, {"textures", tex}, {"textureFileIds", p.textureFileIds},
                          {"bumpAmount", p.bumpAmount}, {"bumpAngle", {p.bumpAngle[0], p.bumpAngle[1]}},
                          {"bumpScale", {p.bumpScale[0], p.bumpScale[1]}}, {"bumpSpeed", {p.bumpSpeed[0], p.bumpSpeed[1]}},
                          {"bumpTile", {p.bumpTile[0], p.bumpTile[1]}}, {"patternAngle", p.patternAngle},
@@ -682,19 +687,19 @@ std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, 
          "(docs/research/gw2-world-materials.md \xc2\xa7" "1.6)"},
         {"srgbColourTextures", o.srgbColour, kC, "the map window's srgbColourTextures (sub-project 3)"},
         {"pickerSolidByteOrder", "B, G, R, A in the file, read as R, G, B, A", kM, "docs/research/gw2-world-frame.md \xc2\xa7" "4.2"},
-        {"waterPresetPairing", "preset k with lighting preset k", kU,
-         "docs/research/gw2-world-materials.md \xc2\xa7" "6"},
-        {"waterArea", "whole cell, depth-tested", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "6.2"},
+        {"waterPresetPairing", "preset k with lighting preset k", kM,
+         "the game's own rule: 0 day, 1 night, 2 seen from under water (docs/research/gw2-proofs-maps.md \xc2\xa7" "1)"},
+        {"waterArea", "whole cell, depth-tested", kM, "the game's plane has no edge; the ground hides it (docs/research/gw2-proofs-maps.md \xc2\xa7" "1)"},
         {"waterAlpha", cw::kFlatWaterAlpha, kC, "the map window's flat-water alpha (world/surface_rules.h)"},
-        {"uvScrollUnitSeconds", 1, kU, "docs/research/gw2-world-materials.md \xc2\xa7" "4"},
+        {"uvScrollUnitSeconds", 1, kM, "docs/research/gw2-proofs-maps.md \xc2\xa7" "3"},
         {"darkDecalRule", true, kC,
          "castlemist's own rule (sub-project 3 amendments); it can misfire on black cutout props"},
         {"blendModes", "the VRChat export's renderPreset and raw factors (exact: false where approximated)", kC,
          "exportgltf/blend_mode.h; the map window's exact-factor table (sub-project 3 P7/P8) governs only the renderer"},
-        {"collisionHullSelection", "animations[last]", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "7.1"},
+        {"collisionHullSelection", "the animation the placement names (none: zeropose; zone placements: zoneprop)", kM, "docs/research/gw2-proofs-maps.md \xc2\xa7" "3"},
         {"unityScale", o.unityScale, kM,
          "one map unit is one inch: the game's audio scale is 1 / 39.37 (docs/research/gw2-world-frame.md \xc2\xa7" "1.3); spec D7"},
-        {"clipPhase", "all at t = 0, looping; a sequence \"a+b\" (world/anim.h resolve_prop_sequence: the 04 intro, then the 08 loop) plays a once, then loops b", kU, "docs/research/gw2-world-materials.md \xc2\xa7" "5"},
+        {"clipPhase", "all start at t = 0 and loop; a sequence \"a+b\" (world/anim.h resolve_prop_sequence: the 04 intro, then the 08 loop) plays a once, then loops b; instances[].once: the last clip plays once and holds its end", kM, "docs/research/gw2-proofs-maps.md \xc2\xa7" "3"},
         {"texelsPerChunk", o.texelsPerChunk, kC, "spec D3 (allowed 64, 128, 256, 512; 1024 added 2026-10-25 for close-up ground)"},
         {"waterTexelsPerChunk", o.waterTexelsPerChunk, kC, "spec D3"},
         {"maxTextureSize", o.maxTextureSize, kC, "the map window's texture cap (sub-project 3); spec Performance"},
@@ -1151,6 +1156,18 @@ json world_environment_json(const castlemist::model::Extractor::MapSky& sky, int
     return env;
 }
 
+json map_piece_json(const cw::MapPiece& p) {
+    const double m = cw::kMapUnitsPerMetre;
+    json j = {{"rect", vec(p.rect, 4)},
+              {"sizeMetres", {std::round((double(p.rect[2]) - p.rect[0]) / m * 100) / 100, std::round((double(p.rect[3]) - p.rect[1]) / m * 100) / 100}},
+              {"moved", vec(p.shift, 2)},
+              {"mapBounds", nullptr},
+              {"note", "only this piece of the map is here. rect and mapBounds are x0, y0, x1, y1 in the map's own numbers; "
+                       "a place in these files plus moved is its place in the map"}};
+    if (p.hasMapBounds && finite_all(p.mapBounds, 4)) j["mapBounds"] = vec(p.mapBounds, 4);
+    return j;
+}
+
 json world_manifest_json(const WorldManifestInput& in) {
     static const cw::WorldScene kNoScene;
     static const WorldFolderOptions kDefaults;
@@ -1184,6 +1201,7 @@ json world_manifest_json(const WorldManifestInput& in) {
         man["map"]["nameMapId"] = s.mapNameId;
     }
     map_def_json(s.mapDef, man["map"]);   // WP13
+    if (s.piece) man["piece"] = map_piece_json(*s.piece);
 
     const auto root = map_to_gltf_root(1);
     man["frame"] = {
@@ -1295,6 +1313,8 @@ json world_manifest_json(const WorldManifestInput& in) {
                                  {"m", vec(p.world, 16)},
                                  {"unity", {{"t", vec(u.t, 3)}, {"r", vec(u.r, 4)}, {"s", u.s}}},
                                  {"clip", str_or_null(clip)}});
+            // A clip that plays once and holds its end (gw2-proofs-maps.md section 3).
+            if (!clip.empty() && (p.flags & cw::kPropPlayOnce)) instances.back()["once"] = true;
             // Task 15b: the placement's own LOD distances (OVERRIDE_LOD), model units.
             float lod[2];
             if (prop_lod_override(p.lod1, p.lod2, p.flags, lod)) instances.back()["lod"] = {lod[0], lod[1]};

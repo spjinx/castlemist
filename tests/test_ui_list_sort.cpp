@@ -60,7 +60,7 @@ struct SortList {
         dat.mft_base_id_data_list.reserve(n);
         for (uint32_t b = 1; b <= n; ++b) {
             // Few distinct sizes, so the numeric sorts have long runs of ties.
-            dat.mft_data_list[b - 1].size = (b * 2654435761u) % 97;
+            dat.mft_data_list.edit()[b - 1].size = (b * 2654435761u) % 97;
             dat.mft_base_id_data_list.push_back({{b + 1000}, b});
         }
         mft::set_selection_callback(g_sort_list, [](uint32_t) {});

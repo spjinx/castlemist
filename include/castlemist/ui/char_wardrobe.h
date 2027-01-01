@@ -30,6 +30,7 @@
 #include "castlemist/format/infusions.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ui/char_editor_source.h"
+#include "castlemist/ui/picture_side.h"
 
 namespace castlemist::ui {
 class ToolWorker;
@@ -110,18 +111,18 @@ std::string wardrobe_detail(const WardrobeRow& row, const std::string& race);
 std::string wardrobe_name(const WardrobeRow& row);
 
 /// Keeps the @p limit values used last.
-template <typename T>
+template <typename T, typename Key = uint32_t>
 class RecentCache {
 public:
     explicit RecentCache(size_t limit) : limit_(limit) {}
     /// Null when it is not (or no longer) there. A find counts as a use.
-    const T* find(uint32_t key) {
+    const T* find(Key key) {
         const auto it = at_.find(key);
         if (it == at_.end()) return nullptr;
         order_.splice(order_.begin(), order_, it->second);
         return &it->second->second;
     }
-    void put(uint32_t key, T value) {
+    void put(Key key, T value) {
         if (const auto it = at_.find(key); it != at_.end()) {
             it->second->second = std::move(value);
             order_.splice(order_.begin(), order_, it->second);
@@ -139,8 +140,8 @@ public:
 
 private:
     size_t limit_;
-    std::list<std::pair<uint32_t, T>> order_;   // the last used first
-    std::unordered_map<uint32_t, typename std::list<std::pair<uint32_t, T>>::iterator> at_;
+    std::list<std::pair<Key, T>> order_;   // the last used first
+    std::unordered_map<Key, typename std::list<std::pair<Key, T>>::iterator> at_;
 };
 
 /// A decoded icon; no pixels when the skin has none that can be read.
@@ -153,14 +154,14 @@ struct WardrobeIcon {
 std::vector<uint32_t> icon_order(std::vector<uint32_t> files);
 /// The same for a skin by its number. Reads the content map: UI thread, while it is there and not being built.
 std::vector<uint32_t> skin_icon_files(uint32_t skin);
-/// The first of @p files that is a picture, at most CharWardrobe::kIconSide wide. Workers only.
-WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files);
+/// The first of @p files that is a picture, at most @p side pixels wide and high (picture_side.h). Workers only.
+WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files, int side);
 
 class Editor;
 
 class CharWardrobe {
 public:
-    static constexpr int kIconSide = 48;        ///< px, at most
+    static constexpr int kIconSide = 48;        ///< px, at most, unless a window says how large it draws them
     static constexpr size_t kIconLimit = 512;   ///< icons kept
     static constexpr size_t kWantedLimit = 64;  ///< icons waited for; older ones scrolled away
 
@@ -191,7 +192,8 @@ public:
     const std::vector<WardrobeRow>& rows() const { return rows_; }
 
     /// The icon of a row on show; null while it is not there, and then it is asked for.
-    const WardrobeIcon* icon(const WardrobeRow& row);
+    /// All are read at most @p side pixels wide and high; another side than before reads them again.
+    const WardrobeIcon* icon(const WardrobeRow& row, int side = kIconSide);
     size_t icons_kept() const { return icons_.size(); }
 
     /// Starts the game's name download (Tools > Download all game names), and reads the names
@@ -213,6 +215,7 @@ private:
     bool icon_timer_ = false;   ///< running: asking for more rows must not put it off again
     unsigned generation_ = 0;
     RecentCache<WardrobeIcon> icons_{kIconLimit};
+    int icon_side_ = kIconSide;
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> wanted_;   // icon_key, files; the newest last
 };
 

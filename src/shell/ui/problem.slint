@@ -1,0 +1,96 @@
+import { Theme } from "theme.slint";
+import { PButton } from "popup_widgets.slint";
+import { ScrollThumb } from "widgets.slint";
+export { Theme }
+
+component ReportBox inherits Rectangle {
+    in-out property <string> value;
+    in property <bool> preview;
+    callback edited(string);
+    background: Theme.panel;
+    border-color: field.has-focus ? Theme.accent : Theme.hairline;
+    border-width: 1px;
+    border-radius: Theme.radius;
+    clip: true;
+    flick := Flickable {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 26px;
+        height: parent.height - 16px;
+        interactive: false;
+        content-width: self.width;
+        content-height: max(self.height, field.preferred-height);
+        field := TextInput {
+            x: 0;
+            y: 0;
+            width: flick.width;
+            height: flick.content-height;
+            text <=> root.value;
+            single-line: false;
+            read-only: root.preview;
+            wrap: word-wrap;
+            color: Theme.text;
+            font-size: Theme.body;
+            selection-background-color: Theme.accent.with-alpha(0.35);
+            selection-foreground-color: Theme.text;
+            accessible-role: text-input;
+            accessible-label: root.preview ? "Full report" : "What happened?";
+            edited => { root.edited(self.text); }
+            cursor-position-changed(at) => {
+                // The report's text comes with its cursor at the end: it still opens at its first line.
+                if root.preview && !self.has-focus { return; }
+                if at.y < -flick.content-y {
+                    flick.content-y = -at.y;
+                } else if at.y + 20px > -flick.content-y + flick.height {
+                    flick.content-y = min(0px, flick.height - at.y - 20px);
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+export component ProblemWindow inherits Window {
+    title: "Problem report";
+    preferred-width: 610px;
+    preferred-height: 660px;
+    min-width: 470px;
+    min-height: 390px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    in-out property <string> note;
+    in property <string> report;
+    in property <string> result;
+    callback edited(string);
+    callback save();
+    callback copy-report();
+    VerticalLayout {
+        padding: 18px;
+        spacing: 9px;
+        Text { text: "What happened?"; color: Theme.text; font-weight: 600; }
+        Text { text: "Leave out names. Folders, links and keys are hidden for you."; wrap: word-wrap; color: Theme.muted; font-size: Theme.small; }
+        ReportBox { height: 82px; value <=> root.note; edited(s) => { root.edited(s); } }
+        Text { text: "Full report"; color: Theme.text; font-weight: 600; }
+        ReportBox { vertical-stretch: 1; preview: true; value: root.report; }
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.result == "" ? "Check the text first. Nothing is sent." : root.result;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            PButton { text: "Copy"; clicked => { root.copy-report(); } }
+            PButton { text: "Save report..."; primary: true; clicked => { root.save(); } }
+        }
+    }
+}

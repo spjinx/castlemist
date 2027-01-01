@@ -15,6 +15,7 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/extract/material_view.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -218,4 +219,28 @@ CM_TEST(material_view_dat, every_material_reads) {
     CHECK_EQ(bgfx_versions["BGFX v1"], size_t(232));
     CHECK_EQ(bgfx_versions["BGFX v2"], size_t(1));
     CHECK_EQ(bgfx_versions["BGFX v3"], size_t(2632));
+}
+
+// The client takes the default effect whatever it samples, and blends by the state word the effect
+// stores (docs/research/gw2-proofs-materials.md, "Materials without a pass").
+CM_TEST(material_view_dat, a_material_without_a_texture_still_has_its_pass_and_its_blend) {
+    Gw2Dat& dat = shared_dat();
+    if (!gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const auto pick = [&](uint32_t file) {
+        const std::vector<uint8_t> bytes = gw2::row_bytes(dat, FIXTURE_ROW(dat, file, "AMAT"));
+        return castlemist::model::Extractor(bytes, *castlemist::tpl::get()).extractAmat();
+    };
+    // Light buffer x one colour, no texture: it was left without a pass.
+    CHECK_EQ(pick(46230).psIndex, 28);
+    // Particles without a texture in slot 0: one / inv-src-colour, and one / one reverse subtract.
+    CHECK_EQ(pick(2343765).renderState, uint64_t(0x4242000));
+    CHECK_EQ(pick(2502883).renderState, uint64_t(0x122222000));
+    // It writes alpha 0 over one / inv-src-alpha: it only adds light. It was drawn solid.
+    const auto adds = pick(2419094);
+    CHECK(adds.hasTrans);
+    CHECK_EQ(adds.transRenderState & 0x0ffff000u, uint64_t(0x6262000));
+    // The alpha is the material's own `opacity`: it fades.
+    CHECK(pick(2314865).hasTrans);
+    // Every effect of 1465535 has the colour write off: an invisible hull.
+    CHECK_EQ(pick(1465535).psIndex, -1);
 }

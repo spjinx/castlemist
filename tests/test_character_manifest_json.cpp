@@ -126,3 +126,41 @@ CM_TEST(manifest_json, an_infusion_is_there_only_when_one_is_worn) {
     CHECK_EQ(b.infusion, 79639u);
     CHECK_EQ(b.infusion_name, std::string("Some Infusion"));
 }
+
+CM_TEST(manifest_json, a_weapons_version_is_there_only_when_one_is_chosen) {
+    CharacterManifest m = sample();
+    CHECK(manifest_to_json(m).dump().find("weapon_version") == std::string::npos);
+    CHECK_EQ(manifest_from_json(manifest_to_json(m)).pieces[0].version, 0);
+    m.pieces[0].version = 'b';
+    nlohmann::json j = manifest_to_json(m);
+    CHECK_EQ(j["pieces"][0]["weapon_version"].get<std::string>(), std::string("b"));
+    CHECK_EQ(manifest_from_json(j).pieces[0].version, 'b');
+    for (const char* bad : {"", "B", "bb", "2"}) {
+        j["pieces"][0]["weapon_version"] = bad;
+        CHECK_EQ(manifest_from_json(j).pieces[0].version, 0);
+    }
+}
+
+CM_TEST(manifest_json, a_guild_emblem_is_there_only_when_one_is_worn) {
+    CharacterManifest m = sample();
+    CHECK(manifest_to_json(m).dump().find("emblem") == std::string::npos);
+    CHECK_FALSE(manifest_from_json(manifest_to_json(m)).emblem.any());
+    m.emblem = {2, 40, {473, 673, 71}, 5};
+    const nlohmann::json j = manifest_to_json(m);
+    CHECK(manifest_from_json(j).emblem == m.emblem);
+    CHECK_EQ(j["guild_emblem"].size(), 4u);   // its numbers, and nothing of the guild
+}
+
+CM_TEST(manifest_json, a_broken_guild_emblem_is_refused) {
+    for (const char* bad : {"7", "{}", R"({"background":2,"foreground":-4,"colors":[1,2,3]})", R"({"background":2,"foreground":4,"colors":[1,2]})",
+                            R"({"background":2,"foreground":4,"colors":[1,2,"3"]})", R"({"background":2,"foreground":4,"colors":[1,2,3],"flips":16})",
+                            R"({"background":2,"foreground":5000000000,"colors":[1,2,3]})"}) {
+        bool threw = false;
+        try {
+            emblem_from_json(nlohmann::json::parse(bad));
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}

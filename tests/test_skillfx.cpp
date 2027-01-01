@@ -19,6 +19,7 @@
 #include "stb_image_write.h"
 
 #include <algorithm>
+#include <bit>
 #include "castlemist/skillfx/skill_set.h"
 
 #include <atomic>
@@ -117,6 +118,7 @@ struct TObj {
     std::vector<std::pair<uint32_t, size_t>> refs;           // {field, target object index}
     // External refs: {field, target pack's file index (from the fileRefs pack, in fileId order), object index}.
     std::vector<std::tuple<uint32_t, uint32_t, size_t>> xrefs = {};
+    std::vector<std::pair<uint32_t, uint32_t>> numbers = {};  // {field, value}
 };
 constexpr uint32_t kObjSize = 512;
 
@@ -146,6 +148,7 @@ std::vector<uint8_t> pack_bytes(const std::vector<TObj>& objs) {
         const uint32_t at = static_cast<uint32_t>(i * kObjSize);
         u32s.push_back({at + 16, objs[i].type});
         u32s.push_back({at + 40, objs[i].data_id});
+        for (auto& [field, v] : objs[i].numbers) u32s.push_back({at + field, v});
         for (auto& [field, target] : objs[i].refs) {
             lo.push_back(at + field);
             u32s.push_back({at + field, static_cast<uint32_t>(target * kObjSize)});
@@ -2404,7 +2407,7 @@ std::string strip_cr(std::string s) {
 }
 void erase_provenance(nlohmann::json& j) {
     if (j.is_object()) {
-        j.erase("provenance");
+        for (const char* added : {"provenance", "size", "speed", "delay_ms", "decal"}) j.erase(added);
         for (auto& [k, v] : j.items()) erase_provenance(v);
     } else if (j.is_array()) {
         for (auto& v : j) erase_provenance(v);
@@ -2449,4 +2452,28 @@ CM_TEST(skillfx, pairings_off_equals_pre_change_writer_but_provenance) {
         CHECK_EQ(rows, size_t{3});  // effect rows exist: the comparison is not vacuous
     }
     std::filesystem::remove_all(base);
+}
+
+// The export says how large, how fast and how late an effect is drawn, as the Skill preview draws it.
+CM_TEST(skillfx, the_export_says_how_large_an_effect_is) {
+    std::vector<TObj> objs = native_objs();
+    const auto real = [](float v) { return std::bit_cast<uint32_t>(v); };
+    objs[2].numbers = {{128, real(2.f)}, {152, real(0.5f)}, {156, real(1.f)}, {160, 0x2}, {164, real(1.25f)}, {168, 300}};
+    const cntc::PackSet s = make_set(objs);
+    const std::filesystem::path base = std::filesystem::temp_directory_path() / "cm_test_skillfx_sizes";
+    export_stub(build_skill_set(s, {41258, 40635}, test_container), base);
+    std::map<double, nlohmann::json> rows;   // by size
+    for (const auto& [path, bytes] : tree(base)) {
+        if (!path.ends_with("skill.json")) continue;
+        const nlohmann::json j = nlohmann::json::parse(bytes);
+        for (const auto& f : j.at("effects")) rows[f.at("size").at("usual").get<double>()] = f;
+    }
+    std::filesystem::remove_all(base);
+    CHECK_EQ(rows.size(), size_t{2});
+    CHECK(rows.contains(1.5) && rows.contains(1.0));
+    const nlohmann::json& f = rows[1.5];
+    CHECK(f["size"]["least"] == 1.0 && f["size"]["most"] == 2.0);
+    CHECK(f["size"]["grows_with_body"] == true && f["size"]["grows_with_distance"] == true);
+    CHECK(f["speed"] == 1.25 && f["delay_ms"] == 300);
+    CHECK(rows[1.0]["speed"] == 1.0 && !rows[1.0].contains("delay_ms") && rows[1.0]["size"]["grows_with_distance"] == false);
 }

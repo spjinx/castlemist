@@ -426,6 +426,37 @@ CM_TEST(binary_parser, open_builds_only_what_is_asked_for) {
     CHECK(ParsedFile::open(bytes, nullptr, err) == nullptr);
 }
 
+namespace {
+/// Every child asked for by its number, the last first, is the one the whole reading has.
+void same_by_number(const ParsedNode& want, ParsedNode& got, BinaryParser& parser, const std::string& path) {
+    const std::string here = where(path, want);
+    if (want.name != got.name || want.valueString != got.valueString || want.offset != got.offset)
+        castlemist::test::fail(__FILE__, __LINE__, here + ": is '" + got.name + "'");
+    if (const auto e = parser.elements(got))
+        for (size_t i = 0; i < want.children.size(); ++i)
+            if (want.children[i]->offset != e->at + i * e->each) castlemist::test::fail(__FILE__, __LINE__, here + ": element " + std::to_string(i));
+    for (size_t i = want.children.size(); i-- > 0;) {
+        const ParsedNodePtr c = parser.childAt(got, i);
+        if (!c) castlemist::test::fail(__FILE__, __LINE__, here + ": no child " + std::to_string(i));
+        same_by_number(*want.children[i], *c, parser, here);
+    }
+    if (parser.childAt(got, want.children.size())) castlemist::test::fail(__FILE__, __LINE__, here + ": one child too many");
+}
+} // namespace
+
+CM_TEST(binary_parser, one_child_at_a_time) {
+    const json tpl = test_template();
+    for (const int ptr : {4, 8}) {
+        const std::vector<uint8_t> bytes = test_file(ptr);
+        ParsedNodePtr whole, lazy;
+        std::string err;
+        CHECK(BinaryParser().parse(bytes, tpl, whole, err));
+        BinaryParser parser;
+        CHECK(parser.open(bytes, tpl, lazy, err));
+        same_by_number(*whole, *lazy, parser, "");
+    }
+}
+
 CM_TEST(binary_parser, linear_templates_are_read_whole_by_open) {
     const json tpl = json::parse(R"({ "name": "Tiny", "fields": [ { "name": "n", "type": "uint8" },
         { "name": "v", "type": "uint16", "count": "n" }, { "name": "s", "type": "cstring" } ] })");

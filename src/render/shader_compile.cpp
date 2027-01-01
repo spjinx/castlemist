@@ -3,9 +3,6 @@
 
 #include "detail/shader_compile.h"
 
-#include "castlemist/render/model_renderer.h"
-#include "detail/shaders.h"
-
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -30,12 +27,14 @@ struct Shader {
 };
 
 std::mutex g_mutex;             // guards g_shaders, not the compiling
-std::vector<Shader> g_shaders;  // some twenty: looked through one by one
+std::vector<Shader> g_shaders;  // some sixty: looked through one by one
+size_t g_late = 0;              // those that compile_shader() was the first to ask for
 
 Compiled compile(const ShaderText& t) {
     Compiled c;
     Microsoft::WRL::ComPtr<ID3DBlob> error;
     c.result = D3DCompile(t.source.data(), t.source.size(), nullptr, nullptr, nullptr, t.entry, t.target, 0, 0, &c.code, &error);
+    if (FAILED(c.result) && error) OutputDebugStringA(static_cast<const char*>(error->GetBufferPointer()));
     return c;
 }
 
@@ -46,6 +45,7 @@ std::shared_future<Compiled> shader(ShaderText text, bool ahead) {
         if (std::strcmp(s.text.entry, text.entry) == 0 && std::strcmp(s.text.target, text.target) == 0 &&
             s.text.source == text.source)
             return s.compiled;
+    if (!ahead) ++g_late;
     const auto work = [text] { return compile(text); };
     std::shared_future<Compiled> f;
     try {
@@ -73,26 +73,13 @@ HRESULT compile_shader(std::string_view source, const char* entry, const char* t
     return c.code.CopyTo(code);
 }
 
-void compile_ahead(std::vector<ShaderText> texts) {
-    for (ShaderText& t : texts) shader(std::move(t), true);
+size_t shaders_made_late() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_late;
 }
 
-void prepare_shaders() {
-    const std::string glass = std::string(shaders::kModel) + shaders::kGlass;
-    std::vector<ShaderText> texts = {
-        {shaders::kModel, "VSMain", "vs_5_0"},         {shaders::kModel, "PSMain", "ps_5_0"},
-        {shaders::kPost, "VSPost", "vs_5_0"},          {shaders::kPost, "PSPost", "ps_5_0"},
-        {shaders::kPost, "PSBehind", "ps_5_0"},        {shaders::kLine, "VSLine", "vs_5_0"},
-        {shaders::kLine, "PSLine", "ps_5_0"},          {shaders::kHighlight, "VSHighlight", "vs_5_0"},
-        {shaders::kHighlight, "PSHighlight", "ps_5_0"}, {shaders::kGizmo, "VSGiz", "vs_5_0"},
-        {shaders::kGizmo, "PSGiz", "ps_5_0"},          {glass, "VSGlass", "vs_5_0"},
-        {glass, "PSGlass", "ps_5_0"},                  {shaders::kNormalGBuffer, "VSNrm", "vs_5_0"},
-        {shaders::kNormalGBuffer, "PSNrm", "ps_5_0"},  {shaders::kLightAccum, "VSFS", "vs_5_0"},
-        {shaders::kLightAccum, "PSLight", "ps_5_0"},   {shaders::kParticle, "VSPart", "vs_5_0"},
-        {shaders::kParticle, "PSPart", "ps_5_0"},      {shaders::kParticle, "PSPartStraight", "ps_5_0"},
-    };
-    for (ShaderText& t : gfx::shader_texts()) texts.push_back(std::move(t));
-    compile_ahead(std::move(texts));
+void compile_ahead(std::vector<ShaderText> texts) {
+    for (ShaderText& t : texts) shader(std::move(t), true);
 }
 
 } // namespace castlemist::render

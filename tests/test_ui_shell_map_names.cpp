@@ -26,6 +26,8 @@ fmt::MapNames sample() {
         {50, 191000, 5, "Lion's Arch", "ValleyArch"},
         {900, 1796999, 4, "", "ValleyArchKiel"},
         {890, fmt::kContentPlaceholderMapFile, 5, "Lion's Arch", "Dummy"},
+        {2, fmt::kContentPlaceholderMapFile, 5, "", "Dummy"},
+        {3, fmt::kContentPlaceholderMapFile, 4, "Test Map - Programmer 2", "Dummy"},
         {40, 0, 0, "", ""},
     };
     return fmt::MapNames(std::move(v));
@@ -92,7 +94,7 @@ CM_TEST(map_names, stored_names_are_cleaned) {
 
 CM_TEST(map_names, a_file_is_called_after_its_open_world_map) {
     const fmt::MapNames n = sample();
-    CHECK_EQ(n.maps().size(), size_t{9});
+    CHECK_EQ(n.maps().size(), size_t{11});
     CHECK_EQ(n.file_name(192711), std::string("Queensdale"));
     CHECK_EQ(n.by_file(192711).size(), size_t{3});
     CHECK_EQ(n.by_file(192711).front()->map_id, 15u);
@@ -100,10 +102,11 @@ CM_TEST(map_names, a_file_is_called_after_its_open_world_map) {
     CHECK(n.by_id(50) && n.by_id(50)->file_id == 191000);
     CHECK(n.by_id(51) == nullptr);
     CHECK(n.by_file(5).empty());
-    // Two files with one name say which map they are; the stand-in is called after nobody.
+    // Two files with one name say which map they are; the stand-in is only listed under a name.
     CHECK_EQ(n.file_label(1605344), std::string("Fractals of the Mists \xC2\xB7 map 1177"));
     CHECK_EQ(n.file_label(191000), std::string("Lion's Arch"));
     CHECK_EQ(n.file_name(fmt::kContentPlaceholderMapFile), std::string());
+    CHECK_EQ(n.file_label(fmt::kContentPlaceholderMapFile), std::string("Test Map - Programmer 2"));   // the lowest id with a name
     // No name: only the developers' word, kept apart.
     CHECK_EQ(n.file_name(1796999), std::string());
     CHECK_EQ(n.file_label(1796999), std::string());
@@ -159,6 +162,7 @@ CM_TEST(map_names, titles_and_notes_say_which_map) {
     const fmt::MapNames n = sample();
     CHECK_EQ(sh::map_file_title(n, 192711), std::string("Queensdale (192711)"));
     CHECK_EQ(sh::map_file_title(n, 1796999), std::string("\xE2\x97\x87 ValleyArchKiel (1796999)"));
+    CHECK_EQ(sh::map_file_title(n, fmt::kContentPlaceholderMapFile), std::string("Test Map - Programmer 2 and 2 more maps (184799)"));
     CHECK_EQ(sh::map_file_title(n, 5), std::string("5"));
     CHECK_EQ(sh::map_file_title(fmt::MapNames(), 192711), std::string("192711"));
     CHECK_EQ(sh::map_file_note(n, 192711), std::string("Map 15, Public (ValleyHill), and 2 more"));
@@ -197,11 +201,11 @@ CM_TEST(map_names, the_picker_finds_maps) {
     CHECK_EQ(sh::map_choices(n, "queens").at(0).detail, std::string("map 15, Public"));
 }
 
-CM_TEST(map_names, the_list_names_and_finds_map_files_but_not_the_stand_in) {
+CM_TEST(map_names, the_list_names_and_finds_map_files) {
     const fmt::MapNames n = sample();
     CHECK_EQ(sh::map_row_name(n, {192711, 3839300}), std::string("Queensdale  (+2)"));
     CHECK_EQ(sh::map_row_name(n, {191000}), std::string("Lion's Arch"));
-    CHECK_EQ(sh::map_row_name(n, {fmt::kContentPlaceholderMapFile}), std::string());
+    CHECK_EQ(sh::map_row_name(n, {fmt::kContentPlaceholderMapFile}), std::string("Test Map - Programmer 2  (+2)"));
     CHECK_EQ(sh::map_row_name(n, {5}), std::string());
     CHECK(sh::map_stand_in({fmt::kContentPlaceholderMapFile}));
     CHECK(!sh::map_stand_in({192711}));
@@ -211,6 +215,7 @@ CM_TEST(map_names, the_list_names_and_finds_map_files_but_not_the_stand_in) {
     };
     CHECK(find("Lion") == std::vector<uint32_t>({191000}));   // the stand-in has a map called Lion's Arch too
     CHECK(find("Dummy").empty());
+    CHECK(find("Programmer") == std::vector<uint32_t>({fmt::kContentPlaceholderMapFile}));
     CHECK(find("Story") == std::vector<uint32_t>({192711}));  // any map of the file
     CHECK(find("Infinite") == std::vector<uint32_t>({1498016, 1605344}));
 }

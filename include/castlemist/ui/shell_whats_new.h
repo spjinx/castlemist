@@ -38,6 +38,9 @@ public:
         std::function<void(const std::filesystem::path&)> note_content;  ///< a worker: records the map's items and skins
         std::function<std::string(const db::NewsEntry&)> name;           ///< what the lists call it; "" = nothing
         std::function<bool(uint32_t file_id)> open_file;     ///< in the viewer; false when it is not in the archive
+        std::function<std::filesystem::path()> map_notes;    ///< what the maps were like before (db/map_note_store.h)
+        std::function<std::string()> maps_line;              ///< what to say of those notes; "" = nothing
+        std::function<void(uint32_t file_id, const std::string& revision)> show_map;  ///< in the Map window, against that version
     };
     static Host app_host();
 
@@ -54,11 +57,12 @@ public:
     };
     struct Picked {
         bool any = false, can_open = false;
+        bool can_show = false;   ///< a map, and what changed on it can be shown
         std::string title, line, note;
         Side before, now;      ///< before: only for what changed or is gone
     };
 
-    static constexpr int kSmall = 40, kLarge = 256;   ///< picture sides, pixels
+    static constexpr int kLarge = 256;   ///< the sides of the picked one's pictures, pixels
 
     explicit WhatsNewTool(Host host = app_host());
     ~WhatsNewTool();
@@ -91,7 +95,8 @@ public:
     Row row(size_t at) const;
     const db::NewsEntry& entry(size_t at) const { return news_.entries[rows_[at]]; }
     /// The row's small picture, or null: none yet (it is asked for), or none at all.
-    const ripper::ImageRgba* picture(size_t at);
+    /// All are read at most @p side pixels wide and high (picture_side.h); another side than before reads them again.
+    const ripper::ImageRgba* picture(size_t at, int side);
     /// Pictures asked for and not drawn yet.
     size_t pictures_waiting() const { return wanted_.size() + (drawing_ ? 1 : 0); }
 
@@ -99,6 +104,8 @@ public:
     void pick(int row);
     const Picked& picked() const { return picked_; }
     void open_picked();
+    /// The map picked, in the Map window with what changed on it.
+    void show_picked();
 
     const std::string& status() const { return status_; }
     /// Why the list is empty.
@@ -114,12 +121,14 @@ private:
     void load();
     void fill();
     void next_picture();
+    void tell_map(const db::NewsEntry& n);
 
     Host host_;
     std::vector<db::ArchiveRevision> revisions_;
     std::vector<std::string> updates_;
     db::WhatsNew news_;
     std::vector<size_t> rows_;
+    int side_ = 0;                                             // of the rows' pictures
     std::unordered_map<size_t, ripper::ImageRgba> pictures_;   // by entry; an empty one: none
     std::vector<size_t> wanted_;                               // the newest wish last
     Picked picked_;

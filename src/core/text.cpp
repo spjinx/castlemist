@@ -86,6 +86,14 @@ std::wstring utf8_label(std::string_view utf8, size_t max_chars, std::wstring_vi
     return w;
 }
 
+std::string without_soft_hyphens(std::string_view utf8) {
+    constexpr std::string_view kSoft = "\xC2\xAD";
+    std::string out;
+    size_t from = 0;
+    for (size_t at; (at = utf8.find(kSoft, from)) != std::string_view::npos; from = at + kSoft.size()) out += utf8.substr(from, at - from);
+    return out += utf8.substr(from);
+}
+
 bool looks_like_text(const std::vector<uint8_t>& data, size_t sample_bytes) {
     if (data.empty()) return false;
     size_t sample = std::min<size_t>(data.size(), sample_bytes);

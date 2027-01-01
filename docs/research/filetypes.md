@@ -108,8 +108,14 @@ in [gw2-text-pack.md](gw2-text-pack.md), about content objects in [gw2-chat-link
     - The Tyria map: 80×112 pages of 512 px DXT1 = 40,960×57,344, 8,958 textured + 2 solid.
       The same 5:7 shape exists as separate files at lower sizes: base 744933 (40×56
       pages), 763729 (20×28) and five 5×7 files (164557, 191111, 280008, 284402, 376862).
-      They are not used as lower levels: nothing in the files links them, and they may be
-      other versions of the map.
+      Corrected 2026-12-30: they are the zoom steps of the world map. The files do not link
+      them, but the floor objects of the content packs do (type 275): which picture is which
+      floor, zoom and set is in [gw2-engine-world-map.md](gw2-engine-world-map.md), section 3.
+    - **What the 3,313 are** (2026-12-30): 289 terrain pictures, 932 pictures of world map floors and 2,092
+      insides of buildings. The alpha of the explored floor pictures is the depth of water, not
+      see-through: land has alpha 0. Castlemist blended by it and so hid the land; now it paints the
+      game's water (`format::paint_map_water`) on a solid picture and names all of them
+      (`format::MapPictures`, read by `world::read_map_pictures`; `gw2dat_cli map-pictures`).
   - **Two layers are data, not a picture (2026-12-29).** All 289 two-layer files are
     terrain control images, and both layers have a page in every cell. Layer 0's R, G, B
     and A are four blend weights; layer 1's red is brightness, blue saturation and green
@@ -186,6 +192,24 @@ in [gw2-text-pack.md](gw2-text-pack.md), about content objects in [gw2-chat-link
 ### Also identified (not fully parsed)
 - **prlt** container → chunk `mfst` v2 = `ContentPortalManifest` (portal→asset dep table).
 - **AMSP** was earlier mis-called "metadata only" — corrected (it references sounds).
+
+### The TOOL chunk of model files: no file has one
+
+The client's record table has a `TOOL` chunk for MODL files, and two of its records are broken, so our struct
+template leaves them out. The layout is known: [ascalon](https://github.com/valaphee/ascalon) (MIT) lists versions
+0 to 16 in `asset/packfiles.xml`. It would hold names: of materials, clouds, emitters, obstacles, streaks,
+lightning, blit textures and high-detail animations.
+
+Checked 2026-12-29 on the whole archive, not a sample: the first 16 bytes of each of the 823,656 rows were read, every
+pack file of type MODL was unpacked whole with its checksums, and its chunk headers were walked to the last byte.
+
+- 201,165 MODL files, none that failed to unpack, and every walk ended exactly at the file's end.
+- **`TOOL` chunks: 0.** A second search for the four letters anywhere in those files: 0 too.
+- The walk does find chunks: `MODL` 185,893 (v65 to v70), `GEOM` 185,893, `SKEL` 185,893, `ROOT` 185,892,
+  `ANIM` 201,165, `COLL` 112,745, `PRPS` 93,295, `GAME` 92,612.
+- The 2,865 AMAT files have none either.
+
+So the names were cut before the files were packed for players. There is nothing to read, and no reader was added.
 
 ---
 

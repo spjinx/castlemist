@@ -226,10 +226,12 @@ cbuffer Glass : register(b1) {
     uint   uCoverUv; uint uMaskUv; uint uPaneUv; uint _g1;
     float3 uGateHi; float uGateMult;
     float3 uGateLo; float _g2;
+    float4 uLayerBy;                      // GlassCB::layerBy
 };
 Texture2D gMask : register(t3);
 Texture2D gGlow : register(t4);
 Texture2D gPane : register(t5);
+TextureCube gOwnCube : register(t6);
 
 struct GlassIn  { float3 pos:POSITION; float3 nrm:NORMAL; float2 uv[8]:TEXCOORD0;
                   uint4 bidx:BLENDINDICES; float4 bwt:BLENDWEIGHT; };
@@ -256,6 +258,28 @@ GlassV VSGlass(GlassIn i){
 }
 
 GlassOut PSGlass(GlassV i){
+    if (uOpacity > 5.5){
+        float4 top = gGlow.Sample(gSamp, i.uvCover);
+        float3 mask = uCover > 0.5 ? gMask.Sample(gSamp, i.uvMask).rgb : 1.0;
+        float k = saturate(uLayerBy.x + uLayerBy.y * top.a + uLayerBy.z * mask.g);
+        float3 c = top.rgb;
+        if (uPane > 0.5) c *= 2.0 * gPane.Sample(gSamp, i.uvCover).rgb;
+        float3 light = 2.0 * top.rgb * uPassTint * (uLayerBy.w > 0.5 ? k.xxx : mask);
+        GlassOut g;
+        g.add = float4(tonemapGamma(c * envLight(normalize(i.nrm))) * k + saturate(light), 1.0);
+        g.through = float4((1.0 - k).xxx, 1.0);
+        return g;
+    }
+    if (uOpacity > 4.5){
+        // AMAT 221571's pixel shader: its own cube, seen through the surface as through a window.
+        float3 look = normalize(i.wpos - uEye) - 0.03 * gDiffuse.Sample(gSamp, i.uvCover).rgb;
+        float4 sky = gOwnCube.Sample(gSamp, look);
+        sky.rgb /= max(sky.a, 1.0 / 255);
+        GlassOut g;
+        g.add = float4(saturate(sky.rgb * sky.rgb), 1.0);
+        g.through = float4(0.0, 0.0, 0.0, 1.0);
+        return g;
+    }
     if (uOpacity > 3.5){
         // AMAT 45571's pixel shader, line for line. Its blend is One / InvSrcColor.
         float3 d = uGateMult * gMask.Sample(gSamp, i.uvMask).rgb - gDiffuse.Sample(gSamp, i.uvCover).rgb;
@@ -453,20 +477,59 @@ VOut VSGiz(VIn i){ VOut o; o.pos = mul(float4(i.pos,1.0), uMVP); o.col = i.col; 
 float4 PSGiz(VOut i):SV_TARGET{ return i.col; }
 )";
 
-// One vertex of a particle billboard quad (own small format). lu,lv = the quad
-// corner sign in [-1,1] (local coord for the soft-edge falloff in PSPart).
-struct PartVtx { float x, y, z, u, v, lu, lv, r, g, b, a; };
+// The particle sprites: their corners are render::PartVtx (particle_sprites.h).
 
 inline constexpr const char* kParticle = R"(
-cbuffer CB : register(b0) { row_major float4x4 uMVP; };
+// uSoft: over how many units, near, far; w: the material's own law (render::sprite_rule), 0 = none
+// uLow, uHigh: the two colours of one whose colour runs between them, w: where it leaves and reaches them; uPair.x: the power
+cbuffer CB : register(b0) { row_major float4x4 uMVP; float4 uSoft; float4 uLow; float4 uHigh; float4 uPair; };
 Texture2D tex0 : register(t0);
 SamplerState samp0 : register(s0);
 // luv = quad-local coordinate in [-1,1] on each axis (the billboard corner sign),
 // carried separately from the atlas uv so the soft-edge falloff is correct even
 // when uv is a flipbook sub-rect.
-struct VSIn  { float3 pos:POSITION; float2 uv:TEXCOORD0; float2 luv:TEXCOORD1; float4 col:COLOR0; };
-struct VSOut { float4 pos:SV_POSITION; float2 uv:TEXCOORD0; float2 luv:TEXCOORD1; float4 col:COLOR0; };
-VSOut VSPart(VSIn i){ VSOut o; o.pos = mul(float4(i.pos,1), uMVP); o.uv=i.uv; o.luv=i.luv; o.col=i.col; return o; }
+// own: the particle's alpha, and what its opacity is multiplied by, for a law.
+struct VSIn  { float3 pos:POSITION; float2 uv:TEXCOORD0; float2 luv:TEXCOORD1; float2 own:TEXCOORD2; float4 col:COLOR0; };
+struct VSOut { float4 pos:SV_POSITION; float2 uv:TEXCOORD0; float2 luv:TEXCOORD1; float4 col:COLOR0; float3 own:TEXCOORD2; };
+VSOut VSPart(VSIn i){ VSOut o; o.pos = mul(float4(i.pos,1), uMVP); o.own = float3(i.own, o.pos.w); o.uv=i.uv; o.luv=i.luv; o.col=i.col; return o; }
+// How much of the sprite shows before the solid thing behind it: the game's own soft edge
+// (DepthFade in its shader library). texDepth: the depth buffer of the solid parts, the size of
+// the picture. NO_SOFT: the map window's effects, which have no such texture.
+#ifdef NO_SOFT
+float Soft(VSOut i) { return 1; }
+#else
+Texture2D<float> texDepth : register(t1);
+float Soft(VSOut i) {
+    if (uSoft.x <= 0) return 1;
+    float d = texDepth.Load(int3(i.pos.xy, 0));
+    if (d >= 1) return 1;   // nothing behind
+    float behind = uSoft.y * uSoft.z / (uSoft.z - d * (uSoft.z - uSoft.y));
+    return smoothstep(0, 1, saturate((behind - i.own.z) / uSoft.x));
+}
+#endif
+// What the game's own shader writes, as far as extract::SpriteLaw::apply knows it: the colour in rgb, the opacity in a.
+float Smooth(float x) { x = saturate(x); return x * x * (3 - 2 * x); }
+float Left(float of, float fade, float from) { return Smooth((of + fade - 1) * from / max(1 - from, 1e-4)); }
+float4 Law(float4 t, VSOut i) {
+    int is = int(uSoft.w);
+    int how = (is >> 4) & 7, runs = (is >> 7) & 3;   // SpriteFade, SpritePair
+    float from = frac(uSoft.w), fade = i.own.x;
+    if (how == 4) fade = Smooth((t.a - i.col.g) / (i.col.b - i.col.g)) * i.own.x;
+    else if (how == 5) fade = Smooth((t.a * i.own.x - i.col.g) / (i.col.b - i.col.g));
+    else if (how) {
+        float a = Left(t.a, i.own.x, from), l = Left(dot(t.rgb, float3(0.3, 0.59, 0.11)), i.own.x, from);
+        fade = how == 1 ? a : how == 3 ? l : lerp(l, a, t.a);
+    }
+    float3 c = i.col.rgb;
+    if (runs) {
+        float at = pow(max(runs == 1 ? i.col.r : runs == 3 ? i.own.x : fade, 1e-6), uPair.x);
+        if (runs == 2) at = Smooth((at - uLow.w) / (uHigh.w - uLow.w));
+        c = lerp(uLow.rgb, uHigh.rgb, at);
+    }
+    int mask = is >> 10;   // 1 to 3: the picture is no colour, this channel of it lies between the two
+    c = mask ? lerp(uLow.rgb, uHigh.rgb, mask == 1 ? t.r : mask == 2 ? t.g : t.b) : c * t.rgb;
+    return float4(c * ((is & 1) ? t.a : 1) * ((is & 2) ? fade : 1), i.own.y * ((is & 4) ? t.a : 1) * ((is & 8) ? fade : 1));
+}
 float4 PSPart(VSOut i):SV_TARGET{
     float4 t = tex0.Sample(samp0, i.uv);
     // Round off the billboard: fade the outer rim of the quad so sprites read as
@@ -474,9 +537,10 @@ float4 PSPart(VSOut i):SV_TARGET{
     // look). Only the outer ~28% is touched, so authored sprite detail is kept.
     float r    = length(i.luv);
     float edge = 1.0 - smoothstep(0.72, 1.0, r);
+    if (uSoft.w > 0) return Law(t, i) * i.col.a * edge * Soft(i);
     // premultiply-ish additive glow: modulate by particle color, weight by alpha
     float3 rgb = t.rgb * i.col.rgb;
-    float  a   = t.a * i.col.a * edge;
+    float  a   = t.a * i.col.a * edge * Soft(i);
     return float4(rgb * a, a);
 }
 // For a material whose blend multiplies the source by SrcAlpha: the colour as it is. The
@@ -486,7 +550,11 @@ float4 PSPart(VSOut i):SV_TARGET{
 float4 PSPartStraight(VSOut i):SV_TARGET{
     float4 t = tex0.Sample(samp0, i.uv);
     float edge = 1.0 - smoothstep(0.72, 1.0, length(i.luv));
-    return float4(t.rgb * i.col.rgb, t.a * i.col.a * edge);
+    if (uSoft.w > 0) {
+        float4 c = Law(t, i);
+        return float4(c.rgb, c.a * i.col.a * edge * Soft(i));
+    }
+    return float4(t.rgb * i.col.rgb, t.a * i.col.a * edge * Soft(i));
 }
 )";
 
@@ -504,7 +572,7 @@ float4 PSPartStraight(VSOut i):SV_TARGET{
 inline constexpr const char* kPost = R"(
 Texture2D gScene : register(t0);
 SamplerState gSamp : register(s0);
-cbuffer Post : register(b0) { float4 gP; }; // x=exposure y=ambient z=invGamma
+cbuffer Post : register(b0) { float4 gP; float4 gGround; }; // x=exposure y=ambient z=invGamma; gGround: PSDepth
 struct VO { float4 pos:SV_Position; float2 uv:TEXCOORD0; };
 VO VSPost(uint id:SV_VertexID) {
     VO o; float2 t = float2((id << 1) & 2, id & 2);
@@ -523,6 +591,30 @@ float4 PSPost(VO i):SV_Target {
 }
 // The scene as a refracting material reads it: alpha 0, as Game 1:1's copy has it.
 float4 PSBehind(VO i):SV_Target { return float4(gScene.Load(int3(i.pos.xy, 0)).rgb, 0); }
+// The depth buffer in gScene as the game's shaders read the scene's depth (AMAT texture role 35):
+// they take texel * far - near for its distance and subtract the pixel's own depth before the
+// divide (clip z), so a texel is (that same clip z + near) / far, and a surface that touches
+// another reads exactly 0 between them. gP: near, far, what the empty background gets.
+// Drawing the depth in a pass of its own is an idea from upstream (Ridwan Hidayatullah, MIT), 3d27797.
+// gGround: the ground under a character, which nobody drew (detail/trail_sprites.h ground_in_depth);
+// its depth at x, y of the picture is x * .x + y * .y + .z, and .w is 0 where there is none.
+float GroundDepth(VO i) { return gGround.w > 0 ? dot(float3(i.uv * float2(2,-2) + float2(-1,1), 1), gGround.xyz) : 0; }
+float4 PSDepth(VO i):SV_Target {
+    float d = gScene.Load(int3(i.pos.xy, 0)).r;
+    float g = GroundDepth(i);
+    if (g > 0) d = min(d, g);
+    if (d >= 1) return gP.z;
+    return (gP.x * gP.y / (gP.y - d * (gP.y - gP.x)) * d + gP.x) / gP.y;
+}
+// Marks what stands before that ground in the alpha of the scene's copy, drawn where it is nearer than
+// the ground (the depth test: greater). Footprints and the like leave out what has an odd number there,
+// so they lie on the ground and not on the legs.
+struct Stands { float4 mark:SV_Target; float depth:SV_Depth; };
+Stands PSStands(VO i) {
+    Stands o; o.mark = float4(0, 0, 0, 1 / 255.0); o.depth = GroundDepth(i);
+    if (o.depth <= 0 || o.depth >= 1) discard;
+    return o;
+}
 )";
 
 // (1) World-normal G-buffer. Reuses CB (register b0): only uMVP + uModel are read.

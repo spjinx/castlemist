@@ -10,6 +10,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/core/cli_reference.h"
 #include "castlemist/ui/shell_bridge.h"
@@ -37,7 +38,7 @@ constexpr size_t kLiveTail = 48u << 10;
 constexpr size_t kHistoryLimit = 50;
 constexpr size_t kLogLimit = 4000;
 
-slint::SharedString ss(std::string_view s) { return slint::SharedString(s); }
+slint::SharedString ss(std::string_view s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::string lower(std::string_view s) {
@@ -495,6 +496,7 @@ void CliController::open_reference(const std::string& query) {
     app_.ui->set_palette_open(false);
     app_.ui->set_about_open(false);
     app_.ui->set_shortcuts_open(false);
+    app_.ui->global<NewVersion>().set_settings_open(false);
     if (g_.get_bar_open()) close_bar();
     g_.set_reference_query(ss(query));
     g_.set_reference_group(0);
@@ -566,6 +568,7 @@ void CliController::open_bar() {
     app_.ui->set_palette_open(false);
     app_.ui->set_about_open(false);
     app_.ui->set_shortcuts_open(false);
+    app_.ui->global<NewVersion>().set_settings_open(false);
     g_.set_reference_open(false);
     if (g_.get_form_open()) g_.set_form_open(false);
     app_.ui->set_search_text(">");

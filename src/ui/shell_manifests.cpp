@@ -2,6 +2,7 @@
 /// @brief Tools > Manifests (castlemist/ui/shell_manifests.h): the window's model.
 
 #include "castlemist/ui/shell_manifests.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include "detail/app_state.h"
 #include "detail/entry_picture.h"
@@ -30,7 +31,6 @@ enum JobKey : int { kMatchJob = 1, kGroupJob, kListJob, kPickJob };   // the new
 constexpr UINT_PTR kStepTimer = 1, kNameTimer = 2, kWatchTimer = 3;
 constexpr UINT kNameMs = 350, kWatchMs = 500;
 constexpr int kNameTries = 40;             // a name that never comes is not asked for ever
-constexpr size_t kTextShown = 1500;        // characters of a text file, in the preview
 constexpr uint32_t kPreviewBytes = 48u << 20;
 
 double now_ms() { return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count(); }
@@ -43,42 +43,10 @@ std::string lower(std::string_view s) {
 
 std::string counted(size_t n, const char* one, const char* many) { return format_count(n) + " " + (n == 1 ? one : many); }
 
-// The first characters, ending on a whole one, without carriage returns.
-std::string beginning(const std::wstring& w) {
-    std::wstring head;
-    for (wchar_t c : w) {
-        if (head.size() >= kTextShown) break;
-        if (c && c != L'\r') head += c == L'\t' ? L' ' : c;
-    }
-    const bool cut = head.size() >= kTextShown;
-    if (!head.empty() && head.back() >= 0xD800 && head.back() < 0xDC00) head.pop_back();
-    return wide_to_utf8(head) + (cut ? "..." : "");
-}
-
 struct Look {
     EntryPicture picture;
-    std::string caption, text;
-    snd::Pcm sound;
+    EntryLook look;
 };
-
-// The preview of an entry that is no picture. Workers only.
-void look_at(Gw2Dat& dat, uint32_t row, bool sound, Look& look) {
-    const ExtractedEntry e = extract_entry_indexed(dat.file_info.file_path, dat.mft_data_list[row], row);
-    if (!sound) {
-        look.text = beginning(e.text_preview);
-        return;
-    }
-    const auto clip = std::ranges::find_if(e.audio_clips, [](const AudioClipCPU& a) { return a.playable(); });
-    const bool many = e.audio_clips.size() > 1;
-    if (many) look.caption = counted(e.audio_clips.size(), "sound", "sounds") + ". ";
-    if (clip == e.audio_clips.end() || !snd::decode(clip->data.data(), clip->data.size(), look.sound, size_t(1) << 25)) {
-        look.caption += "This sound cannot be played here.";
-        return;
-    }
-    char length[32];
-    std::snprintf(length, sizeof length, "%.1f seconds", look.sound.seconds());
-    look.caption += (many ? "The first: " : "") + clip->codec + ", " + length;
-}
 
 } // namespace
 
@@ -102,7 +70,7 @@ ManifestTool::Host ManifestTool::app_host() {
     h.archive = [] { return archive_generation(); };
     h.file_ids = [](size_t& rows) {
         rows = 0;
-        if (!g_app || !g_app->dat_loaded) return std::vector<MftFileIdData>();
+        if (!g_app || !g_app->dat_loaded) return SharedList<MftFileIdData>();
         rows = g_app->data_gw2.mft_data_list.size();
         return g_app->data_gw2.mft_file_id_data_list;
     };
@@ -438,7 +406,7 @@ std::vector<ManifestTool::Tab> ManifestTool::tabs() const {
     for (size_t i = 0; i < has.size(); ++i)
         if (has[i]) out.push_back({static_cast<int>(i), manifest_categories()[i], i < list_.counts.size() ? list_.counts[i] : 0});
     // The ones people look for come first.
-    static const std::vector<std::string> first = {"Models", "Textures", "Sounds", "Maps", "Materials", "Texts", "Cinematics"};
+    static const std::vector<std::string> first = {"Models", "Textures", "Sounds", "Maps", "Shaders", "Texts", "Cinematics"};
     std::stable_sort(out.begin() + 1, out.end(), [&](const Tab& a, const Tab& b) {
         return std::ranges::find(first, a.label) < std::ranges::find(first, b.label);
     });
@@ -589,16 +557,16 @@ void ManifestTool::show_picked() {
             uint32_t base = 0, row = 0;
             if (dat && mft_row_of_file_id(*dat, file, base, row)) {
                 if (model || texture) look->picture = draw_file_picture(*dat, file, model, kPicture);
-                else look_at(*dat, row, sound, *look);
+                else look->look = look_at_entry(*dat, row, sound);
             }
         } catch (const std::exception&) {   // it stays without a preview
         }
         return [this, generation, look] {
             if (generation != pick_gen_) return;
             picked_.picture = std::move(look->picture.picture);
-            picked_.text = look->text;
-            picked_.caption = look->caption.empty() ? look->picture.pixels : look->caption;
-            sound_ = std::move(look->sound);
+            picked_.text = look->look.text;
+            picked_.caption = look->look.caption.empty() ? look->picture.pixels : look->look.caption;
+            sound_ = std::move(look->look.sound);
             picked_.can_play = !sound_.samples.empty();
             const bool any = !picked_.picture.px.empty();
             picked_.state = any ? PictureState::Ready : picked_.text.empty() && picked_.caption.empty() ? PictureState::Failed : PictureState::None;
@@ -642,8 +610,8 @@ std::string ManifestTool::status() const {
     if (!lists_ || failed()) return {};
     std::string out = "Game build " + format_count(lists_->build) + ", " + counted(lists_->groups.size(), "group", "groups") + ".";
     if (lists_->unread) out += " " + counted(lists_->unread, "list", "lists") + " could not be read.";
-    if (host_.dat_path().empty()) out += " Open Gw2.dat (File menu) to see the files.";
-    else if (!catalog_ || !catalog_->indexed) out += " Files have no type without an index: open or build one (File menu).";
+    if (host_.dat_path().empty()) out += " " + needs_dat();
+    else if (!catalog_ || !catalog_->indexed) out += " No file types yet. " + needs_index();
     return out;
 }
 

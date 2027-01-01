@@ -20,7 +20,7 @@
 namespace castlemist::db {
 
 /// Badge tone of a category (Theme.cat-color in src/shell/ui/theme.slint).
-enum Tone : uint8_t { kOther = 0, kModels, kTextures, kAudio, kMaps, kCinematics, kText, kMaterials };
+enum Tone : uint8_t { kOther = 0, kModels, kTextures, kAudio, kMaps, kCinematics, kText, kShaders, kMaterials };
 
 /// What an entry is, as the tree files it. The order is the tree's: kinds that share a
 /// parent are together. A texture kind's entries are split further by size (the
@@ -33,10 +33,10 @@ enum class Kind : uint8_t {
     FontTable, FontGlyphs, FontEot, FontTrueType, FontWoff,
     PortalManifest, CollisionManifest, TextPackManifest,
     Map, MapShadow, MapTiles, MapCollision, MapMetadata,
-    Material,
     AnimSequences, AnimSets, Animations, BoneScales, Emotes, Skeletons,
     Meshes,  ///< a model with a GEOM chunk the index has no parts for yet
     MeshEmpty, MeshAnimated, MeshStatic, MeshMaterials,
+    Material,  ///< a shader file (AMAT); the materials on models are no files (ui/shell_material_list.h)
     RawAsndMp3, RawAsndOgg, RawAsnd, AudioScripts, Mp3, Ogg,
     Packed,  ///< an ASND the index has no codec for yet, or whose data is not a whole file
     PackedMp3, PackedOgg, BankIndexes, Banks,

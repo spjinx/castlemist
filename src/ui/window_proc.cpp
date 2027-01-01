@@ -5,6 +5,8 @@
 #include "detail/atlas_export.h"
 #include "detail/background_open.h"
 #include "detail/content_links.h"
+#include "detail/decoration_list.h"
+#include "detail/film_music.h"
 #include "detail/homestead_open.h"
 #include "detail/index_build.h"
 #include "detail/map_window.h"
@@ -16,6 +18,8 @@
 #include "detail/unity_export.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/render/aim_view.h"
+#include "castlemist/render/ground_view.h"
 #include "castlemist/render/model_view.h"
 
 #include <algorithm>
@@ -26,8 +30,14 @@
 
 #include "castlemist/format/struct_template.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/ui/cinematic_player.h"
+#include "castlemist/ui/frame_meter.h"
 #include "castlemist/ui/model_sounds.h"
+#include "castlemist/ui/shell_pose.h"
+#include "castlemist/ui/shell_print.h"
+#include "castlemist/ui/shell_simple_obj.h"
 #include "castlemist/ui/shell_tools.h"
+#include "castlemist/ui/shell_windows.h"
 #include "castlemist/ui/struct_tree.h"
 
 namespace castlemist::ui {
@@ -37,6 +47,7 @@ HMENU build_menu() {
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_OPEN, L"&Open .dat...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_OPEN_INDEX, L"Open &Index DB... (gw2index/gw2local)");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_OPEN_LOOSE, L"Open &File... (outside a .dat)");
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_UPDATE_INDEX, L"Upd&ate the Index");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_BUILD_INDEX, L"&Build Index DB from .dat...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_LOAD_TEMPLATE, L"Load Struct &JSON... (gw2_packfile.json)");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_LOAD_KEYS, L"Load String &Keys... (textkeys.csv)");
@@ -48,6 +59,8 @@ HMENU build_menu() {
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_GLTF_MODEL_ATLAS,
                 L"Export glTF (Model, &Baked UV Atlas)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_VRCHAT_MODEL, L"Export for &VRChat (Model)...");
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_PRINT3D, L"Export for 3D Prin&ting (.stl)...");
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_SIMPLE_OBJ, L"Export Simple &OBJ (for RefOBJ)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_WORLD_MAP, L"Export &World (Map)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_SKYBOX_MAP, L"Export S&kybox (Map)...");
     // A map export option, on by default. Torches, waterfalls and rain keep their sound.
@@ -55,6 +68,11 @@ HMENU build_menu() {
                 L"&Prop and Weather Sounds in Map Exports");
     AppendMenuW(g_file_menu, MF_STRING | (map_export_stars_3d() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_STARS_3D,
                 L"3D &Stars in Map Exports (Unity)");
+    // Off: a normal day, or what the Map Window shows of that map.
+    AppendMenuW(g_file_menu, MF_STRING | (map_export_everything() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_MAP_ALL,
+                L"E&verything at Once in Map Exports");
+    AppendMenuW(g_file_menu, MF_STRING | (model_export_far_copies() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_FAR_COPIES,
+                L"Keep &Far Copies in Model Exports");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_UNITY, L"Export to &Unity Project...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_UNITY_PROJECT, L"Choose Unity Pro&ject...");
     AppendMenuW(g_file_menu, MF_SEPARATOR, 0, nullptr);
@@ -63,46 +81,33 @@ HMENU build_menu() {
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_COMPRESSED, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_DECOMPRESSED, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL, MF_GRAYED | MF_DISABLED);
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_PRINT3D, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL_ATLAS, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_VRCHAT_MODEL, MF_GRAYED | MF_DISABLED);
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_SIMPLE_OBJ, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_WORLD_MAP, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_SKYBOX_MAP, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_UNITY, MF_GRAYED | MF_DISABLED);
-
-    HMENU tools_menu = CreatePopupMenu();
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_LINK, L"&Decode Chat Link... ([&...])");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_CHARACTER, L"&Character Ripper... (GW2 API)");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_NPC_CATALOGUE, L"&NPC catalogue...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_ARMOR_SETS, L"&Armor sets...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_CHARACTER_EDITOR, L"Character C&reation (Game 1:1)...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DOWNLOAD_NAMES, L"Download all game &names (GW2 API, optional)");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_TOKEN,
-                L"Decode &Token / Filename Bytes...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_MAP_WINDOW, L"&Map Window... (fly / walk a map)");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_HOMESTEAD, L"Open &homestead layout...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_WHATS_NEW, L"What's ne&w in the last game update...");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_MANIFESTS, L"Man&ifests... (the game's load lists)");
-    AppendMenuW(tools_menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_SETUP, L"Set &up castlemist... (game folder, template, index)");
-    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DATA_STATUS, L"Data &status... (is everything current?)");
 
     g_theme_menu = CreatePopupMenu();
     AppendMenuW(g_theme_menu, MF_STRING, ID_VIEW_THEME_DARK, L"&Dark");
     AppendMenuW(g_theme_menu, MF_STRING, ID_VIEW_THEME_LIGHT, L"&Light");
     AppendMenuW(g_theme_menu, MF_STRING, ID_VIEW_THEME_CUSTOM, L"&Custom");
     AppendMenuW(g_theme_menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(g_theme_menu, MF_STRING, ID_VIEW_THEME_ACCENT, L"Choose &Accent Colour...");
+    AppendMenuW(g_theme_menu, MF_STRING, ID_VIEW_THEME_ACCENT, L"Choose &Accent Color...");
 
     HMENU view_menu = CreatePopupMenu();
-    AppendMenuW(view_menu, MF_STRING, ID_VIEW_TEXTURE_GALLERY, L"Texture &Gallery...");
-    AppendMenuW(view_menu, MF_STRING, ID_VIEW_PARTICLE_BROWSER, L"&Particle Browser...");
-    AppendMenuW(view_menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(g_theme_menu), L"&Theme");
 
     HMENU menu_bar = CreateMenu();
     AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(g_file_menu), L"&File");
     AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view_menu), L"&View");
-    AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(tools_menu), L"&Tools");
+    // The windows by subject, from their one table (castlemist/ui/shell_windows.h).
+    for (const shell::Subject s : shell::subjects()) {
+        HMENU menu = CreatePopupMenu();
+        shell::append_windows(menu, s);
+        AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(menu), (L"&" + utf8_to_wide(shell::subject_name(s))).c_str());
+    }
     return menu_bar;
 }
 
@@ -245,7 +250,7 @@ void sync_bgfx_view() {
     }
 
     std::string error;
-    const bool loaded = has_row && castlemist::gw2bgfxview::set_model(g_app->data_gw2, row, error);
+    const bool loaded = has_row && castlemist::gw2bgfxview::set_model(g_app->data_gw2, row, error, nullptr, g_app->material_set);
     if (!loaded) {
         // Say why on the button and go back, rather than leave an empty pane.
         castlemist::gw2bgfxview::clear_model();
@@ -268,6 +273,10 @@ void sync_bgfx_view() {
                                                            ? g_app->content_sub.model : g_app->current_entry().model;
         castlemist::gw2bgfxview::set_show_effects(castlemist::render::show_effects());
         if (preview) castlemist::gw2bgfxview::set_effects(*preview);
+        if (preview) castlemist::gw2bgfxview::set_aim_rig(*preview);
+        castlemist::gw2bgfxview::set_look_at_camera(castlemist::render::looks_at_camera(), true);
+        shell::carry_portrait_to_game_view();
+        castlemist::gw2bgfxview::set_ground(castlemist::render::ground());
     }
     if (const int bad = loaded ? castlemist::gw2bgfxview::malformed_clip_count() : 0; bad > 0) {
         // Game 1:1 decodes the clips itself (with the imports it resolves); a
@@ -297,13 +306,199 @@ void open_armor_sets(HWND owner) {
 void open_whats_new(HWND owner) {
     if (const auto& open = castlemist::ui::shell::tool_openers().whats_new) return open(owner);
     MessageBoxW(owner, L"What's new is a window of the browser shell: start castlemist without --classic (a build with the shell).",
-                L"What's new", MB_OK | MB_ICONINFORMATION);
+                L"What's new in the update", MB_OK | MB_ICONINFORMATION);
 }
 
+void open_spoken_lines(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().spoken) return open(owner);
+    MessageBoxW(owner, L"Spoken lines is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Spoken lines", MB_OK | MB_ICONINFORMATION);
+}
 void open_manifests(HWND owner) {
     if (const auto& open = castlemist::ui::shell::tool_openers().manifests) return open(owner);
     MessageBoxW(owner, L"Manifests is a window of the browser shell: start castlemist without --classic (a build with the shell).",
                 L"Manifests", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_music(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().music) return open(owner);
+    MessageBoxW(owner, L"The Music player is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Music player", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_unused_files(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().unused) return open(owner);
+    MessageBoxW(owner, L"Files nothing uses is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Files nothing uses", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_picture_search(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().picture_search) return open(owner);
+    MessageBoxW(owner, L"Search by picture is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Search by picture", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_print3d(HWND owner) {
+    if (!shell::print_source_ready()) {
+        MessageBoxW(owner, L"Open a model first.", L"Export for 3D printing", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (const auto& open = castlemist::ui::shell::tool_openers().print3d) return open(owner);
+    MessageBoxW(owner, L"Export for 3D printing is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Export for 3D printing", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_pose(HWND owner) {
+    if (!shell::viewer_pose_ok()) {
+        MessageBoxW(owner, L"Open a model with bones first: a character or a creature.", L"Pose the model", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (const auto& open = castlemist::ui::shell::tool_openers().pose) return open(owner);
+    MessageBoxW(owner, L"Pose the model is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Pose the model", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_simple_obj(HWND owner) {
+    constexpr const wchar_t* kTitle = L"Simple OBJ (for RefOBJ)";
+    if (!castlemist::ui::shell::simple_obj_ready()) {
+        MessageBoxW(owner, L"Open a model first.", kTitle, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (const auto& open = castlemist::ui::shell::tool_openers().simple_obj) return open(owner);
+    MessageBoxW(owner, L"This export is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                kTitle, MB_OK | MB_ICONINFORMATION);
+}
+
+void open_exe_shaders(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().exe_shaders) return open(owner);
+    MessageBoxW(owner, L"This is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Shaders in the program", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_achievements(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().achievements) return open(owner);
+    MessageBoxW(owner, L"Achievements is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Achievements", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_compare(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().compare) return open(owner);
+    MessageBoxW(owner, L"Compare is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Compare two files", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_builds(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().builds) return open(owner);
+    MessageBoxW(owner, L"Builds is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Builds", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_mounts(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().mounts) return open(owner);
+    MessageBoxW(owner, L"Mounts and more is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Mounts and more", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_emotes(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().emotes) return open(owner);
+    MessageBoxW(owner, L"Emotes and finishers is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Emotes and finishers", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_one_page(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().one_page) return open(owner);
+    MessageBoxW(owner, L"All about it is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"All about it", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_museum(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().museum) return open(owner);
+    MessageBoxW(owner, L"Museum is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Museum", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_gem_store(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().gem_store) return open(owner);
+    MessageBoxW(owner, L"Gem Store is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Gem Store", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_world_map(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().world_map) return open(owner);
+    MessageBoxW(owner, L"World map is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"World map", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_find_prop(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().find_prop) return open(owner);
+    MessageBoxW(owner, L"Find a prop is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Find a prop", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_collectibles(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().collectibles) return open(owner);
+    MessageBoxW(owner, L"Collectibles is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Collectibles", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_books(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().books) return open(owner);
+    MessageBoxW(owner, L"Books is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Books", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_talks(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().talks) return open(owner);
+    MessageBoxW(owner, L"Dialogs is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Dialogs", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_skill_preview(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().skill_preview) return open(owner);
+    MessageBoxW(owner, L"This is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Skill preview", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_transformations(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().transformations) return open(owner);
+    MessageBoxW(owner, L"Transformations is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Transformations", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_addons(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().addons) return open(owner);
+    MessageBoxW(owner, L"Add-ons is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Add-ons", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_recipes(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().recipes) return open(owner);
+    MessageBoxW(owner, L"Recipes is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Recipes", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_stories(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().stories) return open(owner);
+    MessageBoxW(owner, L"Stories is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Stories", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_favorites(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().favorites) return open(owner);
+    MessageBoxW(owner, L"Favorites is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Favorites", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_chat_links(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().chat_links) return open(owner);
+    MessageBoxW(owner, L"All chat links is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"All chat links", MB_OK | MB_ICONINFORMATION);
+}
+
+void open_guild_emblem(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().guild_emblem) return open(owner);
+    MessageBoxW(owner, L"Guild emblem is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Guild emblem", MB_OK | MB_ICONINFORMATION);
 }
 
 bool open_character_editor(HWND owner) {
@@ -342,7 +537,10 @@ LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
         sync_bgfx_view();
-        castlemist::gw2bgfxview::render();
+        {
+            FrameMeter meter(MeteredView::Game11);
+            castlemist::gw2bgfxview::render();
+        }
         EndPaint(hwnd, &ps);
         sync_anim_timer();
         return 0;
@@ -418,11 +616,15 @@ LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 }
 
 LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (g_app && !g_app->model_dragging && pose_by_mouse(hwnd, msg, wparam, lparam)) return 0;
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
-        castlemist::render::render();
+        {
+            FrameMeter meter(MeteredView::Model);
+            castlemist::render::render();
+        }
         EndPaint(hwnd, &ps);
         sync_anim_timer();
         return 0;
@@ -851,7 +1053,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         g_app->hwnd_color_by =
             CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
                             reinterpret_cast<HMENU>(ID_COLOR_BY), g_hinstance, nullptr);
-        for (const wchar_t* item : {L"Colour: shading", L"Colour by submesh", L"Colour by material", L"Colour by UV island",
+        for (const wchar_t* item : {L"Color: shading", L"Color by submesh", L"Color by material", L"Color by UV island",
                                     L"Normal map", L"World normals"})
             SendMessageW(g_app->hwnd_color_by, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
         SendMessageW(g_app->hwnd_color_by, CB_SETCURSEL, static_cast<WPARAM>(castlemist::render::color_by()), 0);
@@ -886,14 +1088,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     L"Off for a model with one level, or whose levels all draw the same triangles; "
                     L"off again when you open another model.");
         add_tooltip(g_app->hwnd_color_by,
-                    L"Colour by: draws each submesh, material or UV island in its own flat colour instead of "
+                    L"Color by: draws each submesh, material or UV island in its own flat color instead of "
                     L"its shading, in any display mode, to see where one ends and the next begins. A mirrored "
-                    L"UV half is an island of its own. The shell's Inspect panel lists what each colour is. "
+                    L"UV half is an island of its own. The shell's Inspect panel lists what each color is. "
                     L"Normal map shows each material's normal map on the model; World normals shows which way "
                     L"each spot faces with it applied. "
                     L"Not on the Game 1:1 surface.");
         add_tooltip(g_app->hwnd_pimg_full,
-                    L"Full atlas: draws every page of this paged-image atlas, including the solid-colour "
+                    L"Full atlas: draws every page of this paged-image atlas, including the solid-color "
                     L"pages around its textured part (a filler border in some atlases), so the picture gets "
                     L"smaller. Off: the preview is cropped to the textured pages, and the info panel counts the "
                     L"pages left out. Stays as set until you close castlemist.");
@@ -1342,6 +1544,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     SetWindowTextW(g_app->hwnd_status_label, s);
                     UpdateWindow(g_app->hwnd_status_label);
                 }
+                hush_film_music();
                 castlemist::vid::seek_frame(target);
                 present_video_frame();
                 update_video_ui(false);
@@ -1397,10 +1600,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     }
     case WM_APP_INDEX_PROGRESS:
         if (index_build_progress_is_current(wparam)) {
+            on_index_progress(wparam);
             const auto progress = index_progress();
-            SetWindowTextW(g_app->hwnd_status_label, index_progress_text(progress).c_str());
             setup_wizard_index_progress(progress.processed + progress.skipped, progress.total);
         }
+        return 0;
+    case WM_APP_INDEX_RELEASE:
+        on_index_release(wparam);
         return 0;
     case WM_APP_INDEX_DONE:
         on_index_build_done(hwnd, wparam);
@@ -1438,6 +1644,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_SURFACES_DONE:
         on_surfaces_done(static_cast<uint64_t>(wparam));
         return 0;
+    case WM_APP_DECORATIONS_READ:
+        on_decorations_read();
+        return 0;
     case WM_APP_ASSET_AGES_DONE:
         on_asset_ages_done(wparam, lparam);
         if (renewing_content_map()) renew_content_map(hwnd);   // its line stays over the dating's
@@ -1448,9 +1657,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_BACKGROUND_READ:
         on_background_read(wparam);
         return 0;
+    case WM_APP_MAP_PICTURES_DONE:
     case WM_APP_MAP_NAMES_DONE:
-        on_map_names_done();
-        {   // A name search on show finds the maps now.
+        if (msg == WM_APP_MAP_NAMES_DONE) {
+            on_map_names_done();
+        } else {
+            on_map_pictures_done();
+            texture_gallery_map_pictures();
+            // The picture on show was drawn with its water as see-through: again.
+            if (g_app->content_sub_loaded && map_picture_outdated(g_app->content_sub, {g_app->content_sub_fid}))
+                load_content_asset_fid(g_app->content_sub_fid);
+            else if (g_app->has_loaded_entry && g_app->loose_path.empty() &&
+                     map_picture_outdated(g_app->current_entry(), get_by_file_id(g_app->data_gw2, g_app->current_mft_index + 1)))
+                on_entry_selected(g_app->current_mft_index);
+        }
+        {   // A name search on show finds them now.
             wchar_t text[256] = L"";
             GetWindowTextW(g_app->hwnd_search_edit, text, 256);
             if (is_name_query(text)) apply_filters();
@@ -1468,11 +1689,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_EXTRACT_DONE: {
         std::unique_ptr<ExtractResult> result(reinterpret_cast<ExtractResult*>(lparam));
         if (g_app == nullptr) return 0;
-        const ExtractDone done = settle_extract_result(g_app->preview_request, result->generation,
+        ExtractDone done = settle_extract_result(g_app->preview_request, result->generation,
                                                        result->success, result->entry, pimg_full_atlas());
         if (done == ExtractDone::Discard) {
             return 0; // superseded by a newer selection (or a newly opened archive) -- discard
         }
+        // What the paged pictures are came while this one was drawn without it.
+        if (done == ExtractDone::Show && result->success &&
+            map_picture_outdated(result->entry, get_by_file_id(g_app->data_gw2, result->mft_index + 1)))
+            done = ExtractDone::Requeue;
         if (done == ExtractDone::Requeue) {
             // "Full atlas" was toggled after the worker read it: extract the atlas again
             // at the extent now asked for. The loading indicator stays up meanwhile, and an
@@ -1490,6 +1715,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if (result->success) {
             set_precomputed_name_guess(result->mft_index, std::move(result->name_guess),
                                        std::move(result->name_guess_tpl));
+            ask_map_pictures_for(result->entry);
             apply_extracted_entry(result->mft_index, std::move(result->entry));
             shell::Event applied{shell::EventKind::EntryApplied};
             applied.mft_index = result->mft_index;
@@ -1518,6 +1744,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_FILE_BUILD_INDEX:
             do_build_index(hwnd);
             return 0;
+        case ID_FILE_UPDATE_INDEX:
+            do_update_index(hwnd);
+            return 0;
         case ID_FILE_OPEN_INDEX:
             if (!index_build_active()) do_open_index(hwnd);
             return 0;
@@ -1528,6 +1757,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             open_character_dialog(hwnd);
             return 0;
         case ID_TOOLS_DOWNLOAD_NAMES:
+            // From the menu (a button that says what it gets has kNamesAsked): it goes online for a while.
+            if (lparam != kNamesAsked && g_app->dat_loaded && !names_download_active() &&
+                MessageBoxW(hwnd, L"Get the names of all things in the game from the game's official web service?\n\n"
+                                  L"There are about 170,000 names. The first time takes about 15 minutes. You can go on "
+                                  L"working. Later it only gets what is new. Nothing about you is sent.",
+                            L"Download all game names", MB_YESNO | MB_ICONQUESTION) != IDYES)
+                return 0;
             download_all_names(hwnd, false);
             return 0;
         case ID_TOOLS_NPC_CATALOGUE:
@@ -1536,8 +1772,89 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_TOOLS_ARMOR_SETS:
             open_armor_sets(hwnd);
             return 0;
+        case ID_TOOLS_SPOKEN_LINES:
+            open_spoken_lines(hwnd);
+            return 0;
         case ID_TOOLS_MANIFESTS:
             open_manifests(hwnd);
+            return 0;
+        case ID_TOOLS_POSE:
+            open_pose(hwnd);
+            return 0;
+        case ID_TOOLS_GUILD_EMBLEM:
+            open_guild_emblem(hwnd);
+            return 0;
+        case ID_TOOLS_MUSIC:
+            open_music(hwnd);
+            return 0;
+        case ID_TOOLS_UNUSED_FILES:
+            open_unused_files(hwnd);
+            return 0;
+        case ID_TOOLS_PICTURE_SEARCH:
+            open_picture_search(hwnd);
+            return 0;
+        case ID_TOOLS_EXE_SHADERS:
+            open_exe_shaders(hwnd);
+            return 0;
+        case ID_TOOLS_ACHIEVEMENTS:
+            open_achievements(hwnd);
+            return 0;
+        case ID_TOOLS_COMPARE:
+            open_compare(hwnd);
+            return 0;
+        case ID_TOOLS_BUILDS:
+            open_builds(hwnd);
+            return 0;
+        case ID_TOOLS_MOUNTS:
+            open_mounts(hwnd);
+            return 0;
+        case ID_TOOLS_EMOTES:
+            open_emotes(hwnd);
+            return 0;
+        case ID_TOOLS_ONE_PAGE:
+            open_one_page(hwnd);
+            return 0;
+        case ID_TOOLS_MUSEUM:
+            open_museum(hwnd);
+            return 0;
+        case ID_TOOLS_GEM_STORE:
+            open_gem_store(hwnd);
+            return 0;
+        case ID_TOOLS_WORLD_MAP:
+            open_world_map(hwnd);
+            return 0;
+        case ID_TOOLS_FIND_PROP:
+            open_find_prop(hwnd);
+            return 0;
+        case ID_TOOLS_BOOKS:
+            open_books(hwnd);
+            return 0;
+        case ID_TOOLS_TALKS:
+            open_talks(hwnd);
+            return 0;
+        case ID_TOOLS_COLLECTIBLES:
+            open_collectibles(hwnd);
+            return 0;
+        case ID_TOOLS_SKILL_PREVIEW:
+            open_skill_preview(hwnd);
+            return 0;
+        case ID_TOOLS_TRANSFORMATIONS:
+            open_transformations(hwnd);
+            return 0;
+        case ID_TOOLS_ADDONS:
+            open_addons(hwnd);
+            return 0;
+        case ID_TOOLS_RECIPES:
+            open_recipes(hwnd);
+            return 0;
+        case ID_TOOLS_STORIES:
+            open_stories(hwnd);
+            return 0;
+        case ID_TOOLS_FAVORITES:
+            open_favorites(hwnd);
+            return 0;
+        case ID_TOOLS_CHAT_LINKS:
+            open_chat_links(hwnd);
             return 0;
         case ID_TOOLS_WHATS_NEW:
             open_whats_new(hwnd);
@@ -1602,6 +1919,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_FILE_EXPORT_VRCHAT_MODEL:
             do_export_vrchat_model(hwnd);
             return 0;
+        case ID_FILE_EXPORT_PRINT3D:
+            open_print3d(hwnd);
+            return 0;
+        case ID_FILE_EXPORT_SIMPLE_OBJ:
+            open_simple_obj(hwnd);
+            return 0;
         case ID_FILE_EXPORT_GLTF_MODEL_ATLAS:
             do_export_gltf_model_atlas(hwnd);
             return 0;
@@ -1628,6 +1951,23 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             SetWindowTextW(g_app->hwnd_status_label,
                            map_export_stars_3d() ? L"Map exports now give Unity real 3D stars. The sky pictures have none."
                                                  : L"Map exports now have the stars in the sky pictures.");
+            return 0;
+        case ID_FILE_EXPORT_MAP_ALL:
+            set_map_export_everything(!map_export_everything());
+            if (g_file_menu)
+                CheckMenuItem(g_file_menu, ID_FILE_EXPORT_MAP_ALL, MF_BYCOMMAND | (map_export_everything() ? MF_CHECKED : MF_UNCHECKED));
+            SetWindowTextW(g_app->hwnd_status_label,
+                           map_export_everything() ? L"Map exports now hold everything at once: all festivals, all versions of a building."
+                                                   : L"Map exports now hold what the Map Window shows of that map, or a normal day.");
+            return 0;
+        case ID_FILE_EXPORT_FAR_COPIES:
+            set_model_export_far_copies(!model_export_far_copies());
+            if (g_file_menu)
+                CheckMenuItem(g_file_menu, ID_FILE_EXPORT_FAR_COPIES,
+                              MF_BYCOMMAND | (model_export_far_copies() ? MF_CHECKED : MF_UNCHECKED));
+            SetWindowTextW(g_app->hwnd_status_label,
+                           model_export_far_copies() ? L"Model exports now keep the far copies: the rough ones the game shows at a distance."
+                                                     : L"Model exports now leave the far copies out.");
             return 0;
         case ID_FILE_EXPORT_UNITY:
             do_export_unity(hwnd);
@@ -1724,6 +2064,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_LOD_SIDE_BY_SIDE: {
             const bool on = SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (on) shell::end_portrait();   // it shows one copy
             castlemist::render::set_lod_side_by_side(on);
             update_lod_control_state();   // the LOD combo is off while the row is up
             // The view has no text overlay: the status bar names the copies left to right,
@@ -2048,18 +2389,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             check_lost_views();
             return 0;
         }
-        // The two surfaces are alternate modes on the same pane, and each advances its clip
-        // from its own clock while it paints: the one on screen is repainted, and only while
-        // the next frame can differ. A repaint that cannot change the picture -- Play left on
-        // with the bind pose or a still clip, effects that are over or paused -- burns a frame
-        // on the UI thread and makes dragging and list selection feel unresponsive.
-        if (wparam == TIMER_ANIM) {
-            const HWND surface = g_app->bgfx_view_active ? g_app->hwnd_model_bgfx : g_app->hwnd_model;
-            if (surface != nullptr && view_moves_by_itself()) InvalidateRect(surface, nullptr, FALSE);
-            else sync_anim_timer();
-            // The scrub bar follows playback on whichever surface is shown.
-            if (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()) update_anim_seek_ui(false);
-        }
         if (wparam == TIMER_AUDIO) {
             update_audio_seek_ui(false);
             if (!castlemist::snd::is_playing()) {
@@ -2076,6 +2405,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             } else if (castlemist::vid::finished()) {
                 update_video_ui(false); // flip the button back to "Play"
             }
+            tick_film_music();
         }
         return 0;
     case WM_CLOSE:
@@ -2095,6 +2425,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        // Some work below only ends at its next step: the window goes first. A cutscene's threads end here,
+        // or the wait for the threads of cutscenes below would always last its whole time.
+        if (g_app->embedded) {
+            ShowWindow(GetAncestor(hwnd, GA_ROOT), SW_HIDE);
+            shell::notify(shell::Event{shell::EventKind::CoreClosing});
+        }
         finish_index_worker_on_shutdown();
         shell::set_model_sounds(false);   // joins its worker; off, so no late paint starts another
         // The Map window is not owned by this one, so it is not destroyed
@@ -2104,9 +2440,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         stop_homestead();
         close_texture_gallery();
         close_particle_browser();
-        KillTimer(hwnd, TIMER_ANIM);
+        stop_anim_timer();
         KillTimer(hwnd, TIMER_AUDIO);
         stop_video();  // also drops the subtitle search
+        shell::CinematicPlayer::wait_idle(std::chrono::seconds(10));   // the reader of a film's music
         drain_posted<VideoSubtitlesResult>(hwnd, WM_APP_VIDEO_SUBS_DONE);
         castlemist::vid::shutdown();
         castlemist::snd::shutdown();

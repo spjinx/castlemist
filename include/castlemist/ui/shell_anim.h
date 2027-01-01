@@ -111,7 +111,8 @@ struct AnimTimeline {
     std::vector<AnimMarker> markers;
     std::vector<AnimEventRow> rows;
 };
-AnimTimeline anim_timeline(const std::vector<castlemist::extract::AnimEvent>& events, float duration);
+/// @p what: what the bar shows, for "outside the clip".
+AnimTimeline anim_timeline(const std::vector<castlemist::extract::AnimEvent>& events, float duration, const char* what = "clip");
 /// "0.42 / 1.53 s"
 std::string anim_time_label(float seconds, float duration);
 const char* anim_event_kind_label(castlemist::extract::AnimEventKind kind);
@@ -149,7 +150,7 @@ struct AnimGraphRow {
     bool expanded = false;
     bool playable = false;    ///< `sequence` names clips to play
     uint64_t sequence = 0;    ///< a PlayAnimation's template, or a seqn sequence id
-    bool once = false;        ///< PlayAnimation flag 0x10 (plays once: inferred from the data)
+    bool once = false;        ///< PlayAnimation flag 0x10 (plays once)
     int machine = -1;
     int state = -1;
     int target_state = -1;    ///< a transition's target in the same machine, -1 = not found
@@ -217,6 +218,8 @@ struct AnimSource {
 /// The archive at @p datPath, opened on first use.
 std::unique_ptr<AnimSource> anim_dat_source(const std::string& datPath);
 
+struct AnimSkill;  // shell_anim_skill.h
+
 /// What the viewer shows. Read on the UI thread; `serial` grows with every change.
 struct AnimState {
     int kind = 0;                 ///< 0 nothing, 1 an animation file, 2 the graph, 3 a model's own clips
@@ -247,7 +250,9 @@ struct AnimState {
     std::string clip_name;
     float duration = 0.0f;
     castlemist::extract::AnimFit fit;     ///< the clip's bone tracks against the host's joints
+    std::vector<float> parts;     ///< a clip in parts: the seconds of each clip `clip` carries, played in a row
     std::vector<castlemist::extract::AnimEvent> events;  ///< everything keyed on the clip, by time
+    std::shared_ptr<const AnimSkill> skill;  ///< the clip is a sequence variant's; with `clip` null, one without a clip
     std::string stances;          ///< kind 2: the stance letters the graph model's clips have
     std::shared_ptr<const AnimBlend> blend;  ///< build_blend(): the clips as a proposed blend tree
     bool blend_busy = false;      ///< it is being built
@@ -356,6 +361,8 @@ void anim_show_host(const std::shared_ptr<ModelPreview>& host, uint32_t host_fil
 bool anim_set_clips(const ModelPreview* carrier);
 /// The transport: the shell owns the clock (speed, loop), the renderer shows a time.
 void anim_seek(float seconds);
+/// As anim_seek(), for a clip in parts (AnimState::parts): @p seconds from the first one's start.
+void anim_seek_parts(const std::vector<float>& parts, float seconds);
 /// Whether a clip is selected on the model on show, and its length.
 float anim_clip_duration();
 /// Turns the light opening of animation entries on (extract::set_animation_entries_light):

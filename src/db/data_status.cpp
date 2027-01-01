@@ -236,10 +236,14 @@ Verdict judge_index_clues(const std::map<std::string, std::string>& meta) {
     if (*built < static_cast<uint32_t>(kModelAnimationClueRevision))
         return {Freshness::Stale, "Rebuild the index to update model animation and text categories and refresh name guesses."};
     if (*built < static_cast<uint32_t>(kModelMaterialClueRevision))
-        return {Freshness::Stale, "Rebuild the index to see which models use each material."};
+        return {Freshness::Stale, "Rebuild the index to see which models use each shader."};
     if (*built < 7)   // before the artist's own words for a model
-        return {Freshness::Stale, "Update the index to find models by the labels inside them, and similar models."};
-    if (*built < *current) return {Freshness::Stale, "Update the index to see similar models."};
+        return {Freshness::Stale, "Update the index to find models by the labels inside them, similar models, and the materials on models."};
+    if (*built < static_cast<uint32_t>(kModelShapeClueRevision))
+        return {Freshness::Stale, "Update the index to see similar models and the materials on models."};
+    if (*built < static_cast<uint32_t>(kModelLookClueRevision))
+        return {Freshness::Stale, "Update the index to see the list of materials on models."};
+    if (*built < *current) return {Freshness::Stale, "Update the index to filter models by what they are, such as triangles or clips."};
     return {Freshness::Ok, "Name-guess clues are up to date."};
 }
 

@@ -37,7 +37,6 @@ namespace castlemist::cmap {
 struct TextNameField {
     uint32_t type;     ///< content type
     uint32_t offset;   ///< of the text number, from the object's first byte
-    const char* kind;  ///< "Trait"
     bool minor = false;  ///< its name shows only when nothing better uses the file
 };
 /// The types with a name of their own, the better ones first. Maps are not here: map_names.h reads them.
@@ -51,16 +50,27 @@ struct TextNameAnchor {
 };
 std::span<const TextNameAnchor> text_name_anchors();
 
-/// What a list can call an object of @p content_type: content_kind()'s label or the name
-/// field's. nullptr when neither knows the type, so its objects have no names.
+/// What a list can call an object of @p content_type (content_type_names.h). nullptr when
+/// its objects have no name in the web API or the game's text.
 const char* named_kind(uint32_t content_type);
 /// Whether TextNameField::minor holds for the type.
 bool minor_kind(uint32_t content_type);
+
+/// "((1203710))", "[[968934]]", "(())": what stands where a text is missing. The web API gives it too.
+bool is_missing_text(std::string_view text);
 
 /// A stored text as a list can show it: without the parts the game fills in, the plural
 /// and gender marks and the colours; its first line only. "" for the marks that stand for
 /// "no text yet" ("((1203710))") and for a text too long to be a name.
 std::string clean_text_name(const std::string& stored);
+
+/// A stored text to read in full: as clean_text_name, but every line, a space for a line
+/// break and "…" for a part the game fills in.
+std::string clean_game_text(const std::string& stored);
+
+/// A stored text whose lines matter: as clean_game_text, but every line break and space stays, and
+/// "<br>" is two spaces and a line break, as in Markdown. For the books, which are Markdown.
+std::string clean_lines_text(const std::string& stored);
 
 /// Where the texts are.
 struct TextSource {
@@ -69,7 +79,32 @@ struct TextSource {
     std::function<std::vector<uint8_t>(uint32_t file_id)> read;  ///< a strs file's bytes; empty when the archive has none; throws when it cannot be read
 };
 /// The source for an open archive. What it needs is copied, so it can go to another thread.
-TextSource text_source_of(Gw2Dat& dat);
+TextSource text_source_of(Gw2Dat& dat, uint32_t language = 0);
+
+struct GameText {
+    std::string text;      ///< clean_game_text; "" when there is none
+    bool locked = false;   ///< it is there, but the game has not given its key
+};
+/// Single texts by number. Keeps the last text files it read. One thread at a time.
+class GameTexts {
+public:
+    /// @p files_kept: so many text files stay read. All of them are about 1,100, 53 MB; who asks for texts all over
+    /// the place keeps more, else each is read again and again.
+    explicit GameTexts(TextSource source, size_t files_kept = kFilesKept);
+    static constexpr size_t kFilesKept = 64, kKeepAll = 4096;
+    ~GameTexts();
+    GameText read(uint32_t text);
+    /// As read(), but cleaned with clean_lines_text.
+    GameText read_lines(uint32_t text);
+    /// The text as it is stored, with its holes ("%str1%") and marks ("[s]", "<c=...>").
+    GameText stored(uint32_t text);
+
+private:
+    struct File;
+    TextSource source_;
+    size_t files_kept_;
+    std::map<uint32_t, std::unique_ptr<File>> files_;   ///< by first text
+};
 
 /// The names, by (type, API id). Never changes once built.
 class ContentTextNames {
@@ -119,6 +154,8 @@ public:
     TextNameScan() : TextNameScan(text_name_fields(), text_name_anchors()) {}
     TextNameScan(std::span<const TextNameField> fields, std::span<const TextNameAnchor> anchors);
 
+    /// Whether it gathers the names of this type.
+    bool wants(uint32_t index_type) const { return types_.contains(index_type); }
     /// One object: @p bytes from its first byte to the next object's. @p files: the places
     /// of its files in the fileRefs table.
     void add(uint32_t index_type, std::span<const uint8_t> bytes, std::span<const uint32_t> files = {});

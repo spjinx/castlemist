@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/core/packfile.h"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::extract {
 namespace {

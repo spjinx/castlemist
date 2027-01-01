@@ -460,7 +460,7 @@ private:
                         log << "resolve: status \"" << text(D::ChatLink, cl::kStatus) << "\"\n";
                         shot(dlg().window(D::ChatLink), "chat-04-resolving.png", [this, done] {
                             // The content map is built once from the cntc packs; then the ids show.
-                            wait_until([this] { return text(D::ChatLink, cl::kStatus).rfind("id ", 0) == 0; }, [this, done] {
+                            wait_until([this] { return text(D::ChatLink, cl::kStatus).find(" found for ") != std::string::npos; }, [this, done] {
                                 dump(D::ChatLink, "decoder, resolved");
                                 shot(dlg().window(D::ChatLink), "chat-05-resolved.png", done);
                             }, 300000, "the content map");

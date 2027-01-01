@@ -13,7 +13,10 @@
 
 #include "internal.h"
 
+#include "castlemist/core/long_path.h"
 #include "castlemist/exportgltf/world_export.h"
+#include "castlemist/exportgltf/world_manifest.h"
+#include "castlemist/world/map_piece.h"
 #include "castlemist/world/terrain.h"
 
 #include <algorithm>
@@ -45,9 +48,9 @@ json matrix_json(const float m[16]) { return json(std::vector<float>(m, m + 16))
 // One glTF mesh for one terrain chunk: positions in map space, normals from
 // the height field (sampled across chunk edges, so shading has no seams),
 // TEXCOORD_0 the map-wide position over [u0, u1] x [v0, v1] with v = 0 at the
-// north edge (a top-down image's first row).
+// north edge (a top-down image's first row). @p piece: null, or the rectangle to cut it at.
 int write_terrain_chunk(GltfWriter& w, const castlemist::world::Terrain& t, const castlemist::world::TerrainChunk& c,
-                        const float extent[4], int material) {
+                        const float extent[4], const float* piece, int material) {
     const int n = c.samples;
     const float x0 = c.rect[0], y0 = c.rect[1], x1 = c.rect[2], y1 = c.rect[3];
     const float dx = (x1 - x0) / static_cast<float>(n - 1);
@@ -99,6 +102,11 @@ int write_terrain_chunk(GltfWriter& w, const castlemist::world::Terrain& t, cons
         }
     }
 
+    if (piece) {   // a piece of a map: its ground ends at the edge
+        castlemist::world::clip_to_rect(piece, pos, nrm, uv, idx);
+        for (int k = 0; k < 3; ++k) { lo[k] = 1e30f; hi[k] = -1e30f; }
+        for (size_t i = 0; i < pos.size(); ++i) { lo[i % 3] = std::min(lo[i % 3], pos[i]); hi[i % 3] = std::max(hi[i % 3], pos[i]); }
+    }
     if (idx.empty()) return -1;   // every tile a hole: no mesh
     const size_t vcount = pos.size() / 3;
     json mn = {lo[0], lo[1], lo[2]}, mx = {hi[0], hi[1], hi[2]};
@@ -176,7 +184,7 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
                                        " has no usable samples; skipped");
                 continue;
             }
-            int mesh = write_terrain_chunk(w, scene.terrain, c, extent, mat);
+            int mesh = write_terrain_chunk(w, scene.terrain, c, extent, scene.piece ? scene.bounds : nullptr, mat);
             if (mesh < 0) continue;   // every tile of the chunk is a hole
             children.push_back(w.add_node(json{{"name", "chunk_" + std::to_string(c.cx) + "_" + std::to_string(c.cy)}, {"mesh", mesh}}));
             ++rep.terrainChunks;
@@ -246,7 +254,7 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
             {"name", "Collision"},
             {"pbrMetallicRoughness", {{"baseColorFactor", {0.9, 0.25, 0.55, 0.35}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
             {"alphaMode", "BLEND"},
-            {"doubleSided", true},  // hull winding is not proven against the client's culling
+            {"doubleSided", true},  // shut hulls face out, open ones either way (gw2-proofs-maps.md §3)
         });
         std::vector<int> meshOf(scene.collision.meshes.size(), -1);
         json children = json::array();
@@ -271,15 +279,17 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
     }
 
     const std::array<float, 16> root = map_to_gltf_root(opts.rootScale);
-    w.add_scene_root(w.add_node(json{
+    json top{
         {"name", "GW2_MapToGltf"},
         {"matrix", std::vector<float>(root.begin(), root.end())},
         {"children", rootChildren},
-    }));
+    };
+    if (scene.piece) top["extras"] = {{"piece", map_piece_json(*scene.piece)}};
+    w.add_scene_root(w.add_node(std::move(top)));
 
     fs::path outPath = fs::path(std::u8string(glbPath.begin(), glbPath.end()));  // glbPath is UTF-8
     std::error_code ec;
-    if (outPath.has_parent_path()) fs::create_directories(outPath.parent_path(), ec);
+    if (outPath.has_parent_path()) core::make_dirs(outPath.parent_path(), ec);
 
     std::vector<uint8_t> glb;
     try {

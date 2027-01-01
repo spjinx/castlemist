@@ -1,5 +1,8 @@
 #include "castlemist/render/character_rig.h"
 
+#include "castlemist/extract/back_item.h"
+#include "castlemist/extract/weapon_place.h"
+
 namespace castlemist::render::character {
 
 const char* slot_label(Slot slot) {
@@ -40,29 +43,14 @@ Slot slot_for_composite_type(unsigned type) {
     }
 }
 
-std::vector<BonePair> bone_pairs(Slot slot, Wield wield) {
-    // The Ripper's pairs (ripper/assemble.cpp). Stowing tries the right stow
-    // first, as the export fills its holsters.
-    const std::vector<BonePair> stow = {{"actionpoint:RStowBack", "actionpoint:RHolsterBack"},
-                                        {"actionpoint:LStowBack", "actionpoint:LHolsterBack"},
-                                        {"actionpoint:CStowBack", "actionpoint:CHolsterBack"}};
-    switch (slot) {
-        case Slot::Back:
-            return {{"actionpoint:CStowBack", "actionpoint:CHolsterBack"}};
-        case Slot::MainHand:
-            if (wield == Wield::Stowed) return stow;
-            return {{"actionpoint:RGripHand", "actionpoint:RightHand"}, {"actionpoint:LGripHand", "actionpoint:RightHand"}};
-        case Slot::OffHand:
-            if (wield == Wield::Stowed) return stow;
-            return {{"actionpoint:LGripHand", "actionpoint:LeftHand"}, {"actionpoint:RGripHand", "actionpoint:LeftHand"}};
-        case Slot::Shield:
-            if (wield == Wield::Stowed) return {{"actionpoint:CStowBack", "actionpoint:CHolsterBack"}};
-            return {{"actionpoint:ShieldGrip", "actionpoint:LeftHand"},
-                    {"actionpoint:LGripHand", "actionpoint:LeftHand"},
-                    {"actionpoint:RGripHand", "actionpoint:LeftHand"}};
-        default:
-            return {};
-    }
+std::vector<BonePair> bone_pairs(Slot slot, Wield wield, std::optional<uint8_t> weapon, uint8_t own_place) {
+    if (slot == Slot::Back) return {{kBackStowPoint, kBackHolsterPoint}};
+    if (!is_socket_slot(slot)) return {};
+    constexpr uint8_t kShield = 16;   // cmap::SkinFacts::part
+    if (slot == Slot::Shield && !weapon) weapon = kShield;
+    std::vector<BonePair> out;
+    for (const WeaponPlace& p : weapon_places(weapon, slot != Slot::MainHand, wield == Wield::Held, own_place)) out.push_back({p.weapon, p.body});
+    return out;
 }
 
 int find_bone(const std::vector<std::string>& bones, std::string_view name) {
@@ -74,9 +62,9 @@ int find_bone(const std::vector<std::string>& bones, std::string_view name) {
 
 Pairing pair_bones(Slot slot, Wield wield, const std::vector<std::string>& character_bones,
                    const std::vector<std::string>& item_bones, std::string_view socket_override,
-                   std::string_view grip_override) {
+                   std::string_view grip_override, std::optional<uint8_t> weapon, uint8_t own_place) {
     Pairing p;
-    const std::vector<BonePair> pairs = bone_pairs(slot, wield);
+    const std::vector<BonePair> pairs = bone_pairs(slot, wield, weapon, own_place);
     if (!socket_override.empty()) {
         p.socket = find_bone(character_bones, socket_override);
         if (p.socket < 0) return p;

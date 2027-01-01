@@ -121,6 +121,15 @@ that would drive a mesh of the same material (a 216-vertex piece beside a 20k-ve
 and the same net ripped (2598319: `mesh01`, `ripped01`), a banner's looks and a back item's variants lie in one place, one
 shown at a time. 214 pieces in 123 models are hidden at rest.
 
+**Cloth has no normals in its vertices** (all 9,210 pieces of 8,406 models, 2026-12-29: FVF position and UV, no 0x8 or
+0x80). The client makes them from the faces each frame (the winding faces out). The vertices pinned to the skeleton have
+their frame apart: `lockedNormals`, `lockedTangents` (`lockedTanegents` in some versions, the client's own spelling) and
+`lockedBitangents`, one dword each, packed as in a mesh (bytes z, y, x, unsigned). The first `n` vertices have them:
+1,408,580 of 1,410,913 pinned vertices a normal, 1,227,574 a tangent and a bitangent. They equal the frame of the plain mesh
+at the seam (human female hair 8: mean cosine 1.000; the normal from the faces 0.977), so the light runs on over it.
+`Extractor::clothFrames` does both. Until then every vertex had (0, 0, 1), and hanging hair was light where the fixed hair
+beside it was dark.
+
 ## In castlemist
 
 - `GrCloth.h/.cpp` (`src/sim`, first in `minieditor/`): own C++/glm CPU port. Validated: drapes under gravity, edge lengths

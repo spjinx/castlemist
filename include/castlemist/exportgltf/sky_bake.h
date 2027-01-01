@@ -4,9 +4,9 @@
 /// @ingroup exportgltf
 ///
 /// Implements what `docs/research/gw2-sky.md` proves: the base hemicube
-/// (NE / SW / T, §2) with the sky pixel shader's brightness maths (§5), the
-/// star field (§8, twinkle at tw = 0) and texture sky cards (§9, the reduced
-/// form without the haze / sun-light terms), composed hemicube -> stars ->
+/// (NE / SW / T, §2) or the six-sided cube newer maps have instead (§6), with
+/// the sky pixel shader's brightness maths (§5), the star field (§8, twinkle
+/// at tw = 0) and texture sky cards (§9, the reduced form without the haze / sun-light terms), composed hemicube -> stars ->
 /// cards (§7, an order inferred from the blend states). Every term or layer
 /// the note marks UNPROVEN is left out or reduced and named in `warnings`.
 
@@ -30,7 +30,7 @@ struct BakeResult {
     Radiance radiance;                     ///< always callable; black when !ok. Owns what it needs.
     std::vector<std::string> layers;       ///< layers actually baked: "base", "stars", "cards"
     std::vector<std::string> warnings;     ///< layers left out and why (UNPROVEN, missing texture)
-    bool ok = false;                       ///< false when the mode's base hemicube is missing
+    bool ok = false;                       ///< false when the mode's base pictures are missing
     uint32_t starFile = 0, starAtlas = 0;  ///< star sources baked (0 when "stars" is not in layers)
     std::vector<uint32_t> cardTextures;    ///< card textures baked, in card order, no repeats
 };
@@ -75,6 +75,7 @@ struct ApproxInputs {
     float materialCardOpacity = 1;
     float time = 0;                        ///< the `Time` uniform for material cards
     float alphaRef = 0;                    ///< the `AlphaRef` uniform for material cards
+    bool overlays = true;                  ///< false: no cards and no clouds (a view that draws them itself)
     std::vector<InputLabel> labels;        ///< one per input, copied into the bake's warnings
 };
 

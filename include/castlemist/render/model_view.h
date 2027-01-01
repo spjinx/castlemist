@@ -54,13 +54,25 @@ private:
 /// The view model_renderer.h acts on now; null for the main view.
 View* current_view();
 
+/// The light of a portrait (portrait_view.h): the rig stands still about the model, as it does in the
+/// game's own portraits, in place of about the camera. Off everywhere else.
+struct PortraitLight {
+    int on = 0;
+    int still = 0;        ///< of camera(): nobody turned, zoomed or moved the view since
+    float body[9] = {};   ///< a row for each of the model's axes, in the picture's
+    bool operator==(const PortraitLight&) const = default;
+};
+
 /// The current view's camera: the orbit (a row-major 4x4 rotation) and the zoom.
 /// set_model() resets both; a preview that shows the same subject again, composed
 /// anew, reads them first and puts them back.
 struct Camera {
+    PortraitLight portrait;   ///< on: the view stands at a portrait, or was turned from one
     float rotation[16];
     float distance;
     float focus[3];   ///< the point looked at, off the model's middle (photo.h move_view)
+    float fov_y = 0;  ///< another lens and where that point lies in the frame (character_camera.h); 0: the view's own
+    float shift = 0;
 };
 Camera camera();
 void set_camera(const Camera& camera);
@@ -73,6 +85,9 @@ float camera_fov_y();
 /// the XY plane at the model's largest z, under its feet. Off by default.
 void set_grid_under_feet(bool on);
 bool grid_under_feet();
+/// How far the ground has passed under a model that moves in place, in its own units along x
+/// and y: the floor grid slides by it. 0, 0 = it lies still.
+void set_ground_offset(float x, float y);
 
 /// The home view: what a model opens with and "Reset" goes back to. reset_view() looks along the
 /// model's up axis (the archive's models stand along -Z), which shows a character as the top of
@@ -82,6 +97,9 @@ void home_view(float aspect);
 /// The home view again for a frame of a new shape, while nobody has turned or zoomed since; else
 /// the camera stays (false). For a view that got its size after its model.
 bool refit_home_view(float aspect);
+/// The box the views frame this model by, in place of the one about its rest: a pose folds what the
+/// rest spreads (wings). It holds until the next model; home_view() then goes by it.
+void frame_box(const float lo[3], const float hi[3]);
 
 /// The home view's turn about the screen's vertical, radians.
 inline constexpr float kHomeTurn = 0.45f;

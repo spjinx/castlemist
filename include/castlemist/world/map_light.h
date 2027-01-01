@@ -52,7 +52,8 @@ inline int light_curve_index(uint32_t stored) {
 
 /// @brief A placed light's strength averaged over its flicker: (curve + stored) x amplitude. The stored intensity is one
 ///        less than the strength of a light without a curve: -1 is off. @p steady: file flag 2, the curve is not used.
-inline float light_mean_strength(float intensity, bool steady, const castlemist::model::Extractor::MapLightCurve* c) {
+///        Below 0 the light takes light away (3,744 records on 170 maps).
+inline float light_mean_signed(float intensity, bool steady, const castlemist::model::Extractor::MapLightCurve* c) {
     float v = intensity + 1;
     if (c && !steady) {
         if (c->curveType & 0x40000u) {   // wanders between 0 and 1
@@ -64,7 +65,11 @@ inline float light_mean_strength(float intensity, bool steady, const castlemist:
             v = (sum / 16 + 0.5f * c->gust + intensity) * c->amplitude;   // the gusts' middle: 3 / 6
         }
     }
-    return std::isfinite(v) ? std::clamp(v, 0.0f, kMaxLightStrength) : 0.0f;
+    return std::isfinite(v) ? std::clamp(v, -kMaxLightStrength, kMaxLightStrength) : 0.0f;
+}
+/// @brief light_mean_signed for a program that has no lights that take light away: 0 for those.
+inline float light_mean_strength(float intensity, bool steady, const castlemist::model::Extractor::MapLightCurve* c) {
+    return std::max(light_mean_signed(intensity, steady, c), 0.0f);
 }
 
 } // namespace castlemist::world

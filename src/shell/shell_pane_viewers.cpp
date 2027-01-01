@@ -14,6 +14,7 @@
 #include "castlemist/ui/shell_tools.h"
 
 #include "castlemist/ui/shell_image.h"
+#include "castlemist/ui/shell_map_pictures.h"
 #include "castlemist/ui/shell_text.h"
 
 namespace castlemist::shell {
@@ -59,8 +60,9 @@ void PaneViewers::entry_applied(uint32_t /*base*/, int kind) {
             const size_t from = mips.find_first_not_of(' ', bar + 1);
             mips = from == std::string::npos ? std::string() : mips.substr(from);
         }
-        images_->set_note(kImageSlot, mips);
+        image_mips_ = std::move(mips);
         image_on_ = true;
+        names_changed();
     } else if (image_on_) {
         images_->clear(kImageSlot);   // let go of the pixels
         image_on_ = false;
@@ -87,6 +89,19 @@ void PaneViewers::entry_applied(uint32_t /*base*/, int kind) {
         text_on_ = false;
     }
     if (!pack) packs_->hide();
+}
+
+void PaneViewers::names_changed() {
+    if (!image_on_) return;
+    std::string note = image_mips_;
+    // The header says what a map picture is. Here only that it is not known yet: once it is, the
+    // picture is drawn again.
+    if (app_.cat) {
+        const auto row = app_.cat->row_of_base.find(image_base_);
+        if (row != app_.cat->row_of_base.end() && app_.cat->kind_of_row(row->second) == cm::Kind::MapTiles)
+            if (const std::string why = cm::map_pictures_status(); !why.empty()) note += (note.empty() ? "" : "  \xC2\xB7  ") + why;
+    }
+    images_->set_note(kImageSlot, note);
 }
 
 void PaneViewers::apply_palette(bool dark) { images_->set_dark(dark); }

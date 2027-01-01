@@ -1,0 +1,540 @@
+// Compare with my screenshot, in the Map window: a screenshot of the game beside our picture of the same place
+// (castlemist/ui/shell_map_compare.h; shell_map_compare.cpp). Everything goes through CompareUi, so the window
+// itself only places the parts.
+//
+// The native view would cover the pictures: the window gives it no room while they show. Only "Line up" shows
+// it, beside the game's picture.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { IconButton, ScrollThumb } from "widgets.slint";
+import { ToolButton, ToolSep } from "viewer.slint";
+
+export struct CompareRowItem {
+    title: string,
+    note: string,
+    current: bool,
+}
+
+export struct CompareState {
+    on: bool,
+    words: string,        // what it waits for, or what still loads
+    pair: int,            // the open pair's number, 0: none
+    title: string,
+    camera: string,
+    time: string,
+    sky: int,             // 0 day, 1 dusk, 2 night
+    has-dusk: bool,
+    nudged: bool,
+    line-up: string,
+    warning: string,
+    ready: bool,          // both pictures are there
+    can-save: bool,
+    saved: bool,
+    as-saved: bool,       // ours is the saved picture
+    aspect: float,        // of the pictures, width : height
+    scale: float,         // the game's picture is this many pixels wide
+}
+
+export struct CompareBoxItem {
+    there: bool,
+    game: string,
+    ours: string,
+    difference: string,
+    game-colour: color,
+    ours-colour: color,
+}
+
+export global CompareUi {
+    in property <CompareState> s;
+    in property <[CompareRowItem]> rows;
+    in property <[string]> nudges;       // right, up, ahead, turn, tilt, width, and the view angle
+    in property <bool> narrow;           // the window has little room
+    in property <string> folder;         // where the pairs are saved
+    in property <CompareBoxItem> measured;
+    in property <string> first-name: "Guild Wars 2";
+    in property <string> second-name: "Castlemist";
+    in property <bool> drag-pans;        // the left button moves the pictures and there is no box (Tools > Compare)
+    in property <image> game;
+    in property <image> ours;
+    in property <image> difference;
+
+    in-out property <int> view;          // 0 side by side, 1 wipe, 2 flip, 3 difference, 4 line up
+    in-out property <int> boost: 1;      // of the difference
+    in-out property <bool> list-open;
+    in-out property <bool> big-steps;
+    in-out property <bool> held;         // flip: the game's picture shows
+    in-out property <float> wipe: 0.5;
+
+    // What of the pictures shows: how large, and which point (0 to 1) is in the middle.
+    in-out property <float> zoom: 1;
+    in-out property <float> cx: 0.5;
+    in-out property <float> cy: 0.5;
+    // The measured box, 0 to 1.
+    in-out property <float> x0;
+    in-out property <float> y0;
+    in-out property <float> x1;
+    in-out property <float> y1;
+    // The pictures want the keyboard (Space).
+    in-out property <int> focus-ask;
+
+    callback toggled;
+    callback list-toggled;
+    callback ask-picture;
+    callback ask-folder;
+    callback pick(int);
+    callback remove(int);
+    callback close-pair;
+    callback save;
+    callback draw-again;
+    callback nudge(int, int);            // which, by how many steps
+    callback nudge-off;
+    callback pick-sky(int);
+    callback show-folder;
+
+    out property <bool> stills: root.s.pair != 0 && root.view != 4;
+    out property <bool> lining-up: root.s.pair != 0 && root.view == 4;
+    public function whole() { root.zoom = 1; root.cx = 0.5; root.cy = 0.5; }
+}
+
+component Bar inherits Rectangle {
+    height: 40px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        @children
+    }
+}
+
+component Outline inherits Rectangle {
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    width: row.preferred-width;
+    height: 28px;
+    row := HorizontalLayout { @children }
+}
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component Line inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// Shows the game's picture for as long as it is pressed.
+component HoldButton inherits Rectangle {
+    height: 28px;
+    width: label.preferred-width + 20px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: touch.pressed ? Theme.selected : touch.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: "Hold to see the game's picture";
+    label := Text { text: "Hold (or Space): the game's"; color: Theme.text; font-size: Theme.small; vertical-alignment: center; horizontal-alignment: center; }
+    touch := TouchArea {
+        property <bool> down: self.pressed;
+        changed down => { CompareUi.held = self.down; }
+    }
+}
+
+// Under the toolbar while the button is on.
+export component CompareRows inherits VerticalLayout {
+    Bar {
+        Caption { text: "Compare"; }
+        ToolButton {
+            text: "Pictures";
+            checked: CompareUi.list-open;
+            tip: "Show or hide the list of your pictures";
+            clicked => { CompareUi.list-toggled(); }
+        }
+        ToolSep { }
+        Line {
+            horizontal-stretch: 1;
+            text: (CompareUi.s.pair != 0 ? CompareUi.s.title + ". " : "") + CompareUi.s.words;
+        }
+        if CompareUi.s.as-saved : ToolButton { text: "Draw again"; tip: "Open the map and draw our picture anew"; clicked => { CompareUi.draw-again(); } }
+        if CompareUi.s.pair != 0 : ToolButton {
+            text: CompareUi.s.saved ? "Saved" : "Save";
+            enabled: CompareUi.s.can-save;
+            tip: "Save both pictures and the camera";
+            clicked => { CompareUi.save(); }
+        }
+        if CompareUi.s.pair != 0 : ToolButton { text: "Close"; tip: "Back to the map"; clicked => { CompareUi.close-pair(); } }
+        ToolSep { }
+        ToolButton { text: "Open a picture\u{2026}"; tip: "Open an older screenshot"; clicked => { CompareUi.ask-picture(); } }
+        ToolButton { text: "Screenshot folder\u{2026}"; tip: "Pick the folder the game saves its screenshots in"; clicked => { CompareUi.ask-folder(); } }
+    }
+    if CompareUi.s.pair != 0 : Bar {
+        Outline {
+            for label[k] in ["Side by side", "Wipe", "Flip", "Difference", "Line up"] : ToolButton {
+                text: label;
+                checked: CompareUi.view == k;
+                tip: k == 4 ? "Fly the map beside the game's picture" : label;
+                clicked => { CompareUi.view = k; CompareUi.focus-ask += 1; }
+            }
+        }
+        if CompareUi.view == 2 : HoldButton { }
+        if CompareUi.view == 3 : Outline {
+            for by in [1, 4] : ToolButton {
+                text: "\u{00D7}" + by;
+                checked: CompareUi.boost == by;
+                tip: by == 1 ? "The difference as it is" : "The difference four times as bright";
+                clicked => { CompareUi.boost = by; }
+            }
+        }
+        ToolSep { }
+        Caption { text: "Sky"; }
+        Outline {
+            for label[k] in ["Day", "Dusk", "Night"] : Rectangle {
+                width: k == 1 && !CompareUi.s.has-dusk ? 0px : sky.width;
+                clip: true;
+                sky := ToolButton {
+                    text: label;
+                    checked: CompareUi.s.sky == k;
+                    clicked => { CompareUi.pick-sky(k); }
+                }
+            }
+        }
+        Line { horizontal-stretch: 1; text: CompareUi.s.time; color: Theme.muted; }
+    }
+    if CompareUi.s.pair != 0 : Bar {
+        if !CompareUi.narrow : Caption { text: "Nudge"; }
+        ToolButton { text: "Back to start"; enabled: CompareUi.s.nudged; clicked => { CompareUi.nudge-off(); } }
+        ToolButton { text: "Big steps"; checked: CompareUi.big-steps; tip: "Ten times as far with each click"; clicked => { CompareUi.big-steps = !CompareUi.big-steps; } }
+        ToolSep { }
+        for label[k] in ["Right", "Up", "Ahead", "Turn", "Tilt", "Width"] : HorizontalLayout {
+            spacing: 1px;
+            Text { text: label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            ToolButton { text: "\u{2212}"; tip: label + ", less"; clicked => { CompareUi.nudge(k, -1); } }
+            Text {
+                width: CompareUi.narrow ? 36px : 50px;
+                text: CompareUi.nudges[k];
+                color: Theme.text;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ToolButton { text: "+"; tip: label + ", more"; clicked => { CompareUi.nudge(k, 1); } }
+        }
+        if !CompareUi.narrow : Text { text: CompareUi.nudges[6]; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+// Under the pictures: how sure the camera is, how well they line up, and what the box shows.
+export component CompareNotes inherits Rectangle {
+    height: 76px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        Line { height: 20px; text: CompareUi.s.camera + "  " + CompareUi.s.line-up; }
+        Line { height: 20px; visible: CompareUi.s.warning != ""; text: CompareUi.s.warning; color: Theme.warning; }
+        HorizontalLayout {
+            height: 20px;
+            spacing: 8px;
+            if !CompareUi.measured.there : Line {
+                horizontal-stretch: 1;
+                color: Theme.muted;
+                text: CompareUi.view == 4 ? "Fly the right side. Width sets how much it shows." : "Drag a box on the picture to measure its color.";
+            }
+            if CompareUi.measured.there : HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                VerticalLayout { alignment: center; Rectangle { width: 26px; height: 16px; border-radius: 3px; background: CompareUi.measured.game-colour; } }
+                Line { text: "Game: " + CompareUi.measured.game; }
+                VerticalLayout { alignment: center; Rectangle { width: 26px; height: 16px; border-radius: 3px; background: CompareUi.measured.ours-colour; } }
+                Line { text: "Ours: " + CompareUi.measured.ours; }
+                Line { horizontal-stretch: 1; text: "Difference: " + CompareUi.measured.difference; }
+            }
+        }
+    }
+}
+
+// One picture's place; `over` covers its left part in the wipe.
+export component CompareCell inherits Rectangle {
+    in property <image> source;
+    in property <image> over;
+    in property <length> over-w;
+    in property <string> label;
+    in property <string> over-label;
+    in property <string> empty;          // said when there is no picture
+    property <float> aspect: max(0.01, CompareUi.s.aspect);
+    property <length> fit-w: min(self.width, self.height * self.aspect);
+    property <length> iw: self.fit-w * CompareUi.zoom;
+    property <length> ih: self.iw / self.aspect;
+    property <length> ix: self.width / 2 - CompareUi.cx * self.iw;
+    property <length> iy: self.height / 2 - CompareUi.cy * self.ih;
+    property <bool> dots: self.iw / 1px > CompareUi.s.scale * 1.5;   // each of the picture's pixels to see
+    property <bool> boxing;
+    property <bool> panning;
+    property <length> from-x;
+    property <length> from-y;
+    property <float> from-cx;
+    property <float> from-cy;
+    clip: true;
+    background: #000000;
+
+    function part-x(x: length) -> float { return clamp((x - root.ix) / root.iw, 0, 1); }
+    function part-y(y: length) -> float { return clamp((y - root.iy) / root.ih, 0, 1); }
+
+    Image {
+        x: root.ix;
+        y: root.iy;
+        width: root.iw;
+        height: root.ih;
+        source: root.source;
+        image-fit: fill;
+        image-rendering: root.dots ? pixelated : smooth;
+    }
+    if root.over-w > 0px : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.over-w;
+        height: root.height;
+        clip: true;
+        background: #000000;
+        Image {
+            x: root.ix;
+            y: root.iy;
+            width: root.iw;
+            height: root.ih;
+            source: root.over;
+            image-fit: fill;
+            image-rendering: root.dots ? pixelated : smooth;
+        }
+    }
+    if root.empty != "" : Text {
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.empty;
+        color: #9aa1b2;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if CompareUi.x0 != CompareUi.x1 && CompareUi.y0 != CompareUi.y1 : Rectangle {
+        x: root.ix + min(CompareUi.x0, CompareUi.x1) * root.iw;
+        y: root.iy + min(CompareUi.y0, CompareUi.y1) * root.ih;
+        width: abs(CompareUi.x1 - CompareUi.x0) * root.iw;
+        height: abs(CompareUi.y1 - CompareUi.y0) * root.ih;
+        border-width: 1px;
+        border-color: #ffffff;
+        Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-width: 1px; border-color: #000000; }
+    }
+    if root.label != "" : Rectangle {
+        x: root.over-label != "" ? parent.width - self.width - 8px : 8px;
+        y: 8px;
+        width: name.preferred-width + 14px;
+        height: 22px;
+        border-radius: 4px;
+        background: #000000a0;
+        name := Text { text: root.label; color: #e6e8ee; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    if root.over-label != "" : Rectangle {
+        x: 8px;
+        y: 8px;
+        width: over-name.preferred-width + 14px;
+        height: 22px;
+        border-radius: 4px;
+        background: #000000a0;
+        over-name := Text { text: root.over-label; color: #e6e8ee; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    touch := TouchArea {
+        mouse-cursor: root.panning ? MouseCursor.grabbing : CompareUi.drag-pans ? MouseCursor.grab : MouseCursor.crosshair;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                CompareUi.focus-ask += 1;
+                if e.button == PointerEventButton.left && !CompareUi.drag-pans && !root.panning {
+                    root.boxing = true;
+                    CompareUi.x0 = root.part-x(self.mouse-x);
+                    CompareUi.y0 = root.part-y(self.mouse-y);
+                    CompareUi.x1 = CompareUi.x0;
+                    CompareUi.y1 = CompareUi.y0;
+                } else if (CompareUi.drag-pans || e.button != PointerEventButton.left) && !root.boxing {
+                    root.panning = true;
+                    root.from-x = self.mouse-x;
+                    root.from-y = self.mouse-y;
+                    root.from-cx = CompareUi.cx;
+                    root.from-cy = CompareUi.cy;
+                }
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                root.boxing = false;
+                root.panning = false;
+            } else if e.kind == PointerEventKind.move {
+                if root.boxing {
+                    CompareUi.x1 = root.part-x(self.mouse-x);
+                    CompareUi.y1 = root.part-y(self.mouse-y);
+                }
+                if root.panning {
+                    CompareUi.cx = clamp(root.from-cx - (self.mouse-x - root.from-x) / root.iw, 0, 1);
+                    CompareUi.cy = clamp(root.from-cy - (self.mouse-y - root.from-y) / root.ih, 0, 1);
+                }
+            }
+        }
+        double-clicked => { CompareUi.whole(); }
+        scroll-event(e) => {
+            // The point under the pointer stays there.
+            if e.delta-y != 0 {
+                root.from-cx = (self.mouse-x - root.ix) / root.iw;
+                root.from-cy = (self.mouse-y - root.iy) / root.ih;
+                CompareUi.zoom = clamp(CompareUi.zoom * (e.delta-y > 0 ? 1.25 : 0.8), 1, 40);
+                if CompareUi.zoom < 1.01 {
+                    CompareUi.whole();
+                } else {
+                    CompareUi.cx = clamp(root.from-cx - (self.mouse-x - root.width / 2) / root.iw, 0, 1);
+                    CompareUi.cy = clamp(root.from-cy - (self.mouse-y - root.height / 2) / root.ih, 0, 1);
+                }
+            }
+            accept
+        }
+    }
+}
+
+// The two pictures, over the place of the map's view.
+export component ComparePictures inherits Rectangle {
+    background: #000000;
+    property <string> waiting: CompareUi.s.ready ? "" : CompareUi.s.words;
+    property <int> focus-ask: CompareUi.focus-ask;
+    changed focus-ask => { keys.focus(); }
+    init => { keys.focus(); }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Space { CompareUi.held = true; return accept; }
+            reject
+        }
+        key-released(e) => {
+            if e.text == Key.Space { CompareUi.held = false; return accept; }
+            reject
+        }
+        property <bool> mine: self.has-focus;
+        changed mine => { if !self.mine { CompareUi.held = false; } }
+    }
+
+    if CompareUi.view == 0 : HorizontalLayout {
+        spacing: 4px;
+        CompareCell { horizontal-stretch: 1; preferred-width: 0px; source: CompareUi.game; label: CompareUi.first-name; }
+        CompareCell { horizontal-stretch: 1; preferred-width: 0px; source: CompareUi.ours; label: CompareUi.second-name; empty: root.waiting; }
+    }
+    if CompareUi.view == 1 : CompareCell {
+        source: CompareUi.ours;
+        over: CompareUi.game;
+        over-w: self.width * CompareUi.wipe;
+        label: CompareUi.second-name;
+        over-label: CompareUi.first-name;
+    }
+    if CompareUi.view == 1 : Rectangle {
+        x: parent.width * CompareUi.wipe - self.width / 2;
+        width: 24px;
+        height: parent.height;
+        Rectangle { x: 11px; width: 2px; background: #ffffff; }
+        Rectangle { x: 4px; width: 16px; height: 36px; border-radius: 8px; background: #ffffff; Text { text: "\u{2194}"; color: #000000; horizontal-alignment: center; vertical-alignment: center; } }
+        wiper := TouchArea {
+            mouse-cursor: MouseCursor.ew-resize;
+            moved => { CompareUi.wipe = clamp(CompareUi.wipe + (self.mouse-x - self.pressed-x) / root.width, 0, 1); }
+        }
+    }
+    if CompareUi.view == 2 : CompareCell {
+        source: CompareUi.held ? CompareUi.game : CompareUi.ours;
+        label: CompareUi.held ? CompareUi.first-name : CompareUi.second-name;
+        empty: CompareUi.held ? "" : root.waiting;
+    }
+    if CompareUi.view == 3 : CompareCell {
+        source: CompareUi.difference;
+        label: CompareUi.boost == 1 ? "Difference" : "Difference, \u{00D7}" + CompareUi.boost;
+        empty: root.waiting;
+    }
+}
+
+// The list, left of the pictures.
+export component ComparePanel inherits Rectangle {
+    background: Theme.panel;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Your pictures";
+                for r[i] in CompareUi.rows : Rectangle {
+                    height: 44px;
+                    background: r.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.title + ", " + r.note;
+                    accessible-item-selected: r.current;
+                    accessible-item-index: i;
+                    accessible-action-default => { CompareUi.pick(i); }
+                    touch := TouchArea { clicked => { CompareUi.pick(i); } }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: r.title; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                            Text { text: r.note; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton { glyph: Glyph.dismiss; tip: "Remove this pair. Saved files go to the recycle bin."; clicked => { CompareUi.remove(i); } }
+                        }
+                    }
+                }
+            }
+            if CompareUi.rows.length == 0 : Text {
+                x: 16px;
+                width: parent.width - 32px;
+                text: "Your pictures show here.";
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+            Text { text: "Saved pairs are kept in"; color: Theme.muted; font-size: Theme.small; }
+            Text { text: CompareUi.folder; color: Theme.text; font-size: Theme.small; wrap: char-wrap; }
+            HorizontalLayout {
+                alignment: start;
+                ToolButton { text: "Open folder"; clicked => { CompareUi.show-folder(); } }
+            }
+        }
+    }
+}

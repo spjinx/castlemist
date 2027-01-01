@@ -24,7 +24,7 @@ using namespace map_shadow_fixture;
 std::vector<Tile> four_tiles() {
     std::vector<uint16_t> a(16), b(16);
     for (int i = 0; i < 16; ++i) a[i] = static_cast<uint16_t>(i * 4096);   // 0 .. 61440
-    a[5] = 65534;    // clear
+    a[5] = 65534;    // the far end of the tile's own range
     a[6] = 65535;    // outside
     a[7] = 100;      // back down: the running sum wraps
     for (int i = 0; i < 16; ++i) b[i] = static_cast<uint16_t>(65533 - i);
@@ -73,19 +73,20 @@ CM_TEST(format_map_shadow, a_good_file_reads_and_decodes_at_both_pointer_sizes) 
             CHECK_EQ(im.kind[at(7, 3)], fmt::kShadowOpen);
             // Tile 2 (bottom left): codes i * 4096 over 0.5 .. 0.75, with the two special codes.
             CHECK_EQ(im.depth[at(0, 4)], 0.5f);
-            CHECK_NEAR(im.depth[at(1, 4)], 0.5f + 0.25f * 4096.0f / 65535.0f, 1e-6f);
-            CHECK_NEAR(im.depth[at(3, 7)], 0.5f + 0.25f * 61440.0f / 65535.0f, 1e-6f);
-            CHECK_EQ(im.kind[at(1, 5)], fmt::kShadowOpen);
+            CHECK_NEAR(im.depth[at(1, 4)], 0.5f + 0.25f * 4096.0f / 65534.0f, 1e-6f);
+            CHECK_NEAR(im.depth[at(3, 7)], 0.5f + 0.25f * 61440.0f / 65534.0f, 1e-6f);
+            CHECK_EQ(im.kind[at(1, 5)], fmt::kShadowDepth);
+            CHECK_EQ(im.depth[at(1, 5)], 0.75f);
             CHECK_EQ(im.kind[at(2, 5)], fmt::kShadowOutside);
             CHECK_EQ(im.kind[at(3, 5)], fmt::kShadowDepth);
-            CHECK_NEAR(im.depth[at(3, 5)], 0.5f + 0.25f * 100.0f / 65535.0f, 1e-6f);
+            CHECK_NEAR(im.depth[at(3, 5)], 0.5f + 0.25f * 100.0f / 65534.0f, 1e-6f);
             // Tile 3 (bottom right): the top ordinary code.
-            CHECK_NEAR(im.depth[at(4, 4)], 65533.0f / 65535.0f, 1e-6f);
-            CHECK_EQ(im.counts[fmt::kShadowDepth], size_t{16 + 14 + 16});
-            CHECK_EQ(im.counts[fmt::kShadowOpen], size_t{16 + 1});
+            CHECK_NEAR(im.depth[at(4, 4)], 65533.0f / 65534.0f, 1e-6f);
+            CHECK_EQ(im.counts[fmt::kShadowDepth], size_t{16 + 15 + 16});
+            CHECK_EQ(im.counts[fmt::kShadowOpen], size_t{16});
             CHECK_EQ(im.counts[fmt::kShadowOutside], size_t{1});
             CHECK_EQ(im.depth_min, 0.25f);
-            CHECK_NEAR(im.depth_max, 65533.0f / 65535.0f, 1e-6f);
+            CHECK_NEAR(im.depth_max, 65533.0f / 65534.0f, 1e-6f);
 
             const std::vector<uint8_t> rgba = fmt::map_shadow_rgba(im);
             CHECK_EQ(rgba.size(), size_t{8 * 8 * 4});
@@ -96,6 +97,37 @@ CM_TEST(format_map_shadow, a_good_file_reads_and_decodes_at_both_pointer_sizes) 
             CHECK_EQ(rgba[at(2, 5) * 4 + 3], 0);      // so is outside
         }
     }
+}
+
+CM_TEST(format_map_shadow, the_depths_for_drawing_are_the_clients) {
+    std::vector<Tile> tiles = four_tiles();
+    tiles[1].mode = 0;
+    tiles[1].raw = {0, 0, 0, 0};
+    const ShadowBytes f(8, 1, 8, 8, 4, 4, tiles);
+    const fmt::MapShadow s = fmt::read_map_shadow(f.bytes.data(), f.bytes.size());
+    const fmt::MapShadowDepths d = fmt::decode_map_shadow_depths(f.bytes.data(), f.bytes.size(), s);
+    CHECK(d.ok());
+    CHECK_EQ(d.width, 8u);
+    CHECK_EQ(d.height, 8u);
+    const auto at = [&](int x, int y) { return static_cast<int>(d.depth[static_cast<size_t>(y) * 8 + x]); };
+    CHECK_EQ(at(3, 3), 16384);                                  // flat 0.25
+    CHECK_EQ(at(4, 0), 0);                                      // a flat 0.0 stays 0
+    CHECK_EQ(at(0, 4), 32768);                                  // code 0: the range's near end, 0.5
+    CHECK_EQ(at(1, 5), 49151);                                  // 65534: its far end, 0.75
+    CHECK_EQ(at(2, 5), 65535);                                  // 65535: nothing there, the far end of the box
+    CHECK_NEAR(at(4, 4), 65533.0 / 65534.0 * 65535.0, 1.0);
+
+    int asked = 0;
+    const fmt::MapShadowDepths stopped = fmt::decode_map_shadow_depths(f.bytes.data(), f.bytes.size(), s, [&] { ++asked; return true; });
+    CHECK_FALSE(stopped.ok());
+    CHECK_EQ(asked, 1);
+    CHECK(stopped.depth.empty());
+    fmt::MapShadow bad = s;
+    bad.columns = 3;
+    CHECK_FALSE(fmt::decode_map_shadow_depths(f.bytes.data(), f.bytes.size(), bad).ok());
+    bad = s;
+    bad.tiles[2].size = 3;   // cut off
+    CHECK_FALSE(fmt::decode_map_shadow_depths(f.bytes.data(), f.bytes.size(), bad).ok());
 }
 
 CM_TEST(format_map_shadow, a_flat_tile_of_zero_is_a_hole) {

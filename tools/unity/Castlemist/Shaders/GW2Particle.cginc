@@ -10,8 +10,8 @@
 //              flipbook's next frame), TEXCOORD1 = (AnimBlend, StableRandom.xyz). GW2 uv1..uv3:
 //              the flipbook shaders read uv1 as the next frame and uv2.x as the frame blend; the
 //              fire and flow shaders read uv1 / uv2.x / uv3 as per-particle phases, given here the
-//              stable per-particle randoms (rand.xy, rand.z, rand.yz; UNPROVEN: GrCloud's vertex
-//              fill not read). _MainTex_ST (the cloud's texCoordRect) maps every UV, as GW2's
+//              stable per-particle randoms (rand.xy, rand.z, rand.yz). In GW2 the emitter's flag
+//              decides: 0x100000 random, 0x8 next frame, else the same as uv0 (gw2-proofs-materials.md). _MainTex_ST (the cloud's texCoordRect) maps every UV, as GW2's
 //              CPU-built vertices carry the rect
 //   soft       smoothstep01(saturate((scene depth - depth) / D)), D = depfade / depdist, else the
 //              shaders' literal 17 GW2 units (_DepDist, Unity units; _SoftFade 0 when D is 0)
@@ -490,7 +490,7 @@ half4 fragParticle(v2fP i) : SV_Target
         if (_PtcSoftPert > 3.5)
         {
             // census batch 04 (ps read 2026-11-07): 1009506 (4) / 1111966 (5): one tap at g + (perturb((g + t pscroll) pscale).rg x 2 - 1)
-            // perturb, x vc; the mask (_MaskTex) at uv1 maskscl (read at uv0 here: uv1 is rand.xy on a billboard, UNPROVEN). 4: a = soft
+            // perturb, x vc; the mask (_MaskTex) at uv1 maskscl (read at uv0 here; the emitter's flag decides, see gw2-proofs-materials.md). 4: a = soft
             // mask.r T.a, out (2 T a, a); 5: out (soft mask.rgb T.a 2 T, 0)
             float2 g4 = CM_FireG(i.uv01.xy);
             float2 p4 = CM_FIRE_TEX(_PerturbTex, (g4 + t * _PtcPertSpeed.xy) * _PtcPertSpeed.zw).rg * 2 - 1;
@@ -546,13 +546,10 @@ half4 fragParticle(v2fP i) : SV_Target
         }
         else if (_PtcSub > 0.5 && _PtcSub < 2.5)
         {
-            // 1861654 / 2212563 (1), 2056070 (2): h = smooth01(sat((|z| - 1) / 23)), 57320's height fade (the particle's height above the effect's
-            // origin here, UNPROVEN). 1: out (A0 dye(2 A0 T vc), A0 T.a) soft h; 2: out (dye(h soft 2 A0 T vc), h soft A0 T.a); the lum gate on T
-            float hh = abs(i.worldPos.y - mul(unity_ObjectToWorld, float4(0, 0, 0, 1)).y) / max(_UnityScale, 1e-6);
-            half h = CM_Smooth01(saturate((hh - 1) / 23));
+            // 1861654 / 2212563 (1), 2056070 (2): h = smooth01(sat((|z| - 1) / 23)), 57320's fade at the map's zero height (z the world's): 1 here. 1: out (A0 dye(2 A0 T vc), A0 T.a) soft h; 2: out (dye(h soft 2 A0 T vc), h soft A0 T.a); the lum gate on T
             half3 x0 = c.rgb * vc.rgb * x2;
-            if (_PtcSub < 1.5) o = half4(CM_PtcDye(i, A0 * x0, c.rgb) * A0, A0 * c.a) * soft * h;
-            else o = half4(CM_PtcDye(i, h * soft * A0 * x0, c.rgb), h * soft * A0 * c.a);
+            if (_PtcSub < 1.5) o = half4(CM_PtcDye(i, A0 * x0, c.rgb) * A0, A0 * c.a) * soft;
+            else o = half4(CM_PtcDye(i, soft * A0 * x0, c.rgb), soft * A0 * c.a);
         }
         else if (_PtcSub > 2.5 && _PtcSub < 3.5)
         {
@@ -678,7 +675,7 @@ half4 fragParticle(v2fP i) : SV_Target
             if (_PtcSub > 2.5 && _PtcSub < 3.5)
             {
                 // 1761757: rgb x 2 |n|^glowpow glow, n = noise (_MaskTex .r) at uv1 scalen + the flow offset flown (_CxA: flown, scalen,
-                // glowpow, glow); uv1 = rand.xy here (UNPROVEN stream). GW2 draws it unfogged
+                // glowpow, glow); uv1 = rand.xy here (the emitter's flag decides, see gw2-proofs-materials.md). GW2 draws it unfogged
                 half n = CM_FIRE_TEX(_MaskTex, i.uv01.zw * _CxA.y + f * k * _CxA.x).r;
                 half gk = 2 * pow(abs(n), _CxA.z) * _CxA.w;
                 o.rgb *= IsGammaSpace() ? gk : pow(max(gk, 0), 2.2);
@@ -1184,7 +1181,7 @@ half4 fragParticle(v2fP i) : SV_Target
                 // _CxA uvscrol, _CxB (nrmamt, modx, envamt)
                 float3 nb = (CM_FIRE_TEX(_BumpMap, g0 * _CxA.xy + t * _CxA.zw).rgb * 2 - float3(1, 1, 2)) * _CxB.x + float3(0, 0, 1);
                 nb = normalize(nb);
-                float3 N1 = normalize(nb.x * UNITY_MATRIX_V[0].xyz - nb.y * UNITY_MATRIX_V[1].xyz + nb.z * UNITY_MATRIX_V[2].xyz);   // family 19's frame (UNPROVEN)
+                float3 N1 = normalize(nb.x * UNITY_MATRIX_V[0].xyz - nb.y * UNITY_MATRIX_V[1].xyz + nb.z * UNITY_MATRIX_V[2].xyz);   // family 19's frame
                 float3 V1 = normalize(_WorldSpaceCameraPos - i.worldPos);
                 float3 R1 = reflect(-V1, N1);
                 half3 E1;
@@ -1219,7 +1216,7 @@ half4 fragParticle(v2fP i) : SV_Target
             half3 tn = IsGammaSpace() ? T.rgb : LinearToGammaSpace(max(T.rgb, 0));             // a normal map on the baseColor role: raw back
             float3 n = tn * 2 - 1;
             n = n / max(length(n), 1e-5);
-            float3 N = normalize(n.x * UNITY_MATRIX_V[0].xyz - n.y * UNITY_MATRIX_V[1].xyz + n.z * UNITY_MATRIX_V[2].xyz);   // family 19's frame (UNPROVEN signs)
+            float3 N = normalize(n.x * UNITY_MATRIX_V[0].xyz - n.y * UNITY_MATRIX_V[1].xyz + n.z * UNITY_MATRIX_V[2].xyz);   // family 19's frame: tangent right, bitangent down, normal to the viewer
             half l = CM_Smooth01(saturate((dot(float3(0.2357, 0.9428, 0.2357), N) + 1.5) * 0.5));        // GW2 (0.2357, 0.2357, -0.9428), z down
             float3 nz = CM_FIRE_TEX(_LayerTex, dw.xz * _PtcPert.xy + t * _PtcPert.zw).rgb;     // height noise (Data): objPos pixeluv + t pixlspd
             float3 N2 = N + _PtcColor.xyz * nz;                                                // nrmoff
@@ -1270,7 +1267,7 @@ half4 fragParticle(v2fP i) : SV_Target
             half A = CM_Smooth01(saturate(((s * T.a + s * vc.a) * e - s) / max(1 - s, 1e-4)));
             clip(A - _Cutoff);                                                                   // 0.5
             half3 nr = CM_TEX(_LayerTex, i.uv01.xy).rgb;                                         // t1, the "normal" extra (Data, raw)
-            float3 Xw = UNITY_MATRIX_V[0].xyz, Yw = -UNITY_MATRIX_V[1].xyz, Zw = UNITY_MATRIX_V[2].xyz;   // the billboard frame (family 19's, UNPROVEN)
+            float3 Xw = UNITY_MATRIX_V[0].xyz, Yw = -UNITY_MATRIX_V[1].xyz, Zw = UNITY_MATRIX_V[2].xyz;   // the billboard frame (family 19's)
             float3 a1 = nr / max(length(nr), 1e-5);                                              // GW2 normalizes the raw rgb here (no x 2 - 1)
             float3 N1 = normalize(a1.x * Xw + a1.y * Yw + a1.z * Zw);
             float3 vu = mul(UNITY_MATRIX_V, float4(i.worldPos, 1)).xyz;
@@ -1440,14 +1437,14 @@ half4 fragParticle(v2fP i) : SV_Target
             half3 R = CM_FIRE_TEX(_AddTex, max(saturate(P.a + 0.384615 * P.a * (H.rg - 1)), 0.01)).rgb;   // t3 heat ramp
             K *= 0.5 + 0.5 * R;
             half3 O = lerp(dot(R, half3(0.3, 0.59, 0.11)).xxx, A * (H + 1), _PtcMlt.x);             // opblend
-            // GW2's frame: x along the tangent, y along the bitangent, z the particle normal; mapped as family 19 (UNPROVEN signs)
+            // GW2's frame: x along the tangent, y along the bitangent, z the particle normal; mapped as family 19
             float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz - nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);
             float3 Ld = _WorldSpaceLightPos0.xyz;
             Ld = dot(Ld, Ld) > 1e-8 ? normalize(Ld) : float3(0, 1, 0);
             half3 sun = IsGammaSpace() ? _LightColor0.rgb : LinearToGammaSpace(max(_LightColor0.rgb, 0));
             half3 amb = max(ShadeSH9(float4(N, 1)), 0);
             amb = IsGammaSpace() ? amb : LinearToGammaSpace(amb);
-            half3 L = amb + sun * saturate(dot(N, Ld));                                             // shSun.w taken as 0 (UNPROVEN, as mode 10)
+            half3 L = amb + sun * saturate(dot(N, Ld));                                             // shSun.w is 0 in the standard mode
             half3 Cf = K * L + R;
             o = half4((IsGammaSpace() ? Cf : GammaToLinearSpace(max(Cf, 0))) * O * soft, O.x * soft);
         }
@@ -1580,7 +1577,7 @@ half4 fragParticle(v2fP i) : SV_Target
         else if (_PtcShader < 122.5)
         {
             // 122 (batch 04): 1764984: family 10 straight with the step source mask(g.yx).r (_MaskTex, transposed) and the deptest band
-            // (_PtcEdge: soft is the band); rgb = T(uv1 uvscale) vc (uv1 read as uv0 here, UNPROVEN); a = step x vc.r fadedif band
+            // (_PtcEdge: soft is the band); rgb = T(uv1 uvscale) vc (uv1 read as uv0 here; the emitter's flag decides); a = step x vc.r fadedif band
             float s = _StepMin;
             half M = CM_FIRE_TEX(_MaskTex, g0.yx).r;
             half a = CM_Smooth01(saturate((s * M + s * vc.a - s) / max(1 - s, 1e-4))) * vcG.r * _AlphaScale * soft;
@@ -1591,7 +1588,7 @@ half4 fragParticle(v2fP i) : SV_Target
         {
             // 123 (batch 04): 831279 motion blur: T scrolled + perturbed, stepped by vc.a; B = a 4-tap motion-blurred scroll of t2 (_LayerTex .r);
             // C = lerp(texblow, texbhi, B); rgb = 2 vc (2 X remaphi + sat(1 - 2 X) remaplo), X = T C; a = A C.a remaphi.w soft. The
-            // perturb's uv1 read as uv0 (UNPROVEN). _PtcRot (texausc, texavsc, texau, texav), _PtcRotB (texbusc, texbvsc, texbu, texbv),
+            // perturb's uv1 read as uv0 (the emitter's flag decides). _PtcRot (texausc, texavsc, texau, texav), _PtcRotB (texbusc, texbvsc, texbu, texbv),
             // _PtcPertSpeed.xy (ptrbu, ptrbv), _PtcPert (difptrb, mblur), _CxA texblow, _CxB texbhi, _PtcGlowA remaphi, _PtcGlowB remaplo
             float2 p = CM_FIRE_TEX(_PerturbTex, g0 + t * _PtcPertSpeed.xy).rg * 2 - 1;
             float2 ua = g0 * _PtcRot.xy + t * _PtcRot.zw + p * _PtcPert.x;
@@ -1609,7 +1606,7 @@ half4 fragParticle(v2fP i) : SV_Target
         }
         else if (_PtcShader < 124.5)
         {
-            // 124 (batch 04): 2490763 flash: T at g + perturb(uv1 pscale) perturb (uv1 read as uv0, UNPROVEN); F = the flash strip (_MaskTex)
+            // 124 (batch 04): 2490763 flash: T at g + perturb(uv1 pscale) perturb (uv1 read as uv0; the emitter's flag decides); F = the flash strip (_MaskTex)
             // at (t flashs, v); out (F vc.a 2 T vc, F.r T.a vc.a diffade). _PtcPert (perturb, pscale), _PtcRot.x flashs
             float2 gp = g0 + (CM_FIRE_TEX(_PerturbTex, g0 * _PtcPert.y).rg * 2 - 1) * _PtcPert.x;
             half4 T = UNITY_SAMPLE_TEX2D(_MainTex, float2(gp.x, 1 - gp.y));
@@ -1662,7 +1659,7 @@ half4 fragParticle(v2fP i) : SV_Target
         else if (_PtcShader < 127.5)
         {
             // 127 (batch 11): PaletteGlow (One / InvSrcAlpha, no fog): _PtcSub 0 = 2127072 (glow), 1 = 2179217 (dye). q = uvsstg.z g + frac(t uvsstg.xy),
-            // P = pert(perturb(q)); dUV = g + P difptrb (uv1 read as uv0, UNPROVEN). 0: m = sstep(mask(q + g + P masptrb).r; msmin, msmax); a0 = m
+            // P = pert(perturb(q)); dUV = g + P difptrb (uv1 read as uv0; the emitter's flag decides). 0: m = sstep(mask(q + g + P masptrb).r; msmin, msmax); a0 = m
             // alpha(dUV).r diffade; C = palette + glow(dUV) glofade. 1: M = mask(..).r, E = colour(dUV); d = sstep(M; dyemin, dyemax), e = sstep(E;
             // dyemine, dyemaxe); col = lerp(Ca, Cb, d) + 4 d e Cb nglowin, Cb = min(max(max(Pb, 0.001), highcol), 1); a0 = E.r sstep(M; msmin, msmax)
             // diffade. s = sstep(a0; stepmin, stepmax) soft; out s (C a0, a0). Pa = _FireDye, Pb = _CxG (testdye folded in by the importer).
@@ -1860,7 +1857,7 @@ half4 fragParticle(v2fP i) : SV_Target
         float2 nn = UnpackNormalmapRGorAG(CM_FIRE_TEX(_LayerTex, g)).xy;   // the "normal" role: a NormalMap import
         float3 nt = float3(nn, sqrt(max(1 - dot(nn, nn), 0)));
         float3 V = UNITY_MATRIX_V[2].xyz;          // toward the camera (view +Z in world)
-        // GW2 frame: x along the sprite's u (right), y along its v (GW2 v runs down); UNPROVEN signs: flip y if the light reads upside down
+        // GW2 frame: x along the sprite's u (right), y along its v (GW2 v runs down the sprite), z to the viewer
         float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz - nt.y * UNITY_MATRIX_V[1].xyz + nt.z * V);
         float3 L = _WorldSpaceLightPos0.xyz;
         L = dot(L, L) > 1e-8 ? normalize(L) : float3(0, 1, 0);
@@ -1942,7 +1939,7 @@ half4 fragParticle(v2fP i) : SV_Target
             if (_FrameBlend > 0.5 && i.frameB.z > 0) nr = lerp(nr, CM_TEX(_LayerTex, i.frameB.xy), i.frameB.z);   // GW2 blends the raw rg
             float2 nn = UnpackNormalmapRGorAG(nr).xy;                                       // the "normal" role (a NormalMap import)
             float3 nt = normalize(float3(nn, sqrt(max(1 - dot(nn, nn), 0))));
-            // GW2 frame: x along the sprite's u, y along its v (down); the export flips green, so nt.y = -raw y and raw_y (-up) = nt.y up (UNPROVEN)
+            // GW2 frame: x along the sprite's u, y along its v (down); the export flips green, so nt.y = -raw y and raw_y (-up) = nt.y up
             float3 N = nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz;
             half r = saturate(-N.y / max(length(N), 1e-5));                               // GW2's N.z: z points down
             half3 L0 = CM_Smooth01(1 - r) + _PtcColor.rgb;                                // ambcol
@@ -1959,10 +1956,10 @@ half4 fragParticle(v2fP i) : SV_Target
             half er = vc.a - saturate(1 - vcG.r * (nz + 1));
             half a = CM_Smooth01(saturate((s * c.a + s * er - s) / max(1 - s, 1e-4))) * soft;
             clip(a - _Cutoff);
-            float3 n = UNITY_MATRIX_V[2].xyz;                                                    // toward the camera (UNPROVEN sign, as mode 2)
+            float3 n = UNITY_MATRIX_V[2].xyz;                                                    // toward the camera (GW2 leans the corners out: a dome, see gw2-proofs-materials.md)
             half3 amb = max(ShadeSH9(float4(n, 1)), 0);
             amb = IsGammaSpace() ? amb : LinearToGammaSpace(amb);
-            half3 Lt = sun * saturate(dot(n, Ld)) + amb;                                         // shSun.w taken as 0 (UNPROVEN)
+            half3 Lt = sun * saturate(dot(n, Ld)) + amb;                                         // shSun.w is 0 in the standard mode
             half3 em = CM_FIRE_TEX(_LayerTex, g0).rgb;
             if (!IsGammaSpace()) em = LinearToGammaSpace(max(em, 0));
             half3 E = CM_FIRE_TEX(_MaskTex, g0 + _PtcPert.xy).rgb * em;                          // upan, vpan
@@ -1999,7 +1996,7 @@ half4 fragParticle(v2fP i) : SV_Target
             float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);   // as mode 8
             half3 amb = max(ShadeSH9(float4(N, 1)), 0);
             amb = IsGammaSpace() ? amb : LinearToGammaSpace(amb);
-            half3 Lt = amb + sun * saturate(dot(N, Ld));                                     // shSun.w taken as 0 (UNPROVEN, as mode 10)
+            half3 Lt = amb + sun * saturate(dot(N, Ld));                                     // shSun.w is 0 in the standard mode
             float3 V = normalize(_WorldSpaceCameraPos - i.worldPos);
             float3 H = normalize(V + Ld);
             half3 C = 2 * c.rgb * vcG.rgb;
@@ -2030,7 +2027,7 @@ half4 fragParticle(v2fP i) : SV_Target
             // sun sat(N.L) + SH(N) and the sun's highlight pow(sat(N.H), speccp.w), N the normal map (_LayerTex) in the camera-facing frame
             clip(saturate(2 * c.a) * vc.a - 0.5);
             float3 nt = UnpackNormalmapRGorAG(CM_TEX(_LayerTex, i.uv01.xy));                    // maps.normal (a NormalMap import)
-            float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);   // UNPROVEN sign, as mode 8
+            float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * UNITY_MATRIX_V[2].xyz);   // as mode 8
             float3 Vv = normalize(_WorldSpaceCameraPos - i.worldPos);
             half nl = dot(N, Ld);
             half3 amb = max(ShadeSH9(float4(N, 1)), 0);
@@ -2050,9 +2047,9 @@ half4 fragParticle(v2fP i) : SV_Target
             clip(a - _Cutoff);
             float3 nt = UnpackNormalmapRGorAG(CM_TEX(_LayerTex, i.uv01.xy));                    // maps.normal (a NormalMap import)
             float3 Ng = UNITY_MATRIX_V[2].xyz;
-            float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * Ng);   // UNPROVEN sign, as mode 8
+            float3 N = normalize(nt.x * UNITY_MATRIX_V[0].xyz + nt.y * UNITY_MATRIX_V[1].xyz + nt.z * Ng);   // as mode 8
             float3 Vv = normalize(_WorldSpaceCameraPos - i.worldPos);
-            half w = saturate(0.25 * (1 - dot(Vv, Ld)) * (1 - dot(Ng, Ld)));                       // UNPROVEN: shSunData.xyz = toward the sun
+            half w = saturate(0.25 * (1 - dot(Vv, Ld)) * (1 - dot(Ng, Ld)));                       // shSunData.xyz = toward the sun
             half3 sub = CM_TEX(_MaskTex, i.uv01.xy).rgb;                                          // subsurface (Data: GW2's raw, gamma)
             half3 S = c.rgb * sub * _PtcColor.rgb;                                                 // ssscolr (gamma)
             half3 amb = max(ShadeSH9(float4(N, 1)), 0);
@@ -2068,7 +2065,7 @@ half4 fragParticle(v2fP i) : SV_Target
             // 1763922 (mode 3 + _PtcFadeVcR 1; ps 16 / vs 0 read 2026-11-06): family 10's step of T.a vc.a with vc.a, x vc.r
             if (_PtcLitMode > 2.5 && _PtcFadeVcR > 0.5) a3 = CM_Smooth01(saturate((s * c.a * vc.a + s * vc.a - s) / max(1 - s, 1e-4))) * vcG.r * soft;
             if (_PtcLitMode > 2.5) clip(a3 - _Cutoff); else clip(c.a * vc.a - 0.5);
-            float3 n = UNITY_MATRIX_V[2].xyz;                         // toward the camera (UNPROVEN sign)
+            float3 n = UNITY_MATRIX_V[2].xyz;                         // toward the camera (GW2: a dome)
             half w = 0.5 + 0.5 * dot(n, Ld);
             half3 amb = saturate(max(ShadeSH9(float4(n, 1)), 0));
             amb = IsGammaSpace() ? amb : LinearToGammaSpace(amb);

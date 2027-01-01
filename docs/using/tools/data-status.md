@@ -1,6 +1,6 @@
 # Data status
 
-**Tools > Data status (is everything current?)...**, or click the right end
+**Help > Data status**, or click the right end
 of the status bar.
 
 It checks that every file Castlemist uses still matches your game. The status
@@ -13,7 +13,7 @@ Each row has a state, a reason and a fix button.
 | Row | Fix |
 | --- | --- |
 | Gw2.dat | reopen it (the game patched while Castlemist was open) |
-| Index | rebuild it. Only changed files are read again. |
+| Index | **Update the index**, in its place. Only changed files are read again. |
 | Struct template | make it again in [setup](setup.md) |
 | Content map | rebuild it |
 | Game names (optional) | download them again |

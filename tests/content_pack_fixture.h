@@ -10,17 +10,31 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace castlemist::test {
+
+struct PackPointer {
+    uint32_t at = 0;     ///< where in the object
+    uint32_t pack = 0;   ///< the target's pack, counted from the root pack
+    uint32_t row = 0;    ///< the target, a row of that pack
+    uint32_t into = 0;   ///< how far into it
+};
 
 struct PackObject {
     uint32_t type = 0;
     uint32_t folder = 0;               ///< namespace row
     std::u16string name;               ///< stored as its hash; empty: no name
     uint32_t uid = 0, data_id = 0;
-    std::optional<uint32_t> part_of;   ///< a row of the same pack
-    std::vector<uint32_t> file_slots;  ///< rows of the root pack's file table, up to 4
+    std::optional<uint32_t> part_of = {};   ///< a row of the same pack
+    std::vector<uint32_t> file_slots = {};  ///< rows of the root pack's file table, up to 4
+    std::vector<PackPointer> pointers = {}; ///< they and the words win over what lies at their place
+    std::vector<std::pair<uint32_t, uint32_t>> words = {};   ///< place, value
+    std::vector<std::pair<uint32_t, uint32_t>> files_at = {};   ///< place, row of the file table
+    std::vector<std::pair<uint32_t, std::u16string>> texts_at = {};   ///< place, a string as it is stored
+    /// Where it lies when it has no place of its own: a row and how far into it.
+    std::optional<std::pair<uint32_t, uint32_t>> within = {};
 };
 
 struct PackFolder {
@@ -38,6 +52,8 @@ struct PackFolder {
 class PackWriter {
 public:
     static constexpr uint32_t kObjectBytes = 72;
+    uint32_t object_bytes = kObjectBytes;   ///< the same in every pack that points at another
+    uint32_t pack = 0;                      ///< this one's place, for its pointers
 
     /// @p types: how many types the type table lists; 0 writes no tables (not the root pack).
     std::vector<uint8_t> write(const std::vector<PackObject>& objects, const std::vector<PackFolder>& folders, uint32_t types = 0,
@@ -52,12 +68,12 @@ public:
         if (types) write_folders(folders);
         if (!files.empty()) write_files(files);
 
-        std::vector<uint8_t> index, content(objects.size() * kObjectBytes, 0);
-        std::vector<uint32_t> pointers, name_slots, file_slots;
+        std::vector<uint8_t> index, content(objects.size() * object_bytes, 0);
+        std::vector<uint32_t> pointers, others, name_slots, file_slots;
         std::vector<std::u16string> names;
         for (uint32_t i = 0; i < objects.size(); ++i) {
             const PackObject& o = objects[i];
-            const uint32_t at = i * kObjectBytes;
+            const uint32_t at = o.within ? o.within->first * object_bytes + o.within->second : i * object_bytes;
             for (const uint32_t v : {o.type, at, o.folder, o.part_of.value_or(0xFFFFFFFFu)}) add32(index, v);
             put32(content, at + 20, o.uid);
             put32(content, at + 40, o.data_id);
@@ -74,9 +90,33 @@ public:
                 put32(content, at + 52 + 4 * k, o.file_slots[k]);
                 file_slots.push_back(at + 52 + 4 * k);
             }
+            for (const PackPointer& p : o.pointers) {
+                put32(content, at + p.at, p.row * object_bytes + p.into);
+                if (p.pack == pack) {
+                    pointers.push_back(at + p.at);
+                } else {
+                    others.push_back(at + p.at);
+                    others.push_back(p.pack);
+                }
+            }
+            for (const auto& [place, value] : o.words) put32(content, at + place, value);
+            for (const auto& [place, slot] : o.files_at) {
+                put32(content, at + place, slot);
+                file_slots.push_back(at + place);
+            }
+            for (const auto& [place, text] : o.texts_at) {
+                put32(content, at + place, static_cast<uint32_t>(names.size()));
+                name_slots.push_back(at + place);
+                names.push_back(text);
+            }
         }
         add_array(3, static_cast<uint32_t>(objects.size()), index);
         add_words(4, pointers);
+        if (!others.empty()) {
+            std::vector<uint8_t> v;
+            for (const uint32_t w : others) add32(v, w);
+            add_array(5, static_cast<uint32_t>(others.size() / 2), v);
+        }
         add_words(6, file_slots);
         add_words(7, name_slots);
         if (!names.empty()) add_array(9, static_cast<uint32_t>(names.size()), texts(names, 8));
@@ -122,7 +162,7 @@ private:
     void write_types(uint32_t count) {
         std::vector<uint8_t> v;
         for (uint32_t t = 0; t < count; ++t) {
-            const bool bare = t == 107;  // a type with no fields, for objects without anything
+            const bool bare = t == 88;  // a type with no fields, for objects without anything
             for (const uint32_t at : {0u, 20u, 40u, 24u}) add32(v, bare && at ? 0xFFFFFFFFu : at);
             v.push_back(0);
         }
@@ -166,9 +206,9 @@ inline std::string code_text(std::u16string_view name) {
 ///     Empty
 ///     Skills          3 Skill Fireball (file 300), 4 Skill ~code of "Secret"
 ///     World
-///       Tyria         0 Type 106 Cave 10 (files 100, 70000), its part 2 (Skill #3: 300, 100),
-///                     1 Type 106 Cave 9
-///       ~Zz9+/        5 Skill ~code of "Hidden", 6 Map Harbor, 7 Type 107 with no name
+///       Tyria         0 Type 87 Cave 10 (files 100, 70000), its part 2 (Skill #3: 300, 100),
+///                     1 Type 87 Cave 9
+///       ~Zz9+/        5 Skill ~code of "Hidden", 6 Map Harbor, 7 Type 88 with no name
 ///   (no folder)       8 Skill #9
 struct SmallContent {
     std::vector<PackFolder> folders{
@@ -178,8 +218,8 @@ struct SmallContent {
     std::vector<uint32_t> files{0, 100, 70000, 300};
     std::vector<uint8_t> root = PackWriter().write(
         {
-            {106, 2, u"Cave 10", 1, 0, std::nullopt, {1, 2}},
-            {106, 2, u"Cave 9", 2, 0, std::nullopt, {0}},
+            {87, 2, u"Cave 10", 1, 0, std::nullopt, {1, 2}},
+            {87, 2, u"Cave 9", 2, 0, std::nullopt, {0}},
             {64, 2, u"", 3, 0, 0u, {3, 1}},
             {64, 4, u"Fireball", 4, 5501, std::nullopt, {3, 3}},
             {64, 4, u"Secret", 5, 0, std::nullopt, {}},
@@ -189,7 +229,7 @@ struct SmallContent {
         {
             {64, 3, u"Hidden", 6, 0, std::nullopt, {}},
             {45, 3, u"Harbor", 7, 50, std::nullopt, {}},
-            {107, 3, u"", 0, 0, std::nullopt, {}},
+            {88, 3, u"", 0, 0, std::nullopt, {}},
             {64, 99, u"", 9, 0, std::nullopt, {}},
         },
         folders);

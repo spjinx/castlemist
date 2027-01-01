@@ -31,7 +31,12 @@
 #include "castlemist/format/cntc_pack.h"
 #include "castlemist/format/content_names.h"
 #include "castlemist/format/content_text_names.h"
+#include "castlemist/format/content_type_names.h"
+#include "castlemist/format/gadgets.h"
 #include "castlemist/ui/shell_map_names.h"
+#include "castlemist/ui/shell_map_pictures.h"
+#include "castlemist/ui/shell_new_version.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 
@@ -46,7 +51,7 @@ std::wstring format_content_ref(const cmap::ContentRef& r, const NameLookup& nam
     if (kind)
         swprintf(head, 64, L"%hs %u", kind, r.id);
     else
-        swprintf(head, 64, L"Type %u #%u", r.type, r.id);
+        swprintf(head, 64, L"%hs #%u", castlemist::cschema::content_type_text(r.type).c_str(), r.id);
     std::wstring s = head;
     if (!kind) return s;
     if (const std::string* n = name(r.type, r.id)) {
@@ -149,6 +154,7 @@ bool load_name_cache(const std::wstring& path, std::unordered_map<uint64_t, std:
         if (std::sscanf(line, "%u\t%u\t%n", &type, &id, &used) < 2 || used == 0) continue;
         std::string n = line + used;
         while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back();
+        if (cmap::is_missing_text(n)) n.clear();
         names[content_name_key(type, id)] = n;
     }
     std::fclose(f);
@@ -216,12 +222,19 @@ bool append_name_cache(const std::wstring& path, const std::string& text, std::s
 namespace {
 
 std::mutex g_names_mutex;
-std::unordered_map<uint64_t, std::string> g_names;  // "" = the API has no name for it
-std::set<uint64_t> g_wanted;                         // queued for the worker
+// Never destroyed: names_worker() can be waiting for an answer while the program ends.
+std::unordered_map<uint64_t, std::string>& g_names = *new std::unordered_map<uint64_t, std::string>;  // "" = the API has no name for it
+std::set<uint64_t>& g_wanted = *new std::set<uint64_t>;   // queued for the worker
 bool g_names_loaded = false;
 bool g_worker_running = false;
 ULONGLONG g_offline_until = 0;  // after a failed fetch, don't retry before this tick
 HWND g_names_notify = nullptr;
+
+const wchar_t* const kOnlinePref = L"OnlineNames";   // 0 = off; none = on
+std::atomic<bool>& online_names() {
+    static std::atomic<bool> on{read_ui_pref_dword(kOnlinePref).value_or(1) != 0};
+    return on;
+}
 
 std::wstring names_cache_path() {
     std::wstring p = cmap_cache_path();
@@ -299,7 +312,7 @@ void names_worker() {
         }
         {
             std::lock_guard<std::mutex> lock(g_names_mutex);
-            for (const auto& [key, n] : fresh) g_names[key] = n;
+            for (const auto& [key, n] : fresh) g_names[key] = cmap::is_missing_text(n) ? std::string() : n;
             if (failed) {
                 g_offline_until = GetTickCount64() + 60 * 1000;
                 g_wanted.clear();
@@ -398,7 +411,7 @@ void bulk_worker(HWND notify, std::vector<cmap::ContentRef> objects) {
             }
             {
                 std::lock_guard<std::mutex> lock(g_names_mutex);
-                for (const auto& [key, n] : fresh) g_names[key] = n;
+                for (const auto& [key, n] : fresh) g_names[key] = cmap::is_missing_text(n) ? std::string() : n;
             }
             append_names(fresh);
             done += page.size();
@@ -407,6 +420,29 @@ void bulk_worker(HWND notify, std::vector<cmap::ContentRef> objects) {
             bulk_wait(kPaceMs);
         }
         if (!ok) break;
+    }
+    // Few and in one answer each, so they are asked for every time.
+    static constexpr std::pair<uint32_t, const char*> kLists[] = {{kQuestNames, "quests"}, {kStoryNames, "stories"}, {kSeasonNames, "stories/seasons"}};
+    for (const auto& [type, list] : kLists) {
+        if (!ok) break;
+        if (g_bulk_cancel.load()) {
+            g_bulk_error = "cancelled";
+            ok = false;
+            break;
+        }
+        try {
+            std::vector<std::pair<uint64_t, std::string>> fresh;
+            for (auto& [id, name] : api_list_names(patiently([&] { return api.raw(std::string("/v2/") + list + "?ids=all"); }))) {
+                const uint64_t key = content_name_key(type, id);
+                std::lock_guard<std::mutex> lock(g_names_mutex);
+                if (std::string& known = g_names[key]; known != name) known = name, fresh.push_back({key, std::move(name)});
+            }
+            append_names(fresh);
+        } catch (const std::exception& e) {
+            g_bulk_error = std::string(list) + ": " + e.what();
+            ok = false;
+        }
+        bulk_wait(kPaceMs);
     }
     if (ok) try {
         std::vector<std::pair<uint64_t, std::string>> fresh;
@@ -701,6 +737,10 @@ Sliced find_names(std::wstring key, std::vector<uint32_t>& out, size_t* named_to
     read_map_names();
     for (uint32_t file : shell::map_files_matching(shell::map_names(), [&](const std::string& n) { return name_matches(n, key); }))
         if (const uint32_t base = get_by_base_id(g_app->data_gw2, file)) out.push_back(base);
+    // The paged pictures, by what the content database says they are.
+    shell::want_map_pictures();
+    for (uint32_t file : shell::map_pictures_matching(*castlemist::format::loaded_map_pictures(), [&](const std::string& n) { return name_matches(n, key); }))
+        if (const uint32_t base = get_by_base_id(g_app->data_gw2, file)) out.push_back(base);
     if (named_total) *named_total = 0;
     std::wstring ignored;
     name_for_files({}, false, ignored);  // loads the content map from its cache if needed
@@ -751,8 +791,14 @@ Sliced find_names(std::wstring key, std::vector<uint32_t>& out, size_t* named_to
         });
         co_await Sliced::Pause{};
     }
-    const auto text = cmap::text_names();
     size_t step = 0;
+    if (gadget_query(key)) {
+        for (const cmap::ContentRef& r : cmap::objects()) {
+            if (++step % kSteps == 0) co_await Sliced::Pause{};
+            if (r.type == castlemist::cschema::kGadgetType) hits.insert(content_name_key(r.type, r.id));
+        }
+    }
+    const auto text = cmap::text_names();
     for (const auto& f : text->file_names()) {
         if (++step % kSteps == 0) co_await Sliced::Pause{};
         if (f.file != castlemist::format::kContentPlaceholderMapFile && match(text->text(f))) add_file(f.file);
@@ -787,6 +833,7 @@ Sliced list_names(std::vector<uint32_t>& out) {
     std::wstring ignored;
     name_for_files({}, false, ignored);  // loads the content map from its cache if needed
     std::vector<uint32_t> files = shell::map_names().files();
+    for (const auto& p : castlemist::format::loaded_map_pictures()->all()) files.push_back(p.file);
     if (!content_map_building() && content_map_current()) {
         for (const cmap::ContentRef& r : cmap::objects()) {
             if (++step % kSteps == 0) co_await Sliced::Pause{};
@@ -822,7 +869,7 @@ const std::string* cached_content_name(uint32_t type, uint32_t id) {
     if (n && !n->empty()) return n;
     // The loaded map keeps its names until it is cleared, on this thread.
     if (const std::string& text = cmap::text_names()->name(type, id); !text.empty()) return &text;
-    return n || cmap::content_kind(type) ? n : &none;
+    return n || (cmap::content_kind(type) && shell::names_online()) ? n : &none;
 }
 
 std::optional<std::string> content_name_copy(uint32_t type, uint32_t id) {
@@ -836,7 +883,7 @@ std::optional<std::string> content_name_copy(uint32_t type, uint32_t id) {
     if (out && !out->empty()) return out;
     const auto text = cmap::text_names();   // held: another thread may let go of the map
     if (const std::string& n = text->name(type, id); !n.empty()) return n;
-    return out || cmap::content_kind(type) ? out : std::string();
+    return out || (cmap::content_kind(type) && shell::names_online()) ? out : std::string();
 }
 
 std::vector<bool> content_names_cached(const std::vector<std::pair<uint32_t, uint32_t>>& keys) {
@@ -848,9 +895,11 @@ std::vector<bool> content_names_cached(const std::vector<std::pair<uint32_t, uin
 }
 
 bool real_name_peek(const std::vector<uint32_t>& file_ids) {
-    if (shell::map_stand_in(file_ids)) return false;
     for (uint32_t fid : file_ids)
-        if (!shell::map_names().file_name(fid).empty()) return true;
+        if (!shell::map_names().file_label(fid).empty()) return true;
+    if (shell::map_stand_in(file_ids)) return false;
+    const auto pictures = castlemist::format::loaded_map_pictures();
+    if (std::any_of(file_ids.begin(), file_ids.end(), [&](uint32_t f) { return pictures->find(f) != nullptr; })) return true;
     if (content_map_building() || !content_map_current()) return false;
     const auto text = cmap::text_names();
     for (uint32_t fid : file_ids)
@@ -865,15 +914,26 @@ bool real_name_peek(const std::vector<uint32_t>& file_ids) {
             if (cmap::minor_kind(r.type)) continue;
             if (!cmap::content_kind(r.type)) continue;
             auto it = g_names.find(content_name_key(r.type, r.id));
-            if (it == g_names.end() && r.type == kMapType && !map_names_reading()) continue;
+            if (it == g_names.end() && !(r.type == kMapType ? map_names_reading() : shell::names_online())) continue;
             if (it == g_names.end() || !it->second.empty()) return true;  // "..." or a name
         }
     return false;
 }
 
+bool shell::names_online() { return online_names(); }
+
+void shell::set_names_online(bool on, bool save) {
+    online_names() = on;
+    if (save) write_ui_pref_dword(kOnlinePref, on ? 1 : 0);
+    if (on) return;
+    std::lock_guard<std::mutex> lock(g_names_mutex);
+    g_wanted.clear();
+}
+
 void request_content_names(HWND notify, const std::vector<cmap::ContentRef>& refs) {
     // A map's name is in the archive: read there, never asked for online.
     if (std::any_of(refs.begin(), refs.end(), [](const cmap::ContentRef& r) { return r.type == kMapType; })) read_map_names();
+    if (!shell::names_online()) return;
     std::lock_guard<std::mutex> lock(g_names_mutex);
     load_names_locked();
     if (GetTickCount64() < g_offline_until || g_bulk_running) return;  // a bulk run covers everything
@@ -895,8 +955,13 @@ std::optional<std::string> g_map_tried_for;   // the archive whose disk cache wa
 
 bool name_for_files(const std::vector<uint32_t>& file_ids, bool fetch, std::wstring& out) {
     // A map file: the archive's own names, which need neither the content map nor the API.
-    if (shell::map_stand_in(file_ids)) return false;
     if (const std::string name = shell::map_row_name(shell::map_names(), file_ids); !name.empty()) {
+        out = utf8_to_wide(name);
+        return true;
+    }
+    if (shell::map_stand_in(file_ids)) return false;
+    // A floor of the world map, a building's inside, a map's terrain paint.
+    if (const std::string name = shell::map_picture_row_name(*castlemist::format::loaded_map_pictures(), file_ids); !name.empty()) {
         out = utf8_to_wide(name);
         return true;
     }
@@ -926,7 +991,7 @@ bool name_for_files(const std::vector<uint32_t>& file_ids, bool fetch, std::wstr
     static const std::string none;
     const NameChoice c = choose_name(named, [](uint32_t type, uint32_t id) -> const std::string* {
         const std::string* n = api_name(type, id);
-        return n || type != kMapType || map_names_reading() ? n : &none;   // no name to come
+        return n || (type == kMapType ? map_names_reading() : shell::names_online()) ? n : &none;   // no name to come
     }, *cmap::text_names());
     // Also when the game's text gave a name: the API's can say more ("Trident of Force").
     if (fetch && !c.unknown.empty()) request_content_names(g_app->hwnd_main, c.unknown);
@@ -958,8 +1023,8 @@ std::wstring content_links_text(uint32_t mft_index) {
     if (content_map_building())
         return L"\r\n--- Game content ---\r\nThe content map is being built; this fills in when it is done.\r\n";
     if (!content_map_usable())
-        return L"\r\n--- Game content ---\r\nNo content map for this Gw2.dat yet: Tools > Decode Chat Link... > Resolve assets "
-               L"builds it once.\r\n";
+        return L"\r\n--- Game content ---\r\nNo content map for this Gw2.dat yet: " +
+               castlemist::ui::shell::menu_place_w("tools.chat-link") + L" > Resolve assets builds it once.\r\n";
 
     // The file's fileIds (one baseId can carry several); a cntc object selected
     // in the content browser shows that object instead.
@@ -1080,6 +1145,7 @@ void refresh_entry_info() {
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, g_app->current_mft_index,
                                       g_app->current_entry(),
                                       map_names_text_for(g_app->current_mft_index) +
+                                          map_pictures_text_for(g_app->current_mft_index) +
                                           content_links_text(g_app->current_mft_index) +
                                           asset_path_text(g_app->current_mft_index) +
                                           name_guess_text(g_app->current_mft_index) + submesh_names_text() +

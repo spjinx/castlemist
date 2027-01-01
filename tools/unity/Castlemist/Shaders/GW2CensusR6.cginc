@@ -32,9 +32,9 @@
 //              max(2s - 1, 0)) + the rim + (1 - sat(V.N))^3 max(S, 0.5)(1 - min(2s, 1)) 0.098 sunC. s = sat(2 D.a - 1).
 //   holo       _UseHolo + _R6HoloMode (1709900 family). 600: B39-SCANHOLO (757308 / 947510, One / InvSrcColor): rim = max(1 - |V.n|^
 //              rimcp.w, 0) rimcp.rgb; C = (D.rgb + rimfade rim)(V.N) 0.65 + 0.2; S = triplanar _HoloScan.r (x, y) / _HoloDetail.r (z)
-//              at the object position (GW2 units) x 0.001 slscale + (0, t slscrll); a = sat(2 D.a) smooth01(sat((|p.z| - 1) / 23))
-//              sat(1 - 0.3 sin t cos t) soft(17) S opacity; out (C a, a). _R6A = rimcp, _R6B = (rimfade, slscale, slscrll, opacity).
-//              (GW2's Time.zw read as sin / cos t: UNPROVEN, as the rim glow.) Other 1709900 variants add modes 601+. Census phase 3:
+//              at the world position (GW2 units) x 0.001 slscale + (0, t slscrll); a = sat(2 D.a)
+//              sat(1 - 0.3 Time.z Time.w) soft(17) S opacity; out (C a, a). _R6A = rimcp, _R6B = (rimfade, slscale, slscrll, opacity).
+//              Other 1709900 variants add modes 601+. Census phase 3:
 //              600's options _R6C.x (N.V shade), _R6C.y (diffuse factor), _R6D (height fade); 900 = B52-REPHOLO (2602178).
 
 #ifndef CASTLEMIST_GW2_CENSUS_R6_INCLUDED
@@ -212,7 +212,7 @@ half4 CensusR6Mesh(v2f i, float3 viewDir, CMSurface s)
         // a = D.a r _CxB.z (repfade); x = 2 D.rgb _CxA.rgb (modxcol / repcolr, gamma); rgb = Dye(x) sat(_CxB.x lum(_CxB.y ? x : D)).
         // 2660226's dye is the weighted CM_Dye (_UseDye); 2659967's the sequential one (census phase 3)
         half4 D = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, TRANSFORM_TEX(CM_PickUV(i.uv01, i.uv23, _MainTexUV), _MainTex)));
-        half r = CM_TEX_CLAMP(_FrRamp, abs(dot(ng, viewDir)).xx).r;
+        half r = CM_TEX_CLAMP(_FrRamp, CM_NN(abs(dot(ng, viewDir)))).r;
         half a = D.a * r * _CxB.z;
         clip(a - _Cutoff);
         half3 x = 2.0 * D.rgb * _CxA.rgb;
@@ -232,8 +232,8 @@ half4 CensusR6Holo(v2f i, float3 viewDir, CMSurface s)
 {
     // 600: B39-SCANHOLO (see the header)
     float unit = 1.0 / max(_UnityScale, 1e-6), t = _Time.y;
-    float3 p = CM_ToGW2(CM_ObjPos(i)) * unit;
-    float3 nv = CM_ToGW2(CM_ObjNormal(i, normalize(i.worldNormal)));
+    float3 p = CM_ToGW2(i.worldPos) * unit;
+    float3 nv = CM_ToGW2(normalize(i.worldNormal));
     half4 D = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, TRANSFORM_TEX(CM_PickUV(i.uv01, i.uv23, _MainTexUV), _MainTex)));
     float3 vG = CM_ToGW2(viewDir);
     half vr = abs(dot(vG, nv));
@@ -253,12 +253,12 @@ half4 CensusR6Holo(v2f i, float3 viewDir, CMSurface s)
     float2 o = float2(0, t * _R6B.z);
     half S = CM_VOID_TEX(_HoloScan, p.yz * sc + o).r * w.x + CM_VOID_TEX(_HoloScan, p.xz * sc + o).r * w.y
            + CM_VOID_TEX(_HoloDetail, float2(p.x, -p.y) * sc + o).r * w.z;
-    half hf = CM_Smooth01(saturate((abs(p.z) - 1.0) / 23.0));
-    half fl = saturate(1.0 - 0.3 * sin(t) * cos(t));
-    // the height fade hz (_R6D.z 1): smooth01(sat((P.z - modlpos.z - _R6D.x) / _R6D.y)), P - modlpos = the object position (UNPROVEN:
-    // GW2's v1 is world or object, modlpos read as the object origin); the C# folds each group's ffades / ffadeht / fadezst / fadist in
-    half hz = _R6D.z > 0.5 ? CM_Smooth01(saturate((p.z - _R6D.x) / (abs(_R6D.y) > 1e-6 ? _R6D.y : 1e-6))) : 1.0;
-    half a = saturate(2.0 * D.a) * hf * fl * CM_SoftFade(i.screenPos) * (rep ? 1.0 : S * _R6B.w) * hz;
+    // GW2 also fades within 24 units of the map's zero height (sea level): not ported
+    half fl = CM_GW2Flicker();
+    // the height fade hz (_R6D.z 1): smooth01(sat((P.z - modlpos.z - _R6D.x) / _R6D.y)), P the world
+    // position, modlpos the model's); the C# folds each group's ffades / ffadeht / fadezst / fadist in
+    half hz = _R6D.z > 0.5 ? CM_Smooth01(saturate((p.z - CM_ToGW2(CM_ObjOrigin(i)).z * unit - _R6D.x) / (abs(_R6D.y) > 1e-6 ? _R6D.y : 1e-6))) : 1.0;
+    half a = saturate(2.0 * D.a) * fl * CM_SoftFade(i.screenPos) * (rep ? 1.0 : S * _R6B.w) * hz;
     return half4(CM_VdL(max(C, 0) * a), a);
 }
 

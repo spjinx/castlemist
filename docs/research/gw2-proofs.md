@@ -22,6 +22,8 @@ samples:
 
 # What the UNPROVEN marks became (2026-12-22)
 
+For maps this goes on in [gw2-proofs-maps.md](gw2-proofs-maps.md), which settles most of what this note leaves open there.
+
 The research notes mark what they could not prove with the word UNPROVEN. This note takes
 those marks one by one and says what the evidence of today allows.
 
@@ -45,21 +47,21 @@ random pairing would fit as well.
 | 1 map unit = 1 inch | PROVEN | ArenaNet's model viewer prints 115.25 m as 4537.54 game units; the audio engine's factor 1/39.37, settings `distanceScale` 39.3701 |
 | Env audio tokens | PROVEN | 8 of 10 words are the 8 objects of content type 266 |
 | Map audio chunk `audi` | PROVEN empty | 0 ambient slots, 0 regions on 289 maps |
-| Map object slots 56 / 64 | LIKELY | 56 holds day and night sounds, 64 underwater drones |
-| Surface `Sound` codes | LIKELY | 27 ground codes; 13 end the footstep sound names |
+| Map object slots 56 / 64 | PROVEN (2026-12-29) | ambience above and under water; the reader was read ([gw2-proofs-sound.md](gw2-proofs-sound.md) §3.1) |
+| Surface `Sound` codes | PROVEN (2026-12-29) | the ground under a step; the footstep script swaps the codes with no sound of their own ([gw2-proofs-sound.md](gw2-proofs-sound.md) §4.3, §6) |
 | Sound script bound to a prop (by id) | PROVEN | 39,678 of 44,029 type-108 objects hold a map prop's id |
 | Gadget or spawn of a prop | OPEN | no other client object holds a prop id |
 | Light and water preset pairing | LIKELY | same slot number; doubled slots line up 2.5 to 4 times as often |
 | Env light colour byte order | PROVEN | read in the program before; day warm 74%, night blue 79% |
 | Map light (`lght`) colour byte order | LIKELY | 82% of lights on torches are red-first, 57% elsewhere |
-| Zone layer `type` | LIKELY | 37 of 37 tree models in type 3; 9 of 11 ground cover in 1 or 2 |
+| Zone layer `type` | PROVEN | 3 = single plants, 2 = ground cover with a normal map, 1 = without ([gw2-proofs-maps.md](gw2-proofs-maps.md) §5) |
 | One `flags` bit that marks trees | PROVEN absent | no bit separates the 24,427 tree records |
 | Sound `loopMode` | PROVEN (1 = loop) | 97% of sounds named "loop" store 1; base rate 23% |
 | Ground texture repeat | PROVEN | read in the program: `tiling[1]` repeats per chunk |
 | `tiling` bytes | PROVEN | one per UV set; set 0 is not tiled |
 | `uvData` | PROVEN (where it goes) | copied whole into the chunk's material record |
 | `midFade` / `farFade` | PROVEN (where it goes) | the shader value `trnfade` |
-| hi-res / lo-res material, `swapDistance` | OPEN | the three materials are loaded; the pick was not found |
+| hi-res / lo-res material, `swapDistance` | PROVEN | hi-res near the camera; `swapDistance` has no part in it ([gw2-proofs-maps.md](gw2-proofs-maps.md) §2) |
 
 ## 1. Stale labels
 
@@ -110,8 +112,10 @@ blue.
 - The global audio settings file (184774) stores `distanceScale` = 39.3701.
 - The audio library the program links takes distances in metres by default.
 
-The picture settles it. Where the audio engine's vectors come from was not traced, and the
-MumbleLink writer was not read. Details and addresses:
+- The MumbleLink writer divides the character's place by 39.37 to give metres, and 282 places recorded that way
+  lie on the vistas of the files ([gw2-live-position.md](gw2-live-position.md)).
+
+The picture settles it. Where the audio engine's vectors come from was not traced. Details and addresses:
 [gw2-world-frame.md](gw2-world-frame.md) §1.3.
 
 ### 1.4 Terrain holes and the map shadow
@@ -145,14 +149,15 @@ a sound script at offset 40, a token at offset 48. The 8 tokens are 8 of the ten
 object each. Each token occurs once in all 32 content packs. Chance: a random 64-bit token
 matches none. The scripts hold rain, wind, sand and snow loops (category `ambient`).
 
-No sound script and no content object holds `rnrklt` or `rnrkhd`: OPEN.
+No sound script and no content object holds `rnrklt` or `rnrkhd`. The program does not name them
+either, so they play nothing: PROVEN (2026-12-29, [gw2-proofs-sound.md](gw2-proofs-sound.md) §3.4).
 
 ### 2.2 The `audi` chunk is empty: PROVEN
 
 All 289 maps have the chunk. None sets any of the four ambient slots, none has a region. The
 only data is 81 `audioDepArray` rows.
 
-### 2.3 Map object slots 56, 64, 72, 80: LIKELY
+### 2.3 Map object slots 56 and 64: PROVEN; 72 and 80: OPEN
 
 All 1,560 map objects (content type 45). File slots: 56, 64, 72, 80 hold sound scripts (1,145 /
 1,293 / 336 / 305 objects); 88, 96 and 120 hold textures and a `prlt` file; 104 is the map file
@@ -166,16 +171,16 @@ on all 1,560. 305 objects are placeholders with the script 2585298 (`stopall`) i
 | 80 | 0 | 0 | only the placeholder |
 
 So 56 is the surface ambience for day and night together, and 64 the underwater ambience. It
-is LIKELY and not PROVEN because the client's reader of these slots was not read. Slot 72 is
-OPEN.
+is PROVEN since 2026-12-29: the client's reader hands the one to its player above water and the
+other to its player under water ([gw2-proofs-sound.md](gw2-proofs-sound.md) §3.1). Slot 72 is OPEN.
 
-### 2.4 Surface `Sound` codes: LIKELY
+### 2.4 Surface `Sound` codes: PROVEN
 
 `surf.attributeData[].Sound`: 4,627 attributes on 289 maps, 27 codes of three letters (`rck`,
 `stn`, `wds`, `drt`, `grs`, `snw`, `wtr` and 20 more). 13 of them end the names of footstep
 sounds (`footsm<code>`, `footlg<code>`) in about 210 sound scripts each, and of the handlers
-`runtoe<code>`, `walkheel<code>`. The other 14 codes end no footstep name. No content type
-holds the codes in one field.
+`runtoe<code>`, `walkheel<code>`. The other 14 codes end no footstep name: the footstep script
+swaps them for one that has a sound ([gw2-proofs-sound.md](gw2-proofs-sound.md) §6). No content type holds the codes in one field.
 
 ### 2.5 Which sound script is bound to which prop: PROVEN
 
@@ -191,18 +196,19 @@ id (searched at every 4-byte step of all 32 packs).
   a campfire model.
 - The 4,351 objects without a match are OPEN: they may name props of maps that are not in the
   archive, or be unused.
-- That the client plays the script at the prop is LIKELY; its reader was not read.
+- The client loads these scripts with the map (2026-12-29, 11b3110).
 
 Examples: script 74620 (`fire`) on 2,539 wall torches; 2602521 (`bulb`, `flicker`) on 2,172
 city lanterns; 3441644 (`water`, `splashm`) on 960 ripple effects.
 
-### 2.6 Gadgets and spawns: OPEN
+### 2.6 Gadgets and spawns: PROVEN, not in the client's data
 
 Only type 108 holds prop ids. Three types hold models that are also placed as props, in one
 field each: type 199 (offset 120, 832 models), type 30 (offset 64, 489) and type 27 (offset
 264, 438). That ties a model to an object, not a placement to an object. Which placed prop is
-which gadget is not in the client's data. What would settle it: a capture of the server's
-gadget list for one map.
+which gadget is not in the client's data. The program shows why: the server sends the number of the
+prop when a gadget uses one (`0x141129fc0`, [gw2-engine-gadgets.md](gw2-engine-gadgets.md) §2).
+A list for one map would need a capture of the server's messages.
 
 ### 2.7 Light and water presets pair by slot: LIKELY
 
@@ -235,7 +241,9 @@ positive intensity and a clear colour: of the 2,550 that sit within 60 units of 
 campfire, brazier or candle prop (215 maps), 2,080 (82%) have byte 2 above byte 0. Of the
 92,435 lights more than 600 units from any such prop, 57% do. Fire light is red.
 
-### 2.9 Zone layer `type`: LIKELY
+### 2.9 Zone layer `type`: PROVEN since
+
+Read in the program on 2026-12-29: [gw2-proofs-maps.md](gw2-proofs-maps.md) §5. The counts below came first.
 
 12,628 layers on 289 maps use 1,995 different models. Only 157 of them have an archive path
 (paths exist only for models with a collision file).
@@ -248,7 +256,7 @@ campfire, brazier or candle prop (215 maps), 2,080 (82%) have byte 2 above byte 
 | `Groundcover` | 11 | 0 | 9 | 2 |
 
 Of all 1,995 models 57% are in type 3 only. 37 of 37 by chance: under 1 in a million. So type
-3 is trees, plants and rocks; types 1 and 2 are ground cover. What separates 1 from 2 is OPEN.
+3 is trees, plants and rocks; types 1 and 2 are ground cover. What separates 1 from 2 is the normal map.
 
 ### 2.10 No prop `flags` bit marks trees alone: PROVEN
 
@@ -256,7 +264,7 @@ Of all 1,995 models 57% are in type 3 only. 37 of 37 by chance: under 1 in a mil
 records are `Prop\Tree` models. No bit is set on trees and
 clear elsewhere. The nearest are bit 30 (93% of trees, 77% of all) and bit 14 (44%, 25%). Bits
 0 and 5 always come together and never on a model that has an archive path. Whether a bit means
-foliage or wind is still UNPROVEN: such a bit could cover plants too, or only some trees.
+foliage or wind: none does, read in the program since ([gw2-proofs-maps.md](gw2-proofs-maps.md) §3).
 
 ### 2.11 Sound `loopMode`: PROVEN that 1 is the loop
 
@@ -280,7 +288,7 @@ second (88% against 4%) and one file (86% against 16%).
 almost never loop (24 of 3,852). Its stored fields are those of "fabric" except the name, the
 files, the fade in, the low pass value, the pitch and volume ranges and one flag bit (bit 8,
 which goes with the low pass value). So the shipped "sails" reads as a repeating sound, not a
-loop: LIKELY. 0 as "no loop" is LIKELY too: 102 sounds with `loop` in the name store 0. One
+loop: PROVEN since 2026-12-29, the program does not loop a 0 ([gw2-proofs-sound.md](gw2-proofs-sound.md)). One
 published picture of ArenaNet's audio tool shows "Looping" for this sound; it may show an older
 version.
 
@@ -358,7 +366,9 @@ value named `trnfade`. What the shader does with it was not read. In the data bo
 zero on 152 of the 289 maps and -100 on 11; on the rest the bytes are not sensible floats
 (numbers like 3.5e13), so they look like left-over bytes there.
 
-### 3.3 hi-res and lo-res material, `swapDistance`: OPEN
+### 3.3 hi-res and lo-res material, `swapDistance`: PROVEN since
+
+The pick was found on 2026-12-29: [gw2-proofs-maps.md](gw2-proofs-maps.md) §2. What was known before:
 
 Found: the chunk material keeps three materials (lo-res at +0, hi-res at +8, fader at +0x10 of
 the object). Not found: the code that picks one for a draw. The reader of
@@ -369,9 +379,6 @@ three float compares and none is against a stored distance.
 
 Data: `swapDistance` is a multiple of 3,072 on all 289 maps. The most common values are 24,576
 (110 maps), 46,080 (48), 33,792 (28), 27,648 (13) and 39,936 (12).
-
-Next step: follow the stored chunk count (`+0x170` of the terrain object) to a compare, and see
-which of the three material pointers the branch takes.
 
 ## 4. Proposed code changes
 
@@ -404,15 +411,9 @@ Rows 1 and 5 also had to fix code comments and messages that still called these 
 
 | Item | Why | What would settle it |
 |---|---|---|
-| Who picks hi-res, lo-res or fader, and `swapDistance` | the pick was not found; `swapDistance` itself is read ([gw2-sky.md](gw2-sky.md) §7.1) | §3.3's next step |
-| `rnrklt`, `rnrkhd` | no object, no script | a search of older archives, or the env audio reader in the program |
 | Map object slot 72 | 31 uses, no pattern in the names | the client's reader of the map object |
-| Zone layer type 1 against 2 | only 11 ground cover models have a path | the zone renderer's switch on the type |
 | Gadget or spawn of a prop | not in client data | server data |
-| That the client plays slots 56 and 64 as read here | data only | the client's reader of the map object |
-| `trnfade` in the shader | not read | the terrain pixel shader's use of the value |
-| 14 surface codes with no footstep name | no sound uses them as a suffix | the footstep handler's code |
-| Layer order of sky draws, `FogColorFar` writer, sun colour source, water plane ([gw2-sky.md](gw2-sky.md), [gw2-world-frame.md](gw2-world-frame.md) §6) | not looked at in this pass | as those notes say |
+| `FogColorFar` writer, layer order of sky draws | [gw2-proofs-maps.md](gw2-proofs-maps.md) §4 has the best estimates | as that note says |
 
 ## How the counts were made
 

@@ -1,0 +1,153 @@
+// Export > Simple OBJ (for RefOBJ): how many faces, a 3D picture of what is left, Save
+// (castlemist/ui/shell_simple_obj.h; src/shell/simple_obj_window.cpp fills it in).
+
+import { Theme } from "theme.slint";
+import { PButton, PCheck, PField, PRadio, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+component Say inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+export component SimpleObjWindow inherits Window {
+    title: root.subject == "" ? "Simple OBJ for RefOBJ" : "Simple OBJ for RefOBJ: " + root.subject;
+    preferred-width: 940px;
+    preferred-height: 560px;
+    min-width: 720px;
+    min-height: 400px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> subject;
+    in-out property <string> faces <=> faces-field.text;    // an alias: typing would end a binding
+    in property <bool> faces-wrong;
+    in property <int> choice: -1;       // 0 very simple, 1 simple, 2 more detail, -1 another number
+    in property <[string]> choices;
+    in property <string> range;         // which numbers are allowed
+    in property <bool> has-picture;
+    in property <bool> before;
+    in property <bool> lines;
+    in property <bool> working;
+    in property <bool> can-save;
+    in property <string> result;
+    in property <string> note;
+    in property <string> status;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    callback close-window();
+    callback typed();
+    callback choice-picked(int);
+    callback before-picked(bool);
+    callback lines-toggled();
+    callback view-reset();
+    callback save();
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                PScroll {
+                    width: 330px;
+                    vertical-stretch: 1;
+                    content-height: page.preferred-height;
+                    page := VerticalLayout {
+                        width: parent.width - 8px;
+                        padding: 18px;
+                        spacing: 10px;
+                        alignment: start;
+                        Text { text: "How simple?"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                        for name[i] in root.choices : HorizontalLayout {
+                            alignment: start;
+                            PRadio { text: name; checked: root.choice == i; picked => { root.choice-picked(i); } }
+                        }
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 10px;
+                            alignment: start;
+                            Text { text: "At most"; color: Theme.text; font-size: Theme.body; vertical-alignment: center; }
+                            faces-field := PField { width: 84px; label: "Most faces"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                            Text { text: "faces"; color: Theme.text; font-size: Theme.body; vertical-alignment: center; }
+                        }
+                        if root.faces-wrong : Say { text: root.range; color: Theme.warning; }
+                        Rectangle {
+                            background: Theme.panel;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: root.working && root.result == "" ? "Working\u{2026}" : root.result;
+                                    color: Theme.text;
+                                    font-size: Theme.body;
+                                    wrap: word-wrap;
+                                }
+                                if root.note != "" : Say { text: root.note; }
+                            }
+                        }
+                        Say { text: "RefOBJ is an addon that shows a model in the game as a guide. It draws lines, so few faces look clearer and run faster."; }
+                        Say { text: "It reads files from the game's folder, under addons\\ReferenceObjects. Save there, or copy the file there."; }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.hairline; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    host := Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.bg;
+                        accessible-role: image;
+                        accessible-label: root.before ? "The model as the game has it" : "The simple model";
+                        if !root.has-picture : Text { text: root.working ? "Working\u{2026}" : ""; color: Theme.muted; font-size: Theme.body; }
+                    }
+                    Rectangle {
+                        height: 44px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            VerticalLayout { alignment: center; PRadio { text: "Simple"; checked: !root.before; enabled: root.has-picture; picked => { root.before-picked(false); } } }
+                            VerticalLayout { alignment: center; PRadio { text: "Before"; checked: root.before; enabled: root.has-picture; picked => { root.before-picked(true); } } }
+                            VerticalLayout { alignment: center; PCheck { text: "Only lines"; checked: root.lines; enabled: root.has-picture; toggled => { root.lines-toggled(); } } }
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout { alignment: center; PButton { text: "Reset view"; enabled: root.has-picture; clicked => { root.view-reset(); } } }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 50px;
+                background: Theme.panel;
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                    }
+                    PButton { text: "Save .obj\u{2026}"; primary: true; enabled: root.can-save; clicked => { root.save(); } }
+                }
+            }
+        }
+    }
+}

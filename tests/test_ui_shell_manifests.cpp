@@ -37,7 +37,7 @@ std::shared_ptr<const Catalog> catalogue() {
     c->label = {0, 0, 1, 2, 3};
     c->size = {10, 20, 30, 40, 50};
     c->leaf = {0, 0, 0, 0, 0};
-    for (uint32_t i = 0; i < c->base_id.size(); ++i) c->row_of_base[c->base_id[i]] = i;
+    c->row_of_base.build(c->base_id);
     c->asset_names[3] = {"Big Oak", false, "trees/oak.model"};
     return c;
 }
@@ -103,7 +103,9 @@ struct App {
         h.archive = [this] { return archive; };
         h.file_ids = [this](size_t& rows) {
             rows = open ? 10 : 0;
-            return open ? table() : std::vector<MftFileIdData>();
+            SharedList<MftFileIdData> ids;
+            if (open) ids = table();
+            return ids;
         };
         h.catalog = [this] { return open ? shared : nullptr; };
         h.maps = [] { return std::vector<std::pair<uint32_t, std::string>>{{106, "Queensdale"}, {104, "Lion's Arch"}}; };

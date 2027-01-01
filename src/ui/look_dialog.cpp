@@ -94,7 +94,7 @@ uint32_t& colour_of(int which) {
 const castlemist::cmap::Palette* palette_of(int which) {
     if (!g_lk || content_map_building() || !content_map_current()) return nullptr;
     const rp::RacePalettes p = rp::race_palettes(g_lk->manifest.race, g_lk->manifest.gender);
-    const uint32_t uid = which == 0 ? p.skin : which <= 2 ? p.hair : which == 3 ? p.eye : which == 4 ? p.pattern : p.glow;
+    const uint32_t uid = which == 0 ? p.skin : which == 1 ? p.hair : which == 2 ? p.accessory : which == 3 ? p.eye : which == 4 ? p.pattern : p.glow;
     return uid ? castlemist::cmap::palette(uid) : nullptr;
 }
 
@@ -108,9 +108,9 @@ std::optional<std::array<uint8_t, 3>> swatch_of(int which, uint32_t id) {
 
 std::wstring name_of(int which) {
     const uint32_t id = colour_of(which);
-    if (!id) return which == 2 ? L"same as hair" : which == 5 ? L"no glow" : L"default";
+    if (!id) return which == 2 ? L"none" : which == 5 ? L"no glow" : L"default";
     const std::string n = rp::color_name(id);
-    return n.empty() ? L"colour " + std::to_wstring(id) : utf8_to_wide(n);
+    return n.empty() ? L"color " + std::to_wstring(id) : utf8_to_wide(n);
 }
 
 void refresh_colours() {
@@ -230,7 +230,7 @@ void on_thumbs(std::unique_ptr<Thumbs> r) {
         InvalidateRect(g_lk->grid, nullptr, TRUE);
         set_status(r->tab == kBeardTab && r->images.empty()
                        ? L"This race has no beard options."
-                       : L"Pick a " + std::wstring(kTabNames[g_lk->tab]) + L". Colours are on the right.");
+                       : L"Pick a " + std::wstring(kTabNames[g_lk->tab]) + L". Colors are on the right.");
     } else {
         start_thumbs();  // the look changed meanwhile
     }
@@ -410,11 +410,11 @@ LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         const castlemist::cmap::Palette* p = palette_of(g_lk->palette_target);
         if (col >= kCols) return 0;
         if (i == 0) {
-            set_status(L"Default (as the texture is authored).");
+            set_status(L"Default.");
         } else if (p && i - 1 < static_cast<int>(p->colors.size())) {
             const uint32_t id = p->colors[static_cast<size_t>(i - 1)].id;
             const std::string n = rp::color_name(id);
-            set_status((n.empty() ? L"Colour" : utf8_to_wide(n)) + L" - " + std::to_wstring(i) + L" of " +
+            set_status((n.empty() ? L"Color" : utf8_to_wide(n)) + L" - " + std::to_wstring(i) + L" of " +
                        std::to_wstring(p->colors.size()) + L" (id " + std::to_wstring(id) + L")");
         }
         return 0;
@@ -448,7 +448,7 @@ LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
 void open_palette(int which) {
     if (!palette_of(which)) {
-        set_status(L"The colours come from the content map - Build map in the Character Ripper first.");
+        set_status(L"The colors come from the content map - Build map in the Character Ripper first.");
         return;
     }
     if (g_lk->palette) DestroyWindow(g_lk->palette);
@@ -550,6 +550,7 @@ LRESULT CALLBACK LookWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             const LRESULT sel = SendMessageW(g_lk->physique, CB_GETCURSEL, 0, 0);
             if (sel != CB_ERR) {
                 g_lk->look.physique = static_cast<int>(sel) - 1;
+                g_lk->look.skin_style = -1;
                 set_status((sel == 0 ? std::wstring(L"Physique not set") : L"Physique " + std::to_wstring(sel)) +
                            L" - Save look to keep it.");
             }
@@ -685,7 +686,7 @@ void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest
     }
 
     const int cx = 716;
-    mk(L"STATIC", L"Colours", SS_LEFT, cx, 16, 120, 18, 0);
+    mk(L"STATIC", L"Colors", SS_LEFT, cx, 16, 120, 18, 0);
     for (int i = 0; i < kColours; ++i) {
         const int y = 46 + i * 40;
         mk(L"STATIC", kColourNames[i], SS_LEFT, cx, y + 5, 52, 18, 0);
@@ -695,7 +696,7 @@ void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest
     const int gy = 46 + kColours * 40 + 6;
     mk(L"STATIC", L"Glow intensity", SS_LEFT, cx, gy + 4, 90, 18, 0);
     g_lk->glow = mk(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, cx + 92, gy, 170, 28, ID_LK_GLOW);
-    SendMessageW(g_lk->glow, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_lk->glow, TBM_SETRANGE, TRUE, MAKELPARAM(0, static_cast<int>(rp::kMostGlow * 100)));
     SendMessageW(g_lk->glow, TBM_SETPOS, TRUE, static_cast<LPARAM>(g_lk->look.glow_intensity * 100 + 0.5f));
     if (rp::race_palettes(manifest.race, manifest.gender).glow == 0) EnableWindow(g_lk->glow, FALSE);
     // Physique: the character creator's body types, in its order; the count
@@ -719,8 +720,8 @@ void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest
         }).detach();
     }
     mk(L"STATIC",
-       L"Styles are the game's character-creator options, drawn from the dat in this look's colours. "
-       L"Colour names: the GW2 API (dyes) and the GW2 wiki.",
+       L"Styles are the game's character-creator options, drawn from the dat in this look's colors. "
+       L"Color names: the GW2 API (dyes) and the GW2 wiki.",
        SS_LEFT, cx, gy + 80, 260, 80, 0);
 
     g_lk->status = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 10, H - 96, W - 36, 18, 0);

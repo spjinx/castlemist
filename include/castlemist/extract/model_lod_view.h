@@ -38,10 +38,18 @@ inline constexpr uint32_t kMeshFlagLodProxy = 0x4;
 /// ModelMeshDataV66.flags bit 0: a second stand-in, named "lod01" (3132865, 3132869:
 /// beside a flag-4 "lod", with fewer triangles). Measured 2026-10-21; UNPROVEN like bit 2.
 inline constexpr uint32_t kMeshFlagLodProxy2 = 0x1;
+/// Not in the file: the reader marked this stand-in by its name (gw2model.hpp
+/// markNamedFarCopies), beside bit 2 or bit 0. 12 meshes in 8 models (2026-12-29).
+inline constexpr uint32_t kMeshFlagLodByName = 0x80000000u;
 
 /// @brief True for the flags of a stand-in mesh (kMeshFlagLodProxy or kMeshFlagLodProxy2).
 inline bool mesh_flags_lod_proxy(uint32_t meshFlags) {
     return (meshFlags & (kMeshFlagLodProxy | kMeshFlagLodProxy2)) != 0;
+}
+
+/// @brief True for a stand-in that only its name gives away. That is our reading, not the file's.
+inline bool mesh_flags_lod_by_name(uint32_t meshFlags) {
+    return (meshFlags & kMeshFlagLodByName) && mesh_flags_lod_proxy(meshFlags);
 }
 
 /// @brief True for a stand-in mesh (kMeshFlagLodProxy or kMeshFlagLodProxy2).

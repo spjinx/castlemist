@@ -119,6 +119,8 @@ struct VrchatModelReport {
     /// is what was written.
     size_t clipsTotal = 0;
     std::string clipNote;
+    /// Far copies the caller took out of the model first (exportgltf/far_copies.h), for its message.
+    size_t farCopies = 0;
 };
 
 /// Writes the VRChat folder `<parentDir>/<safe_file_name(name)>` (.glb, Textures,

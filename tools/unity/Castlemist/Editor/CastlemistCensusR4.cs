@@ -50,16 +50,17 @@ namespace Castlemist
                                 NoHole = noHole, TriBack = triBack, NoiseBack = noiseBack, TriNormal = triNormal };
         }
 
-        /// Census r4: AMAT -> the dye form / ripple add-on its read shader carries (batch_NN.md rows; UNPROVEN marked there).
+        /// Census r4: AMAT -> the dye form / ripple add-on its read shader carries (batch_NN.md rows). The dye form is the order of the
+        /// shader's own uniforms: channel by channel (hsmnta b c) = R4Seq, row by row (hsmnta d g l) = R4Sum (gw2-proofs-materials.md).
         static readonly Dictionary<long, R4Spec> CensusR4 = new Dictionary<long, R4Spec>
         {
             // ---- batch 26 (B26-RIPLIT: the literal set, rim4; c690 / 1229 raw noise)
             { 3106854, Rp(R4Sum, raw: true) }, { 3188152, Rp(R4Sum) }, { 2306898, Rp() },
-            { 2083606, Rp(R4Seq) }, { 2418925, Rp(R4Seq) },                 // a8e3: dye form UNPROVEN (closest to 6e97's sequential)
-            { 2156025, Rp(R4Sum) }, { 2213103, Rp(R4Seq) }, { 2418910, Rp(R4Sum) }, { 2191506, Rp(R4Sum) },
-            { 1964188, Rp() }, { 2565529, Rp() }, { 2236935, Rp(R4Sum) }, { 2667025, Rp(R4Sum) }, { 2127683, Rp(R4Sum) },
+            { 2083606, Rp(R4Sum) }, { 2418925, Rp(R4Sum) },
+            { 2156025, Rp(R4Sum) }, { 2213103, Rp(R4Seq) }, { 2418910, Rp(R4Sum) }, { 2191506, Rp(R4Seq) },
+            { 1964188, Rp() }, { 2565529, Rp() }, { 2236935, Rp(R4Sum) }, { 2667025, Rp(R4Sum) }, { 2127683, Rp(R4Seq) },
             { 3107176, D(R4Sum) }, { 1875572, D(R4Seq) }, { 1750285, D(R4Seq) }, { 2069541, D(R4Sum) }, { 2156028, D(R4Sum) },
-            { 2419175, D(R4Sum) }, { 2127693, D(R4Seq) }, { 1964311, D(R4Sum) },
+            { 2419175, D(R4Sum) }, { 2127693, D(R4Seq) }, { 1964311, D(R4Seq) },
             // ---- batch 27 (B14 ripple: the literal set; RIPDYE A-D; SEQ = 400, SUM = 401)
             { 2069375, Rp(R4Seq) }, { 2127684, Rp(R4Sum) }, { 2667026, Rp(R4Sum) }, { 2075809, Rp(R4Seq) },
             { 1964182, Rp(R4Seq, noiseBase: true) }, { 2472307, Rp(R4Sum) }, { 2179687, Rp(R4Sum) },
@@ -86,8 +87,8 @@ namespace Castlemist
             // ---- batch 30 (L-RISE: cola..cold, (maxscl - minscl); 2075806 the simple form; 3676070 / 3172175 baked = the literal set)
             { 2029156, Rp(col: RcRise) }, { 2063497, Rp(col: RcRiseSwap) },
             { 2075806, Rp(col: RcRise, rip: 401) },
-            { 3676070, Rp(R4Seq) }, { 3172175, Rp(R4Seq) },
-            { 3172276, D(R4Seq) }, { 2384393, D(R4Seq, true, "hsgldr") }, { 2303331, D(R4Seq) }, { 2314107, D(R4Seq) },
+            { 3676070, Rp(R4Sum) }, { 3172175, Rp(R4Sum) },
+            { 3172276, D(R4Sum) }, { 2384393, D(R4Seq, true, "hsgldr") }, { 2303331, D(R4Sum) }, { 2314107, D(R4Sum) },
             // ---- batch 31 (RIP: CM_Dye is GW2Core's own form; Dye2 = two-channel sequential)
             { 2700362, Rp(R4CmDye) }, { 2149943, Rp(R4Seq, RcUni31, two: true, rows: "hsgldr") },
             { 3796557, Rp(R4CmDye, rim: 0.8f) }, { 3796556, Rp(R4CmDye, rim: 0.8f) }, { 2667027, Rp(R4CmDye) }, { 3630040, Rp(R4CmDye) },
@@ -109,7 +110,7 @@ namespace Castlemist
             { 2281194, D(R4Sum) }, { 3187496, D(R4Sum) }, { 3429089, D(R4Sum) }, { 2261351, D(R4Sum) }, { 2229201, D(R4Sum) },
             { 1876850, D(R4Seq) }, { 2351554, D(R4Sum) }, { 2332296, D(R4Sum) }, { 2270371, D(R4Sum) },
             // r6 (batches 38-39): 75b0 unlit SEQ(2 D vc) (mask t1); 8233 B14 on the layer-dye body; cf68 the forward-lit SEQ body + B14
-            { 1891695, D(R4Seq) }, { 2602181, Rp() }, { 3676071, Rp(R4Seq) },
+            { 1891695, D(R4Seq) }, { 2602181, Rp() }, { 3676071, Rp(R4Sum) },
             // r7 (batch 48): the L-RISE family (cola..cold, (maxscl - minscl)); c07b swapped; 20d0 / f7c4 / 6400 raw noise; b5b5 rise simple
             { 2117628, Rp(col: RcRise) }, { 2056404, Rp(col: RcRise) }, { 2117626, Rp(col: RcRise) },
             { 2029153, Rp(col: RcRiseSwap) }, { 2029154, Rp(col: RcRise) }, { 2117630, Rp(col: RcRise) },
@@ -233,7 +234,7 @@ namespace Castlemist
                 SetVec(mat, "_R4RipN", CV(e, "sclspdn", Vector4.zero));
                 SetVec(mat, "_R4RipO", new Vector4(s.Rim, s.Raw ? 1 : 0, s.Height, 0));
                 int cm = s.Col == RcA ? 1 : s.Col == RcB ? 2 : s.Col == RcC ? 3 : 0;
-                SetVec(mat, "_R4RipC", new Vector4(cm, 1, 1, s.NoHole ? 1 : 0));   // GW2 units per object unit: 1 (as the 3670906 port; UNPROVEN on a mount)
+                SetVec(mat, "_R4RipC", new Vector4(cm, 1, 1, s.NoHole ? 1 : 0));   // y is not used: CM_ObjG gives the object position in GW2 units
                 Vector4 rl = new Vector4(1, 0.701961f, 0, 1), rh = new Vector4(1, 0.956863f, 0.701961f, 1);
                 Vector4 tl = new Vector4(0, 1, 0.466667f, 1), th = new Vector4(0.701961f, 0.933333f, 1, 1);
                 switch (s.Col)

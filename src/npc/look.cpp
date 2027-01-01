@@ -82,6 +82,17 @@ std::optional<character::DyeShift> variant_color_shift(const composite::VariantC
     return candidate_color_shift(c);
 }
 
+std::string player_race(const NpcRecord& npc, size_t look_index) {
+    if (look_index >= npc.looks.size()) return {};
+    const std::string token = lower(npc.looks[look_index].race);
+    for (const char* name : {"AsuraFemale", "AsuraMale", "CharrFemale", "CharrMale", "HumanFemale", "HumanMale", "NornFemale", "NornMale",
+                             "SylvariFemale", "SylvariMale"}) {
+        const std::string whole = lower(name);
+        if (whole == token || (token.size() == 12 && whole.starts_with(token))) return name;   // cut at 12 letters
+    }
+    return {};
+}
+
 std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index, const composite::Composite& comp,
                                         std::string* why) {
     auto fail = [&](std::string reason) -> std::optional<NpcAssembly> {
@@ -187,13 +198,14 @@ std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index,
 
     // 2026-11-02: the record's weapons, stowed (on the back: NPCs carry them, the Mad Prince's and the Lunatic
     // Boatmaster's staves are not wielded): slot 200 the main hand set, 208 the off-hand (by the catalogue's
-    // counts: 200 on 18711 weapons, 208 on 5307; the Mad Prince's staff is 200). 192 (3287) is not placed: its role
-    // is unproven (the Lunatic Boatmaster carries his torch in 200 and something else in 192).
+    // counts: 200 on 18711 weapons, 208 on 5307; the Mad Prince's staff is 200). 192 is the water weapon and stays
+    // off: all 2554 with a known skin are spears, harpoon guns or tridents (2026-12-30).
     for (const Weapon& w : npc.weapons) {
         const char* slot = w.slot == 200 ? "WeaponA1" : w.slot == 208 ? "WeaponA2" : nullptr;
         if (!w.model) continue;
         if (!slot) {
-            out.notes.push_back("weapon slot " + std::to_string(w.slot) + " (model " + std::to_string(w.model) + "): role unknown, left off");
+            out.notes.push_back("weapon slot " + std::to_string(w.slot) + " (model " + std::to_string(w.model) + "): " +
+                                (w.slot == 192 ? "the water weapon" : "role unknown") + ", left off");
             continue;
         }
         bool taken = false;
@@ -209,12 +221,18 @@ std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index,
         opt.weapons = ripper::WeaponPlacement::Stowed;
     }
 
-    // boneScaleIndex is never applied as a physique: real values run to 153 against 14 presets, so what it
-    // indexes is unknown. 0xFFFFFFFF is "none" (743 of 1315 HumanFemale variants) and stays silent.
-    opt.physique = -1;
+    // The look's body, one of the presets all races share: the 291 are all used and no look names another
+    // (2026-12-30). A race's own body type is one of them too, and has a place of its own.
     opt.animations = true;  // an NPC moves: the race's animation set rides on the body
-    if (variant->bone_scale_index != 0xFFFFFFFFu)
-        out.notes.push_back("physique " + std::to_string(variant->bone_scale_index) + ": not in composite");
+    if (const uint32_t at = variant->bone_scale_index; at < comp.bone_scales.size()) {
+        const auto& own = race->body_bone_scales;
+        const auto same = std::find(own.begin(), own.end(), comp.bone_scales[at]);
+        if (same != own.end()) opt.physique = static_cast<int>(same - own.begin());
+        else opt.npc_build = static_cast<int>(at);
+    } else if (at != 0xFFFFFFFFu) {
+        out.notes.push_back("physique " + std::to_string(at) + ": not in composite");
+    }
+    opt.skin_style = 0;
     if (variant->skin_style < std::max<size_t>(race->skin_styles.size(), 1))
         opt.skin_style = static_cast<int>(variant->skin_style);
     else

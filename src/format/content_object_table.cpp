@@ -4,6 +4,7 @@
 // "base<TAB>width<TAB>ranges" is a numbered run: base, then each number padded to width.
 // A name is only a claim: it names the object whose stored code is its hash.
 #include "castlemist/format/content_objects.h"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::cschema {
 

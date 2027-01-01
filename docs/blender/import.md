@@ -15,6 +15,9 @@ way round. (Up to version 0.6.2 it hung upside down and was a mirror image.)
 A VRChat export also has a `.blend` beside the `.fbx`. Open it to edit the
 model as Castlemist built it.
 
+Do not open the `.fbx` in Blender. It is made for Unity, so the model can look
+white or see-through there. Use the `.glb` or the `.blend`.
+
 A model with a human body has a `<name>.avatar.json` file beside it. Its
 `humanoid` list says which bone is the hips, the left hand and so on. In the
 `.blend`, the same list is on the armature, in the custom property

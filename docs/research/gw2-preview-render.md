@@ -103,8 +103,11 @@ camera, SH light and colour target. Nothing from the map scene reaches it.
    | 6 | 0.00 | −45.00 | 1.000, 1.000, 1.000 | 0.1300 | ✘ |
    | 7 | −90.00 | 0.00 | 0.510, 0.482, 1.000 | 1.3032 | ✘ |
 
-   5 of 8 enabled. `CaPaperDoll` (@~0x141AE4C08) and `PortraitManager`
-   (@~0x141AC0F9C) use a *different* struct layout — not decoded yet.
+   5 of 8 enabled. `CaPaperDoll` (@~0x141AE4C08) uses a *different* struct layout —
+   not decoded yet. Corrected 2026-12-30: `PortraitManager` (table 0x141ADB1A0 in the
+   client of 2026-12-20) has **this same layout and the same values**; only its back
+   light differs, it turns with the camera
+   ([gw2-engine-last-picture.md](gw2-engine-last-picture.md), section 8).
 
 4. **The backlight is overridden with fixed values.** `sub_140AB13E0(token32,
    float4)` = `GrSetGlobalParam` — it writes into a token-keyed engine-param
@@ -138,7 +141,8 @@ camera, SH light and colour target. Nothing from the map scene reaches it.
    - opaque (`this+664 == 1.0`): token `0x914C6A8A883B1EE`, value `(1,1,1,1)`
    - faded: token `0x51C59061370654`, value `(1,1,1,alpha)` — this token is the
      2nd link of the AMAT effect fallback chain in [[gw2-amat-effect-selection]].
-6. Camera: `tanf(fov*0.5)` with fov @this+644, near @this+640, then
+6. Camera: `tanf(fov*0.5)` with fov @this+644 (0.3 rad, across the diagonal), **far** @this+640 (5,000; corrected
+   2026-12-30, this said near; near is far / 512), then
    `sub_140A9F4C0(0, {l,b,r,t})` = **off-centre projection** derived from the
    widget's screen rect, plus `sub_140AB1450(rect/uiScale)` = scissor. That is how
    a normal perspective model lands exactly inside the dialog frame.
@@ -226,8 +230,10 @@ Yes — everything the preview needs is CPU-side and hardcoded:
 - The rig is 224 bytes of `.rdata` at `0x141B10520` (file offset = RVA
   `0x1B10520`). Patching those floats changes the preview lighting directly, with
   no shader work. Same for the `(1.5,1.5,1.5,1.5)` at `0x141AE3640`.
-- The camera is fully parameterised on the widget: fov `this+644`, near
-  `this+640`, distance/pan `this+648/652`, yaw/pitch feeding step 2.
+- The camera is fully parameterised on the widget: fov `this+644`, far
+  `this+640`, distance `this+648`, the height of the middle line in the window `this+652`, the body's offset
+  `this+656`, yaw feeding step 2. The numbers for each race are in
+  [gw2-engine-cameras.md](gw2-engine-cameras.md), section 7.
 - The material shaders are unchanged — models still go through the normal AMAT
   effect selection ([[gw2-amat-effect-selection]]); only the *pass* (forward) and
   the *light source* (SH from the static rig) differ. So castlemist's existing

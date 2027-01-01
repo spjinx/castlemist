@@ -6,6 +6,7 @@
 
 #include "castlemist/exportgltf/world_export.h"
 #include "castlemist/world/collision.h"
+#include "castlemist/world/map_piece.h"
 #include "castlemist/world/props.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
@@ -139,6 +140,13 @@ CellMesh build_cell_terrain(const cw::Terrain& t, const cw::Cell& c, std::vector
     return m;
 }
 
+void cut_cell_ground(CellMesh& m, const cw::WorldScene& s, const cw::Cell& c) {
+    if (!s.piece || m.idx.empty()) return;
+    float rect[4];
+    for (int k = 0; k < 4; ++k) rect[k] = float(double(s.bounds[k]) - c.origin[k & 1]);
+    cw::clip_to_rect(rect, m.pos, m.nrm, m.uv, m.idx);
+}
+
 CellMesh build_cell_water(const cw::WorldScene& s, const cw::Cell& c, int waterTexelsPerChunk) {
     CellMesh m;
     const int n = cell_samples(s.terrain, c);
@@ -162,6 +170,7 @@ CellMesh build_cell_water(const cw::WorldScene& s, const cw::Cell& c, int waterT
             const uint32_t a = uint32_t(gj * W + gi);
             push_quad(m.idx, a, a + 1, a + uint32_t(W), a + uint32_t(W) + 1);
         }
+    cut_cell_ground(m, s, c);
     return m;
 }
 
@@ -300,7 +309,7 @@ bool write_cell_gltf(const std::string& glbPathUtf8, const cw::Cell& c, const Ce
         if (collisionMat < 0) {
             json pbr = textured_pbr(-1);
             pbr["baseColorFactor"] = {0.8, 0.2, 0.8, 1.0};
-            // Hull winding in map space is UNPROVEN (world_export.cpp), so both sides.
+            // Shut hulls face out, but open ones face either way (world_export.cpp), so both sides.
             collisionMat = w.add_material(json{{"name", "Collision"}, {"pbrMetallicRoughness", pbr}, {"doubleSided", true}});
         }
         const std::string name = "Collider_" + std::to_string(k);

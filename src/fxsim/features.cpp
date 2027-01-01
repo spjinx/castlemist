@@ -4,7 +4,7 @@
 #include "castlemist/fxsim/features.h"
 
 #include "castlemist/fx/fx_math.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 

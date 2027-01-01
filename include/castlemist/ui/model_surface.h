@@ -20,12 +20,17 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/extract/pose_edit.h"
+#include "castlemist/extract/rider_scene.h"
 #include "castlemist/render/model_view.h"
 #include "castlemist/render/photo.h"
+#include "castlemist/ui/character_view.h"
+#include "castlemist/ui/frame_pacer.h"
 #include "castlemist/ui/preview_controls.h"
 
 namespace castlemist::ui {
@@ -69,13 +74,36 @@ public:
     bool has_model() const { return model_ != nullptr; }
     const ModelPreview* model() const { return model_.get(); }
 
+    /// Frames the model on show by this box in place of its rest's, and starts the view over.
+    void frame_box(const float lo[3], const float hi[3]);
     void reset_view();
+    /// Two views of two models that turn together (Tools > Compare): one takes the other's camera.
+    castlemist::render::Camera camera() const;
+    void set_camera(const castlemist::render::Camera& camera);
+    std::function<void(bool home)> on_view;   ///< the user turned or zoomed this view, or (home) reset it
+    /// The game's camera before a character: while it is on it says where the camera is, and the
+    /// mouse goes to it. Call camera_changed() after its camera was picked. With a free camera
+    /// (photo mode) it is only the place to start from and to go back to.
+    void set_character_view(std::shared_ptr<CharacterView> view) { character_ = std::move(view); }
+    const std::shared_ptr<CharacterView>& character_view() const { return character_; }
+    void camera_changed();
     void set_mode(Mode mode);
     Mode mode() const { return mode_; }
     /// The model carries the game's own materials, so Shader mode has something to draw.
     bool shader_available() const;
     void set_grid(bool on);
     bool grid() const;
+    /// The model looks at the camera (render/aim_view.h); it stays so for the next model.
+    void set_look_at_camera(bool on);
+    bool looks_at_camera() const;
+    bool can_look_at_camera() const;
+    /// The armor on the model is in a fight (render/worn_view.h), and so is the next model's.
+    void set_in_combat(bool on);
+    bool in_combat() const;
+    /// Something on this model looks otherwise in a fight.
+    bool has_combat_look() const;
+    /// The model stands on this ground (render/ground_view.h), this one and the next.
+    void set_ground(const castlemist::extract::SlopedGround& ground);
     void set_skeleton(bool on);
     bool skeleton() const { return skeleton_; }
     bool has_skeleton() const;
@@ -115,11 +143,26 @@ public:
         int clip = -1;
         float time = 0;
         bool playing = false;
+        bool in_combat = false;
+        std::shared_ptr<const castlemist::extract::PoseEditor> by_hand;   ///< bent by the user, over the clip
+        /// Only the main model view has these (shell_model_photo.cpp).
+        std::optional<castlemist::render::ModelLook> look;
+        std::optional<castlemist::render::StudioLight> studio;
+        std::shared_ptr<const castlemist::extract::RiderScene> riders;   ///< render/riders.h
     };
     Snapshot snapshot() const;
     void show(const Snapshot& what);
+    void set_look(const castlemist::render::ModelLook& look);
+    void set_studio_light(const castlemist::render::StudioLight& light);
+    castlemist::render::StudioLight studio_light() const;
+    /// The model on show was changed where it is: its materials and textures are read again.
+    void refresh_materials();
     /// Grows with every model and every vertex change: a second view looks again then.
     unsigned version() const { return version_; }
+
+    /// Runs @p what with this view current, for render/pose_view.h, and draws again after it when it
+    /// @p edits. False, and nothing was run: no model, or an edit while a picture is being taken.
+    bool in_view(const std::function<void()>& what, bool edits);
 
     /// @name Photo mode (render/photo.h)
     /// @{
@@ -139,6 +182,30 @@ public:
     float photo_progress() const { return shot_ ? shot_->progress() : 0.0f; }
     castlemist::render::PhotoSums take_photo();   ///< and the view goes on
     void drop_photo();
+
+    /// Soft light (render/soft_light.h) needs the view's picture with parts of its light off.
+    bool can_soft_light() const;
+    /// Starts it at the view's size, for a picture of @p width x @p height. The view goes on: change()
+    /// tells whether it still shows the same.
+    bool begin_layers(int width, int height, bool clear, bool floor, std::string& error);
+    bool step_layers(std::string& error);
+    bool layers_done() const { return layers_ && layers_->done(); }
+    struct LayerShot {
+        castlemist::render::PhotoLayers layers;
+        std::shared_ptr<const castlemist::render::soft::Scene> scene;
+        float time = -1;
+    };
+    LayerShot take_layers();
+    void drop_layers() { layers_.reset(); }
+    /// As begin_photo(), for a picture with soft light at the moment @p time; take_layer_photo() ends it.
+    bool begin_layer_photo(int width, int height, bool clear, bool floor, float time, std::string& error);
+    LayerShot take_layer_photo();
+    /// Another number when the view shows anything else (render::picture_key).
+    uint64_t change();
+    /// Shows @p picture, a picture of the view as it is now, until the view changes. Null: takes it away.
+    void set_still(const castlemist::render::PhotoPixels* picture);
+    bool has_still() const;
+    bool dragging() const { return dragging_; }
     /// @}
 
     /// What the view shows, for a status line.
@@ -162,6 +229,8 @@ private:
     void sync_timer();
     void redraw();
     void check_device();
+    bool game_camera() const { return character_ && character_->on(); }
+    void place_camera();
 
     struct ViewDeleter {
         void operator()(void* view) const;
@@ -171,15 +240,19 @@ private:
     std::shared_ptr<const ModelPreview> model_;
     std::vector<MeshVertices> moved_;                      // over model_'s own vertices
     std::unique_ptr<castlemist::render::PhotoShot> shot_;  // holds the view still; made on view_'s device
+    std::unique_ptr<castlemist::render::PhotoShot> layers_;   // does not
+    uint64_t still_of_ = 0;                                // the change() the still shows
     unsigned version_ = 0;
+    std::shared_ptr<CharacterView> character_;
     bool free_camera_ = false;
+    bool at_place_ = true;                                 // a free camera nobody moved from character_'s place
     bool moving_ = false;                                  // the drag moves the view instead of turning it
     float aspect() const;   ///< the client area's width / height
     Mode mode_ = Mode::Full;
     preview::Light light_;
     bool skeleton_ = false;
     bool dragging_ = false;
-    bool ticking_ = false;
+    FrameTicker ticker_{[this] { redraw(); }};   ///< on only while something moves by itself
     float speed_ = 1.0f;
     ULONGLONG last_loss_ = 0;   // the graphics device was taken away (device_lost.cpp)
     bool down_ = false;         // and none came back: tried again with the next model

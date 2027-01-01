@@ -4,12 +4,12 @@
 // Slots: t0 = _MainTex (the baseColor, sRGB: CM_VdG back to GW2's raw value); the other material slots are bound by C# (CastlemistCensusR5.cs)
 // to the existing census textures, read raw (Data imports). Which exported extra is which material slot is UNPROVEN (no export of these
 // AMATs: bound in the exporter's slot order).
-// GW2's Time.z / Time.w are taken as sin t / cos t (the phase-1 convention of 54545, UNPROVEN).
+// GW2's Time.yzw: CM_GW2Time (GW2Core.cginc).
 //   500 pulse band  36c9 2485759 / 9c2d 1875309 (batch 33 / 37; One / InvSrcAlpha): n = t0(uv0 pscale + t (fscollu, fscollv)).g;
 //                   y0 = uv0.y + perturb (n - 0.5); y = y0 + frac(t pulse); q = floor(y); e = clamp(|y|^esize, 0.2, 1);
 //                   k = sat(2 e (1 - q) - 0.4) + sat(q floor(1 - y0 q)); c = k difcol k; r = ramp(|N.V|).rgb (t1, _FrRamp);
-//                   out = (c r, 0.5 k r.r) x (1 - fog). 9c2d is difcol (1, 0, 0) (C#). The sequential dye (t2) is deferred
-//                   (shared:dye-forms, owner r4). _R5A = (pscale, fscollu, fscollv, perturb), _R5B = (pulse, esize), _R5C = difcol
+//                   out = (c r, 0.5 k r.r) x (1 - fog). 9c2d is difcol (1, 0, 0) (C#). c is dyed one channel after the other (t2,
+//                   _DyeMask) before the last k. _R5A = (pscale, fscollu, fscollv, perturb), _R5B = (pulse, esize), _R5C = difcol
 //   501 scroll glow f016 989102 (batch 34; opaque): p = perturb(g ptscrll.z + frac(t ptscrll.xy)).xy x 2 - 1 (t2, _PerturbTex);
 //                   rgb = 2 C(g + frac(t mdscrll.xy) + p ptscrll.w).rgb pal glowcm.rgb glowcm.w pulse(0.4) (C = t1, _VdTex; pal = the
 //                   palette at dyedot, _FireDye, white until exported). _R5A = ptscrll, _R5B = mdscrll, _R5C = glowcm
@@ -21,21 +21,15 @@
 //                   _R5B = (scrollh, scrollv, nsedist)
 //   503 ramp rim    d97f 2508322 (batch 33; SrcAlpha / InvSrcAlpha, AlphaRef): r = t0(|N.V|).r; c = lerp(rimcol, (diffuse.rgb opacity,
 //                   opacity), r); s = soft(depth); c += smooth01(sat((1 - s) / 0.7)) smooth01(min(s / 0.3, 1)) rimcol; a = c.a s; fog
-//                   colour. The weighted dye (t1) is deferred (shared:dye-forms, owner r4). _R5A = rimcol, _R5B = (diffuse.rgb opacity,
+//                   colour. c takes the averaged dye (t1, _DyeMask) before s. _R5A = rimcol, _R5B = (diffuse.rgb opacity,
 //                   opacity), _R5C.x = depth (GW2 units). No depth texture: s = 1
-//   504 three layers 4d4d 2660326 (batch 33; SrcAlpha / One, AlphaRef): A = t0(uv2) (the PS's v1.xy, UNPROVEN set), B = t1(uv1)
-//                   (_VdTex), C = t2(uv0) (_MaskTex); x = 2 (A difacol + B difbcol + C difccol); a0 = lerp(C.a, lerp(B.a, A.a, A.a),
-//                   B.a); a = ramp(|N.V|).r a0 (t3, _FrRamp); rgb = x sat(4 lum(x)) (1 - fog). The weighted dye (t4) is deferred
-//                   (shared:dye-forms, owner r4). _R5A / _R5B / _R5C = difacol / difbcol / difccol
+//   504 three layers 4d4d 2660326 (batch 33; SrcAlpha / One, AlphaRef): A = t0(uv0), B = t1(uv1)
+//                   (_VdTex), C = t2(uv2) (_MaskTex); x = 2 (A difacol + B difbcol + C difccol); a0 = lerp(C.a, lerp(B.a, A.a, A.a),
+//                   B.a); a = ramp(|N.V|).r a0 (t3, _FrRamp); rgb = x sat(4 lum(x)) (1 - fog). The first x takes the averaged
+//                   dye (t4, _DyeMask). _R5A / _R5B / _R5C = difacol / difbcol / difccol
 
 #ifndef CASTLEMIST_GW2_CENSUS_R5_MESH_INCLUDED
 #define CASTLEMIST_GW2_CENSUS_R5_MESH_INCLUDED
-
-// GW2's sat(1 - k (Time.z + 1) / 2 (Time.w + 1) / 2) flicker, Time.zw taken as (sin t, cos t) (UNPROVEN)
-half CensusR5Pulse(half k, float t)
-{
-    return saturate(1.0 - k * 0.25 * (sin(t) + 1.0) * (cos(t) + 1.0));
-}
 
 half4 CensusR5Mesh(v2f i, float t, float2 g0, float sceneD, float dGap, float3 Nw, float3 Vw, fixed4 fogColor)
 {
@@ -49,7 +43,7 @@ half4 CensusR5Mesh(v2f i, float t, float2 g0, float sceneD, float dGap, float3 N
         float q = floor(y);
         half e = clamp(pow(abs(y), _R5B.y), 0.2, 1.0);
         half k = saturate(2 * e * (1 - q) - 0.4) + saturate(q * floor(1 - y0 * q));
-        half3 c = k * _R5C.rgb * k;
+        half3 c = CM_DyeG(k * _R5C.rgb, CM_FIRE_TEX(_DyeMask, g0), true, 1) * k;
         half3 r = CM_TEX(_FrRamp, float2(nv, 1 - nv)).rgb;
         o = half4(CM_VdL(c * r), 0.5 * k * r.r);
         UNITY_APPLY_FOG_COLOR(i.fogCoord, o, fixed4(0, 0, 0, 0));
@@ -59,7 +53,7 @@ half4 CensusR5Mesh(v2f i, float t, float2 g0, float sceneD, float dGap, float3 N
     {
         float2 p = CM_FIRE_TEX(_PerturbTex, g0 * _R5A.z + frac(t * _R5A.xy)).xy * 2 - 1;
         half3 C = CM_FIRE_TEX(_VdTex, g0 + frac(t * _R5B.xy) + p * _R5A.w).rgb;
-        half3 rgb = 2 * C * _FireDye.rgb * _R5C.rgb * _R5C.w * CensusR5Pulse(0.4, t);
+        half3 rgb = 2 * C * _FireDye.rgb * _R5C.rgb * _R5C.w * CM_GW2Breath(0.4);
         o = half4(CM_VdL(rgb), 1);
         UNITY_APPLY_FOG_COLOR(i.fogCoord, o, fogColor);
         return o;
@@ -87,6 +81,7 @@ half4 CensusR5Mesh(v2f i, float t, float2 g0, float sceneD, float dGap, float3 N
     {
         half r = CM_VdG(CM_FIRE_TEX(_MainTex, float2(nv, nv))).r;
         half4 c = lerp(_R5A, _R5B, r);
+        c.rgb = CM_DyeG(c.rgb, CM_FIRE_TEX(_DyeMask, g0), false, 1);
         half s = sceneD >= 0 && _R5C.x > 0 ? CM_Smooth01(saturate(dGap / _R5C.x)) : 1;
         c += CM_Smooth01(saturate((1 - s) / 0.7)) * CM_Smooth01(min(s / 0.3, 1)) * _R5A;
         half a = c.a * s;
@@ -97,14 +92,14 @@ half4 CensusR5Mesh(v2f i, float t, float2 g0, float sceneD, float dGap, float3 N
     }
     if (_CxMode < 504.5)
     {
-        half4 A = CM_VdG(CM_TEX(_MainTex, i.uv23.xy));
+        half4 A = CM_VdG(CM_TEX(_MainTex, i.uv01.xy));
         half4 B = CM_TEX(_VdTex, i.uv01.zw);
-        half4 Cc = CM_TEX(_MaskTex, i.uv01.xy);
+        half4 Cc = CM_TEX(_MaskTex, i.uv23.xy);
         half3 x = 2 * (A.rgb * _R5A.rgb + B.rgb * _R5B.rgb + Cc.rgb * _R5C.rgb);
         half a0 = lerp(Cc.a, lerp(B.a, A.a, A.a), B.a);
         half a = CM_TEX(_FrRamp, float2(nv, 1 - nv)).r * a0;
         clip(a - _Cutoff);
-        half3 rgb = x * saturate(4 * dot(x, half3(0.3, 0.59, 0.11)));
+        half3 rgb = CM_DyeG(x, CM_TEX(_DyeMask, i.uv01.xy), false, 1) * saturate(4 * dot(x, half3(0.3, 0.59, 0.11)));
         o = half4(CM_VdL(max(rgb, 0)), a);
         UNITY_APPLY_FOG_COLOR(i.fogCoord, o, fixed4(0, 0, 0, 0));
         return o;

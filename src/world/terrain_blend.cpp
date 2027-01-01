@@ -57,6 +57,17 @@ void ground_uv(float s, float t, float repeats, float uv[2]) {
     uv[1] = t * repeats - shift;
 }
 
+void ground_scroll(const TerrainMaterial& m, double seconds, float out[2]) {
+    for (int k = 0; k < 2; ++k) {
+        const double d = m.hasUvData ? static_cast<double>(m.uvData.translation[k]) * seconds : 0.0;
+        out[k] = std::isfinite(d) ? static_cast<float>(d - std::floor(d)) : 0.0f;
+    }
+}
+
+bool ground_moves(const TerrainMaterial& m) {
+    return m.hasUvData && m.groundUvSet[0] == 2 && (m.uvData.translation[0] != 0 || m.uvData.translation[1] != 0);
+}
+
 float ground_repeats_of_set(const TerrainMaterial& m, int uvSet, float fallback) {
     if (m.tilingCount < 3 || uvSet < 1 || uvSet > 2) return fallback;
     return static_cast<float>(m.tiling[uvSet]);

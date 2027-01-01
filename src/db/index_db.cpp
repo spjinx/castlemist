@@ -548,12 +548,12 @@ bool load_catalog_entries(const std::function<void(const CatalogEntryRow&)>& cb)
     const auto c = answering();
     if (!c) return false;  // no entries is no catalogue
     // One pass over entries in rowid (base id) order: its type, container, magic and real
-    // size, and whether a model has a GEOM chunk (ix_chunks_base finds a file's chunks).
-    // CASE runs the chunk lookup for MODL rows only, as SQLite documents CASE to evaluate
-    // just the branch taken (on the 2026-12 archive: 0.25 s against 0.27 s with AND).
+    // size, and whether a model has a GEOM chunk. The subquery names no row of entries, so
+    // SQLite reads the models with one once, in the chunks' own order, instead of looking up
+    // each of the 200,000 models all over the file. CASE asks it for MODL rows only.
     const std::string sql = std::string("SELECT e.base_id, e.type, e.container, e.magic, e.") + usize_col(*c.c) +
-                            ", CASE WHEN e.type = 'packfile' AND e.container = 'MODL' THEN EXISTS (SELECT 1 FROM "
-                            "chunks k WHERE k.base_id = e.base_id AND k.fourcc = 'GEOM') ELSE 0 END FROM entries e "
+                            ", CASE WHEN e.type = 'packfile' AND e.container = 'MODL' THEN e.base_id IN (SELECT k.base_id FROM "
+                            "chunks k WHERE k.fourcc = 'GEOM') ELSE 0 END FROM entries e "
                             "WHERE " + c.guard() + " ORDER BY e.base_id";
     Statement st(c.handle(), sql);
     CatalogEntryRow r;
@@ -571,7 +571,7 @@ bool load_catalog_entries(const std::function<void(const CatalogEntryRow&)>& cb)
 void load_list_columns(const std::function<void(uint32_t, const char*, const char*, long long)>& cb) {
     const auto c = answering();
     if (!c) return;
-    Statement st(c->db, std::string("SELECT base_id,type,container,") + usize_col(*c.c) + " FROM entries WHERE " + c.guard());
+    Statement st(c.handle(), std::string("SELECT base_id,type,container,") + usize_col(*c.c) + " FROM entries WHERE " + c.guard());
     st.each([&](sqlite3_stmt* s) {
         cb(static_cast<uint32_t>(sqlite3_column_int64(s, 0)), col_text(s, 1), col_text(s, 2), sqlite3_column_int64(s, 3));
     });
@@ -962,6 +962,122 @@ std::optional<std::vector<MaterialModel>> material_models(uint32_t material_base
     return out;
 }
 
+namespace {
+
+uint64_t col_u64(sqlite3_stmt* st, int i) { return static_cast<uint64_t>(sqlite3_column_int64(st, i)); }
+
+/// Runs @p body(connection) on the worker connection, in one read of the index in use.
+template <class Body>
+MaterialsAnswer with_materials(Body&& body) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables) return MaterialsAnswer::NoIndex;
+    if (clue_revision_of(c->gen.clue_provenance) < kModelLookClueRevision) return MaterialsAnswer::OldIndex;
+    if (!c->clue) return MaterialsAnswer::Failed;
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    const auto stamp = session.begin(*c.c);
+    if (stamp == ClueAnswer::Changed) return MaterialsAnswer::Changed;
+    if (stamp != ClueAnswer::Answered) return MaterialsAnswer::Failed;
+    return body(cc.db) ? MaterialsAnswer::Ok : MaterialsAnswer::Failed;
+}
+
+// load_materials() and material_record() read the same columns.
+constexpr const char* kMaterialColumns =
+    "SELECT m.look, m.shader_file_id, (SELECT base_id FROM file_ids WHERE file_id=m.shader_file_id),"
+    " m.texture_count, m.setting_count, m.main_texture,"
+    " (SELECT count(DISTINCT base_id) FROM model_looks WHERE look=m.look) AS models";
+
+MaterialRow material_row(sqlite3_stmt* s) {
+    MaterialRow r;
+    r.look = col_u64(s, 0);
+    r.shader_file_id = col_u32(s, 1);
+    r.shader_base_id = col_u32(s, 2);
+    r.texture_count = col_u32(s, 3);
+    r.setting_count = static_cast<int32_t>(sqlite3_column_int64(s, 4));
+    r.main_texture = col_u32(s, 5);
+    r.model_count = col_u32(s, 6);
+    return r;
+}
+
+} // namespace
+
+MaterialsAnswer materials_state() {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables) return MaterialsAnswer::NoIndex;
+    return clue_revision_of(c->gen.clue_provenance) < kModelLookClueRevision ? MaterialsAnswer::OldIndex
+                                                                             : MaterialsAnswer::Ok;
+}
+
+MaterialsAnswer count_materials(size_t& count, uint32_t shader_base_id) {
+    count = 0;
+    return with_materials([&](sqlite3* db) {
+        std::string sql = "SELECT count(*) FROM materials";
+        if (shader_base_id) sql += " WHERE shader_file_id IN (SELECT file_id FROM file_ids WHERE base_id=?1)";
+        Statement st(db, sql.c_str());
+        if (!st.get() || (shader_base_id && sqlite3_bind_int64(st.get(), 1, shader_base_id) != SQLITE_OK)) return false;
+        return st.each([&](sqlite3_stmt* s) { count = static_cast<size_t>(sqlite3_column_int64(s, 0)); });
+    });
+}
+
+MaterialsAnswer load_materials(const std::function<void(const MaterialRow&, std::span<const uint8_t>)>& cb,
+                               uint32_t shader_base_id) {
+    return with_materials([&](sqlite3* db) {
+        std::string sql = std::string(kMaterialColumns) + ", m.data FROM materials m";
+        if (shader_base_id) sql += " WHERE m.shader_file_id IN (SELECT file_id FROM file_ids WHERE base_id=?1)";
+        sql += " ORDER BY models DESC, m.shader_file_id, m.main_texture, m.look";
+        Statement st(db, sql.c_str());
+        if (!st.get() || (shader_base_id && sqlite3_bind_int64(st.get(), 1, shader_base_id) != SQLITE_OK)) return false;
+        return st.each([&](sqlite3_stmt* s) {
+            const auto* bytes = static_cast<const uint8_t*>(sqlite3_column_blob(s, 7));
+            const int n = sqlite3_column_bytes(s, 7);
+            cb(material_row(s), {bytes, bytes && n > 0 ? static_cast<size_t>(n) : 0});
+        });
+    });
+}
+
+MaterialsAnswer load_material_wearers(const std::function<void(uint64_t, uint32_t)>& cb) {
+    return with_materials([&](sqlite3* db) {
+        Statement st(db, "SELECT DISTINCT look, base_id FROM model_looks ORDER BY look, base_id");
+        return st.each([&](sqlite3_stmt* s) { cb(col_u64(s, 0), col_u32(s, 1)); });
+    });
+}
+
+std::optional<MaterialRecord> material_record(uint64_t look, MaterialsAnswer* why) {
+    MaterialRecord out;
+    bool found = false;
+    const MaterialsAnswer a = with_materials([&](sqlite3* db) {
+        Statement st(db, (std::string(kMaterialColumns) + ", m.data FROM materials m WHERE m.look=?1").c_str());
+        if (!st.get() || sqlite3_bind_int64(st.get(), 1, static_cast<sqlite3_int64>(look)) != SQLITE_OK) return false;
+        if (!st.each([&](sqlite3_stmt* s) {
+                out.row = material_row(s);
+                const auto* bytes = static_cast<const uint8_t*>(sqlite3_column_blob(s, 7));
+                const int n = sqlite3_column_bytes(s, 7);
+                if (bytes && n > 0) out.data.assign(bytes, bytes + n);
+                found = true;
+            }))
+            return false;
+        Statement models(db,
+            "SELECT l.base_id, (SELECT min(file_id) FROM file_ids WHERE base_id=l.base_id) AS model_file, min(l.slot)"
+            " FROM model_looks l LEFT JOIN entry_facts e ON e.base_id=l.base_id WHERE l.look=?1"
+            " GROUP BY l.base_id ORDER BY (model_file IS NOT NULL AND e.kind LIKE 'g%') DESC, l.base_id");
+        if (!models.get() || sqlite3_bind_int64(models.get(), 1, static_cast<sqlite3_int64>(look)) != SQLITE_OK)
+            return false;
+        return models.each([&](sqlite3_stmt* s) { out.models.push_back({col_u32(s, 0), col_u32(s, 1), col_u32(s, 2)}); });
+    });
+    if (why) *why = a;
+    if (a != MaterialsAnswer::Ok || !found) return std::nullopt;
+    return out;
+}
+
+MaterialsAnswer load_model_looks(uint32_t model_base_id, const std::function<void(uint32_t, uint64_t)>& cb) {
+    return with_materials([&](sqlite3* db) {
+        Statement st(db, "SELECT slot, look FROM model_looks WHERE base_id=?1 ORDER BY slot");
+        if (!st.get() || sqlite3_bind_int64(st.get(), 1, model_base_id) != SQLITE_OK) return false;
+        return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_u64(s, 1)); });
+    });
+}
+
 bool load_model_shapes(const std::function<void(uint32_t, std::span<const uint8_t>, uint32_t)>& cb) {
     const auto c = answering();
     if (!c || !c->gen.clue_tables || clue_revision_of(c->gen.clue_provenance) < kModelShapeClueRevision) return true;
@@ -980,6 +1096,71 @@ bool load_model_shapes(const std::function<void(uint32_t, std::span<const uint8_
         if (bytes && n > 0)
             cb(col_u32(s, 0), {static_cast<const uint8_t*>(bytes), static_cast<size_t>(n)}, col_u32(s, 2));
     });
+}
+
+namespace {
+
+/// Runs @p sql on the worker connection, in one read of the index in use.
+template <class Row>
+FactsAnswer each_fact(const Answer& c, const std::string& sql, Row&& row) {
+    if (!c->clue) return FactsAnswer::Failed;
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    if (session.begin(*c.c) != ClueAnswer::Answered) return FactsAnswer::Failed;
+    Statement st(cc.db, sql);
+    return st.each(row) ? FactsAnswer::Ok : FactsAnswer::Failed;
+}
+
+} // namespace
+
+FactsAnswer load_model_facts(const std::function<void(uint32_t, const ModelFactsClue&, uint32_t, uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c) return FactsAnswer::NoIndex;
+    if (!c->gen.clue_tables || clue_revision_of(c->gen.clue_provenance) < kModelFactClueRevision)
+        return FactsAnswer::OldIndex;
+    const std::string sql =
+        "SELECT e.base_id, m.meshes, m.triangles, m.vertices, m.size_x, m.size_y, m.size_z, m.glow, m.shapes,"
+        " m.materials, m.clips, m.imports, m.particles, m.lights, m.streaks, m.lightning, m.bones, l.file_id,"
+        " (SELECT f.base_id FROM file_ids f WHERE f.file_id = l.file_id)"
+        " FROM entries e LEFT JOIN model_facts m ON m.base_id = e.base_id"
+        " LEFT JOIN entry_links l ON l.base_id = e.base_id AND l.tag = " + std::to_string(kModelRigLinkTag) +
+        " WHERE e.container = 'MODL' ORDER BY e.base_id";
+    return each_fact(c, sql, [&](sqlite3_stmt* s) {
+        const auto number = [s](int i) -> int64_t {
+            return sqlite3_column_type(s, i) == SQLITE_NULL ? ModelFactsClue::kUnread : sqlite3_column_int64(s, i);
+        };
+        ModelFactsClue f;
+        f.meshes = number(1);
+        f.triangles = number(2);
+        f.vertices = number(3);
+        for (int k = 0; k < 3; ++k)
+            if (sqlite3_column_type(s, 4 + k) != SQLITE_NULL) f.size[k] = static_cast<float>(sqlite3_column_double(s, 4 + k));
+        int at = 7;
+        for (int64_t* n : {&f.glow, &f.shapes, &f.materials, &f.clips, &f.imports, &f.particles, &f.lights, &f.streaks,
+                           &f.lightning, &f.bones})
+            *n = number(at++);
+        cb(col_u32(s, 0), f, col_u32(s, 17), col_u32(s, 18));
+    });
+}
+
+FactsAnswer load_picture_facts(const std::function<void(uint32_t, uint32_t, uint32_t, const std::string&)>& cb) {
+    const auto c = answering();
+    if (!c) return FactsAnswer::NoIndex;
+    if (c->gen.texture_tables.empty() || !c->gen.fact_tables) return FactsAnswer::OldIndex;
+    std::string format;
+    return each_fact(c,
+                     "SELECT e.base_id, e.type, t.fourcc, coalesce(t.width, f.width), coalesce(t.height, f.height)"
+                     " FROM entries e LEFT JOIN texture_metadata t ON t.base_id = e.base_id"
+                     " LEFT JOIN entry_facts f ON f.base_id = e.base_id"
+                     " WHERE e.type IN ('texture','dds','png','jpeg','webp') ORDER BY e.base_id",
+                     [&](sqlite3_stmt* s) {
+                         const std::string type = col_text(s, 1);
+                         format = type == "texture" ? col_text(s, 2) : type == "webp" ? "WebP" : type;
+                         if (type != "texture" && type != "webp")
+                             for (char& ch : format) ch = static_cast<char>(ch - 'a' + 'A');
+                         cb(col_u32(s, 0), col_u32(s, 3), col_u32(s, 4), format);
+                     });
 }
 
 namespace {
@@ -1161,6 +1342,23 @@ std::vector<MapPlacement> maps_placing(uint32_t base_id, size_t max_maps, size_t
     if (c.answer != ClueAnswer::Answered) return {};
     if (total) *total = c.map_total;
     return std::move(c.maps);
+}
+
+std::optional<std::vector<PlacedModel>> placed_models() {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables || !c->clue) return std::nullopt;
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    if (session.begin(*c.c) != ClueAnswer::Answered) return std::nullopt;
+    std::vector<PlacedModel> out;
+    Statement st(cc.db, "SELECT f.base_id, min(p.model_file_id), count(DISTINCT p.base_id), sum(p.placements) AS n "
+                        "FROM map_models p JOIN file_ids f ON f.file_id = p.model_file_id "
+                        "GROUP BY f.base_id ORDER BY n DESC, f.base_id");
+    if (!st.get()) return std::nullopt;
+    if (!st.each([&](sqlite3_stmt* s) { out.push_back({col_u32(s, 0), col_u32(s, 1), col_u32(s, 2), col_u32(s, 3)}); }))
+        return std::nullopt;
+    return out;
 }
 
 } // namespace castlemist::db

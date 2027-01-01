@@ -1,0 +1,11 @@
+{
+  "addon": 1,
+  "name": "Chunk table",
+  "version": "1.0",
+  "author": "Castlemist",
+  "about": "Lists the chunks of a pack file: the named blocks it is made of. An example for people who write add-ons.",
+  "for": ["packfile"],
+  "with": "python",
+  "run": "chunk_table.py",
+  "seconds": 20
+}

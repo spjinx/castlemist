@@ -65,9 +65,10 @@ std::vector<NpcSceneLine> npc_scene_lines(const extract::CinematicView& scene, u
     return out;
 }
 
-NpcWords read_npc_words(PackBrowser& pack, const NpcFacts& facts, const NpcVoices& voices, const PackCancel& cancel) {
+NpcWords read_npc_words(PackBrowser& pack, const NpcFacts& facts, const NpcVoices& voices, const PackCancel& cancel,
+                        const std::vector<uint32_t>& more) {
     NpcWords out;
-    std::vector<uint32_t> ids;
+    std::vector<uint32_t> ids = more;
     for (const NpcFact& f : facts.npcs) {
         ids.push_back(f.name_text);
         ids.push_back(f.about_text);

@@ -20,7 +20,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "castlemist/format/cntc_pack.h"
 #include "castlemist/format/content_object_store.h"
+#include "castlemist/format/content_text_names.h"
 
 namespace castlemist::ui::shell {
 
@@ -153,6 +155,14 @@ struct TreeDetail {
 /// @p game_name: the public name for a type and its data id, "" for none; null: not asked.
 TreeDetail content_tree_detail(const ContentObjectStore& store, const TreeRow& row,
                                const std::function<std::string(uint32_t type, uint32_t data_id)>& game_name = {});
+/// A pack of the store's archive by file id, parsed; null when it does not read.
+using TreePacks = std::function<std::shared_ptr<const castlemist::cntc::Pack>(uint32_t file_id)>;
+/// The object's known fields (format/content_fields.h) as the card shows them, at most
+/// kTreeFieldsShown. Reads its pack, and the texts.
+std::vector<TreeField> content_tree_fields(const ContentObjectStore& store, uint32_t object, const TreePacks& packs,
+                                           castlemist::cmap::GameTexts& texts);
+constexpr size_t kTreeFieldsShown = 200;
+
 /// "1282831:0x1f3a0".
 std::string content_object_id_text(const castlemist::cschema::ContentObjectId& id);
 
@@ -163,10 +173,16 @@ struct ContentTreeSource {
     virtual ~ContentTreeSource() = default;
     virtual std::vector<uint8_t> read_pack(uint32_t file_id) = 0;
     virtual size_t packs() const { return 0; }  ///< how many there are; 0 not known
+    castlemist::cmap::TextSource texts;         ///< the game's texts; its read is empty when there are none
 };
 /// The open archive's content packs, gathered now (UI thread), read later. Null when no
 /// archive is open.
 std::unique_ptr<ContentTreeSource> content_tree_dat_source();
+
+struct TreeFields {
+    uint32_t object = ContentObjectStore::kNone;
+    std::vector<TreeField> fields;
+};
 
 struct ContentTreeState {
     uint64_t serial = 0;
@@ -177,6 +193,7 @@ struct ContentTreeState {
     std::shared_ptr<const ContentObjectStore> store;
     bool filtering = false;
     std::shared_ptr<const TreeView> view;  ///< of the last filter that finished
+    std::shared_ptr<const TreeFields> fields;  ///< of the last object read_fields() finished
 };
 
 class ContentTreeSession {
@@ -197,6 +214,8 @@ public:
     void load(std::unique_ptr<ContentTreeSource> source);
     /// The newest filter wins: one still running stops. Kept until the store is there.
     void set_filter(const TreeFilter& filter);
+    /// Reads the object's fields into state().fields. A later call replaces it.
+    void read_fields(uint32_t object);
     /// Stops without waiting and lets go of the store; nothing is posted after. finished()
     /// says when the worker ended.
     void cancel();

@@ -58,6 +58,7 @@ void build_props(const std::vector<castlemist::model::Extractor::MapProp>& in, W
         inst.lod2 = p.lod2;
         inst.flags = p.flags;
         inst.guid = p.guid;
+        inst.own = p.own;
         inst.blitCount = p.blitCount;
         for (int k = 0; k < 8; ++k) inst.blit[k] = p.blit[k];
         for (const auto& c : p.constants) {

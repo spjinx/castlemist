@@ -7,7 +7,9 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +31,7 @@ std::optional<PieceStatus> piece_status_from_string(std::string_view s);
 /// of the dye color matrix (docs/research/gw2-armor-skins-and-dyes.md section 4).
 struct DyeShift {
     float brightness = 0, contrast = 1, hue = 0, saturation = 1, lightness = 1;
+    bool operator==(const DyeShift&) const = default;
 };
 
 struct ManifestDye {
@@ -52,6 +55,19 @@ struct ManifestPiece {
     std::vector<uint32_t> file_ids;  // content-map assets of the skin, model first
     std::vector<ManifestDye> dyes;   // one per non-empty dye slot of the skin, in slot order
     PieceStatus status = PieceStatus::NoSkin;
+    /// Which version of a weapon that has several (extract/item_versions.h), by the letter of its clips. 0: the one it
+    /// rests as, and nothing in the JSON.
+    char version = 0;
+};
+
+/// A guild's emblem as numbers: no guild's name or id. ripper/guild_emblem.h draws it.
+struct GuildEmblem {
+    uint32_t background = 0;                ///< 0: none (the game always has one)
+    uint32_t foreground = 0;
+    std::array<uint32_t, 3> colors{};       ///< dyes: the background, the emblem's first and second
+    uint8_t flips = 0;                      ///< ripper::EmblemFlip
+    bool any() const { return background || foreground; }   ///< there is something to draw
+    bool operator==(const GuildEmblem&) const = default;
 };
 
 struct CharacterManifest {
@@ -68,12 +84,20 @@ struct CharacterManifest {
     /// ids, and its name when it is known. 0: none, and nothing in the JSON.
     uint32_t infusion = 0;
     std::string infusion_name;
+    /// What guild armor, capes, back items and shields show; none: they are plain, and nothing in the JSON.
+    GuildEmblem emblem;
 };
 
-/// An outfit on a character: its id (0: none), and whether its headgear is on.
+/// An outfit on a character: its id (0: none), and whether its headgear is on. With it what a manifest
+/// does not say of the pieces under it.
 struct WornOutfit {
     uint32_t id = 0;
     bool helm = true;
+    /// The dyes by the outfit's piece ("Coat"); a piece that is not here wears its own.
+    std::map<std::string, std::vector<ManifestDye>> dyes{};
+    /// The slots whose piece is worn but not seen, as the game's boxes in the wardrobe do it: "Helm",
+    /// "WeaponA1", "Outfit" (then the armor under it shows).
+    std::set<std::string> hidden{};
 };
 
 } // namespace castlemist::character

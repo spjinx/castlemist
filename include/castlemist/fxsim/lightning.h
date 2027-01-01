@@ -33,13 +33,20 @@ public:
     Lightning() = default;
     /// @brief @p model 's bolts on its bind pose. A bolt of a material @p model has not is left out, as is one
     ///        that strikes once when its effect starts (file flag 0x40): a map never starts one again.
-    Lightning(const ModelPreview& model, uint32_t seed);
+    /// @param from_start the effect starts now: every bolt strikes at once, and those of flag 0x40 do too, one time.
+    Lightning(const ModelPreview& model, uint32_t seed, bool from_start = false);
 
     bool empty() const { return defs_.empty(); }
     /// @brief The bones as a clip poses them now, by joint. One that is not finite stays where it was.
     void set_joints(const std::vector<castlemist::granny::PoseXform>& world);
     /// @brief Which joints are hidden: a bolt on one strikes no more.
     void set_hidden(const std::function<bool(int joint)>& hidden);
+    /// @brief Puts the node named @p node of the system @p system on a place of its own instead of its joint: a beam's
+    ///        far end. Of several systems or nodes with that name the first one counts, as in the game. @p slot: which
+    ///        place, from 0 on; several nodes may share one. False: there is no such node.
+    bool tie(uint64_t system, uint64_t node, size_t slot);
+    /// @brief Where the place @p slot is now, in the model's space.
+    void set_tied(size_t slot, const castlemist::granny::PoseXform& at);
     void step(float dt);
 
     size_t live() const { return live_.size(); }
@@ -61,6 +68,7 @@ private:
         std::vector<uint16_t> roots;
         float interval = 1, since = 0;
         bool hidden = false;
+        bool once = false;       ///< file flag 0x40: one strike
     };
     struct Node {
         fx::Vec3 local;     ///< in the bone's space
@@ -77,10 +85,19 @@ private:
     fx::Vec3 place(int joint, fx::Vec3 local) const;
     fx::Vec3 node_offset(const LightningNodeCPU& n);
     void strike(uint32_t def);
+    /// A node by its names, in the file's order. system_index: two systems may have one name.
+    struct Named {
+        uint64_t system = 0, node = 0;
+        int def = -1;   ///< -1: its bolt is one we leave out
+        uint16_t index = 0;
+        uint32_t system_index = 0;
+    };
     void walk(uint32_t def, uint16_t node, std::vector<uint16_t>& path, int& visits);
 
     std::vector<Def> defs_;
-    std::vector<Joint> joints_;
+    std::vector<Joint> joints_;   ///< the model's, then the tied places
+    size_t own_joints_ = 0;
+    std::vector<Named> named_;
     std::vector<Bolt> live_;
     fx::Rng rng_{1};
 };

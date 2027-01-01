@@ -671,7 +671,7 @@ namespace Castlemist
                     SetF(mat, "_PtcOpacityPost", Mathf.Max(CX(e, "diffade", 1), 1e-4f));
                     SetF(mat, "_PtcFlowDiffade", 1f);
                     break;
-                case 2591870: case 2413052:   // 2490884 / 1938409's tap unscrolled; GW2's base tap at uv1 read as uv0 (UNPROVEN); 2591870's fogamt not ported
+                case 2591870: case 2413052:   // 2490884 / 1938409's tap unscrolled; GW2's base tap at uv1 read as uv0 (the emitter's flag decides); 2591870's fogamt not ported
                     SetF(mat, "_PtcSoftPert", 1f);
                     L(X("perturb") ?? e.Map("distortion"), "_PerturbTex");
                     SetVec(mat, "_PtcPert", new Vector4(CX(e, "perturb", 0), 0, 0, 0));
@@ -1407,7 +1407,7 @@ namespace Castlemist
                     SetF(mat, "_EmissionStrength", CX(e, "fadeglo", 1) * CX(e, "repfade", 1));
                     break;
                 case 14603:
-                    // batch 02: 14165 body + glow x fadeglo x a Time.zw pulse (the pulse not ported: UNPROVEN what Time.z / w hold)
+                    // batch 02: 14165 body + glow x fadeglo x a Time.zw pulse (the pulse is not ported: Time.z / w are sine waves of 3 s and 10 s)
                     SetF(mat, "_EmissionStrength", CX(e, "fadeglo", 1));
                     break;
                 case 522732:

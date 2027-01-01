@@ -11,6 +11,7 @@
 
 #include "audio_view_fixture.h"
 #include "cinematic_view_fixture.h"
+#include "small_archive_fixture.h"
 
 #include "castlemist/ui/list_anchor.h"
 #include "castlemist/ui/mft_listview.h"
@@ -19,10 +20,12 @@
 #include "castlemist/ui/shell_catalog.h"
 #include "castlemist/ui/shell_cinematic.h"
 #include "castlemist/ui/shell_commands.h"
+#include "castlemist/ui/shell_problem.h"
 #include "castlemist/ui/shell_controls.h"
 #include "castlemist/ui/shell_tree_nav.h"
 #include "castlemist/ui/shell_viewers.h"
 #include "detail/app_state.h"
+#include "detail/tool_worker.h"
 #include "castlemist/media/audio_player.h"
 
 #include <iterator>
@@ -35,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -370,6 +374,31 @@ CM_TEST(shell_catalog, asset_paths_name_rows_by_their_leaf) {
     CHECK_FALSE(crab.guess);
 }
 
+CM_TEST(shell_catalog, plain_list_matches_the_general_builder_with_gaps_and_duplicates) {
+    for (const auto& bases : std::vector<std::vector<uint32_t>>{{}, {1, 2, 3}, {UINT32_MAX, 7, 1, 7, 0, 2}}) {
+        std::vector<shell::CatalogInput> rows;
+        for (uint32_t base : bases) rows.push_back(row(base, ""));
+        const auto before = shell::build_catalog(std::move(rows), {}, false);
+        const auto plain = shell::plain_catalog(bases);
+        CHECK_FALSE(plain->indexed);
+        CHECK(plain->base_id == before->base_id);
+        CHECK(plain->kind == before->kind);
+        CHECK(plain->leaf == before->leaf);
+        CHECK(plain->label == before->label);
+        CHECK(plain->labels == before->labels);
+        CHECK(plain->label_rank == before->label_rank);
+        CHECK(plain->size == before->size);
+        CHECK(plain->leaf_node == before->leaf_node);
+        CHECK(plain->leaf_tone == before->leaf_tone);
+        CHECK_EQ(plain->nodes.size(), 1u);
+        CHECK(plain->nodes[0].leaves == before->nodes[0].leaves);
+        CHECK_EQ(plain->nodes[0].count, before->nodes[0].count);
+        for (size_t i = 0; i < plain->rows(); ++i) CHECK_EQ(plain->row_of_base.at(plain->base_id[i]), i);
+        CHECK(plain->row_of_base.find(4) == plain->row_of_base.end());
+        CHECK(plain->row_of_base.find(UINT32_MAX - 1) == plain->row_of_base.end());
+    }
+}
+
 CM_TEST(shell_catalog, without_an_index_everything_is_in_all_entries) {
     std::vector<shell::CatalogInput> rows = {row(3, ""), row(1, ""), row(2, "")};
     const auto c = shell::build_catalog(std::move(rows), {}, false);
@@ -526,7 +555,7 @@ CM_TEST(shell_commands, every_classic_menu_item_has_a_command) {
     HMENU bar = castlemist::ui::build_menu();
     CHECK(bar != nullptr);
     const std::vector<UINT_PTR> ids = shell::menu_command_ids(bar);
-    CHECK(ids.size() >= 25u);  // 28 today: File, View (with Theme), Tools
+    CHECK(ids.size() >= 25u);  // File, View (with Theme), and the windows by subject
     std::set<UINT_PTR> in_menu(ids.begin(), ids.end());
     for (UINT_PTR id : ids) {
         const shell::Command* c = shell::command_for_menu_id(id);
@@ -548,6 +577,24 @@ CM_TEST(shell_commands, ids_are_unique_and_shell_ids_are_their_own) {
         if (c.shell_id) CHECK(c.shell_id >= shell::kShellCommandBase);
         CHECK(menu_ids.insert(c.legacy_id ? c.legacy_id : c.shell_id).second);
     }
+}
+
+CM_TEST(shell_commands, help_problem_report_shares_the_safe_preview_with_the_cli) {
+    const auto* command = shell::command_for_menu_id(1160);
+    CHECK(command != nullptr);
+    CHECK_EQ(std::string(command->id), "shell.problem-report");
+    CHECK_EQ(std::string(command->menu), "Help");
+    shell::ReportFiles files{};
+    files.dat = L"X:\\NeverShare\\Local.dat";
+    files.index = std::filesystem::temp_directory_path() / L"NeverShare" / L"Missing.db";
+    const auto report = shell::problem_report(files, 125);
+    const auto text = report.preview(L"NeverShare@example.org");
+    CHECK(text.find("NeverShare") == text.npos);
+    CHECK(text.find("Local.dat") == text.npos);
+    CHECK(text.find("Archive: not open") != text.npos);
+    CHECK(text.find("Screen scale: 125%") != text.npos);
+    CHECK(text.find("What happened: <hidden>") != text.npos);
+    CHECK(text.ends_with(report.details));
 }
 
 CM_TEST(shell_commands, routes_classic_and_shell_commands) {
@@ -594,12 +641,14 @@ CM_TEST(shell_commands, palette_filters_by_words_best_first) {
 
 // An option's "(on / off)" title shows its state in the command list.
 CM_TEST(shell_commands, option_title_shows_its_state) {
-    const auto* c = shell::find_command("export.map-sounds");
-    CHECK(c != nullptr);
-    if (!c) return;
-    const std::string now = shell::command_title_now(c->id, c->title);
-    CHECK(now.find("(on / off)") == std::string::npos);
-    CHECK((now.find("(now on)") != std::string::npos) != (now.find("(now off)") != std::string::npos));
+    for (const char* id : {"export.map-sounds", "export.stars-3d", "export.map-everything", "export.far-copies"}) {
+        const auto* c = shell::find_command(id);
+        CHECK(c != nullptr);
+        if (!c) continue;
+        const std::string now = shell::command_title_now(c->id, c->title);
+        CHECK(now.find("(on / off)") == std::string::npos);
+        CHECK((now.find("(now on)") != std::string::npos) != (now.find("(now off)") != std::string::npos));
+    }
     CHECK_EQ(shell::command_title_now("file.open", "Open"), std::string("Open"));
 }
 
@@ -860,7 +909,7 @@ CM_TEST(shell_controls, every_classic_model_viewer_control_has_its_shell_control
         {&castlemist::ui::AppState::hwnd_submesh_combo, C::Submesh, "submesh list"},
         {&castlemist::ui::AppState::hwnd_lod_combo, C::Lod, "LOD list"},
         {&castlemist::ui::AppState::hwnd_lod_side, C::LodSideBySide, "Side by side"},
-        {&castlemist::ui::AppState::hwnd_color_by, C::ColorBy, "Colour by"},
+        {&castlemist::ui::AppState::hwnd_color_by, C::ColorBy, "Color by"},
         {&castlemist::ui::AppState::hwnd_alpha_cutoff, C::AlphaCutoff, "alpha cutoff slider"},
         {&castlemist::ui::AppState::hwnd_alpha_cutoff_reset, C::AlphaCutoffReset, "Own cutoff"},
         {&castlemist::ui::AppState::hwnd_tex_fullres, C::TexFullRes, "Full-res tex"},
@@ -982,7 +1031,7 @@ CM_TEST(shell_inspector, keeps_long_or_odd_lines_whole) {
 
 CM_TEST(shell_map_card, reads_the_world_summary_figures) {
     const std::wstring text =
-        L"Map 12345 (mapc/area).\r\n\r\nOpen it with Tools > Map Window...\r\n\r\nworld_summary:\r\n"
+        L"Map 12345 (mapc/area).\r\n\r\nOpen it with World > Map Window\r\n\r\nworld_summary:\r\n"
         L"{\r\n  \"map\": 12345,\r\n  \"models\": 812,\r\n  \"props\": 15003,\r\n  \"animatedProps\": 41,\r\n"
         L"  \"terrain\": {\"present\": true, \"chunks\": [16, 12], \"resolvedMaterials\": 3},\r\n"
         L"  \"collision\": {\"meshes\": 77, \"instances\": 900},\r\n"
@@ -1609,6 +1658,29 @@ void install_empty_archive(castlemist::ui::AppState& app) {
 
 } // namespace
 
+// A tool keeps its archive open for the next job. The user opens the archive again after an
+// update: the same path, and from then on its jobs read the new tables.
+CM_TEST(shell_app, a_tool_opens_the_archive_again_after_the_user_did) {
+    ClassicApp app;
+    const small_archive::File file("tool_archive");
+    const std::vector<small_archive::Bytes> files(3, small_archive::Bytes(100, 7));
+    file.write(small_archive::archive(files, 1000), 60);
+    castlemist::ui::ToolWorker worker;
+    const auto first_id = [&] {
+        std::promise<uint32_t> told;
+        worker.post(0, file.name(), [&](Gw2Dat* dat) -> castlemist::ui::ToolWorker::Done {
+            told.set_value(dat && !dat->mft_file_id_data_list.empty() ? dat->mft_file_id_data_list.front().file_id : 0);
+            return {};
+        });
+        return told.get_future().get();
+    };
+    CHECK_EQ(first_id(), 1000u);
+    file.write(small_archive::archive(files, 2000), 30);
+    CHECK_EQ(first_id(), 1000u);   // the window still shows the old one
+    install_empty_archive(*app);
+    CHECK_EQ(first_id(), 2000u);
+}
+
 // The shell drains its events after the classic side raised them: an archive row's
 // selection stops the shown sound itself, at once, so a loose audio file applied before
 // the shell handles that row's EntryOpened keeps its clip's details (and its clip).
@@ -1881,7 +1953,12 @@ CM_TEST(shell_catalog, every_category_has_its_own_icon) {
     for (size_t i = 1; i < size_icon; ++i) {
         if (!used.count(static_cast<uint8_t>(i))) std::printf("  no category uses: %s\n", names[i]);
     }
-    CHECK_EQ(used.size() + 2, names.size());   // and "All entries" and the size icon
+    // And "All entries", the size icon, and the three branches that hold no files of their own.
+    CHECK_EQ(used.size() + 5, names.size());
+    for (const char* path : {"Favorites", "Materials", "Shaders / In the game program"}) {
+        CHECK(shell::category_icon(path) != size_icon);
+        CHECK(!used.count(shell::category_icon(path)));
+    }
 
     // The tree's nodes carry them.
     const auto c = sample();

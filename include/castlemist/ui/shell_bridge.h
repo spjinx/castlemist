@@ -38,9 +38,11 @@ enum class EventKind {
     EntryApplied,      ///< its preview is on show, or failed (mft_index)
     StatusText,        ///< the classic status line changed (text)
     Busy,              ///< the classic progress bar was shown (busy true), moved or hidden
+    IndexBuild,        ///< an index build started, went on or ended (index_build_state)
     DataBadge,         ///< the data-status badge changed (text)
     FilterResult,      ///< the classic filters produced base_ids (empty: no restriction)
     ThemeChanged,      ///< the palette changed
+    CoreClosing,       ///< the classic window is about to go: stop now what still draws or reads (not queued)
     CoreClosed,        ///< the classic window is gone: the shell should end its loop
 };
 
@@ -98,6 +100,17 @@ void finish_startup(std::function<void()> then);
 /// Asks the classic window to close (it may ask about a running export, or wait
 /// for an index job); CoreClosed follows when it does.
 void request_close();
+/// An index build is going on; the command that starts one would cancel it.
+bool index_build_running();
+/// What the status bar shows of it.
+struct IndexBuildState {
+    bool running = false;
+    bool can_stop = false;   ///< not in its last moments, and not asked already
+    float part = -1.0f;      ///< 0..1 of its time, or below 0 while that cannot be told
+};
+IndexBuildState index_build_state();
+/// Asks it to stop. The index in use stays, and the next build goes on from there.
+void stop_index_build();
 /// The classic run()'s tail, after the shell's loop ended: joins the workers and
 /// returns the exit code (or ends the process when a worker cannot be joined).
 int shutdown_core();
@@ -105,11 +118,10 @@ int shutdown_core();
 std::wstring status_text();
 std::wstring data_badge_text();
 bool busy();
-/// The classic window and its menu bar (File, View, Tools), null before start_core.
+/// The classic window and its menu bar (File, View, the windows by subject, Help with the
+/// shell's own items), null before start_core.
 HWND core_window();
 HMENU core_menu();
-/// The shell's own Help menu (its ids are Command::shell_id).
-HMENU help_menu();
 /// The dark or light title bar for @p top, as the theme says.
 void apply_titlebar(HWND top);
 
@@ -232,8 +244,8 @@ HWND model_view_window();
 /// Shows popup @p menu at screen point (@p x, @p y) with the classic window as its
 /// owner; returns the id picked, or 0.
 UINT_PTR track_menu(HMENU menu, int x, int y);
-/// Checks or unchecks a shell item of the Help menu.
-void check_help_item(UINT_PTR id, bool on);
+/// Checks or unchecks an item of the menu bar's menus.
+void check_menu_item(UINT_PTR id, bool on);
 
 // ------------------------------------------- the command-line runner's needs --
 

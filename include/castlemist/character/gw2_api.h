@@ -44,6 +44,7 @@ std::vector<std::string> missing_scopes(const TokenInfo& t);
 struct CharacterCore {
     std::string name, race, gender, profession;
     int level = 0;
+    std::string guild_id;   ///< "" for none. Only to ask for the emblem: never kept, shown or logged.
 };
 
 struct EquipmentEntry {
@@ -109,6 +110,9 @@ public:
     /// "mounts/skins", ...), batched the same way. These need no key: a Gw2Api
     /// made with an empty key sends no Authorization header at all.
     std::map<uint32_t, std::string> names(const std::string& endpoint, const std::vector<uint32_t>& ids);
+    /// The emblem of the guild with this id: /v2/guild/<id> is public, so the key is not sent. None when
+    /// it has none or the answer does not come: a character is whole without it.
+    std::optional<GuildEmblem> guild_emblem(const std::string& guild_id);
     /// The raw JSON body of any GET (path and query from /v2/..., e.g.
     /// "/v2/professions/Guardian"); throws ApiError like the typed calls.
     std::string raw(const std::string& path_and_query) { return get_json(path_and_query); }

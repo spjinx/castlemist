@@ -262,7 +262,7 @@ bool parse_id_query(std::string_view text, IdQuery& out, std::string& error) {
                             ? (number(tok, lo) && (hi = lo, true))
                             : number(tok.substr(0, dash), lo) && number(tok.substr(dash + 1), hi);
         if (!ok) {
-            error = "not an id or a range: " + std::string(tok);
+            error = "This is no number and no range: " + std::string(tok);
             return false;
         }
         if (lo > hi) std::swap(lo, hi);
@@ -332,8 +332,8 @@ bool decode_image(std::vector<uint8_t> bytes, int min_side, Rgba& out) {
     return false;
 }
 
-Thumb make_thumb(const Rgba& img, int box) {
-    Thumb t;
+Rgba shrunk(const Rgba& img, int box) {
+    Rgba t;
     t.incomplete_mips = img.incomplete_mips;
     if (img.width <= 0 || img.height <= 0 || box <= 0 ||
         img.px.size() < static_cast<size_t>(img.width) * img.height * 4)
@@ -341,34 +341,63 @@ Thumb make_thumb(const Rgba& img, int box) {
     const double scale = std::min(1.0, static_cast<double>(box) / std::max(img.width, img.height));
     t.width = std::max(1, static_cast<int>(img.width * scale + 0.5));
     t.height = std::max(1, static_cast<int>(img.height * scale + 0.5));
-    t.bgra.resize(static_cast<size_t>(t.width) * t.height * 4);
+    t.px.resize(static_cast<size_t>(t.width) * t.height * 4);
+    // The pixels under each new one, the ones at its edges by the part of them it covers: whole pixels only would
+    // take now one and now two of them, and a small picture gets grainy.
+    struct Under {
+        int from = 0;
+        std::vector<uint64_t> parts;   // in 1/size of a pixel
+    };
+    const auto cover = [](int was, int size) {
+        std::vector<Under> out(static_cast<size_t>(size));
+        for (int i = 0; i < size; ++i) {
+            const int64_t a = int64_t{i} * was, b = a + was;
+            out[i].from = static_cast<int>(a / size);
+            for (int64_t s = out[i].from; s * size < b; ++s) out[i].parts.push_back(static_cast<uint64_t>(std::min(b, (s + 1) * size) - std::max(a, s * size)));
+        }
+        return out;
+    };
+    const std::vector<Under> across = cover(img.width, t.width), down = cover(img.height, t.height);
     for (int y = 0; y < t.height; ++y) {
-        const int y0 = y * img.height / t.height;
-        const int y1 = std::max(y0 + 1, (y + 1) * img.height / t.height);
+        const Under& rows = down[y];
         for (int x = 0; x < t.width; ++x) {
-            const int x0 = x * img.width / t.width;
-            const int x1 = std::max(x0 + 1, (x + 1) * img.width / t.width);
-            uint32_t acc[4] = {0, 0, 0, 0};
-            for (int sy = y0; sy < y1; ++sy)
-                for (int sx = x0; sx < x1; ++sx) {
-                    const uint8_t* s = &img.px[(static_cast<size_t>(sy) * img.width + sx) * 4];
+            const Under& columns = across[x];
+            uint64_t acc[4] = {0, 0, 0, 0};
+            for (size_t j = 0; j < rows.parts.size(); ++j) {
+                const uint8_t* s = &img.px[((rows.from + j) * img.width + columns.from) * 4];
+                for (size_t i = 0; i < columns.parts.size(); ++i, s += 4) {
                     // Weight colour by alpha so transparent texels don't bleed their RGB.
-                    acc[0] += s[0] * s[3];
-                    acc[1] += s[1] * s[3];
-                    acc[2] += s[2] * s[3];
-                    acc[3] += s[3];
+                    const uint64_t a = s[3] * columns.parts[i] * rows.parts[j];
+                    acc[0] += s[0] * a;
+                    acc[1] += s[1] * a;
+                    acc[2] += s[2] * a;
+                    acc[3] += a;
                 }
-            const uint32_t count = static_cast<uint32_t>((y1 - y0) * (x1 - x0));
-            const uint32_t a = acc[3] / count;
-            const uint8_t check = ((x / 8 + y / 8) & 1) ? 0x9C : 0x64;  // 8 px checkerboard
-            uint8_t* d = &t.bgra[(static_cast<size_t>(y) * t.width + x) * 4];
-            for (int c = 0; c < 3; ++c) {
-                const uint32_t col = acc[3] ? acc[c] / acc[3] : 0;
-                d[2 - c] = static_cast<uint8_t>((col * a + check * (255 - a)) / 255);
             }
-            d[3] = 255;
+            uint8_t* d = &t.px[(static_cast<size_t>(y) * t.width + x) * 4];
+            for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>(acc[3] ? acc[c] / acc[3] : 0);
+            d[3] = static_cast<uint8_t>(acc[3] / (static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height)));
         }
     }
+    return t;
+}
+
+Thumb make_thumb(const Rgba& img, int box) {
+    const Rgba small = shrunk(img, box);
+    Thumb t;
+    t.incomplete_mips = small.incomplete_mips;
+    t.width = small.width;
+    t.height = small.height;
+    t.bgra.resize(small.px.size());
+    for (int y = 0; y < t.height; ++y)
+        for (int x = 0; x < t.width; ++x) {
+            const uint32_t check = ((x / 8 + y / 8) & 1) ? 0x9C : 0x64;  // 8 px checkerboard
+            const uint8_t* s = &small.px[(static_cast<size_t>(y) * t.width + x) * 4];
+            uint8_t* d = &t.bgra[(static_cast<size_t>(y) * t.width + x) * 4];
+            const uint32_t a = s[3];
+            for (int c = 0; c < 3; ++c) d[2 - c] = static_cast<uint8_t>((s[c] * a + check * (255 - a)) / 255);
+            d[3] = 255;
+        }
     return t;
 }
 

@@ -1,12 +1,12 @@
 /// @file
-/// @brief Homestead decoration layouts: the game's own decoration export XML
-///        (`<Decorations mapId=... mapName=...><prop id name pos rot scl/>`,
+/// @brief Homestead and guild hall decoration layouts: the game's own decoration
+///        export XML (`<Decorations mapId=... mapName=...><prop id name pos rot scl/>`,
 ///        as Hearth's Glow's Decorations > Export writes it and gw2.homes shares
 ///        it) turned into WorldScene props, so a layout exports through the same
 ///        model and placement path as the map's own props.
 ///
-/// A prop's `id` is the homestead decoration id (/v2/homestead/decorations);
-/// the content datastore's contentType 30 maps it to its model and icon
+/// A prop's `id` is the homestead decoration id (/v2/homestead/decorations) or, in
+/// a guild hall's layout, the guild upgrade's; format/decorations.h has both lists
 /// (decoration 450 -> model 1769459, icon 1769460; verified 2026-11-10 against
 /// the API's icon fileIds). `pos` is map space (up = -Z); `rot` is three
 /// radians in 2*pi/256 steps; `scl` is uniform. They are read as a map prop's
@@ -34,16 +34,21 @@ struct HomesteadProp {
     float pos[3] = {0, 0, 0};
     float rot[3] = {0, 0, 0};
     float scale = 1;
-    std::string payload;       ///< a `<payload>` child's text (sign / grave marker text), "" when none
+    std::string payload;       ///< a `<payload>` child's text, as stored: a sign's words, or what a stand holds
+    int payloadType = 0, payloadVersion = 0;   ///< its `pt` and `v` (look::read_stand_payload); 0 without one
 };
+
+/// `type` of a layout: whose decorations its ids are. A file without it can be either.
+inline constexpr int kLayoutHomestead = 0, kLayoutGuildHall = 1, kLayoutAny = 2;
 
 /// A whole `<Decorations>` document.
 struct HomesteadLayout {
     uint32_t mapId = 0;        ///< `mapId`: the API map id (1558 = Hearth's Glow), not a map fileId
     std::string mapName;
-    int version = 0, type = 0;
+    int version = 0, type = kLayoutAny;
     std::vector<HomesteadProp> props;
     size_t broken = 0;         ///< `<prop>` entries left out: no id, or a place, turn or size that is no number
+    size_t unplaced = 0;       ///< `<prop>` entries left out as the game does: no `pos`, or no `rot`
 };
 
 /// What the reader takes at most (castlemist's limits: the largest layouts seen hold 2,000
@@ -52,10 +57,10 @@ inline constexpr size_t kHomesteadMaxBytes = 16u * 1024 * 1024;
 inline constexpr size_t kHomesteadMaxProps = 10000;
 
 /// Parse the XML text, in one pass. Returns false (and `err`, a plain sentence) for text that is no
-/// decoration layout, is cut off or damaged, passes a limit above, or is of another kind than a whole
-/// homestead (`type` other than 0: the client looks those ids up in another list). A `<prop>` without a
-/// usable id, pos, rot or scl is skipped, counted in `broken` and named in `warnings`. A missing rot
-/// is 0 and a missing scl 1, as in the client.
+/// decoration layout, is cut off or damaged, passes a limit above, or is of a kind the game does not
+/// know (`type` above 2). A `<prop>` without a `pos` or a `rot` is skipped as in the game and counted in
+/// `unplaced`; one whose id, pos, rot or scl is not usable is skipped, counted in `broken` and named in
+/// `warnings`. A missing scl is 1, as in the client.
 bool parse_homestead_xml(const std::string& xml, HomesteadLayout& out, std::string& err,
                          std::vector<std::string>* warnings = nullptr);
 
@@ -78,9 +83,10 @@ size_t append_homestead(const HomesteadLayout& layout, const std::function<uint3
 /// How a layout went on the map.
 struct HomesteadReport {
     struct Missing { uint32_t decoration = 0; std::string name; size_t count = 0; };
-    size_t total = 0;                ///< entries in the file, the broken ones too
+    size_t total = 0;                ///< entries in the file, those left out too
     size_t placed = 0;
     size_t broken = 0;               ///< HomesteadLayout::broken
+    size_t unplaced = 0;             ///< HomesteadLayout::unplaced
     std::vector<Missing> missing;    ///< kinds without a model, the most used first
 };
 /// `modelOf` as for append_homestead.

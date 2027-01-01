@@ -169,8 +169,12 @@ struct StepView {
     bool can_run = false;    ///< the button is enabled
     bool cancellable = false;  ///< running, and the button cancels it
     bool recheck = false;    ///< the button asks Data status to check again (its last check failed)
+    bool not_open = false;   ///< Missing, but the file is there: it only has to be opened
     int progress = -1;       ///< 0..1000 while running with a known fraction; -1 = none
 };
+
+/// The word for a step's state.
+const wchar_t* state_label(const StepView& v);
 
 std::array<StepView, kStepCount> evaluate(const Inputs& in);
 

@@ -54,7 +54,6 @@ uint32_t zone_instance_tint(const ZoneScatter& z, const ZoneInstance& i) {
     const bool replaced = (flag & 1) && l.materialTakesColor >= 0;
     if (replaced && l.materialTakesColor == 0) return 0;
 
-    // castlemist_world.py plant_tint() draws the same.
     uint64_t seed = (uint64_t(i.placement) << 32) ^ i.layer;
     const uint64_t cell = splitmix64_next(seed);
     seed = cell ^ ((uint64_t(std::bit_cast<uint32_t>(i.world[12])) << 32) | std::bit_cast<uint32_t>(i.world[13]));
@@ -63,7 +62,13 @@ uint32_t zone_instance_tint(const ZoneScatter& z, const ZoneInstance& i) {
         const float b = std::isfinite(range[1]) ? std::clamp(range[1], 0.0f, 1.0f) : a;
         return a + (b - a) * (static_cast<float>(splitmix64_next(seed) >> 40) / 16777216.0f);
     };
-    const float h = draw(l.hslRanges[0]), s = draw(l.hslRanges[1]), v = draw(l.hslRanges[2]);
+    // A hue range may run past 1, over the red (0.9..1.4); the client turns a hue above 1 back by 1 (0x140cc5432).
+    const float h0 = std::isfinite(l.hslRanges[0][0]) ? l.hslRanges[0][0] : 0.0f;
+    const float h1 = std::isfinite(l.hslRanges[0][1]) ? l.hslRanges[0][1] : h0;
+    float h = h0 + (h1 - h0) * (static_cast<float>(splitmix64_next(seed) >> 40) / 16777216.0f);
+    if (h > 1.0f) h -= 1.0f;
+    h = std::clamp(h, 0.0f, 1.0f);
+    const float s = draw(l.hslRanges[1]), v = draw(l.hslRanges[2]);
     const std::array<uint8_t, 3> c = zone_model_color(h, s, v);
     const uint32_t rgb = c[0] | uint32_t(c[1]) << 8 | uint32_t(c[2]) << 16;
     if (rgb == 0x808080) return 0;   // the neutral 0.5: most layers that are not coloured

@@ -132,15 +132,17 @@ the counts agree:
 - helms hide bit 10 (hair)
 - every helm and aquatic helm sets skinFlags bit 9 (face)
 
-Two bits name no slot:
+Two bits name no slot. Both were read in the game program ([gw2-proofs-materials.md](gw2-proofs-materials.md), section 8):
 
-- Bit 17 hides beard geometry (already handled).
-- **Bit 15 is not decoded.** It is set on 36-77% of helms in every race:
-  CharrFemale 154 of 424, SylvariFemale 412 of 535. It is also set on 0-10% of
-  aquatic helms, and on almost nothing else. It is set on Human and Norn helms
-  too, whose ears come from the face mesh. Castlemist ignores it. One guess is
-  that it hides some head geometry (ears, or the top of the head), but nothing
-  here shows which.
+- Bit 17 hides beard geometry.
+- Bit 15 hides the ears' mesh (type 7). It is set on 2,999 of 4,941 helms and
+  always together with the hair bit. On Human and Norn it changes nothing you
+  see when the ears are part of the face. Castlemist hides them too
+  (`a_helm_hides_the_ears_its_flags_name`).
+
+Bits 2 and 5 do more than take a slot: the game leaves out the boot shaft's mesh
+(bit 2, 1,423 pieces) or the glove cuff's mesh (bit 5, 1,924 coats), with its
+paint. The flags of a piece that is itself hidden do not count.
 
 ## ArenaNet's UV sheet against the measurement
 
@@ -167,7 +169,7 @@ of date:
 1. `atlas.h` listed slots 2 and 5 as `?`. They are the boot and glove overlap
    meshes. Named constants (`kCoatSlot` ... `kLegsSkinSlot`, `kSlotCount`) and
    `atlas_slot_name()` replace the bare indices.
-2. The composite viewer's atlas tips said `slot N (UNPROVEN)`. They now say
+2. The composite viewer's atlas tips marked each slot as a guess. They now say
    `slot N: <name>`.
 3. `composite.h` said the meaning of `rectIndex` was "being decoded".
 4. Section 3 of [gw2-armor-skins-and-dyes.md](gw2-armor-skins-and-dyes.md) said
@@ -321,14 +323,16 @@ Now the piece keeps its UV place and only leaves the slots others took:
   (`gloves_off_the_slots_keep_the_hands_under_a_cuffed_coat`).
 - Gloves `0x3A5889958B18513` draw their cuff in that slot. With that coat, the
   cuff shows the coat's paint in either order, as it does for pieces the slots
-  can place (`gloves_off_the_slots_leave_the_cuff_slot_to_the_coat`).
+  can place (`gloves_off_the_slots_leave_the_cuff_slot_to_the_coat`). Since
+  2026-12-29 a cuff a coat's bit 5 names is not drawn at all, as in the game.
 - A piece with every slot of its own taken is hidden and paints nothing
   (`pieces_under_a_coat_paint_nothing_over_it`).
 
-**Not known:** how the game places these textures, and what it draws on a cuff
-whose slot a coat takes. The skin such a piece names (the leggings' chest and
-legs skin) is not painted on the body by Castlemist, worn alone or not. Whether
-the game paints it is not known either.
+In the game every piece paints with its own rectangles, whatever its texture's
+size, and a cuff whose slot a coat takes is not drawn ([gw2-proofs-materials.md](gw2-proofs-materials.md),
+section 8). The skin such a piece names (the leggings' chest and legs skin) is not
+painted on the body by Castlemist, worn alone or not. **Not known:** what the game
+shows of it.
 
 ### VRChat
 
@@ -356,16 +360,52 @@ differ from the undressed character, and the armor meshes and atlases are the
 in-game look's (`the_one_file_export_holds_the_whole_body_under_armor`).
 `--hide-under-armor` writes the in-game look instead; the previews show it.
 
-### What is not known about the game
+### What the game does
 
-How the game itself draws the boots and gloves pair above is open. It could keep separate
-textures, remap the UVs or show the same overwrite. No game run was made, and
-the data cannot tell these apart. The pages are Castlemist's choice: every
-piece shows its own texture.
+The game program settles the boots and gloves pair above (2026-12-29, [gw2-proofs-materials.md](gw2-proofs-materials.md),
+section 8). A character has one texture set. Each piece paints into it with its own
+layout, the boots before the gloves, so the gloves' paint wins where they meet and the
+game shows that overwrite. The pages are Castlemist's choice: every piece shows its own
+texture. No game run was made.
+
+## Hair normal maps (2026-12-29)
+
+Hair has its own `normal` texture, for its own rects. In the face rect it is flat, so the face keeps its own.
+Four hair shaders (AMAT 16128, 1653397, 2564225, 3703349) do not read it as a normal map. They read the
+direction of the strands: red along +u, green along +v. They light the hair as fine threads that run that way.
+
+Measured on 445 hair styles against the painted strands of the colour texture:
+
+| Shaders of the style | styles | map runs along the strands | across them, as a normal map does | unclear |
+|---|---|---|---|---|
+| the four above | 200 | 192 | 0 | 8 |
+| others (16027, 32657, 41393, ...) | 186 | 18 | 154 | 14 |
+
+The rest use both kinds (28) or have nothing to compare (31, bald styles among them). A flat map gives these
+shaders no direction, and each UV island is lit another way. So the game's shaders get the strand map, and a
+reader that expects a normal map gets a flat one there.
+
+## The Sylvari glow mask (2026-12-29)
+
+A Sylvari body (AMAT 40323) names its glow mask as file 0 with the blit token `glowmask`: read as
+"filled from the skin pattern the player picked". With no pattern it stays empty, so it must read
+black. A white or grey stand-in lights the whole body.
+Over all 185,893 models, 2,400 have such a slot, all on four AMATs (40323, 41334, 41359, 41393) and all four
+have `sylglow`. The other empty slots (`dyedot`, `emblem`, `modtwox`, `palette` ...) are something else and keep
+their stand-ins.
+
+- The shader reads the mask at `(uv - 0.375488) * 1.601251`: the square 384 to 1024 of the 1024 atlas.
+- `glow = mask * saturate(1 - TimeOfDay.x) * sylglow.w * saturate(1 - 0.425 (Time.w + 1)) * (0.35 diffuse + 0.5) * sylglow.rgb * 4`
+- `Time.w` pulses it, a sine of 10 seconds ([gw2-engine-uniform-values.md](gw2-engine-uniform-values.md)).
+- Every file's own `sylglow` is grey (0.502, 0.502, 0.502, 1), a placeholder. With no glow colour
+  chosen, face, hair and body all stay dark.
+- Face (own mask file) and hair (AMAT 41393) follow the same colour.
+- PROVEN 2026-12-30: the client feeds the palette colour straight into `sylglow.rgb`, and the look's
+  strength × 2 / 255 into `sylglow.w` ([gw2-engine-riding-and-gear](gw2-engine-riding-and-gear.md), section 11).
 
 ## Open questions
 
-- **Mixed layouts in game** (above). Also not checked: a Unity import of an
+- Not checked: a Unity import of an
   avatar with two atlas materials, and the Blender FBX step.
 - **Extra pages are copies made once.** A new page copies the first page when
   it is made. Skin that later pieces paint on the first page does not reach the
@@ -378,7 +418,6 @@ piece shows its own texture.
   from the helm alone in metal / rough at 23 and 2,153 sampled texels. Both
   revisions before this one showed the same numbers (2026-12-21 recheck).
   Whether that is visible was not established.
-- **Bit 15** of `hideFlags` (above).
 - **Rune overlap meshes.** HumanMale boots FileData `0x125132BAB2` has overlap
   model 3288351, with four meshes named `runesh`. All four have empty material
   names:

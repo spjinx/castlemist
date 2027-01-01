@@ -1,0 +1,276 @@
+// The "Filters" panel over the file list: rows that say what a file has to be, and the
+// chosen ones as chips while the panel is closed. It stands in the list's own column, never
+// over the preview. C++ (src/shell/shell_fact_filter.cpp) fills the global and hears the clicks.
+
+import { Theme, Glyph } from "theme.slint";
+import { TextButton, TabStop } from "widgets.slint";
+import { PField, PCombo } from "popup_widgets.slint";
+
+export struct FactRow {
+    kind: int,        // 0 a number, 1 yes or no, 2 one of the formats
+    fact: int,        // its place in FactFilters.facts
+    label: string,
+    op: int,          // 0 at least, 1 at most
+    text: string,     // the number, set again when `fresh` moves
+    fresh: int,
+    hint: string,     // a number to start with, in grey
+    unit: string,
+    choice: int,      // yes 0, no 1; or the place of the format
+    bad: bool,        // no number
+    off: bool,        // its files are of another category
+}
+
+export struct FactChip {
+    text: string,
+    off: bool,
+}
+
+export global FactFilters {
+    in-out property <bool> open;
+    in property <[FactRow]> rows;
+    in property <[FactChip]> chips;
+    in property <[string]> facts;
+    in property <[string]> formats;
+    in property <[string]> sorts;       // the first is the list's own order
+    in property <int> sort;
+    in property <bool> most-first: true;
+    in property <string> column;        // the fact the list is sorted by: it stands in the last column
+    in property <string> matches;
+    in property <string> note;
+    in property <bool> can-update;      // the note is about an index to update
+    in property <int> count;            // filters in use
+    callback toggle();
+    callback add();
+    callback remove(int);
+    callback clear();
+    callback pick-fact(int, int);
+    callback pick-op(int, int);
+    callback pick-choice(int, int);
+    callback edit-number(int, string);
+    callback pick-sort(int);
+    callback flip-sort();
+    callback update-index();
+}
+
+component CrossButton inherits Rectangle {
+    in property <string> tip;
+    callback clicked();
+    width: 22px;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    TabStop { pressed => { root.clicked(); } }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        background: touch.has-hover ? Theme.edge(15%) : transparent;
+        Text {
+            text: Glyph.dismiss;
+            font-family: Theme.icons;
+            font-size: 8px;
+            color: touch.has-hover ? Theme.text : Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// What stands behind the fact: at least or at most and a number, or a choice.
+component ValueCells inherits HorizontalLayout {
+    in property <FactRow> item;
+    in property <int> at;
+    spacing: 6px;
+    if root.item.kind == 0 : PCombo {
+        width: 84px;
+        label: "At least or at most";
+        items: ["at least", "at most"];
+        current: root.item.op;
+        selected(i) => { FactFilters.pick-op(root.at, i); }
+    }
+    if root.item.kind == 0 : Rectangle {
+        width: 104px;
+        field := PField {
+            property <int> fresh: root.item.fresh;
+            changed fresh => { self.text = root.item.text; }
+            init => { self.text = root.item.text; }
+            width: parent.width;
+            label: root.item.label;
+            placeholder: root.item.hint;
+            edited(t) => { FactFilters.edit-number(root.at, t); }
+        }
+        if root.item.bad : Rectangle { border-width: 1px; border-color: Theme.warning; border-radius: Theme.radius; }
+        Text {
+            x: parent.width - self.width - 9px;
+            text: root.item.unit;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            height: parent.height;
+        }
+    }
+    if root.item.kind != 0 : PCombo {
+        width: 194px;
+        label: root.item.label;
+        items: root.item.kind == 1 ? ["yes", "no"] : FactFilters.formats;
+        current: root.item.choice;
+        selected(i) => { FactFilters.pick-choice(root.at, i); }
+    }
+}
+
+component Line inherits VerticalLayout {
+    in property <FactRow> item;
+    in property <int> at;
+    in property <bool> narrow;      // the value stands under the fact
+    spacing: 4px;
+    HorizontalLayout {
+        height: 30px;
+        spacing: 6px;
+        if root.item.off : Text {
+            horizontal-stretch: 1;
+            text: root.item.label + ": not for this category";
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if !root.item.off : PCombo {
+            horizontal-stretch: 1;
+            min-width: 90px;
+            label: "What";
+            items: FactFilters.facts;
+            current: root.item.fact;
+            selected(i) => { FactFilters.pick-fact(root.at, i); }
+        }
+        if !root.item.off && !root.narrow : ValueCells { item: root.item; at: root.at; }
+        CrossButton { tip: "Remove this filter"; clicked => { FactFilters.remove(root.at); } }
+    }
+    if !root.item.off && root.narrow : ValueCells { height: 30px; alignment: start; item: root.item; at: root.at; }
+}
+
+component ChipX inherits Rectangle {
+    in property <FactChip> chip;
+    callback opened();
+    callback removed();
+    height: 24px;
+    width: line.preferred-width;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.chip.off ? Theme.hairline : Theme.accent;
+    background: root.chip.off ? transparent : Theme.selected;
+    accessible-role: button;
+    accessible-label: root.chip.text;
+    accessible-action-default => { root.opened(); }
+    TabStop { round: 12px; pressed => { root.opened(); } }
+    TouchArea { clicked => { root.opened(); } }
+    line := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 2px;
+        Text {
+            text: root.chip.text;
+            color: root.chip.off ? Theme.muted : Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+        CrossButton { tip: "Remove " + root.chip.text; clicked => { root.removed(); } }
+    }
+}
+
+// The strip over the list's header. It takes no room without a filter while it is closed.
+export component FactStrip inherits VerticalLayout {
+    in property <length> outer-width;   // from outside: its own comes out of this layout
+    vertical-stretch: 0;                 // the room is the list's
+    if FactFilters.open : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.panel;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            for row[i] in FactFilters.rows : Line { item: row; at: i; narrow: root.outer-width < 370px; }
+            HorizontalLayout {
+                height: 28px;
+                spacing: 4px;
+                TextButton { text: "Add a filter"; clicked => { FactFilters.add(); } }
+                Rectangle { horizontal-stretch: 1; }
+                TextButton { text: "Clear all"; enabled: FactFilters.rows.length > 0 || FactFilters.sort > 0; clicked => { FactFilters.clear(); } }
+                TextButton { text: "Close"; clicked => { FactFilters.toggle(); } }
+            }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 6px;
+                Text { text: "Sort by"; color: Theme.muted; vertical-alignment: center; }
+                PCombo {
+                    horizontal-stretch: 1;
+                    min-width: 90px;
+                    label: "Sort by";
+                    items: FactFilters.sorts;
+                    current: FactFilters.sort;
+                    selected(i) => { FactFilters.pick-sort(i); }
+                }
+                if FactFilters.sort > 0 : TextButton {
+                    text: FactFilters.most-first ? "Highest first" : "Lowest first";
+                    clicked => { FactFilters.flip-sort(); }
+                }
+            }
+        }
+    }
+    if !FactFilters.open && FactFilters.chips.length > 0 : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.panel;
+        height: flick.content-height;
+        // One line, which moves sideways when there are more than fit.
+        flick := Flickable {
+            content-width: chips.preferred-width;
+            content-height: 36px;
+            chips := HorizontalLayout {
+                height: 36px;
+                padding: 6px;
+                padding-left: 10px;
+                spacing: 6px;
+                alignment: start;
+                for chip[i] in FactFilters.chips : ChipX {
+                    chip: chip;
+                    opened => { FactFilters.toggle(); }
+                    removed => { FactFilters.remove(i); }
+                }
+                TextButton { height: 24px; text: "Clear all"; clicked => { FactFilters.clear(); } }
+            }
+        }
+    }
+    if FactFilters.matches != "" || FactFilters.note != "" : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.panel;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            padding-bottom: 6px;
+            padding-top: FactFilters.open ? 6px : 0px;
+            spacing: 4px;
+            Text {
+                accessible-role: text;
+                text: FactFilters.matches + (FactFilters.matches != "" && FactFilters.note != "" ? ". " : "") + FactFilters.note;
+                color: FactFilters.can-update ? Theme.warning : Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            if FactFilters.can-update : HorizontalLayout {
+                alignment: start;
+                TextButton { text: "Update the index"; active: true; clicked => { FactFilters.update-index(); } }
+            }
+        }
+    }
+}
+
+// The button beside the search box.
+export component FactButton inherits TextButton {
+    in property <bool> usable: true;
+    in property <bool> short;    // a narrow window: without the word
+    glyph: Glyph.filter;
+    text: (root.short ? "" : "Filters") + (FactFilters.count > 0 ? (root.short ? "" : " ") + "(" + FactFilters.count + ")" : "");
+    tip: "Filter the list by what a file is";
+    active: FactFilters.open || FactFilters.count > 0;
+    enabled: root.usable;
+    clicked => { FactFilters.toggle(); }
+}

@@ -1,0 +1,160 @@
+// The short tour for new users: the small offer above the status bar, and a step's card
+// with a frame around the part it is about. It only points and tells. The steps, their
+// order and the card's place come from C++ (src/shell/shell_first_tour.cpp over
+// castlemist/ui/shell_first_tour.h); shell.slint says where each part is.
+
+import { Theme } from "theme.slint";
+import { PButton } from "popup_widgets.slint";
+
+// A part of the window, in window coordinates; 0 x 0 while it is not on show.
+export struct TourBox { x: length, y: length, w: length, h: length }
+
+export struct TourSpot {
+    framed: bool,
+    frame: TourBox,
+    x: length,          // the card
+    y: length,
+    covers: bool,       // the card lies over the part
+}
+
+export global FirstTour {
+    in property <bool> offer;
+    in property <bool> running;
+    in property <string> part;      // the name shell.slint knows the part by
+    in property <string> title;
+    in property <string> text;
+    in property <string> count;     // "2 of 7"
+    in property <bool> first;
+    in property <bool> last;
+    callback accept();
+    callback decline();
+    callback next();
+    callback back();
+    callback end();
+    // The part, the window's size and the card's.
+    pure callback place(TourBox, length, length, length, length) -> TourSpot;
+}
+
+// A line of the window's own, so it lies over nothing.
+export component TourOffer inherits Rectangle {
+    height: 42px;
+    max-width: 100000px;   // a line on its own bounds the width: the window would shrink while it shows
+    background: Theme.raised;
+    accessible-role: groupbox;
+    accessible-label: "New here? A short tour takes a minute.";
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        alignment: start;
+        Text {
+            text: "New here? A short tour takes a minute.";
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+        Rectangle { width: 4px; }
+        PButton { text: "Show me"; primary: true; clicked => { FirstTour.accept(); } }
+        PButton { text: "No thanks"; clicked => { FirstTour.decline(); } }
+    }
+}
+
+// Over the whole window, while the tour runs.
+export component TourOverlay inherits Rectangle {
+    in property <TourBox> part;
+    property <TourSpot> spot: FirstTour.place(root.part, root.width, root.height, card.width, card.height);
+    out property <bool> covers: root.spot.covers;
+    property <TourBox> hole: root.spot.framed ? root.spot.frame : { x: 0px, y: 0px, w: 0px, h: 0px };
+
+    // Every key belongs to the tour while it runs.
+    public function key(e: KeyEvent) -> EventResult {
+        if e.text == Key.Escape {
+            FirstTour.end();
+        } else if e.text == Key.Return || e.text == Key.RightArrow {
+            FirstTour.next();
+        } else if e.text == Key.LeftArrow {
+            FirstTour.back();
+        }
+        return EventResult.accept;
+    }
+
+    visible: FirstTour.running;
+    opacity: FirstTour.running ? 1 : 0;
+    animate opacity { duration: Theme.fade; }
+
+    // The window below gets no clicks.
+    TouchArea { scroll-event(e) => { return accept; } }
+
+    // Darker around the frame: above, below, left and right of it.
+    Rectangle { x: 0; y: 0; width: parent.width; height: root.hole.y; background: Theme.scrim; }
+    Rectangle { x: 0; y: root.hole.y + root.hole.h; width: parent.width; height: max(0px, parent.height - self.y); background: Theme.scrim; }
+    Rectangle { x: 0; y: root.hole.y; width: root.hole.x; height: root.hole.h; background: Theme.scrim; }
+    Rectangle { x: root.hole.x + root.hole.w; y: root.hole.y; width: max(0px, parent.width - self.x); height: root.hole.h; background: Theme.scrim; }
+
+    if root.spot.framed : Rectangle {
+        x: root.hole.x - 3px;
+        y: root.hole.y - 3px;
+        width: root.hole.w + 6px;
+        height: root.hole.h + 6px;
+        border-radius: Theme.radius + 3px;
+        border-width: 3px;
+        border-color: Theme.accent.with-alpha(0.3);
+    }
+    if root.spot.framed : Rectangle {
+        x: root.hole.x;
+        y: root.hole.y;
+        width: root.hole.w;
+        height: root.hole.h;
+        border-radius: Theme.radius;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+
+    card := Rectangle {
+        x: root.spot.x;
+        y: root.spot.y;
+        width: min(370px, root.width - 24px);
+        height: col.preferred-height;
+        border-radius: Theme.radius;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0009;
+        accessible-role: groupbox;
+        accessible-label: "Short tour, " + FirstTour.count;
+        col := VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            Text { text: FirstTour.title; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+            Text {
+                text: FirstTour.text;
+                color: Theme.text;
+                font-size: Theme.body;
+                wrap: word-wrap;
+                // Read aloud as each step comes.
+                accessible-role: text;
+                accessible-label: FirstTour.title + ". " + FirstTour.text;
+                accessible-live-region: AccessibleLiveness.polite;
+            }
+            Rectangle { height: 2px; }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: FirstTour.count;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                if !FirstTour.last : PButton { text: "Skip"; clicked => { FirstTour.end(); } }
+                PButton { text: "Back"; enabled: !FirstTour.first; clicked => { FirstTour.back(); } }
+                PButton { text: FirstTour.last ? "Done" : "Next"; primary: true; clicked => { FirstTour.next(); } }
+            }
+        }
+    }
+}

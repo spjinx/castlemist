@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "castlemist/format/dds.h"
 #include "castlemist/render/device_maker.h"
 #include "detail/shader_compile.h"
 #include "detail/shaders.h"
@@ -49,6 +50,7 @@ void create_frame_targets() {
     // out as a dark purple ball, taking green away where the game adds nothing.
     g_sceneTex.Reset(); g_sceneRTV.Reset(); g_sceneSRV.Reset();
     g_behindTex.Reset(); g_behindRTV.Reset(); g_behindSRV.Reset();
+    g_sceneDepthTex.Reset(); g_sceneDepthRTV.Reset(); g_sceneDepthSRV.Reset();
     D3D11_TEXTURE2D_DESC cd{};
     cd.Width = static_cast<UINT>(g_w);
     cd.Height = static_cast<UINT>(g_h);
@@ -132,11 +134,31 @@ bool init_pipeline() {
             ComPtr<ID3DBlob> bps;
             if (SUCCEEDED(compile_shader(shaders::kPost, "PSBehind", "ps_5_0", &bps)))
                 g_dev->CreatePixelShader(bps->GetBufferPointer(), bps->GetBufferSize(), nullptr, &g_behindPS);
+            ComPtr<ID3DBlob> sps;
+            if (SUCCEEDED(compile_shader(shaders::kPost, "PSStands", "ps_5_0", &sps)))
+                g_dev->CreatePixelShader(sps->GetBufferPointer(), sps->GetBufferSize(), nullptr, &g_standsPS);
+            D3D11_DEPTH_STENCIL_DESC farther{};
+            farther.DepthEnable = TRUE;
+            farther.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+            farther.DepthFunc = D3D11_COMPARISON_GREATER;
+            g_dev->CreateDepthStencilState(&farther, &g_dssBehind);
+            D3D11_BLEND_DESC alpha{};
+            alpha.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALPHA;
+            g_dev->CreateBlendState(&alpha, &g_blendAlphaOnly);
+            ComPtr<ID3DBlob> dps;
+            if (SUCCEEDED(compile_shader(shaders::kPost, "PSDepth", "ps_5_0", &dps)))
+                g_dev->CreatePixelShader(dps->GetBufferPointer(), dps->GetBufferSize(), nullptr, &g_sceneDepthPS);
+            D3D11_SAMPLER_DESC point{};
+            point.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            point.AddressU = point.AddressV = point.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            point.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            point.MaxLOD = D3D11_FLOAT32_MAX;
+            g_dev->CreateSamplerState(&point, &g_sampPoint);
             D3D11_BUFFER_DESC pd{};
             pd.Usage = D3D11_USAGE_DYNAMIC;
             pd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             pd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            pd.ByteWidth = 16;
+            pd.ByteWidth = 32;
             if (SUCCEEDED(g_dev->CreateBuffer(&pd, nullptr, &g_postCB))) g_post_ready = true;
         }
     }
@@ -300,12 +322,13 @@ bool init_pipeline() {
                 {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
                 {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
                 {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT,       0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
             };
-            g_dev->CreateInputLayout(il, 4, pvsb->GetBufferPointer(), pvsb->GetBufferSize(), &g_partIl);
+            g_dev->CreateInputLayout(il, 5, pvsb->GetBufferPointer(), pvsb->GetBufferSize(), &g_partIl);
         }
         D3D11_BUFFER_DESC cbd{};
         cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; cbd.ByteWidth = 64;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; cbd.ByteWidth = 128;
         g_dev->CreateBuffer(&cbd, nullptr, &g_partCb);
         // Additive (glow) blend: PS already outputs premultiplied color.
         D3D11_BLEND_DESC bd{};
@@ -428,6 +451,31 @@ ComPtr<ID3D11ShaderResourceView> make_solid_cube(uint8_t lv) {
     return out;
 }
 
+ComPtr<ID3D11ShaderResourceView> make_cube(ID3D11Device* dev, const std::vector<uint8_t>& dds) {
+    ComPtr<ID3D11ShaderResourceView> out;
+    const auto cube = castlemist::dds::parse_cube(dds.data(), dds.size());
+    if (!dev || !cube) return out;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = cube->size;
+    td.MipLevels = cube->mip_count;
+    td.ArraySize = 6;
+    td.Format = static_cast<DXGI_FORMAT>(cube->dxgi_format);
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    std::vector<D3D11_SUBRESOURCE_DATA> sd;
+    for (const auto& level : cube->levels)
+        sd.push_back({dds.data() + level.offset, static_cast<UINT>(level.row_pitch), 0});
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+    vd.Format = td.Format;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    vd.TextureCube.MipLevels = td.MipLevels;
+    ComPtr<ID3D11Texture2D> tex;
+    if (SUCCEEDED(dev->CreateTexture2D(&td, sd.data(), &tex))) dev->CreateShaderResourceView(tex.Get(), &vd, &out);
+    return out;
+}
+
 // bgfx 64-bit state blend nibble -> D3D11_BLEND (shifts 12/16/20/24).
 // Exact bgfx blend-factor table (renderer_d3d11.cpp s_blendFactor). Column 0 is the
 // RGB channel, column 1 the ALPHA channel -- D3D11 forbids *_COLOR factors on the
@@ -461,13 +509,13 @@ void shutdown() {
     g_partVb.Reset(); g_partVbCap = 0;
     g_partCb.Reset(); g_partIl.Reset(); g_partPs.Reset(); g_partPsStraight.Reset(); g_partVs.Reset();
     g_blendAdd.Reset(); g_softDisc.Reset();
-    g_backPS.Reset(); g_backCB.Reset();
+    g_backPS.Reset(); g_backCB.Reset(); g_stillSRV.Reset(); g_stillPS.Reset();
     g_island_srv.Reset();
     g_bonePaletteSRV.Reset();
     g_bonePalette.Reset();
     g_bone_cap = 0;
     g_lineIl.Reset(); g_linePs.Reset(); g_lineVs.Reset(); g_dssNoDepth.Reset();
-    g_hiVs.Reset(); g_hiPs.Reset();
+    g_hiVs.Reset(); g_hiPs.Reset(); g_plant_pipe = {};
     g_cbyVs.Reset(); g_cbyPs.Reset(); g_cby_tried = false;
     release_glass_pipeline();
     g_blendAlpha.Reset(); g_blendOpaque.Reset();
@@ -481,7 +529,8 @@ void shutdown() {
     g_nvVs.Reset(); g_nvMapPs.Reset(); g_nvWorldPs.Reset(); g_nv_tried = false;
     g_nvDepthSRV.Reset(); g_nvDepth.Reset(); g_cutCB.Reset();
     g_sceneSRV.Reset(); g_sceneRTV.Reset(); g_sceneTex.Reset(); g_post_ready = false;
-    g_behindSRV.Reset(); g_behindRTV.Reset(); g_behindTex.Reset(); g_behindPS.Reset();
+    g_behindSRV.Reset(); g_behindRTV.Reset(); g_behindTex.Reset(); g_behindPS.Reset(); g_standsPS.Reset(); g_blendAlphaOnly.Reset(); g_dssBehind.Reset();
+    g_sceneDepthSRV.Reset(); g_sceneDepthRTV.Reset(); g_sceneDepthTex.Reset(); g_sceneDepthPS.Reset(); g_sampPoint.Reset();
     g_dsv.Reset(); g_rtv.Reset(); g_swap.Reset();
     if (g_ctx) g_ctx->Flush();   // D3D11 frees what was released only when the context is flushed
     g_ctx.Reset(); g_dev.Reset();

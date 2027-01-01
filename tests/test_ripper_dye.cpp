@@ -3,6 +3,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/dye.h"
 
 #include <fstream>
@@ -101,4 +102,46 @@ CM_TEST(dye, rest_tints_what_no_mask_covers) {
     bake_dyes(rgba, 2, 1, {&mask, nullptr, nullptr, nullptr}, {hair, std::nullopt, std::nullopt, std::nullopt}, skin);
     CHECK_EQ(show_rgb({rgba[0], rgba[1], rgba[2]}), show_rgb(apply_dye(hair, {128, 26, 26})));
     CHECK_EQ(show_rgb({rgba[4], rgba[5], rgba[6]}), show_rgb(apply_dye(skin, {128, 26, 26})));
+}
+
+CM_TEST(dye, the_cut_mask_keeps_the_authored_colour) {
+    // A claw (cut fully), skin (not), a lip (half): the skin colour and the pattern both go under the cut mask.
+    std::vector<uint8_t> rgba;
+    for (int i = 0; i < 3; ++i) rgba.insert(rgba.end(), {128, 60, 50, 90});
+    const std::vector<uint8_t> cut = {255, 255, 255, 255, 0, 0, 0, 255, 128, 128, 128, 255};
+    const std::vector<uint8_t> pattern = {255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255};
+    const ColorMatrix skin = dye_matrix(DyeShift{40, 1, 90, 0.5f, 1.5f}), ink = dye_matrix(DyeShift{-60, 1, 0, 1, 1});
+    bake_dyes(rgba, 3, 1, {&pattern, nullptr, nullptr, nullptr}, {ink, std::nullopt, std::nullopt, std::nullopt}, skin, &cut);
+    CHECK_EQ(show_rgb({rgba[0], rgba[1], rgba[2]}), std::string("128,60,50"));
+    const auto tinted = apply_dye(skin, {128, 60, 50});
+    CHECK_EQ(show_rgb({rgba[4], rgba[5], rgba[6]}), show_rgb(tinted));
+    CHECK(std::abs(int(rgba[8]) - (128 + tinted[0]) / 2) <= 1);
+    CHECK_EQ(int(rgba[3]), 90);
+}
+
+CM_TEST(dye, paint_on_skin_is_the_cut_mask_then_the_dyes) {
+    std::vector<uint8_t> rgba;
+    for (int i = 0; i < 4; ++i) rgba.insert(rgba.end(), {100, 100, 100, 128});
+    const std::vector<uint8_t> cut = {255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255};
+    const std::vector<uint8_t> mask = {0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255};
+    const ColorMatrix dye = dye_matrix(DyeShift{64, 1, 0, 1, 1});
+    const auto dyed = apply_dye(dye, {100, 100, 100});
+    const auto out = paint_on_skin(rgba, {nullptr, &mask, nullptr, nullptr}, {std::nullopt, dye, std::nullopt, std::nullopt}, &cut);
+    CHECK_EQ(int(out[3]), 255);                    // the cut mask: the texture as it is
+    CHECK_EQ(int(out[0]), 100);
+    CHECK_EQ(int(out[7]), 0);                      // neither: the skin stays
+    CHECK_EQ(int(out[11]), 128);                   // half dyed: half the skin under it
+    CHECK_EQ(int(out[8]), int(dyed[0]));
+    CHECK_EQ(int(out[15]), 255);                   // both: the dye is on top
+    CHECK_EQ(int(out[12]), int(dyed[0]));
+    // A channel without a dye, or a mask without its channel, paints nothing.
+    const auto none = paint_on_skin(rgba, {nullptr, &mask, nullptr, nullptr}, {}, nullptr);
+    for (size_t i = 3; i < none.size(); i += 4) CHECK_EQ(int(none[i]), 0);
+}
+
+CM_TEST(dye, a_channel_nobody_dyed_has_a_color_to_show) {
+    for (const auto& d : default_preview_dyes()) {
+        CHECK_EQ(show_rgb(d.rgb), show_rgb(apply_dye(dye_matrix(*d.shift), {128, 26, 26})));
+        CHECK(d.rgb[0] > 40);   // a light grey or tan, not black
+    }
 }

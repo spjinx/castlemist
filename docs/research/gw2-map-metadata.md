@@ -11,6 +11,7 @@ provenance:
   - Gw2.dat bytes read with Castlemist, archive patched 2026-12-20, measured 2026-12-21
   - Public Guild Wars 2 web API /v2/maps, every map it lists, 2026-12-21
   - The loader note gw2-map-loader-gates (MapTypeFromMapId reads this file)
+  - The chunks trni and exp of all 289 map files, read byte by byte, 2026-12-30
 implementation:
   - src/format/map_metadata.cpp
   - src/ui/shell_tables.cpp
@@ -18,6 +19,7 @@ implementation:
 samples:
   - fileId:198302
   - fileId:3851120
+  - fileId:1255378
 ---
 
 # Guild Wars 2 map metadata list
@@ -79,3 +81,26 @@ from type 5; the number tells the two apart. Other lists on the web give names t
 
 The file has no map names. Names live in the content database:
 see [gw2-map-names.md](gw2-map-names.md).
+
+## Two map chunks with nothing to draw: `trni` and `exp`
+
+Read in all **289** map files (`mapc`) on 2026-12-30.
+
+**`trni`** (`MapTerrainImg`, version 3): in 289 of 289 files. It has two links, `tableData` and
+`pageData`. **Both are empty in every file.** It would hold a terrain picture inside the map file;
+the game keeps that picture in its own `pimg` file ([gw2-world-frame.md](gw2-world-frame.md) §4.2).
+PROVEN: nothing to read, nothing lost.
+
+**`exp`** (`MapExpansionProperties`, version 0): in 288 of 289 files. The one without it is the old
+PvP map "Conquest Vine" (map 531, fileId 1513607). It holds a list of {type, number, file name}. Every
+list has **one** row, of the same type `0xB00910EB`, with no file name:
+
+| Number | Maps | Which |
+| --- | --- | --- |
+| 0 | 285 | all others |
+| 1 | 3 | Gilded Hollow (fileId 1255378), Lost Precipice (1256064), and story map 1040 (1262460), whose area is called "Dragon's Domain" |
+
+The three maps with 1 are the two guild halls of Heart of Thorns and a story map in the folder
+`Map.Expansion 1.Story`. So 1 LIKELY (60 %) means "part of the first expansion". But the other maps of
+that expansion have 0, so it is no sure sign, and Castlemist does not use it. UNKNOWN: what the type
+number stands for, and if the game still reads it.

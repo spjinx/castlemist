@@ -22,20 +22,20 @@
 ///     index of that archive has 8 slots; Castlemist has no name for 6 and 7, which
 ///     are empty.
 ///   - Bank number N holds voice ids 10 N to 10 N + 9 (gw2-audio-banks.md).
-///   - A handler's `byteCode` is NOT decoded. Its bytes hold token literals after the
-///     byte pair 04 02 (on file 13359 the handler "hsick" holds the token "sick", the
-///     name of a sound of the script, at such a place). A handler is linked to the
-///     sounds of its script whose name occurs that way, and the link is UNPROVEN:
-///     what the code does with the name was not read from the client.
-///   - What a marker's `type` and a sound's `flags` mean is UNPROVEN; they are shown as
-///     stored. The mode bytes have names where ArenaNet's audio tool shows one
-///     (ScriptEnum: each name says whether it is proven or a guess; 2026-12-22).
+///   - A handler's `byteCode` is a small program; castlemist/extract/sound_code.h reads
+///     and runs it. A handler is linked here to the sounds of its script whose names the
+///     program holds or can build by joining words; which of them it plays depends on
+///     the values it runs with.
+///   - A marker of `type` 0 fires its cue when the clip reaches its time; one of type 1
+///     starts it once and lets it run while the clip plays, whatever its time.
+///     A sound's `flags` are shown as stored; those that are known: docs/research/gw2-proofs-sound.md.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -141,10 +141,9 @@ SoundFileInfo read_sound_file(const uint8_t* data, size_t size, std::vector<uint
 // ------------------------------------------------------- sound script (AMSP) --
 
 /// A stored number with the name Castlemist shows for it. `guess` true: the name is a
-/// GUESS (the value is common and the tool shows that label, but no file ties the two);
-/// false: the name was read off ArenaNet's audio tool next to this exact stored value
-/// (script 84846, the "sails" / "fabric" script of the tool's screenshots). `text` is
-/// never empty: a value with no name reads as its number.
+/// GUESS or there is none; false: what the value does was read in the game program, or
+/// ArenaNet's audio tool shows the name next to it (script 84846). `text` is never empty:
+/// a value with no name reads as its number.
 struct ScriptEnum {
     int value = 0;
     std::string text;
@@ -155,12 +154,12 @@ struct ScriptEnum {
 /// What the full scan of 21,201 scripts (2026-12-22) found, and what is proven, is in
 /// docs/research/gw2-sound-scripts.md.
 /// @{
-ScriptEnum script_loop_mode(int v);          ///< 0 "No looping", 1 "Looping" (0 is a guess: the shipped files and the tool's picture disagree)
-ScriptEnum script_position_mode(int v);      ///< 0 "World relative" (proven); 1, 2 guesses
-ScriptEnum script_channel_priority(int v);   ///< 2 "Normal priority" (proven); 0, 1, 3, 4 guesses
-ScriptEnum script_param_type(int v);         ///< 0 "Simple", 1 "Randomized", 2 "Envelope" (all proven)
-ScriptEnum script_envelope_input(int v);     ///< 1 "Target distance" (proven); the rest guesses
-ScriptEnum script_bias(int v);               ///< 0..4: no names known, every one a guess
+ScriptEnum script_loop_mode(int v);          ///< 0 "No looping", 1 "Looping"
+ScriptEnum script_position_mode(int v);      ///< 0 "World relative", 1 "Listener relative", 2 "Random spot around the listener"
+ScriptEnum script_channel_priority(int v);   ///< 0 "Lowest priority" .. 4 "Highest priority"
+ScriptEnum script_param_type(int v);         ///< 0 "Simple", 1 "Randomized", 2 "Envelope"
+ScriptEnum script_envelope_input(int v);     ///< what a curve follows: 1 "Target distance", 2 "Angle to the camera" ...
+ScriptEnum script_bias(int v);               ///< 0..4: where in the range most draws fall
 /// @}
 
 /// RangeData: Min, Max and the tool's "Bias" (the byte the template names `min` again).
@@ -257,9 +256,9 @@ struct ScriptHandler {
     uint64_t name = 0;
     std::string label;
     uint32_t flags = 0;
-    std::vector<uint8_t> code;   ///< the byteCode, not decoded
-    /// Sounds of this script whose name occurs in `code` as a token literal, or as two
-    /// literals joined ("l" + "footlgsnd"). UNPROVEN.
+    std::vector<uint8_t> code;   ///< the byteCode (sound_code.h)
+    /// Sounds of this script whose name `code` holds or can build ("l" + "footlgsnd"), in
+    /// the order the code has them (sound_code_words).
     std::vector<int> sounds;
 };
 
@@ -345,8 +344,7 @@ struct ScriptFootsteps {
     std::vector<std::string> grounds;   ///< the ground words that have a step, in the script's order
     std::vector<std::string> sizes, feet, actions;
     std::vector<ScriptStep> steps;      ///< in the script's order
-    /// Terrain word to ground, read from the handlers' byte code by a fixed byte pattern.
-    /// UNPROVEN: the byte code is not decoded.
+    /// Terrain word to ground, read from the handlers' byte code.
     std::vector<ScriptTerrain> terrain;
     /// The script's own properties that pick a step: "" when it has none.
     std::string footType, surfaceType, armorType, sizeType, materialType, blingType;
@@ -355,8 +353,8 @@ struct ScriptFootsteps {
 /// The step sounds among @p soundNames (a script's sound names, by index).
 ScriptFootsteps script_footsteps(const std::vector<std::string>& soundNames);
 /// Adds the terrain lines of a handler's byte code to @p out (none twice, at most 64).
-/// Reads only the fixed pattern "terrain equals word, then ground is word"; any other
-/// code adds nothing. Never reads outside @p code.
+/// Reads only instructions of the form "if the value is this word, it becomes that ground
+/// word"; any other code adds nothing. Never reads outside @p code.
 void script_terrain_lines(const std::vector<uint8_t>& code, std::vector<ScriptTerrain>& out);
 /// The step to play on @p ground: index into `steps`, or -1. Of the steps on that
 /// ground it takes the one that fits best: @p size / @p foot / @p action when given
@@ -365,6 +363,8 @@ void script_terrain_lines(const std::vector<uint8_t>& code, std::vector<ScriptTe
 int script_step_for(const ScriptFootsteps& steps, const std::string& ground, const std::string& size = std::string(),
                     const std::string& foot = std::string(), const std::string& action = std::string());
 
+struct EchoSettings;   // extract/echo_settings.h
+struct SoundMixes;     // extract/sound_mixes.h
 struct SoundScriptView {
     bool ok = false;
     std::string error;
@@ -382,6 +382,10 @@ struct SoundScriptView {
     bool audioSettings = false;            ///< it carries the global audio settings
     std::vector<ScriptField> settings;     ///< their own fields (AudioSettingsData)
     std::vector<ScriptPlaylist> playlists;
+    /// The echo the script turns on while it plays, by its name in the audio settings; 0 = none.
+    uint64_t reverbOverride = 0;
+    std::shared_ptr<const EchoSettings> echo;   ///< the settings' own echo part; null without audioSettings
+    std::shared_ptr<const SoundMixes> mixes;    ///< ... and their mixes; null without
     size_t fileCount = 0;                  ///< sound files named, over every sound
     size_t markerCount = 0;
     /// Some nested list was left out: the script names shared lists more often than the
@@ -402,8 +406,12 @@ struct SharedSoundScript {
 /// @brief The shared scripts of @p own (@p ownBytes): those it names, then those they name
 ///        (110 scripts have a chain of two or three), each file once and never @p own itself.
 /// @param read decompressed bytes by fileId; empty or a throw = left out.
+/// @param all  every script it uses, not only the shared ones ("subprop", "subfootstep"):
+///             what a handler can reach. At most kUsedScriptsMost files are read then.
 std::vector<SharedSoundScript> read_shared_scripts(const SoundScriptView& own, const std::vector<uint8_t>& ownBytes,
-                                                   const std::function<std::vector<uint8_t>(uint32_t)>& read, const nlohmann::json& tpl);
+                                                   const std::function<std::vector<uint8_t>(uint32_t)>& read, const nlohmann::json& tpl,
+                                                   bool all = false);
+inline constexpr size_t kUsedScriptsMost = 48;
 
 /// A token64 as the engine prints it (castlemist::model::labelName64), "" for 0.
 std::string script_token_label(uint64_t token);

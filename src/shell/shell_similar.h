@@ -20,8 +20,12 @@ public:
     ~SimilarPanel();
     /// Ten times a second while a model is on show; pushes only what changed.
     void refresh();
+    /// The window went to a screen of another scale: the pictures are made again.
+    void rescaled();
     /// Opens @p base when it is not on show, then the section, and scrolls to it.
     void show(uint32_t base);
+    /// An index update started or ended.
+    void index_build_changed();
     /// An entry starts to load; 0: a loose file is on show, or nothing.
     void entry_opened(uint32_t base);
 

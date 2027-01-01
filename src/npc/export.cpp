@@ -1,8 +1,10 @@
+#include "castlemist/core/long_path.h"
 #include "castlemist/npc/export.h"
 
 #include "castlemist/npc/look.h"
 #include "castlemist/npc/tokens.h"
 
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/ripper/assemble.h"
@@ -112,9 +114,11 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
     bool made = false;
     try {
         res.folder = out_dir / export_folder_name(r);
-        made = std::filesystem::create_directories(res.folder);
+        std::error_code ec;
+        made = !std::filesystem::exists(core::long_path(res.folder), ec);
+        if (!core::make_dirs(res.folder, ec)) throw std::runtime_error("cannot create " + core::path_text(res.folder) + ": " + ec.message());
     } catch (const std::exception& e) {
-        res.notes.push_back(std::string("folder: ") + e.what());
+        res.notes.push_back(e.what());
         return res;
     }
 
@@ -128,6 +132,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
             }
             if (out_clips)
                 for (const auto& c : m->animClips) out_clips->push_back({c.name, c.duration});
+            const size_t far_copies = options.keep_far_copies ? 0 : exportgltf::leave_out_far_copies(*m).meshes;
             const auto path = (res.folder / file).u8string();
             exportgltf::GltfExportOptions gopts;
             gopts.cancel = options.cancel;
@@ -140,6 +145,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
                 return false;
             }
             res.files.push_back(file);
+            if (far_copies) res.notes.push_back(file + ": " + exportgltf::far_copies_note(far_copies));
             return true;
         } catch (const std::exception& e) {
             res.notes.push_back(file + ": " + e.what());
@@ -207,7 +213,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
         files.push_back("manifest.json");
         nlohmann::json j = export_manifest(r, clips, weapons, files, res.notes, look_used ? &*look_used : nullptr);
         exportgltf::add_texture_issues(j, res.missingTextures);
-        std::ofstream out(res.folder / "manifest.json", std::ios::binary);
+        std::ofstream out(core::long_path(res.folder / "manifest.json"), std::ios::binary);
         out << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         out.close();
         if (out) {

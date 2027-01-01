@@ -324,7 +324,10 @@ CM_TEST(armor_set_assembly, a_channel_can_keep_the_pieces_own_dye) {
     human.file_data[0x101].mask_dye = {9, 0, 0, 0};
     human.file_data[0x102].mask_dye = {9, 0, 9, 0};
     human.file_data[0x102].dye_flags = 0xE4;
+    human.file_data[0x103].mask_dye = {9, 9, 0, 0};
+    human.file_data[0x103].flags = cp::kSkinColorChannel;   // its first channel is the skin's, not a dye's
     comp.races = {human};
+    CHECK_EQ(int{ar::piece_dye_channels(comp, "HumanMale", 0x103)}, 2);
     CHECK_EQ(int{ar::piece_dye_channels(comp, "HumanMale", 0x101)}, 1);
     CHECK_EQ(int{ar::piece_dye_channels(comp, "HumanMale", 0x102)}, 5);
     CHECK_EQ(int{ar::piece_dye_channels(comp, "CharrMale", 0x102)}, 0);
@@ -454,9 +457,9 @@ CM_TEST(armor_set_assembly_dat, draconic_heavy_on_a_human_male_is_one_glb_with_s
     std::vector<std::string> covered;
     const rp::AssemblyReport rep = ar::export_set_glb(as, rd.dat_path, glb.string(), &covered);
     CHECK(rep.ok);
-    // Under a full set: the four body parts and the bottom undergarment (a male has no top). His first hair style
-    // is a scalp and no strands: nothing the helm covers.
-    CHECK(covered == (std::vector<std::string>{"Body_Chest", "Body_Feet", "Body_Hands", "Body_Legs", "Undergarment_Bottom"}));
+    // Under a full set: the four body parts, the ears (the helm's hideFlags) and the bottom undergarment (a male has
+    // no top). His first hair style is a scalp and no strands: nothing of it the helm covers.
+    CHECK(covered == (std::vector<std::string>{"Body_Chest", "Body_Feet", "Body_Hands", "Body_Legs", "Ears", "Undergarment_Bottom"}));
     if (!rep.ok) std::printf("\n  %s\n", rep.error.c_str());
     std::map<std::string, std::string> status;
     for (const rp::AssemblyPart& p : rep.parts) status[p.name] = p.status + " " + p.reason;

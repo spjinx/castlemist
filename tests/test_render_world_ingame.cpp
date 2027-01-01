@@ -5,6 +5,7 @@
 
 #include "test_framework.h"
 
+#include "detail/mesh_bake.h"
 #include "world_camera.h"
 #include "world_ingame.h"
 
@@ -329,6 +330,40 @@ CM_TEST(world_ingame, water_mesh_covers_the_cells_below_the_plane) {
     CHECK(game_water_mesh(z, 1, 20, origin, step, 0, 12, 64).indices.empty());
 }
 
+// The picture in the water is only drawn when some of the water can be in the picture.
+CM_TEST(world_ingame, water_is_in_view_when_a_square_of_it_is) {
+    // Two pools, 30000 apart along x.
+    GameWaterMesh m;
+    for (const float x : {0.0f, 30000.0f})
+        for (const float at : {0.0f, 100.0f, 200.0f}) {
+            GameWaterVtx v{};
+            v.px = x + at, v.py = at == 100 ? 100.0f : 0.0f;
+            m.indices.push_back(static_cast<uint32_t>(m.verts.size()));
+            m.verts.push_back(v);
+        }
+    const auto boxes = game_water_boxes(m);
+    CHECK_EQ(boxes.size(), size_t{2});
+    for (const auto& b : boxes)
+        for (size_t c = 0; c < 3; ++c) CHECK(b[c] < b[c + 3]);
+    const auto seen = [&](float x, float turn, float tilt) {
+        WorldCamera cam;
+        cam.pos[0] = x, cam.pos[1] = 0, cam.pos[2] = -500;
+        cam.fwd[0] = std::cos(turn) * std::cos(tilt), cam.fwd[1] = std::sin(turn) * std::cos(tilt), cam.fwd[2] = std::sin(tilt);
+        cam.farDist = 6000;
+        float planes[6][4];
+        frustum_planes(world_camera_viewproj(cam, 16.0f / 9.0f), planes);
+        return any_box_in_view(boxes, planes);
+    };
+    // Whichever way the camera looks: seen in some direction next to a pool, in none between the two.
+    int close = 0, between = 0, all = 0;
+    for (float turn = 0; turn < 6.2f; turn += 0.4f)
+        for (float tilt = -1.2f; tilt < 1.3f; tilt += 0.4f) ++all, close += seen(-3000, turn, tilt), between += seen(15000, turn, tilt);
+    CHECK(close > 0);
+    CHECK(close < all);
+    CHECK_EQ(between, 0);
+    CHECK(game_water_boxes({}).empty());
+}
+
 CM_TEST(world_ingame, water_uniforms_map_the_preset) {
     castlemist::model::Extractor::MapEnvWater w;
     w.bumpTile[0] = 5; w.bumpTile[1] = 10;
@@ -336,31 +371,37 @@ CM_TEST(world_ingame, water_uniforms_map_the_preset) {
     w.bumpAngle[0] = 90; w.bumpAngle[1] = 0;
     w.bumpScale[0] = 0.2f; w.bumpScale[1] = 0.3f;
     w.patternTile = 2; w.patternSpeed = 0.5f; w.patternAngle = 180;
-    w.distortAmount = 0.01f; w.surfaceFresnel = 4.5f;
+    w.distortAmount = 0.01f; w.surfaceFresnel = 4.5f; w.bumpAmount = 64; w.patternEdge = 0.4f;
+    w.patternColor[2] = 51;
     const uint8_t shallow[4] = {0x10, 0x20, 0x30, 0x00}, deep[4] = {0x40, 0x50, 0x60, 0xFF};
     for (int k = 0; k < 4; ++k) { w.surfaceShallowColor[k] = shallow[k]; w.surfaceDeepColor[k] = deep[k]; }
-    const GameWaterUniforms u = game_water_uniforms(w, 3.0, 1000, true);
-    CHECK_NEAR(u.prmv[0], 0.005f, 1e-7f);
-    CHECK_NEAR(u.prmv[1], 0.010f, 1e-7f);
-    CHECK_NEAR(u.prme[0], 0.002f, 1e-7f);
-    // Bump 0: 0.75 along 90 degrees (+y); bump 1: 3.0 along +x, frac'd to 0.
+    const GameWaterUniforms u = game_water_uniforms(w, 3.0, 3072, true);
+    CHECK_NEAR(u.prmv[0], 5.0f / 3072, 1e-7f);
+    CHECK_NEAR(u.prmv[1], 10.0f / 3072, 1e-7f);
+    CHECK_NEAR(u.prme[0], 2.0f / 3072, 1e-7f);
+    // speed * tile / 96 a second. Bump 0 along 90 degrees (+y), bump 1 along +x.
     CHECK_NEAR(u.prmd[0], 0.0f, 1e-5f);
-    CHECK_NEAR(u.prmd[1], 0.75f, 1e-5f);
-    CHECK_NEAR(u.prmd[2], 0.0f, 1e-5f);
+    CHECK_NEAR(u.prmd[1], 0.25f * 5 * 3 / 96, 1e-5f);
+    CHECK_NEAR(u.prmd[2], 1.0f * 10 * 3 / 96, 1e-5f);
     CHECK_NEAR(u.prmd[3], 0.0f, 1e-5f);
-    // Pattern: 1.5 along 180 degrees: -1.5 wraps to 0.5.
-    CHECK_NEAR(u.prmv[2], 0.5f, 1e-5f);
+    // Pattern along 180 degrees: a negative offset wraps.
+    CHECK_NEAR(u.prmv[2], 1 - 0.5f * 2 * 3 / 96, 1e-5f);
     CHECK_NEAR(u.prmp[0], 0.2f, 1e-7f);
     CHECK_NEAR(u.prmp[1], 0.3f, 1e-7f);
-    CHECK_NEAR(u.prmp[2], 0.01f, 1e-7f);
+    CHECK_NEAR(u.prmp[2], 64.0f / 1024, 1e-7f);
     CHECK_NEAR(u.prmp[3], 4.5f, 1e-7f);
     // Colours B, G, R, A.
     CHECK_NEAR(u.clrs[0], 0x30 / 255.0f, 1e-6f);
     CHECK_NEAR(u.clrs[2], 0x10 / 255.0f, 1e-6f);
-    CHECK_NEAR(u.clrs[3], 0.0f, 1e-6f);
+    CHECK_NEAR(u.clrs[3], 0.4f, 1e-6f);   // patternEdge
     CHECK_NEAR(u.clrd[0], 0x60 / 255.0f, 1e-6f);
-    CHECK_NEAR(u.clrd[3], 1.0f, 1e-6f);
+    CHECK_NEAR(u.clrd[3], 0.0f, 1e-6f);
+    CHECK_NEAR(u.clrp[0], 2 * 51 / 255.0f, 1e-6f);   // twice the stored pattern colour
     for (float b : u.blurry) CHECK_NEAR(b, 0.0f, 0.0f);   // the planar reflection alone
+    // A map with 64 ground cells a chunk: half the unit, the same speed over the ground.
+    const GameWaterUniforms f = game_water_uniforms(w, 3.0, 1536, true);
+    CHECK_NEAR(f.prmv[0], 5.0f / 1536, 1e-7f);
+    CHECK_NEAR(f.prmd[1], 0.25f * 5 * 3 / 48, 1e-5f);
     // No tile unit: no tiling, nothing non-finite.
     const GameWaterUniforms z = game_water_uniforms(w, 3.0, 0, true);
     CHECK_NEAR(z.prmv[0], 0.0f, 0.0f);

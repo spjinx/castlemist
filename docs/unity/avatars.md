@@ -9,7 +9,7 @@ the buttons for steps 2 to 4, in order.
 
 ## 1. Export your character
 
-**Model only:** in Castlemist, open **Tools > Character Ripper (GW2 API)...**,
+**Model only:** in Castlemist, open **Characters > Character Ripper**,
 pick your character, and click **Export for VRChat...**. You can do step 2.
 Step 3 and later need GW2's moves.
 

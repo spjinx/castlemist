@@ -20,6 +20,8 @@
 #include "detail/popup_host.h"
 
 #include "castlemist/render/device_maker.h"
+#include "castlemist/ui/frame_meter.h"
+#include "castlemist/ui/frame_pacer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,7 +48,7 @@ namespace {
 namespace me = matedit;
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT_PTR kFrameTimer = 1;
+constexpr ULONGLONG kRestAfterMs = 1000, kRestFrameMs = 100;   // nothing touched for a second: 10 frames a second
 constexpr int kPreviewBudget = 3;  // sphere previews rendered per frame
 
 /// Where a double-click in the browser goes.
@@ -74,6 +77,8 @@ struct Host {
     uint32_t pickedTexture = 0;
     char modelInput[16] = "", textureInput[16] = "", amatInput[16] = "";
     std::wstring status;
+    std::unique_ptr<FrameTicker> frames;
+    ULONGLONG touched = 0, drawn = 0;   ///< the last input or preview, the last frame (GetTickCount64)
     bool inFrame = false;       // render_frame is running (a modal loop inside it must not start another)
     int fileAction = 0;         // Save... (1) / Load... (2) pressed: its dialog opens after the frame
 };
@@ -268,7 +273,7 @@ void draw_slots(int& budget) {
         draw_image(dl, me::material_thumbnail(g.index, budget), {fa.x + 2 * s, fa.y + 2 * s},
                    {fa.x + 2 * s + th, fa.y + 2 * s + th}, true);
         std::string label = me::material_label(g.index);
-        label += g.ok ? "  (AMAT " + std::to_string(g.amatFile) + ")" : "  (no game shader)";
+        label += g.ok ? "  (shader " + std::to_string(g.amatFile) + ")" : "  (no game shader)";
         dl->PushClipRect(fa, fb, true);
         dl->AddText({fa.x + th + 8 * s, fa.y + (fb.y - fa.y - ImGui::GetFontSize()) * 0.5f},
                     col32(g.ok ? kColText : kColSubtle), label.c_str());
@@ -297,7 +302,7 @@ void draw_slots(int& budget) {
 
 void draw_shader_combo(const GameMaterial& g, const me::ex::MaterialEdit* e) {
     const float s = g_host->scale;
-    const std::string preview = "GW2 / AMAT " + std::to_string(g.amatFile) + (g.blendedEffect ? "  (blended)" : "");
+    const std::string preview = "Shader " + std::to_string(g.amatFile) + (g.blendedEffect ? "  (blended)" : "");
     ImGui::SetNextItemWidth(-1);
     if (!ImGui::BeginCombo("##shader", preview.c_str(), ImGuiComboFlags_HeightLarge)) return;
     const uint32_t ownAmat = e && e->amatFile ? e->amatFile : 0;
@@ -307,20 +312,20 @@ void draw_shader_combo(const GameMaterial& g, const me::ex::MaterialEdit* e) {
     if (ImGui::Selectable("Blended effect", g.blendedEffect)) me::set_shader(g.index, ownAmat, true);
     ImGui::EndDisabled();
     ImGui::Separator();
-    ImGui::TextDisabled("AMATs seen this session");
+    ImGui::TextDisabled("Shaders seen this session");
     std::vector<uint32_t> amats;
     for (const auto& l : me::session().library)
         if (l.amat && std::find(amats.begin(), amats.end(), l.amat) == amats.end()) amats.push_back(l.amat);
     std::sort(amats.begin(), amats.end());
     for (uint32_t a : amats) {
         ImGui::PushID(static_cast<int>(a));
-        if (ImGui::Selectable(("GW2 / AMAT " + std::to_string(a)).c_str(), a == g.amatFile))
+        if (ImGui::Selectable(("Shader " + std::to_string(a)).c_str(), a == g.amatFile))
             me::set_shader(g.index, a, false);
         ImGui::PopID();
     }
     ImGui::Separator();
     ImGui::SetNextItemWidth(120 * s);
-    ImGui::InputTextWithHint("##amat", "AMAT file id", g_host->amatInput, sizeof g_host->amatInput,
+    ImGui::InputTextWithHint("##amat", "Shader file id", g_host->amatInput, sizeof g_host->amatInput,
                              ImGuiInputTextFlags_CharsDecimal);
     ImGui::SameLine();
     if (ImGui::Button("Use")) {
@@ -375,14 +380,14 @@ void draw_textures(const GameMaterial& g, const me::ex::MaterialEdit* e) {
         else if (t)
             ImGui::TextDisabled("composited armor atlas   %dx%d", t->width, t->height);
         else
-            ImGui::TextDisabled("missing: reads grey");
+            ImGui::TextDisabled("missing: reads gray");
         const bool edited = e && e->textures.count(smp.slot);
         if (edited && ImGui::SmallButton("Revert")) me::revert_texture(g.index, smp.slot);
         ImGui::EndGroup();
         if (edited) edited_bar(y0, y0 + th);
         ImGui::PopID();
     }
-    if (!any) ImGui::TextDisabled("This shader samples no material textures.");
+    if (!any) ImGui::TextDisabled("This shader asks for no textures.");
 }
 
 void draw_properties(const GameMaterial& g, const me::ex::MaterialEdit* e) {
@@ -390,7 +395,7 @@ void draw_properties(const GameMaterial& g, const me::ex::MaterialEdit* e) {
     if (!section("Properties")) return;
     const auto rows = me::ex::material_uniforms(g);
     if (rows.empty()) {
-        ImGui::TextDisabled("This shader has no material constants.");
+        ImGui::TextDisabled("This shader asks for no settings.");
         return;
     }
     if (!ImGui::BeginTable("props", 2, ImGuiTableFlags_SizingStretchProp)) return;
@@ -425,7 +430,7 @@ void draw_properties(const GameMaterial& g, const me::ex::MaterialEdit* e) {
         if (ImGui::BeginPopupContextItem("ctx")) {
             if (ImGui::MenuItem("Revert", nullptr, false, edited)) me::revert_uniform(g.index, u.key);
             const bool colour = me::shows_as_colour(u.name);
-            if (ImGui::MenuItem("Show as colour", nullptr, colour)) {
+            if (ImGui::MenuItem("Show as color", nullptr, colour)) {
                 me::session().asVector.erase(u.name);
                 me::session().asColour.insert(u.name);
             }
@@ -444,8 +449,8 @@ void draw_properties(const GameMaterial& g, const me::ex::MaterialEdit* e) {
 
 void draw_engine_inputs(const GameMaterial& g) {
     if (!section("Engine inputs", 0)) return;
-    static const char* const kNames[] = {"", "Light buffer / other (grey)", "Environment cube (grey)",
-                                         "Shadow map (white)", "Scene depth (far)"};
+    static const char* const kNames[] = {"", "Light buffer / other (gray)", "Environment cube (gray)",
+                                         "Shadow map (white)", "Scene depth"};
     for (const GameSamplerCPU& smp : g.samplers)
         if (smp.role.empty() && smp.global > 0 && smp.global < 5)
             ImGui::TextDisabled("Slot %d   %s", smp.slot, kNames[smp.global]);
@@ -579,7 +584,7 @@ void draw_material_grid(int& budget) {
         }
         if (ImGui::IsItemClicked()) g_host->pickedEntry = static_cast<int>(i);
         if (ImGui::IsItemHovered() && !ImGui::IsMouseDragging(ImGuiMouseButton_Left))
-            ImGui::SetTooltip("%s\nmodel %u, material #%u\nAMAT %u\n\nDouble-click: use for the %s slot\nDrag: onto any slot",
+            ImGui::SetTooltip("%s\nmodel %u, material #%u\nshader %u\n\nDouble-click: use for the %s slot\nDrag: onto any slot",
                               name.c_str(), l.model, l.index, l.amat,
                               g_host->target == Target::Element ? "picked" : "selected");
         if (ImGui::BeginDragDropSource()) {
@@ -687,7 +692,7 @@ void draw_browser(int& budget) {
     const int forced = g_host->tab;
     g_host->tab = -1;  // bring a tab forward once, then leave it to the user
     if (ImGui::BeginTabItem("Materials", nullptr, forced == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
-        search_row("Search name, model or AMAT");
+        search_row("Search name, model or shader");
         draw_material_grid(budget);
         ImGui::EndTabItem();
     }
@@ -746,6 +751,7 @@ void draw_ui() {
     ImGui::SameLine();
     ImGui::BeginChild("right", {0, -statusH});
     draw_browser(budget);
+    if (budget < kPreviewBudget) g_host->touched = GetTickCount64();   // more previews may follow
     ImGui::EndChild();
     ImGui::PopStyleColor();
     ImGui::Separator();
@@ -790,6 +796,8 @@ void render_frame() {
         popup_notice(GetWindow(g_host->wnd, GW_OWNER), L"The graphics card was reset. Open Materials again.", L"Materials", MB_ICONWARNING);
         return;
     }
+    std::optional<FrameMeter> meter(std::in_place, MeteredView::MaterialsWindow);
+    g_host->drawn = GetTickCount64();
     g_host->inFrame = true;
     ImGui::SetCurrentContext(g_host->imgui);
     ImGui_ImplDX11_NewFrame();
@@ -803,10 +811,11 @@ void render_frame() {
     g_host->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_host->ctx->ClearRenderTargetView(rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    // Sync interval 0: the frame timer paces this window, and waiting for the vertical
+    // Sync interval 0: the frame pacer paces this window, and waiting for the vertical
     // blank held the UI thread a whole refresh per frame (UI2 audit F2).
     g_host->swap->Present(0, 0);
     g_host->inFrame = false;
+    meter.reset();   // a file dialog is no frame
     run_file_action();
 }
 
@@ -825,6 +834,9 @@ void destroy_host() {
 LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (g_host && g_host->imgui) {
         ImGui::SetCurrentContext(g_host->imgui);
+        if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_SIZE ||
+            msg == WM_SETFOCUS || msg == WM_MOUSELEAVE)
+            g_host->touched = GetTickCount64();
         if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam)) return 1;
     }
     switch (msg) {
@@ -834,9 +846,6 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             g_host->swap->ResizeBuffers(0, LOWORD(lparam), HIWORD(lparam), DXGI_FORMAT_UNKNOWN, 0);
             create_rtv();
         }
-        return 0;
-    case WM_TIMER:
-        if (wparam == kFrameTimer && IsWindowVisible(hwnd) && !IsIconic(hwnd)) render_frame();
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -856,7 +865,6 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
-        KillTimer(hwnd, kFrameTimer);
         destroy_host();
         return 0;
     }
@@ -924,7 +932,12 @@ bool create_host(HWND owner) {
     ImGui_ImplWin32_Init(g_host->wnd);
     ImGui_ImplDX11_Init(g_host->dev.Get(), g_host->ctx.Get());
     if (ModelPreview* m = me::model(); m && !m->gameMaterials.empty()) g_host->selected = m->gameMaterials.front().index;
-    SetTimer(g_host->wnd, kFrameTimer, 16, nullptr);
+    g_host->frames = std::make_unique<FrameTicker>([] {
+        if (!g_host || !IsWindowVisible(g_host->wnd) || IsIconic(g_host->wnd)) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now - g_host->touched < kRestAfterMs || now - g_host->drawn >= kRestFrameMs) render_frame();
+    });
+    g_host->frames->run(g_host->wnd);
     return true;
 }
 

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <string_view>
 
+#include "castlemist/format/content_fields.h"
 #include "castlemist/ui/shell_portal.h"
 
 namespace castlemist::ui::shell {
@@ -17,6 +18,7 @@ namespace {
 namespace cs = castlemist::cschema;
 constexpr uint32_t kNone = ContentObjectStore::kNone;
 constexpr size_t kStopEvery = 1 << 16;
+constexpr uint32_t kSkillFactType = 377;
 constexpr size_t kOpenAllLimit = 2000;   ///< a narrowed view with more rows starts closed
 
 /// Lower case, no spaces around, no line breaks (they part the names in the search text).
@@ -280,7 +282,7 @@ TreeRowText content_tree_row_text(const ContentObjectStore& s, const TreeView& v
         return t;
     }
     const auto label = s.label(row.id);
-    t.type = cs::content_type_label(label.type);
+    t.type = cs::content_type_text(label.type);
     t.name = label.name.empty() ? "no name" : label.name;
     t.proven = label.name_proven;
     t.dim = row.kind == TreeRow::Object && !(view.state[row.id] & TreeView::kHit);
@@ -303,6 +305,71 @@ std::string content_tree_empty_note(const TreeView& v) {
 }
 
 // -------------------------------------------------------------- detail --
+
+std::vector<TreeField> content_tree_fields(const ContentObjectStore& s, uint32_t object, const TreePacks& packs,
+                                           castlemist::cmap::GameTexts& texts) {
+    namespace cntc = castlemist::cntc;
+    std::vector<TreeField> out;
+    if (object >= s.size()) return out;
+    const castlemist::cschema::ContentObjectId id = s.id(object);
+    const auto pack = packs(id.pack_file_id);
+    const cntc::Object* o = pack ? pack->object_at(id.offset) : nullptr;
+    if (!o) return out;
+
+    const auto target = [&](const cntc::Ref& r) {   // a pack's number counts from the root pack
+        const uint32_t file = r.external ? cs::CONTENT_ROOT_FILE_ID + r.target_file_index : id.pack_file_id;
+        return s.find({file, r.target_offset});
+    };
+    // A link's type is in the store. Only what a tooltip's words are in is read from its pack.
+    std::vector<std::shared_ptr<const cntc::Pack>> open;
+    cntc::Object known;
+    const cntc::Pack nothing;
+    const auto there = [&](const cntc::Ref& r) -> std::pair<const cntc::Pack*, const cntc::Object*> {
+        const uint32_t t = target(r);
+        if (t == kNone) return {};
+        if (s.type(t) == kSkillFactType) {
+            const auto at = s.id(t);
+            if (auto p = packs(at.pack_file_id)) {
+                open.push_back(p);
+                if (const cntc::Object* found = p->object_at(at.offset)) return {p.get(), found};
+            }
+        }
+        known.type = s.type(t);
+        return {&nothing, &known};
+    };
+    const auto names = castlemist::cmap::text_names();
+    for (const cs::ContentFieldValue& f : cs::read_content_fields(*pack, *o, there).rows) {
+        using Kind = cs::ContentFieldValue::Kind;
+        if (out.size() == kTreeFieldsShown) {
+            out.push_back({"", "The rest is in the game content viewer.", {}});
+            break;
+        }
+        if (f.kind == Kind::Head) {
+            out.push_back({"", f.label, {}});
+            continue;
+        }
+        TreeField row{f.label == "Name" ? "Name in the game" : f.label, f.value, {}};
+        if (f.label_text)
+            if (std::string label = texts.read(f.label_text).text; !label.empty()) row.label = std::move(label);
+        if (!f.proven) row.label += " (?)";
+        if (f.kind == Kind::Text) {
+            const castlemist::cmap::GameText t = texts.read(f.text);
+            if (t.text.empty() && !t.locked) continue;
+            row.value = t.locked ? "Locked" : t.text;
+        } else if (f.kind == Kind::Link) {
+            const uint32_t t = target(f.link);
+            if (t == kNone) continue;
+            const std::optional<uint32_t> data = s.data_id(t);
+            const std::string& name = names->name(s.type(t), data.value_or(0));
+            const auto label = s.label(t);
+            row.value = cs::content_type_text(label.type) + " " + (name.empty() || !data ? label.name : name);
+            row.link = {TreeLink::Object, t};
+        }
+        if (!f.note.empty()) row.value += (row.value.empty() ? "" : " · ") + f.note;
+        out.push_back(std::move(row));
+    }
+    return out;
+}
 
 std::string content_object_id_text(const cs::ContentObjectId& id) {
     char b[40];
@@ -338,8 +405,10 @@ TreeDetail content_tree_detail(const ContentObjectStore& s, const TreeRow& row,
     d.type = cs::content_type_label(label.type);
     d.name = label.name.empty() ? "no name" : label.name;
     d.proven = label.name_proven;
-    add("Type", cs::known_content_type_name(label.type) ? d.type + " (type " + std::to_string(label.type) + ")"
-                                                         : d.type + " (what it is called is not known)");
+    const cs::ContentTypeName* type = cs::find_content_type_name(label.type);
+    add("Type", !type          ? d.type + " (what it is called is not known)"
+                : type->proven ? d.type + " (type " + std::to_string(label.type) + ")"
+                               : d.type + " (type " + std::to_string(label.type) + "; this name is our best guess)");
     folder_field(s.folder_of(row.id));
     if (label.name_proven) add("Name", label.name + " (known: it gives the code " + code + " that the game stores)");
     else if (!code.empty()) add("Name", "Not known. The game stores only the code " + code + ".");

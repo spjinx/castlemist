@@ -11,7 +11,9 @@
 
 #include "castlemist/sim/cloth_sim.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 namespace {
@@ -148,6 +150,41 @@ CM_TEST(cloth, file_pieces_drive_the_solver_and_expose_a_proxy) {
     CHECK_EQ(sim.clothMaterials().size(), size_t{1});
     CHECK_EQ(sim.clothMaterials()[0], 3u);
     CHECK_EQ(sim.lockedCount(), 6u);
+}
+
+// The solver steps 60 times a second; the frames may come at any rate.
+CM_TEST(cloth, falls_the_same_at_every_frame_rate_and_moves_in_every_frame) {
+    const ModelMeshCPU sheet = make_sheet(8, 8);
+    const auto lowest = [](const std::vector<GVertex>& v) {
+        float z = v[0].pz;
+        for (const GVertex& g : v) z = std::max(z, g.pz);
+        return z;
+    };
+    std::vector<float> after_half_second;
+    for (const int fps : {30, 60, 144}) {
+        castlemist::cloth::ClothSim sim;
+        if (!sim.buildFromMesh(sheet, 2, 0.2f)) SKIP("solver rejected the synthetic sheet");
+        std::vector<GVertex> verts = sheet.vertices;
+        for (int i = 0; i < fps / 2; ++i) sim.update(1.0f / static_cast<float>(fps));
+        sim.writeBack(verts);
+        after_half_second.push_back(lowest(verts));
+        if (fps != 144) continue;
+        int still = 0;   // a frame that shows the picture of the one before
+        for (int i = 0; i < 24; ++i) {
+            const std::vector<GVertex> before = verts;
+            sim.update(1.0f / static_cast<float>(fps));
+            sim.writeBack(verts);
+            bool moved = false;
+            for (size_t k = 0; k < verts.size(); ++k)
+                moved |= verts[k].px != before[k].px || verts[k].py != before[k].py || verts[k].pz != before[k].pz;
+            still += !moved;
+        }
+        CHECK_EQ(still, 0);
+    }
+    std::printf("  lowest point after half a second at 30/60/144: %.3f %.3f %.3f\n", after_half_second[0], after_half_second[1], after_half_second[2]);
+    const float span = std::max(1.0f, std::abs(after_half_second[1]));
+    CHECK_NEAR(after_half_second[0], after_half_second[1], 0.1f * span);
+    CHECK_NEAR(after_half_second[2], after_half_second[1], 0.1f * span);
 }
 
 CM_TEST(cloth, the_pinned_band_never_moves_under_gravity) {

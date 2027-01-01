@@ -1,0 +1,110 @@
+// A vista's flight in the Map window (castlemist/ui/shell_map_flight.h; shell_map_flight.cpp): the bar while
+// one is under way, in the marker row's place, and the buttons on a chosen vista's card. Everything goes
+// through MapFlightUi, so the window only places them.
+
+import { Theme } from "theme.slint";
+import { ToolButton, ToolSep, Slider, VGlyph } from "viewer.slint";
+
+export global MapFlightUi {
+    in property <bool> vista;        // the chosen marker is a vista
+    in property <bool> can-play;
+    in property <string> word;       // "The flight is our guess"; "" when there is nothing to say
+    in property <bool> on;           // one is under way
+    in property <bool> paused;       // or waits for its start
+    in property <int> value;         // hundredths of a second
+    in property <int> length: 1;
+    in property <string> clock;      // "0:04.2 / 0:20.0"
+    in property <string> note;
+    callback play();
+    callback open-file();
+    callback pause-clicked();
+    callback seek(int, bool);
+    callback stop();
+}
+
+// On the marker row, beside a chosen vista's name.
+export component VistaButtons inherits HorizontalLayout {
+    in property <bool> narrow;
+    in property <bool> tight;    // hardly wider than the window can be
+    spacing: 4px;
+    if MapFlightUi.word != "" : Text {
+        text: root.tight && MapFlightUi.can-play ? "Our guess" : MapFlightUi.word;
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    if MapFlightUi.can-play : ToolButton {
+        glyph: VGlyph.play;
+        text: "Play the flight";
+        tip: "Fly the camera as the game does when you use this vista";
+        clicked => { MapFlightUi.play(); }
+    }
+    if MapFlightUi.can-play : ToolButton {
+        text: root.narrow ? "Cutscene" : "Open the cutscene file";
+        tip: "Show the flight's cutscene file in the main window";
+        clicked => { MapFlightUi.open-file(); }
+    }
+}
+
+export component MapFlightRow inherits Rectangle {
+    height: 40px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        Text {
+            text: "Vista flight";
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        ToolButton {
+            glyph: MapFlightUi.paused ? VGlyph.play : VGlyph.pause;
+            tip: MapFlightUi.paused ? "Play (Space)" : "Pause (Space)";
+            clicked => { MapFlightUi.pause-clicked(); }
+        }
+        Rectangle {
+            horizontal-stretch: 2;
+            min-width: 80px;
+            Slider {
+                y: 3px;   // the middle of the line
+                width: parent.width;
+                value: MapFlightUi.value;
+                max: MapFlightUi.length;
+                tip: "Playhead";
+                moved(v, final) => { MapFlightUi.seek(v, final); }
+            }
+        }
+        Text {
+            width: 122px;
+            text: MapFlightUi.clock;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        ToolSep { }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: MapFlightUi.note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        ToolButton {
+            text: "End the flight";
+            tip: "Go back to where the view was (Esc, a click or a move key)";
+            clicked => { MapFlightUi.stop(); }
+        }
+    }
+}

@@ -11,6 +11,7 @@
 #include "test_framework.h"
 
 #include "audio_view_fixture.h"
+#include "echo_fixture.h"
 #include "sound_fields_fixture.h"
 
 #include "castlemist/core/write_atomic.h"
@@ -260,7 +261,7 @@ CM_TEST(shell_audio, every_sound_is_named_with_category_files_and_how_it_plays) 
     CHECK(shell::script_sound_files(v, 7).empty());
 }
 
-CM_TEST(shell_audio, triggers_and_handlers_show_their_links_as_unproven) {
+CM_TEST(shell_audio, triggers_and_handlers_show_what_they_start) {
     const ex::SoundScriptView v = sample_script_view();
     shell::ScriptRowOptions o;
     o.tab = shell::ScriptTab::Triggers;
@@ -274,12 +275,12 @@ CM_TEST(shell_audio, triggers_and_handlers_show_their_links_as_unproven) {
         CHECK_EQ(rows[1].name, std::string("hdeath"));
         CHECK_EQ(rows[1].a, std::string("at 0.5 s"));
         CHECK_EQ(rows[1].b, kArrow + " handler hdeath  " + kArrow + " sound death");
-        CHECK(rows[1].unproven);
+        CHECK_FALSE(rows[1].unproven);
         CHECK_EQ(rows[1].sound, 0);
         CHECK(rows[1].playable);
         CHECK_EQ(rows[2].b, kArrow + " sound fidget");
         CHECK_EQ(rows[2].c, std::string("type 2  end stop"));
-        CHECK(rows[2].unproven);
+        CHECK_FALSE(rows[2].unproven);
         CHECK_EQ(rows[3].name, std::string("run"));
         CHECK_FALSE(rows[3].expandable);
     }
@@ -287,20 +288,18 @@ CM_TEST(shell_audio, triggers_and_handlers_show_their_links_as_unproven) {
     o.tab = shell::ScriptTab::Handlers;
     o.expanded = {shell::script_row_key(shell::ScriptRowKind::Handler, 0)};
     rows = shell::script_rows(v, o);
-    CHECK_EQ(rows.size(), size_t(4));   // hdeath, 2 lines of its 18 bytes, hnone
-    if (rows.size() == 4) {
-        CHECK_EQ(rows[0].a, std::string("18 bytes of byte code"));
+    CHECK_EQ(rows.size(), size_t(3));   // hdeath, what could be read of its cut code, hnone
+    if (rows.size() == 3) {
+        CHECK_EQ(rows[0].a, std::string("18 bytes of code"));
         CHECK_EQ(rows[0].b, kArrow + " sound death");
         CHECK_EQ(rows[0].c, std::string("flags 0x1"));
-        CHECK(rows[0].unproven);
+        CHECK_FALSE(rows[0].unproven);
         CHECK(rows[1].kind == shell::ScriptRowKind::Code);
-        CHECK_EQ(rows[1].name, std::string("0000"));
-        CHECK(rows[1].a.rfind("03 01 00 00 00 00 04 02", 0) == 0);
-        CHECK_EQ(rows[2].name, std::string("0010"));
-        CHECK_EQ(rows[2].a, std::string("12 00"));
-        CHECK_EQ(rows[3].name, std::string("hnone"));
-        CHECK_FALSE(rows[3].unproven);
-        CHECK_FALSE(rows[3].playable);
+        CHECK_EQ(rows[1].depth, 1);
+        CHECK(rows[1].name.rfind("(The rest could not be read", 0) == 0);
+        CHECK_EQ(rows[2].name, std::string("hnone"));
+        CHECK_FALSE(rows[2].unproven);
+        CHECK_FALSE(rows[2].playable);
     }
 }
 
@@ -729,7 +728,7 @@ CM_TEST(shell_audio, the_sliders_map_gain_and_rate_both_ways) {
     for (int p = 0; p <= shell::kTunePitchMax; ++p) CHECK_EQ(shell::tune_pitch_position(shell::tune_pitch_at(p)), p);
     CHECK_EQ(shell::tune_volume_label(0.8f), std::string("0.80"));
     CHECK_EQ(shell::tune_pitch_label(1.1f), std::string("x1.10"));
-    CHECK(std::string(shell::kTuneUnitsNote).find("UNPROVEN") != std::string::npos);
+    CHECK(std::string(shell::kTuneUnitsNote).find("UNPROVEN") == std::string::npos);
 }
 
 CM_TEST(shell_audio, the_sliders_start_at_what_the_script_sets) {
@@ -925,6 +924,53 @@ std::vector<uint8_t> named_script(const std::vector<const char*>& names, uint32_
 } // namespace
 
 // "Also uses the shared script": read behind the script itself, and only what read.
+CM_TEST(shell_audio, a_script_sound_plays_with_the_games_echo) {
+    Harness h;
+    h.customTpl = std::make_shared<const nlohmann::json>(echo_fixture::echoTemplate());
+    h.archive.files[101] = asnd(mp3(3), 2.0f);
+    h.archive.files[ex::kAudioSettingsFile] = echo_fixture::settings_script();
+    h.session->open_script(1, shared(echo_fixture::settings_script("citya")));
+    h.settle();
+    CHECK(h.s().echo != nullptr);
+    if (!h.s().echo) return;
+    CHECK_EQ(h.s().echo->rooms.size(), size_t(2));
+    // The settings are read once: the next script has them at once.
+    const int reads = h.archive.reads;
+    h.session->open_script(2, shared(echo_fixture::settings_script()));
+    CHECK(h.s().echo == nullptr);
+    h.settle();
+    CHECK(h.s().echo != nullptr);
+    CHECK_EQ(h.archive.reads, reads);
+
+    h.session->play_file(101, "death");
+    h.settle();
+    const std::vector<int16_t> dry = h.player.last;
+    shell::AudioTuning t;
+    t.echo = h.s().echo->rooms[0].numbers;
+    h.session->play_file(101, "death", t);   // an echo with nothing sent to it: the same samples
+    h.settle();
+    CHECK(h.player.last == dry);
+    t.echoSend = 0.5f;
+    h.session->retune(t);                    // not playing any more: nothing happens
+    h.settle();
+    h.session->play_file(101, "death", t);
+    h.settle();
+    CHECK(h.s().playback.ready);
+    CHECK_EQ(h.s().playback.channels, 2u);
+    CHECK(h.player.last.size() > dry.size() * 2);
+    CHECK(h.s().playback.tuning == t);
+}
+
+CM_TEST(shell_audio, an_archive_without_echoes_leaves_them_out) {
+    Harness h;
+    h.archive.unreadable = {ex::kAudioSettingsFile};
+    h.session->open_script(1, shared(sample_script()));
+    h.settle();
+    CHECK(h.s().script != nullptr);
+    CHECK(h.s().echo == nullptr);
+    CHECK(h.s().error.empty());
+}
+
 CM_TEST(shell_audio, the_session_reads_the_shared_scripts_a_script_uses) {
     Harness h;
     h.customTpl = std::make_shared<const nlohmann::json>(sound_fixture::soundTemplate(33));
@@ -982,7 +1028,7 @@ CM_TEST(shell_audio, the_session_reads_the_shared_scripts_a_script_uses) {
     CHECK_EQ(rows[7].item, step);
     CHECK_EQ(rows[7].depth, 2);
     // A sound both have says which one likely plays.
-    CHECK(rows[3].tip.find("likely plays instead (guess)") != std::string::npos);
+    CHECK(rows[3].tip.find("plays instead.") != std::string::npos);
     CHECK(rows[4].tip.find("likely plays instead") == std::string::npos);
     CHECK(rows[0].key != rows[3].key);
     // The filter looks in the group too, and hides it when nothing matches.

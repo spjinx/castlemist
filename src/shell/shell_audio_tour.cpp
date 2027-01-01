@@ -3,7 +3,7 @@
 ///
 /// CASTLEMIST_SHELL_TOUR_AUDIO=<dir>: once the archive and its index are open, opens a
 /// voice bank index, picks a bank and plays one of its voices, sorts a standalone bank by duration, then opens a sound
-/// script, opens a sound and plays it, and shows its triggers. Everything plays with
+/// script, opens a sound and plays it, shows its triggers, and picks a value of a handler. Everything plays with
 /// the samples silenced (the transport runs, nothing is heard). Writes a PNG of each
 /// view into <dir> with tour.txt (what was opened and what the viewer listed), and
 /// closes the application. Driven from timers, as the other tours, never by blocking
@@ -21,6 +21,7 @@
 #include "shell_win32.h"
 
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/theme.h"
 
 #include <algorithm>
 #include <chrono>
@@ -342,6 +343,12 @@ private:
             log << "tune bar: sound " << sound << " \"" << snd.label << "\", volume starts at " << start.volume << " ("
                 << cm::tune_start(snd.volume, false).note << "), pitch at " << start.pitch << " (" << cm::tune_start(snd.pitch, true).note
                 << ")\n";
+            if (app.audio->state()->echo) {
+                app.audio->toggle_echo();
+                for (const cm::EchoChoice& c : cm::echo_choices(*app.audio->state()->echo, *app.audio->state()->script))
+                    log << "echo place: " << c.label << (c.name == app.audio->echo_place() ? " (now)" : "") << "\n";
+                log << "echo send " << cm::echo_send(*app.audio->state()->echo, snd) << "\n";
+            }
             app.audio->tune_volume(50, true);    // 0.50
             app.audio->tune_pitch(233, true);    // x1.26, a third of an octave up
             // A short sound has ended by now (a playing one took the change already):
@@ -382,6 +389,71 @@ private:
             report_rows("Triggers, the first opened");
             wide_shot("03-audio-triggers-wide.png", done);
         });
+
+        // ---- 3b. who gets quieter, and the mixes with the one for under water opened, dark and light ----
+        for (const cm::ScriptTab tab : {cm::ScriptTab::Quieter, cm::ScriptTab::Mixes})
+            steps.push_back([this, tab](auto done) {
+                const auto& tabs = app.audio->script_tabs();
+                const auto it = std::find_if(tabs.begin(), tabs.end(), [&](const cm::ScriptTabInfo& t) { return t.tab == tab; });
+                if (it == tabs.end()) return done();
+                app.audio->select_script_tab(static_cast<int>(it - tabs.begin()));
+                const auto& rows = app.audio->script_rows();
+                for (int r = 0; r < static_cast<int>(rows.size()); ++r)
+                    if (rows[static_cast<size_t>(r)].chip == "underwtr") {
+                        app.audio->toggle_row(r);
+                        break;
+                    }
+                report_rows(it->label.c_str());
+                const bool mixes = tab == cm::ScriptTab::Mixes;
+                wide_shot(mixes ? "03c-audio-mixes-dark.png" : "03b-audio-quieter-dark.png", [this, mixes, done] {
+                    castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // of this run only: nothing is saved
+                    wide_shot(mixes ? "03c-audio-mixes-light.png" : "03b-audio-quieter-light.png", [done] {
+                        castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Dark);
+                        done();
+                    });
+                });
+            });
+
+        // ---- 4. a handler with choices, opened; then its next value picked ----
+        steps.push_back([this](auto done) {
+            const auto& tabs = app.audio->script_tabs();
+            const auto it = std::find_if(tabs.begin(), tabs.end(), [](const cm::ScriptTabInfo& t) { return t.tab == cm::ScriptTab::Handlers; });
+            if (it == tabs.end()) return done();
+            app.audio->select_script_tab(static_cast<int>(it - tabs.begin()));
+            // One that picks by ground, else any with a choice.
+            int row = -1;
+            for (const bool ground : {true, false})
+                for (int r = 0; row < 0 && r < static_cast<int>(app.audio->script_rows().size()); ++r) {
+                    app.audio->click_row(r);
+                    const auto& c = app.audio->choices();
+                    if (!c.empty() && (!ground || c.front().name == "terraintype")) row = r;
+                }
+            if (row < 0) {
+                log << "  no handler with a choice\n";
+                return done();
+            }
+            app.audio->toggle_row(row);
+            report_handler();
+            shot("04-audio-handler.png", [this, done] {
+                const ex::SoundChoice& c = app.audio->choices().front();
+                app.audio->pick_choice(0, (c.picked + 1) % static_cast<int>(c.values.size()));
+                wait_settled([this, done] {
+                    report_handler();
+                    report_playback();
+                    wide_shot("04b-audio-handler-wide.png", [this, done] { narrow_shot("04c-audio-handler-narrow.png", done); });
+                });
+            });
+        });
+    }
+
+    void report_handler() {
+        const auto& v = app.ui->global<AudioView>();
+        log << "handler: " << std::string(std::string_view(v.get_handler_line())) << "\n";
+        for (const ex::SoundChoice& c : app.audio->choices()) {
+            log << "  " << c.label << ":";
+            for (size_t i = 0; i < c.values.size(); ++i) log << (i == static_cast<size_t>(c.picked) ? " [" : " ") << c.values[i].label << (i == static_cast<size_t>(c.picked) ? "]" : "");
+            log << "\n";
+        }
     }
 };
 

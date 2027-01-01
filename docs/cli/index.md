@@ -43,8 +43,19 @@ Most commands take:
 - `gw2dat_cli <command> --help` shows one command's options.
 - In the app, **Help > Command-line reference** shows the same list, with an
   example and a Copy button.
+- An option a command does not have is left out, and a line on the error
+  output says so. Look there if a result is not what you asked for.
 - You can run commands from the app too. See
   [Search and commands](../using/search.md#run-a-command-line-command).
+
+## When something is wrong
+
+`problem-report` saves a plain text file about your PC and your data files.
+Nothing is sent.
+
+```powershell
+.\gw2dat_cli.exe problem-report --out report.txt --dat $dat
+```
 
 ## Opening the app from the command line
 

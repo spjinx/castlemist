@@ -274,7 +274,7 @@ bool glyph_page_image(const uint8_t* d, size_t n, const fontfmt::GlyphFile& f, c
     out.width = width;
     out.height = height;
     out.rgba = std::move(rgba);
-    out.format = f.grey == f.glyphs.size() ? "grey glyphs" : f.grey == 0 ? "two-level glyphs" : "glyphs";
+    out.format = f.grey == f.glyphs.size() ? "gray glyphs" : f.grey == 0 ? "two-level glyphs" : "glyphs";
     return true;
 }
 
@@ -339,7 +339,7 @@ std::string glyph_page_label(const GlyphPlace& place, const GlyphPaging& p, size
 std::string glyph_file_summary(const fontfmt::GlyphFile& f) {
     std::string s = plural(f.glyphs.size(), "glyph", "glyphs") + kSep + "up to " + std::to_string(f.cell_width) + " \xC3\x97 " +
                     std::to_string(f.cell_height) + " pixels" + kSep +
-                    (f.grey == f.glyphs.size() ? "grey" : f.grey == 0 ? "two-level (no grey)" : "grey and two-level");
+                    (f.grey == f.glyphs.size() ? "gray" : f.grey == 0 ? "two-level (no gray)" : "gray and two-level");
     if (f.blank) s += kSep + font_count_label(f.blank) + " blank";
     return s;
 }

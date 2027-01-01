@@ -1,31 +1,57 @@
 # NPC catalogue
 
-**Tools > NPC catalogue...**
+**Characters > NPC catalogue**
 
-Every creature and NPC in the game's data.
+Look up any creature or NPC in the game's data. There are more than 23,000.
 
 | Part | Shows |
 | --- | --- |
-| **Creatures** | each body type, and how many NPCs use it. **All bodies** has everyone |
-| **NPCs** | the NPCs with that body |
+| **Families** | creatures by kind, such as Bear or Centaur |
+| **Bodies** | creatures by the model they use |
+| **NPCs** | the creatures in the row you picked |
+| **About** | what the game file says about one creature |
+| **Skills** | its skills, with icons |
 | **Clips** | the body's animation clips |
 | **What it uses** | its model, textures, scenes and texts |
 | **Voice lines** | what it says |
 
-## Find an NPC
+## Find a creature
 
 Type in the search box:
 
 - a name, or part of one
-- a number: the NPC's id, or the id of a file or text it uses
-- words the NPC says
+- a family or a skill
+- a number: the creature's id, or the id of a file or text it uses
+- words it says
 
-Tick **Named only** to hide NPCs without a name. Pick a language to see the
-names and lines in it.
+You can also pick a rank, or tick a box:
+
+- **Named only** hides creatures without a name.
+- **Has skills** hides creatures without skills.
+- **Has a body to show** hides creatures with nothing to draw.
+
+Pick a language to see the names and lines in it.
+
+## Read its page
+
+Pick a creature, then **About**. You see its rank, family, size, weapons and more.
+
+- **(likely)** means we are not sure.
+- The rank is the one in the game file. The game can change it in an event or a
+  dungeon.
+- The family is the game's own group. It is not always the race: a dungeon can
+  put all its creatures in one family.
+- The game file does not hold a creature's level or the maps it stands on. The
+  game server sends those.
+
+**Skills** lists what it can do, and where each skill comes from. Click a skill
+and the creature does it in the [Skill preview](skill-preview.md#watch-a-creature-fight).
+Click **Watch it fight** to see it use all its skills. A row marked **always on
+it** opens in [All chat links](all-chat-links.md).
 
 ## See and hear it
 
-Pick an NPC, then a tab under the list.
+Pick another tab under the list.
 
 - **What it uses:** click a row to open the file in the main window.
 - **Voice lines:** click a line to play it. Click again to stop.
@@ -37,8 +63,11 @@ The first time, reading the names and lines takes a few seconds.
 
 ## Open and save it
 
-- **Fetch names (GW2 API)** names the minipets.
+- **Download names** names the minipets.
 - **Open model** shows the NPC in the main window.
+- **Wear this look...** puts the NPC's clothes, or all of its look, on a
+  character in [Character Creation](character-creation.md#wear-an-npcs-look). It is
+  gray for monsters and for NPCs with a model of their own.
 - **Export...** saves the NPC as a `.glb`. If it wears armor, the file also
   has [the body under it](character-ripper.md#the-body-under-the-armor).
 - Tick **Hide body under armor** to leave out the body parts that armor covers.

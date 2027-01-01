@@ -61,9 +61,9 @@ int map_choice_of(const castlemist::format::MapNames& names, const std::vector<M
 
 /// The Name cell of a map file's row: "Queensdale  (+17)"; "" for a file no map names.
 std::string map_row_name(const castlemist::format::MapNames& names, const std::vector<uint32_t>& file_ids);
-/// Whether these are the ids of the stand-in file, which is never called after its maps.
+/// Whether these are the ids of the stand-in file, which maps without a file of their own share.
 bool map_stand_in(const std::vector<uint32_t>& file_ids);
-/// The map files with a map whose name or codename @p matches, but not the stand-in.
+/// The map files with a map whose name or codename @p matches; the stand-in only by the name it is listed under.
 std::vector<uint32_t> map_files_matching(const castlemist::format::MapNames& names,
                                          const std::function<bool(const std::string&)>& matches);
 

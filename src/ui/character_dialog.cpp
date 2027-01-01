@@ -45,22 +45,6 @@
 
 namespace castlemist::ui {
 
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
-std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
-}
-
 namespace {
 
 namespace ch = castlemist::character;
@@ -301,7 +285,7 @@ void start_character_fetch(std::optional<int> tab) {
             ch::CmapAssetLookup cmap_assets;
             NoMapLookup no_map;
             const ch::AssetLookup& assets = had_map ? static_cast<const ch::AssetLookup&>(cmap_assets) : no_map;
-            r->result = ch::fetch_character(api, name, tab, assets);
+            r->result = ch::fetch_character(api, name, tab, assets, ask_guild_emblem());
             castlemist::ripper::show_worn_infusion(r->result->manifest, r->result->infusions, dat);
         } catch (const std::exception& e) {
             r->error = e.what();
@@ -398,10 +382,10 @@ void export_pieces() {
     ++g_ch_request;
     set_busy(true);
     set_status(L"Exporting " + std::to_wstring(manifest.pieces.size()) + L" pieces to " + folder + L"...");
-    std::thread([manifest, dat_path, dir]() {
+    std::thread([manifest, dat_path, dir, keep_far = model_export_far_copies()]() {
         auto* r = new ExportDone{dir, {}};
         try {
-            r->report = castlemist::ripper::export_character(manifest, dat_path, dir);
+            r->report = castlemist::ripper::export_character(manifest, dat_path, dir, nullptr, keep_far);
         } catch (const std::exception& e) {  // never let a bad texture or full disk take the app down
             r->report.error = std::string("Export failed: ") + e.what();
         }
@@ -473,7 +457,7 @@ void assemble_character_glb() {
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
         else {
             opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
-            opt.beard = look.beard, opt.physique = look.physique, opt.face_sliders = look.sliders;
+            opt.beard = look.beard, opt.physique = look.physique, opt.skin_style = look.skin_style, opt.face_sliders = look.sliders;
         }
     }
     opt.hide_covered_body = SendMessageW(g_ch_hide_covered_chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -508,7 +492,7 @@ castlemist::ripper::AssemblyOptions vrchat_options(const ch::CharacterManifest& 
         castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
     else {
         opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
-        opt.beard = look.beard, opt.physique = look.physique, opt.face_sliders = look.sliders;
+        opt.beard = look.beard, opt.physique = look.physique, opt.skin_style = look.skin_style, opt.face_sliders = look.sliders;
     }
     return opt;
 }
@@ -536,7 +520,7 @@ void export_vrchat() {
     if (!ok) return;
     std::wstring name = utf8_to_wide(g_ch.current->manifest.name);
     for (wchar_t& c : name)
-        if (wcschr(L"\/:*?\"<>|", c)) c = L'_';
+        if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
     const std::string out = wide_to_utf8(std::wstring(folder) + L"\\" + name + L" (VRChat)");
     const std::string dat_path = g_app->data_gw2.file_info.file_path;
     const ch::CharacterManifest manifest = g_ch.current->manifest;

@@ -214,38 +214,6 @@ std::vector<std::string> split_command_line(std::string_view line) {
     return out;
 }
 
-std::string quote_argument(std::string_view arg) {
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos) return std::string(arg);
-    std::string out = "\"";
-    size_t i = 0;
-    while (i < arg.size()) {
-        size_t n = 0;
-        while (i < arg.size() && arg[i] == '\\') ++n, ++i;
-        if (i == arg.size()) {
-            out.append(n * 2, '\\');   // before the closing quote: doubled
-        } else if (arg[i] == '"') {
-            out.append(n * 2 + 1, '\\');
-            out.push_back('"');
-            ++i;
-        } else {
-            out.append(n, '\\');
-            out.push_back(arg[i]);
-            ++i;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-std::string join_command_line(const std::vector<std::string>& argv) {
-    std::string out;
-    for (const std::string& a : argv) {
-        if (!out.empty()) out.push_back(' ');
-        out += quote_argument(a);
-    }
-    return out;
-}
-
 TypedLine parse_typed_line(std::string_view query) {
     TypedLine line;
     const std::vector<std::string> tokens = split_command_line(query);

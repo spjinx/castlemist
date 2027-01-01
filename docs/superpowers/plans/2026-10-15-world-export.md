@@ -9,6 +9,10 @@ status: active
 
 # World Export Implementation Plan
 
+> **Note, 2026-12-31.** This is an old plan, kept as it was written. It compares
+> with T3D (Tyria3D), which showed these formats first. Today's code follows the
+> game's own files and program, and the comparison is gone. The current rules:
+> [gw2-world-frame.md](../../research/gw2-world-frame.md).
 
 **Goal:** Export a GW2 map from one `WorldScene` as a folder that Unity/VRChat and Blender both build a scene from:
 - a versioned `manifest.json` with a committed JSON Schema;

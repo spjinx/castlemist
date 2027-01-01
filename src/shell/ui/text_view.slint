@@ -393,7 +393,7 @@ export component TextViewer inherits Rectangle {
                 }
                 ToolCheck {
                     text: "Highlight";
-                    tip: root.state.too-large ? "Too large to highlight" : !root.state.can-highlight ? "Nothing to highlight in this text" : "Colours for what the text is made of";
+                    tip: root.state.too-large ? "Too large to highlight" : !root.state.can-highlight ? "Nothing to highlight in this text" : "Colors for what the text is made of";
                     enabled: root.state.can-highlight;
                     checked: TextViews.highlight && root.state.can-highlight;
                     toggled => {

@@ -112,9 +112,9 @@ AtlasRegion region_for(const composite::BlitRectSet& set, const std::vector<std:
         for (size_t p = 0; p < uvs.size(); ++p) {
             if (owner[p] != i) continue;
             const float x = uvs[p].first * kAtlasSize, y = uvs[p].second * kAtlasSize;
-            bool near = false;
-            for (size_t t : taken_list) near = near || distance(set.rects[t], x, y) <= seam_px;
-            clear += !near;
+            bool at_seam = false;
+            for (size_t t : taken_list) at_seam = at_seam || distance(set.rects[t], x, y) <= seam_px;
+            clear += !at_seam;
         }
         if (clear < min_hits) continue;
         taken[i] = true;
@@ -169,10 +169,11 @@ void blit(ImageRgba& atlas, const ImageRgba& tex, const AtlasRegion& region, flo
                     const float bottom = texel(x0, y0 + 1, c) * (1 - tx) + texel(x0 + 1, y0 + 1, c) * tx;
                     s[c] = top * (1 - ty) + bottom * ty;
                 }
-                if (mode == BlitMode::Over) {
+                if (mode == BlitMode::Over || mode == BlitMode::Colour) {
                     const float a = s[3] / 255.0f;
                     for (int c = 0; c < 3; ++c)
                         dst[c] = static_cast<uint8_t>(std::clamp(dst[c] + (s[c] - dst[c]) * a + 0.5f, 0.0f, 255.0f));
+                    if (mode == BlitMode::Colour) continue;
                     // Coverage adds up: hair strands outside the face's islands
                     // keep their own alpha, the face keeps its own under them.
                     dst[3] = static_cast<uint8_t>(std::max<float>(dst[3], std::clamp(s[3] + 0.5f, 0.0f, 255.0f)));
@@ -216,6 +217,25 @@ std::vector<size_t> armor_slots(uint8_t type, bool has_overlap) {
         case 14: return {kShouldersSlot};
         default: return {};
     }
+}
+
+std::vector<size_t> hiding_order(const std::vector<WornFlags>& worn) {
+    std::vector<size_t> out;
+    uint32_t joined = 0;
+    for (const uint8_t type : {9, 12, 8, 10, 11, 14, 13})
+        for (size_t i = 0; i < worn.size(); ++i) {
+            if (worn[i].type != type || (joined & own_hide_flag(type))) continue;
+            // A piece may name itself (its own bit): that hides nothing of it.
+            joined |= worn[i].hide_flags & ~own_hide_flag(type);
+            out.push_back(i);
+        }
+    return out;
+}
+
+uint32_t joined_hide_flags(const std::vector<WornFlags>& worn) {
+    uint32_t joined = 0;
+    for (const size_t i : hiding_order(worn)) joined |= worn[i].hide_flags;
+    return joined;
 }
 
 size_t flag_slot(int bit) {

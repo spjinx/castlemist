@@ -14,12 +14,25 @@
 // MapPrompt is Tools > Map Window...: a map's name to search, or its fileId.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Glyph, ScaleWatch, MapDrawn } from "theme.slint";
 import { ScrollThumb, ProgressBar, Splitter } from "widgets.slint";
 import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
 import { MapPropsPanel, PropRow } from "map_props.slint";
+import { MapMarkerRow, MapMarkersPanel, MarkerKindItem, MarkerRow } from "map_markers.slint";
+import { MapStateItem, MapStatesPanel } from "map_states.slint";
+import { MapLiveRow } from "map_live.slint";
+import { MapFlightUi, MapFlightRow } from "map_flight.slint";
+import { CompareBoxItem, CompareCell, CompareNotes, ComparePanel, ComparePictures, CompareRowItem, CompareRows, CompareState, CompareUi } from "map_compare.slint";
+import { ChangeRow, MapChangesUi } from "map_changes.slint";
+import { MapPathsUi, PathRow } from "map_paths.slint";
+import { GroundRow, MapToolsPanel, MapToolsUi, MeasureRow, PlaceRow } from "map_tools.slint";
 
-export { Theme, PropRow }
+export { Theme, MapDrawn, PropRow, MarkerKindItem, MarkerRow, MapStateItem, CompareBoxItem, CompareRowItem, CompareState, CompareUi, MapFlightUi }
+export { GroundRow, MapToolsUi, MeasureRow, PlaceRow }
+export { ChangeRow, MapChangesUi }
+export { MapPathsUi, PathRow }
+export { Wiki }
 
 export struct MapItem {
     label: string,
@@ -60,7 +73,19 @@ export global MapCtl {
     out property <int> homestead-frame: 26;
     out property <int> homestead-off: 27;
     out property <int> homestead-text: 28;
-    out property <int> count: 29;
+    out property <int> markers: 29;
+    out property <int> filter: 30;
+    out property <int> event-weather: 31;
+    out property <int> shadows: 32;
+    out property <int> follow: 33;
+    out property <int> echo: 34;
+    out property <int> game-view: 35;
+    out property <int> travel: 36;
+    out property <int> wind: 37;
+    out property <int> walls: 38;
+    out property <int> picture: 39;
+    out property <int> who: 40;
+    out property <int> count: 41;
 }
 
 // A group of toolbar buttons in one outline: a choice of one, or a set of switches.
@@ -87,6 +112,7 @@ component Caption inherits Text {
 // A toolbar button whose tip shows (MapWindow, tip-text), greyed too: it says why.
 component TipButton inherits Rectangle {
     in property <MapItem> item;
+    in property <string> glyph;
     callback clicked;
     callback pointed(bool, length);
     property <bool> on-it: under.has-hover || button.hovered;
@@ -95,6 +121,7 @@ component TipButton inherits Rectangle {
     changed on-it => { root.pointed(root.on-it, root.absolute-position.x); }
     under := TouchArea { }   // a greyed button lets the pointer through to this one
     button := ToolButton {
+        glyph: root.glyph;
         text: root.item.label;
         checked: root.item.checked;
         enabled: root.item.enabled;
@@ -118,12 +145,112 @@ component ToolRow inherits Rectangle {
     }
 }
 
+// The decorations of the open layout, on or off.
+component DecorationsButton inherits ToolButton {
+    in property <MapItem> item;
+    text: root.item.label;
+    checked: root.item.checked && root.item.enabled;
+    enabled: root.item.enabled;
+    tip: "The decorations of the open layout";
+}
+
+// The warnings of this map. With little room it says only how many.
+component WarningsButton inherits ToolButton {
+    in property <MapItem> item;
+    in property <bool> failed;
+    in property <int> count;
+    in property <bool> brief;
+    glyph: Glyph.info;
+    text: root.failed ? "Error" : root.count == 0 ? "Warnings" : root.brief ? root.count : root.count == 1 ? "1 warning" : root.count + " warnings";
+    checked: root.item.checked;
+    enabled: root.item.enabled;
+    tip: "Show or hide the warnings pane";
+}
+
+// The look, the sky and the layout: the end of the first row, or a row of their own in a small window.
+component LookParts inherits HorizontalLayout {
+    in property <[MapItem]> controls;
+    in property <bool> caption: true;
+    callback click(int);
+    callback sky-menu(length, length);
+    callback pointed(bool, length);     // the pointer is on the button for more of the sky
+    horizontal-stretch: 0;              // spare room goes to the row's end
+    spacing: 4px;
+    if root.caption : Caption { text: "Look"; }
+    Group {
+        for id in [MapCtl.shade-geometry, MapCtl.shade-materials, MapCtl.shade-shader, MapCtl.shade-in-game] : ToolButton {
+            text: root.controls[id].label;
+            checked: root.controls[id].checked;
+            enabled: root.controls[id].enabled;
+            clicked => { root.click(id); }
+        }
+    }
+    ToolSep { }
+    for id in [MapCtl.fog, MapCtl.motion] : ToolButton {
+        text: root.controls[id].label;
+        checked: root.controls[id].checked;
+        enabled: root.controls[id].enabled;
+        clicked => { root.click(id); }
+    }
+    ToolButton {
+        text: root.controls[MapCtl.wind].label;
+        checked: root.controls[MapCtl.wind].checked;
+        enabled: root.controls[MapCtl.wind].enabled;
+        tip: "Trees, bushes and grass move in the map's own wind. Some maps have none.";
+        clicked => { root.click(MapCtl.wind); }
+    }
+    ToolButton {
+        text: root.controls[MapCtl.filter].label;
+        checked: root.controls[MapCtl.filter].checked;
+        enabled: root.controls[MapCtl.filter].enabled;
+        tip: "The game's own glow, tint and colors. Only the In-game look has them.";
+        clicked => { root.click(MapCtl.filter); }
+    }
+    ToolButton {
+        // "Picture: High": each click takes the next of High, Medium and Low.
+        text: root.controls[MapCtl.picture].text != "" ? root.controls[MapCtl.picture].text : root.controls[MapCtl.picture].label;
+        enabled: root.controls[MapCtl.picture].enabled;
+        tip: "The game's last touches, for the In-game look. Medium: soft shadows in corners, shine and smooth edges. High: light rays too, and the view gets used to dark and bright. Low: none.";
+        clicked => { root.click(MapCtl.picture); }
+    }
+    Group {
+        ToolButton {
+            // "Sky: Day": each click takes the next of Day, Dusk, Night and Off.
+            text: root.controls[MapCtl.sky].text != "" ? root.controls[MapCtl.sky].text : root.controls[MapCtl.sky].label;
+            enabled: root.controls[MapCtl.sky].enabled;
+            tip: "Light and sky: the next of Day, Dusk, Night and Off. Dawn looks like Dusk.";
+            clicked => { root.click(MapCtl.sky); }
+        }
+        // Approximate sky and Event weather; lit while the event weather shows.
+        TipButton {
+            glyph: Glyph.chevron-down;
+            item: {
+                label: "",
+                enabled: root.controls[MapCtl.sky].enabled,
+                checked: root.controls[MapCtl.event-weather].checked && root.controls[MapCtl.event-weather].enabled,
+                text: "",
+                tip: root.controls[MapCtl.event-weather].tip != "" ? root.controls[MapCtl.event-weather].tip : "More for the sky",
+            };
+            clicked => { root.sky-menu(self.absolute-position.x, self.absolute-position.y + self.height); }
+            pointed(on, x) => { root.pointed(on, x); }
+        }
+    }
+    ToolSep { }
+    ToolButton {
+        text: root.controls[MapCtl.homestead-open].label;
+        enabled: root.controls[MapCtl.homestead-open].enabled;
+        tip: "Open a homestead or guild hall layout: the .xml file the game saves. You can also drop it on this window.";
+        clicked => { root.click(MapCtl.homestead-open); }
+    }
+}
+
 export component MapWindow inherits Window {
+    ScaleWatch { }
     in property <string> caption: "Map Window";   // "Map Window - 192711", as the classic title
     title: root.caption;
     preferred-width: 1280px;
     preferred-height: 820px;
-    min-width: 900px;
+    min-width: 960px;
     min-height: 480px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -142,6 +269,13 @@ export component MapWindow inherits Window {
     in property <int> warning-count;
     in property <string> keys;              // the keys line
     callback click(int);
+    callback sky-menu(length, length);      // the sky's other switches, as a native menu there
+    callback show-on-world-map();
+    callback export-piece();
+    callback travel-menu(length, length);   // on foot or which mount, the same way
+    callback who-menu(length, length);      // and whose body walks
+    in property <float> energy: -1;         // the mount's energy left, 0..1; < 0 = no bar
+    in property <float> height-left: -1;    // how much higher the skyscale can fly, the same
 
     // The prop list, left of the view (map_props.slint; shell_map_props.cpp).
     in property <bool> props-open;
@@ -151,7 +285,10 @@ export component MapWindow inherits Window {
     in property <bool> prop-has-choice;
     in property <string> prop-name;
     in property <string> prop-detail;
+    in property <string> prop-holds;        // what a homestead decoration says or holds, in lines, or empty
+    in property <bool> prop-figure;         // ... and it is a figure
     in property <string> prop-textures;     // "Textures changed: 3 (...)", or empty
+    in property <string> prop-state;        // what a decoration that can be switched shows: "On", or empty
     in property <string> prop-position;
     in property <image> prop-picture;
     in property <bool> prop-can-step;
@@ -167,11 +304,71 @@ export component MapWindow inherits Window {
     callback prop-row(int);
     callback prop-step(int);
     callback prop-take-off;
+    callback prop-open-figure();
+    callback prop-switch;
+    callback prop-states-open(length, length);
     callback prop-open-model;
+    callback prop-find-elsewhere;
     // A new number puts the caret in the filter box (the panel is made anew each time it opens).
     in property <int> prop-focus-ask;
-    property <length> props-w: 330px;
+
+    // The markers: a row of switches while they are on, and their list in the prop list's place
+    // (map_markers.slint; shell_map_markers.cpp).
+    in property <bool> markers-open;
+    in property <[MarkerKindItem]> marker-kinds;
+    in property <[MarkerRow]> marker-rows;
+    in property <string> marker-summary;
+    in property <string> marker-empty;
+    in property <bool> marker-has-choice;
+    in property <string> marker-title;
+    in property <string> marker-link;
+    in property <bool> marker-keys-elsewhere;
+    in-out property <string> marker-filter;
+    in-out property <length> marker-scroll-y;
+    out property <length> marker-list-h;
+    out property <length> marker-row-h: 36px;
+    in property <int> marker-focus-ask;
+    callback markers-toggled;
+    callback marker-kind(int);
+    callback marker-row(int);
+    callback marker-copy;
+    callback marker-take-off;
+    callback marker-edited(string);
+    callback marker-accepted;
+    callback marker-focus-wanted;
+    property <string> marker-tip;
+
+    // What is on the map: a festival, a version of its keeps (map_states.slint; shell_map_states.cpp).
+    in property <bool> states-there;        // this map has something to pick
+    in property <bool> states-open;
+    in property <[MapStateItem]> state-rows;
+    in property <string> state-summary;
+    in property <bool> state-normal-day;
+    in property <bool> state-everything;
+    in-out property <length> state-scroll-y;
+    callback states-toggled;
+    callback state-normal-day-picked;
+    callback state-everything-picked;
+    callback state-next(int);
+    callback state-menu(int, length, length);
+    callback state-look-at(int);
+
+    // The running game's character: a row while Follow me is on (map_live.slint; shell_map_live.h).
+    in property <string> live-words;
+    in property <int> live-follow;
+    in property <string> live-open;         // the map to open, "" for none
+    callback live-picked(int);
+    callback live-open-map;
+
+    property <length> props-w: 330px;   // of either list
     property <length> props-drag-w;
+
+    // While you walk, the first row holds three buttons more: the others give them their room.
+    property <bool> walking: root.controls[MapCtl.travel].enabled;
+    // Too small for one row, even with short words: the look gets a row of its own, and the words stay.
+    property <bool> wrapped: root.width < (root.walking ? 1260px : 1180px);
+    property <bool> tight: !root.wrapped && root.width < (root.walking ? 1640px : 1340px);
+    property <bool> small: !root.wrapped && root.width < (root.walking ? 1370px : 1250px);
 
     // Where the native view goes, in window coordinates.
     out property <length> host-x: host.absolute-position.x;
@@ -197,70 +394,123 @@ export component MapWindow inherits Window {
                     clicked => { root.click(id); }
                 }
             }
+            if root.controls[MapCtl.game-view].enabled: ToolButton {
+                text: root.small ? "50°" : root.controls[MapCtl.game-view].label;
+                checked: root.controls[MapCtl.game-view].checked;
+                tip: "Walk with the game's field of view (50°). Off: you see more at once.";
+                clicked => { root.click(MapCtl.game-view); }
+            }
+            if root.controls[MapCtl.travel].enabled: ToolButton {
+                glyph: Glyph.chevron-down;
+                text: root.controls[MapCtl.travel].text;
+                tip: "How you travel: on foot or on a mount";
+                clicked => { root.travel-menu(self.absolute-position.x, self.absolute-position.y + self.height); }
+            }
+            if root.controls[MapCtl.who].enabled: ToolButton {
+                glyph: "\u{E77B}";   // a person
+                text: root.tight ? "" : root.controls[MapCtl.who].text;
+                tip: "Who walks: nobody, one of your saved looks or a plain character";
+                clicked => { root.who-menu(self.absolute-position.x, self.absolute-position.y + self.height); }
+            }
             ToolButton {
                 glyph: VGlyph.reset;
-                text: root.controls[MapCtl.reset-view].label;
+                text: root.walking && root.tight ? "" : root.controls[MapCtl.reset-view].label;
                 enabled: root.controls[MapCtl.reset-view].enabled;
                 tip: "Frame the whole map (F)";
                 clicked => { root.click(MapCtl.reset-view); }
             }
-            ToolSep { }
-            Caption { text: "Look"; }
-            Group {
-                for id in [MapCtl.shade-geometry, MapCtl.shade-materials, MapCtl.shade-shader, MapCtl.shade-in-game] : ToolButton {
-                    text: root.controls[id].label;
-                    checked: root.controls[id].checked;
-                    enabled: root.controls[id].enabled;
-                    clicked => { root.click(id); }
-                }
-            }
-            ToolSep { }
-            for id in [MapCtl.fog, MapCtl.motion] : ToolButton {
-                text: root.controls[id].label;
-                checked: root.controls[id].checked;
-                enabled: root.controls[id].enabled;
-                clicked => { root.click(id); }
+            ToolButton {
+                glyph: Glyph.map;
+                enabled: root.map-open;
+                tip: "Show on world map";
+                clicked => { root.show-on-world-map(); }
             }
             ToolButton {
-                // "Sky: Day": each click takes the next of Day, Night and Off.
-                text: root.controls[MapCtl.sky].text != "" ? root.controls[MapCtl.sky].text : root.controls[MapCtl.sky].label;
-                enabled: root.controls[MapCtl.sky].enabled;
-                tip: "Sky: the next of Day, Night and Off";
-                clicked => { root.click(MapCtl.sky); }
+                text: root.small ? "Follow" : root.controls[MapCtl.follow].label;
+                checked: root.controls[MapCtl.follow].checked;
+                enabled: root.controls[MapCtl.follow].enabled;
+                tip: "Show where your character is while you play";
+                clicked => { root.click(MapCtl.follow); }
             }
             ToolButton {
-                text: root.controls[MapCtl.sky-approx].label;
-                checked: root.controls[MapCtl.sky-approx].checked;
-                enabled: root.controls[MapCtl.sky-approx].enabled;
-                clicked => { root.click(MapCtl.sky-approx); }
+                glyph: root.small ? "\u{E722}" : "";   // a camera: the row has no room for the word
+                text: root.small ? "" : root.tight ? "Compare" : "Compare with my screenshot";
+                checked: CompareUi.s.on;
+                enabled: root.map-open;
+                tip: "Take a screenshot in the game and see the same place here beside it";
+                clicked => { CompareUi.toggled(); }
             }
             ToolSep { }
-            ToolButton {
-                text: root.controls[MapCtl.homestead-open].label;
-                enabled: root.controls[MapCtl.homestead-open].enabled;
-                tip: "Open a homestead layout: the .xml file the game saves. You can also drop it on this window.";
-                clicked => { root.click(MapCtl.homestead-open); }
+            if !root.wrapped : LookParts {
+                controls: root.controls;
+                caption: !(root.walking && root.tight);
+                click(id) => { root.click(id); }
+                sky-menu(x, y) => { root.sky-menu(x, y); }
+                pointed(on, x) => { root.tip-id = on ? MapCtl.event-weather : root.tip-id == MapCtl.event-weather ? -1 : root.tip-id; root.tip-x = on ? x : root.tip-x; }
             }
             Rectangle { horizontal-stretch: 1; }
             Text {
+                overflow: elide;
+                horizontal-alignment: right;
                 text: root.heading;
                 color: Theme.muted;
                 font-size: Theme.small;
                 vertical-alignment: center;
             }
+            if root.wrapped : WarningsButton { item: root.controls[MapCtl.warnings]; failed: root.failed; count: root.warning-count; clicked => { root.click(MapCtl.warnings); } }
+        }
+        if root.wrapped : ToolRow {
+            LookParts {
+                controls: root.controls;
+                click(id) => { root.click(id); }
+                sky-menu(x, y) => { root.sky-menu(x, y); }
+                pointed(on, x) => { root.tip-id = on ? MapCtl.event-weather : root.tip-id == MapCtl.event-weather ? -1 : root.tip-id; root.tip-x = on ? x : root.tip-x; }
+            }
+            if root.controls[MapCtl.homestead].enabled : DecorationsButton { item: root.controls[MapCtl.homestead]; clicked => { root.click(MapCtl.homestead); } }
+            Rectangle { horizontal-stretch: 1; }
         }
         // Row 2: what is drawn.
-        ToolRow {
+        row2 := ToolRow {
+            // The decorations of a layout need room too, on the few maps that have one.
+            property <length> more: root.controls[MapCtl.homestead].enabled ? 85px : 0px;
+            // A small window has no room for all: the words others can do without go.
+            property <bool> tight: root.width < 1230px + self.more;
+            property <bool> roomy: root.width >= 1420px;
+            // Greyed on nearly every map, so it stays only where there is room.
+            property <bool> decorations: self.roomy || (root.controls[MapCtl.homestead].enabled && !root.wrapped);
             ToolButton {
                 glyph: "\u{E8FD}";
-                text: "Prop list";
+                text: row2.tight ? "" : "Prop list";
                 checked: root.props-open;
                 enabled: root.map-open;
                 tip: "Show or hide the list of props on this map";
                 clicked => { root.props-toggled(); }
             }
+            if root.states-there : ToolButton {
+                glyph: row2.tight ? "\u{E81E}" : "";
+                text: row2.tight ? "" : "On the map";
+                checked: root.states-open;
+                tip: "Pick what is on the map: a normal day, a festival, a version of a building";
+                clicked => { root.states-toggled(); }
+            }
+            // Lit while you measure too: a click in the view is the tape's then.
+            ToolButton {
+                glyph: "\u{E90F}";
+                text: row2.tight ? "" : "Tools";
+                checked: MapToolsUi.open || MapToolsUi.measuring || MapPathsUi.drawing;
+                enabled: root.map-open;
+                tip: "Tools: kinds of ground, walls you can not see, measure, go to a place (Ctrl+G), what an update changed, creatures that walk a path";
+                clicked => { MapToolsUi.toggled(); }
+            }
+            ToolButton {
+                glyph: "\u{E7A8}";
+                text: root.width < 1510px ? "" : "Export a piece";   // its picture says it too, and the warnings need the room
+                enabled: root.map-open;
+                tip: "Export only a piece of this map: draw it on the map from above";
+                clicked => { root.export-piece(); }
+            }
             ToolSep { }
-            Caption { text: "Layers"; }
+            if row2.roomy : Caption { text: "Layers"; }
             for id in [MapCtl.terrain, MapCtl.props, MapCtl.collision, MapCtl.water] : ToolButton {
                 text: root.controls[id].label;
                 checked: root.controls[id].checked;
@@ -285,34 +535,63 @@ export component MapWindow inherits Window {
                     clicked => { root.click(id); }
                 }
             }
+            if row2.decorations : ToolSep { }
+            if row2.decorations : DecorationsButton { item: root.controls[MapCtl.homestead]; clicked => { root.click(MapCtl.homestead); } }
             ToolSep { }
-            ToolButton {
-                text: root.controls[MapCtl.homestead].label;
-                checked: root.controls[MapCtl.homestead].checked && root.controls[MapCtl.homestead].enabled;
-                enabled: root.controls[MapCtl.homestead].enabled;
-                tip: "The decorations of the open homestead layout";
-                clicked => { root.click(MapCtl.homestead); }
-            }
-            ToolSep { }
-            for id in [MapCtl.effects, MapCtl.sounds] : TipButton {
+            for id in [MapCtl.effects, MapCtl.sounds, MapCtl.markers, MapCtl.shadows, MapCtl.echo, MapCtl.walls] : TipButton {
                 item: root.controls[id];
                 clicked => { root.click(id); }
                 pointed(on, x) => { root.tip-id = on ? id : root.tip-id == id ? -1 : root.tip-id; root.tip-x = on ? x : root.tip-x; }
             }
             Rectangle { horizontal-stretch: 1; }
-            ToolButton {
-                glyph: Glyph.info;
-                text: root.failed ? "Error" : root.warning-count == 0 ? "Warnings" : root.warning-count == 1 ? "1 warning" : root.warning-count + " warnings";
-                checked: root.controls[MapCtl.warnings].checked;
-                enabled: root.controls[MapCtl.warnings].enabled;
-                tip: "Show or hide the warnings pane";
+            // The map's page, where there is room; while a marker is chosen its own button has that marker's.
+            if root.width >= 1160px + row2.more : WikiButton { height: 28px; wanted: !root.marker-has-choice; }
+            if !root.wrapped : WarningsButton {
+                item: root.controls[MapCtl.warnings];
+                failed: root.failed;
+                count: root.warning-count;
+                brief: root.width < 1290px + row2.more;
                 clicked => { root.click(MapCtl.warnings); }
             }
         }
 
+        // With the comparison on: what it waits for, and the open picture's switches (map_compare.slint).
+        if CompareUi.s.on : CompareRows {
+            property <bool> narrow: root.width < 1180px;
+            changed narrow => { CompareUi.narrow = self.narrow; }
+            init => { CompareUi.narrow = self.narrow; }
+        }
+
+        // With Follow me on: what the view does, and where the character is.
+        if root.controls[MapCtl.follow].checked : MapLiveRow {
+            words: root.live-words;
+            follow: root.live-follow;
+            open: root.live-open;
+            picked(k) => { root.live-picked(k); }
+            open-map => { root.live-open-map(); }
+        }
+
+        // While a vista's flight is under way: its bar, in the marker row's place.
+        if MapFlightUi.on : MapFlightRow { }
+
+        // With the markers on: which kinds, their list, and the chosen one.
+        if root.controls[MapCtl.markers].checked && root.controls[MapCtl.markers].enabled && !MapFlightUi.on : MapMarkerRow {
+            kinds: root.marker-kinds;
+            note: root.marker-empty;
+            list-open: root.markers-open;
+            has-choice: root.marker-has-choice;
+            title: root.marker-title;
+            link: root.marker-link;
+            list-toggled => { root.markers-toggled(); }
+            kind-clicked(k) => { root.marker-kind(k); }
+            copy-link => { root.marker-copy(); }
+            take-off => { root.marker-take-off(); }
+            pointed(name, x) => { root.marker-tip = name; root.tip-x = name != "" ? x : root.tip-x; }
+        }
+
         // Row 3, with a homestead layout or a word about one: what was placed, look at it, take it away.
         if root.controls[MapCtl.homestead-text].text != "" : ToolRow {
-            Caption { text: "Homestead"; }
+            if root.controls[MapCtl.homestead-off].enabled : Caption { text: "Layout"; }
             Text {
                 horizontal-stretch: 1;
                 text: root.controls[MapCtl.homestead-text].text;
@@ -340,6 +619,9 @@ export component MapWindow inherits Window {
                 chosen-name: root.prop-name;
                 chosen-detail: root.prop-detail;
                 chosen-textures: root.prop-textures;
+                chosen-holds: root.prop-holds;
+                chosen-figure: root.prop-figure;
+                chosen-state: root.prop-state;
                 chosen-position: root.prop-position;
                 chosen-picture: root.prop-picture;
                 can-step: root.prop-can-step;
@@ -358,28 +640,88 @@ export component MapWindow inherits Window {
                 step(by) => { root.prop-step(by); }
                 take-off => { root.prop-take-off(); }
                 open-model => { root.prop-open-model(); }
+                find-elsewhere => { root.prop-find-elsewhere(); }
+                open-figure => { root.prop-open-figure(); }
+                switch-state => { root.prop-switch(); }
+                states-open(x, y) => { root.prop-states-open(x, y); }
             }
-            if root.props-open : Splitter {
+            if root.markers-open : MapMarkersPanel {
+                width: root.props-w;
+                rows: root.marker-rows;
+                summary: root.marker-summary;
+                empty: root.marker-empty;
+                keys-elsewhere: root.marker-keys-elsewhere;
+                filter <=> root.marker-filter;
+                scroll-y <=> root.marker-scroll-y;
+                property <length> seen-h: self.list-h;
+                changed seen-h => { root.marker-list-h = self.seen-h; }
+                init => { root.marker-list-h = self.list-h; }
+                property <int> focus-ask: root.marker-focus-ask;
+                changed focus-ask => { self.focus-filter(); }
+                edited(t) => { root.marker-edited(t); }
+                accepted => { root.marker-accepted(); }
+                focus-wanted => { root.marker-focus-wanted(); }
+                row-clicked(i) => { root.marker-row(i); }
+            }
+            if root.states-open : MapStatesPanel {
+                width: root.props-w;
+                rows: root.state-rows;
+                summary: root.state-summary;
+                normal-day: root.state-normal-day;
+                everything: root.state-everything;
+                scroll-y <=> root.state-scroll-y;
+                pick-normal-day => { root.state-normal-day-picked(); }
+                pick-everything => { root.state-everything-picked(); }
+                next-state(i) => { root.state-next(i); }
+                states-open(i, x, y) => { root.state-menu(i, x, y); }
+                look-at(i) => { root.state-look-at(i); }
+            }
+            if CompareUi.list-open : ComparePanel { width: root.props-w; }
+            if MapToolsUi.open : MapToolsPanel { width: root.props-w; }
+            if root.props-open || root.markers-open || root.states-open || CompareUi.list-open || MapToolsUi.open : Splitter {
                 drag-started => { root.props-drag-w = root.props-w; }
                 dragged(by) => { root.props-w = clamp(root.props-drag-w + by, 260px, 500px); }
             }
-            // The world view's place. What is drawn here shows only until the view is placed.
-            host := Rectangle {
+            area := Rectangle {
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
                 background: #000000;
-                Text {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    text: root.failed ? "The map could not be loaded. The reason is in the warnings pane." : root.map-open ? root.stage : "No map is open.";
-                    color: Theme.muted;
-                    font-size: Theme.body;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
+                // Lining up: the game's picture left and the view right, both of its shape.
+                property <length> pair-w: floor(min((self.width - 8px) / 2, self.height * CompareUi.s.aspect) / 1px) * 1px;
+                property <length> pair-h: floor(self.pair-w / max(0.01, CompareUi.s.aspect) / 1px) * 1px;
+                property <length> pair-x: floor((self.width - 2 * self.pair-w - 8px) / 2px) * 1px;
+                property <length> pair-y: floor((self.height - self.pair-h) / 2px) * 1px;
+                // The world view's place. What is drawn here shows only until the view is placed; it has no
+                // room while two pictures show.
+                host := Rectangle {
+                    x: CompareUi.lining-up ? area.pair-x + area.pair-w + 8px : 0px;
+                    y: CompareUi.lining-up ? area.pair-y : 0px;
+                    width: CompareUi.stills ? 0px : CompareUi.lining-up ? area.pair-w : area.width;
+                    height: CompareUi.stills ? 0px : CompareUi.lining-up ? area.pair-h : area.height;
+                    clip: true;
+                    Text {
+                        x: 24px;
+                        width: parent.width - 48px;
+                        text: root.failed ? "The map could not be loaded. The reason is in the warnings pane." : root.map-open ? root.stage : "No map is open.";
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
+                if CompareUi.lining-up : CompareCell {
+                    x: area.pair-x;
+                    y: area.pair-y;
+                    width: area.pair-w;
+                    height: area.pair-h;
+                    source: CompareUi.game;
+                    label: "Guild Wars 2";
+                }
+                if CompareUi.stills : ComparePictures { }
             }
         }
+        if CompareUi.s.on && CompareUi.s.pair != 0 : CompareNotes { }
 
         // The warnings pane (the Warnings switch): the classic pane's lines.
         if root.warnings-shown : Rectangle {
@@ -444,6 +786,14 @@ export component MapWindow inherits Window {
                 spacing: 8px;
                 Text { text: Glyph.keyboard; font-family: Theme.icons; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
                 Text { horizontal-stretch: 1; text: root.keys; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                // What a mount has left for its moves.
+                if root.energy >= 0 : Text { text: "Energy"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                if root.energy >= 0 : VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    ProgressBar { width: 160px; progress: root.energy; }
+                    if root.height-left >= 0 : ProgressBar { width: 160px; height: 2px; progress: root.height-left; }
+                }
             }
         }
 
@@ -505,9 +855,11 @@ export component MapWindow inherits Window {
     }
 
     // Above its button, over the first row: the native view would cover it below.
-    if root.tip-id >= 0 && root.controls[root.tip-id].tip != "" : Rectangle {
+    if Wiki.tip : WikiTip { room: root.width; }
+    property <string> tip: root.marker-tip != "" ? root.marker-tip : root.tip-id >= 0 ? root.controls[root.tip-id].tip : "";
+    if root.tip != "" : Rectangle {
         x: min(root.tip-x, root.width - self.width - 8px);
-        y: 14px;
+        y: root.marker-tip != "" ? 54px + (root.controls[MapCtl.follow].checked ? 40px : 0px) + (!CompareUi.s.on ? 0px : CompareUi.s.pair == 0 ? 40px : 120px) : root.tip-id == MapCtl.event-weather ? 46px : 14px;   // over the row above; for the first row, over the second
         width: tip-text.preferred-width + 16px;
         height: 26px;
         border-radius: Theme.radius;
@@ -515,7 +867,7 @@ export component MapWindow inherits Window {
         border-color: Theme.hairline;
         background: Theme.raised;
         tip-text := Text {
-            text: root.controls[root.tip-id].tip;
+            text: root.tip;
             color: Theme.text;
             font-size: Theme.small;
             horizontal-alignment: center;

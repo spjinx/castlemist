@@ -13,7 +13,7 @@
 
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/dxbc_slice.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -188,7 +188,7 @@ CM_TEST(dxbc_slice, short_instructions_are_unknown_not_out_of_range) {
     CHECK(!model::dxbcHasTextureDiscard(dp.data(), dp.size()));
 }
 
-// Operand decoding against D3DDisassemble's listing of the same shader (E:/cm_stage/amat/54122/ps_26.asm).
+// Operand decoding against D3DDisassemble's listing of the same shader (ps_26 of AMAT 54122).
 CM_TEST(dxbc_ir, prints_operands_like_d3d_disassemble) {
     const auto b = read_file(amat_file("54122/ps_26.bgfxsh"));
     const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size());

@@ -220,6 +220,19 @@ CM_TEST(writeatomic, long_path_target) {
     CHECK(sb.intact());
 }
 
+// A drive that is not there: the message says so, not "Filename too long".
+CM_TEST(writeatomic, a_missing_drive_is_named_as_such) {
+    std::error_code ec;
+    for (char c = 'Z'; c > 'C'; --c) {
+        const fs::path root = std::string(1, c) + ":/";
+        if (fs::exists(root, ec)) continue;
+        CHECK_FALSE(castlemist::exportgltf::make_dirs(root / "a" / "b", ec));
+        CHECK_EQ(ec.value(), 15);   // ERROR_INVALID_DRIVE
+        return;
+    }
+    SKIP("every drive letter is taken");
+}
+
 // Writers racing on one target: each temporary name is unique, the target
 // ends as one writer's whole content, and nothing else is left.
 CM_TEST(writeatomic, concurrent_writers_never_mix) {

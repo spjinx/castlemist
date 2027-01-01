@@ -13,6 +13,7 @@
 #include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/terrain_blend.h"
 
+#include "detail/mesh_bake.h"
 #include "world_layers.h"
 #include "world_materials.h"
 
@@ -146,8 +147,23 @@ CM_TEST(world_materials, texture_cache_counts_bytes_and_failures) {
     CHECK_EQ(c.ready(), 1);
     CHECK_EQ(c.bytes(), size_t(320));
 
+    // The same picture small and large, in either order, ends large: a map looks the same each time.
+    TextureCache d;
+    d.add(dev.Get(), solid_texture(1, 2, 2, 1));
+    const uint64_t small = d.changed();
+    d.add(dev.Get(), solid_texture(1, 8, 8, 2));
+    CHECK(d.changed() != small);
+    d.add(dev.Get(), solid_texture(1, 4, 4, 1));
+    CHECK_EQ(d.ready(), 1);
+    CHECK_EQ(d.bytes(), size_t(320));
+
     CappedTexture bad;
     bad.fileId = 2;   // empty mips: the decode failed
+    d.add(dev.Get(), bad);
+    bad.fileId = 1;   // a failed one does not take the picture that is there
+    d.add(dev.Get(), bad);
+    CHECK(d.state(1) == TextureCache::State::Ready);
+    bad.fileId = 2;
     c.add(dev.Get(), bad);
     CHECK_EQ(c.failed(), 1);
     CHECK_EQ(c.ready(), 1);
@@ -155,6 +171,18 @@ CM_TEST(world_materials, texture_cache_counts_bytes_and_failures) {
     CHECK(c.srv(2, true) == nullptr);
     CHECK(c.srv(2, false) == nullptr);
     CHECK(c.srv(3, false) == nullptr);   // never added
+
+    c.add(dev.Get(), solid_texture(3, 8, 8, 1));
+    c.drop(2, 3);   // the failed one: the end is not part of it
+    CHECK_EQ(c.failed(), 0);
+    CHECK_EQ(c.ready(), 2);
+    const uint64_t before = c.changed();
+    c.drop(3, 9);
+    CHECK(c.changed() != before);   // whoever keeps a view asks for it again
+    CHECK_EQ(c.ready(), 1);
+    CHECK_EQ(c.bytes(), size_t(320));
+    CHECK(c.state(3) == TextureCache::State::Unknown);
+    CHECK(c.state(1) == TextureCache::State::Ready);
 
     c.clear();
     CHECK_EQ(c.ready(), 0);
@@ -230,6 +258,14 @@ CM_TEST(world_materials, texture_ids_cover_terrain_and_water) {
     const std::vector<uint32_t> want = {11, 12, 21, 31, 32, 13, 33, 186359};
     CHECK(ids == want);
 
+    // The pictures in the light of the map's spot lamps, each once.
+    castlemist::world::WorldScene spots = s;
+    spots.environment.lights.lights.resize(4);
+    spots.environment.lights.lights[1].textureFile = spots.environment.lights.lights[2].textureFile = 77;
+    spots.environment.lights.lights[3].textureFile = 11;   // the ground has it already
+    CHECK_EQ(world_texture_ids(spots, WorldMaterialSettings{}).size(), want.size() + 1);
+    CHECK_EQ(world_texture_ids(spots, WorldMaterialSettings{}).back(), 77u);
+
     // No water preset at presetIndex (or no bump texture there): terrain only.
     s.environment.light.presetIndex = 5;
     CHECK_EQ(world_texture_ids(s, WorldMaterialSettings{}).size(), size_t(7));
@@ -239,6 +275,34 @@ CM_TEST(world_materials, texture_ids_cover_terrain_and_water) {
     WorldMaterialSettings cfg;
     cfg.waterBumpTextureIndex = 2;   // past the preset's list
     CHECK_EQ(world_texture_ids(s, cfg).size(), size_t(7));
+}
+
+// The map window sets a map's ground first, then the whole map: its chunks and the textures
+// that came in between stay.
+CM_TEST(world_materials, whole_map_after_its_ground_keeps_it) {
+    HWND wnd = hidden_window(64, 64);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(material_scene());
+    v.add_textures(ground_textures());
+    const int ready = v.stats().textures;
+    CHECK(ready > 0);
+    float speed[2] = {0, 0};
+    const WorldCamera before = v.frame_all(&speed[0]);
+    v.set_world(material_scene(), nullptr, nullptr, true);
+    const WorldCamera after = v.frame_all(&speed[1]);
+    for (int k = 0; k < 3; ++k) CHECK_EQ(after.pos[k], before.pos[k]);
+    CHECK_EQ(speed[1], speed[0]);
+    v.render(after);
+    CHECK_EQ(v.stats().visible, 1);
+    CHECK_EQ(v.stats().textures, ready);
+    CHECK_EQ(v.stats().chunks, 1);
+    v.add_textures(ground_textures());   // once per file id, as ever
+    CHECK_EQ(v.stats().textures, ready);
+    v.set_world(material_scene());       // another map
+    CHECK_EQ(v.stats().textures, 0);
 }
 
 CM_TEST(world_materials, chunk_albedo_matches_cpu_bake) {
@@ -454,11 +518,9 @@ CM_TEST(world_materials, setting_warnings_name_note_sections) {
         return false;
     };
     CHECK(has("groundRepeatsPerChunk = 8", "\xc2\xa7" "1.6"));
-    CHECK(has("uvScrollUnitSeconds", "\xc2\xa7" "4"));
+    CHECK(has("uvScrollUnitSeconds", "\xc2\xa7" "3"));
     CHECK(has("terrainNormalMaps", "UNPROVEN"));
-    CHECK(has("t = 0", "\xc2\xa7" "5"));
-    CHECK(has("waterTileUnit", "\xc2\xa7" "6"));
-    CHECK(has("water preset", "\xc2\xa7" "6"));
+    CHECK(has("waterTileUnit", "\xc2\xa7" "1"));
 
     HWND wnd = hidden_window(64, 64);
     if (!wnd) SKIP_NO_DEVICE("no window");
@@ -891,11 +953,49 @@ CM_TEST(world_materials, scroll_entry_matches_diffuse_uv) {
     e.scroll[1] = 0.2f;
     e.uvIndex = 1; mat.texTransforms.push_back(e);
     e.uvIndex = 0; mat.texTransforms.push_back(e);
-    int still = 0;
-    const std::vector<PropMaterial> pm = prop_materials(m, &still);
+    const std::vector<PropMaterial> pm = prop_materials(m);
     CHECK_EQ(pm[0].scroll, 1);
-    CHECK_EQ(still, 0);
-    CHECK_EQ(pm[0].scrollRate[1], 0.2f);
+    CHECK_EQ(pm[0].motion.scroll[1], 0.2f);
+}
+
+// The game's own formula (gw2-proofs-maps.md section 3), by hand for each part.
+CM_TEST(world_materials, tex_transform_rows_as_the_game) {
+    const auto rows = [](const ModelTexTransformCPU& t, double s) {
+        std::array<float, 6> m{};
+        tex_transform_rows(t, s, m.data());
+        return m;
+    };
+    const auto same = [](const std::array<float, 6>& a, const std::array<float, 6>& b) {
+        for (int i = 0; i < 6; ++i)
+            if (std::fabs(a[i] - b[i]) > 1e-4f) return false;
+        return true;
+    };
+    ModelTexTransformCPU t;
+    t.columns = t.rows = t.count = 1;
+    CHECK_FALSE(tex_transform_moves(t));
+    t.scroll[0] = 0.25f;
+    CHECK(tex_transform_moves(t));
+    CHECK((same(rows(t, 6), {1, 0, 0.5f, 0, 1, 0})));
+    t.scrollFreq[0] = 2;                               // a swing
+    CHECK((same(rows(t, 1), {1, 0, 0.25f * std::sin(2.0f), 0, 1, 0})));
+    ModelTexTransformCPU book;                         // 4 x 2 pictures, 7 used, 10 a second
+    book.columns = 4; book.rows = 2; book.count = 7; book.fps = 10;
+    CHECK((same(rows(book, 0.55), {1, 0, 0.25f, 0, 1, 0.5f})));
+    CHECK((same(rows(book, 0.75), {1, 0, 0, 0, 1, 0})));  // frame 7 is frame 0
+    ModelTexTransformCPU turn;                         // a quarter turn about the middle
+    turn.columns = turn.rows = turn.count = 1; turn.rotate = 1.57079633f;
+    CHECK((same(rows(turn, 1), {0, -1, 1, 1, 0, 0})));
+    ModelTexTransformCPU grow;
+    grow.columns = grow.rows = grow.count = 1; grow.scale[0] = 0.5f; grow.scaleFreq[0] = 1.57079633f;
+    CHECK((same(rows(grow, 1), {1.5f, 0, -0.25f, 0, 1, 0})));
+    ModelTexTransformCPU range;                        // flag 4: from 0.5 to 1.5 wide, scrolling
+    range.columns = range.rows = range.count = 1; range.flags = 4;
+    range.scroll[1] = 0.1f; range.scaleFreq[0] = 0.5f; range.scaleFreq[1] = 1.5f;
+    range.scrollFreq[0] = range.scrollFreq[1] = 0.25f;  // an empty range leaves the height alone
+    CHECK((same(rows(range, 12), {1.5f, 0, -0.25f, 0, 1, 0.2f})));
+    range.flags = 12;                                   // with 8 it goes there and back, and an empty range holds
+    range.scale[0] = 0.25f;
+    CHECK((same(rows(range, 4), {1.0f, 0, 0, 0, 0.25f, 0.375f + 0.4f})));
 }
 
 CM_TEST(world_materials, setting_warnings_name_dark_decal_rule) {
@@ -1084,7 +1184,7 @@ CM_TEST(world_materials, decode_failed_clip_is_not_a_miss) {
 }
 
 CM_TEST(world_materials, animated_instances_counted) {
-    for (const size_t joints : {size_t{2}, size_t{300}}) {
+    for (const size_t joints : {size_t{2}, size_t{300}, size_t{kSkinMaxJoints + 1}}) {   // the last cannot be posed
         HWND wnd = hidden_window(160, 120);
         if (!wnd) SKIP_NO_DEVICE("no window");
         struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
@@ -1105,12 +1205,11 @@ CM_TEST(world_materials, animated_instances_counted) {
         CHECK_FALSE(v.device_lost());
         bool warned = false;
         for (const std::string& l : v.warnings())
-            warned = warned || (l.find("1 animated placement") != std::string::npos &&
-                                l.find("note \xc2\xa7" "5") != std::string::npos);
+            warned = warned || l.find("1 animated placement") != std::string::npos;
         CHECK(warned);
         WorldCamera cam = cube_camera();
         int rect[4] = {0, 0, 0, 0};
-        if (joints == 2) {
+        if (joints <= kSkinMaxJoints) {
             CHECK_EQ(v.stats().animated, 1);
             CHECK_EQ(v.stats().unresolvedClips, 1);
             CHECK(v.animating());
@@ -1211,12 +1310,14 @@ CM_TEST(world_materials, water_bump_uv_units) {
     float uv[2];
     water_bump_uv(1000, 0, 1, 0, 0, 0, 1000, uv);
     CHECK(std::fabs(uv[0] - 1) < 1e-5f && std::fabs(uv[1]) < 1e-5f);
+    // The angle steers the movement only: 32 units a second at speed 1.
     water_bump_uv(1000, 0, 1, 0, 3.14159265f, 0, 1000, uv);
-    CHECK(std::fabs(uv[0] + 1) < 1e-5f && std::fabs(uv[1]) < 1e-5f);
-    water_bump_uv(1000, 0, 1, 0, 3.14159265f / 2, 0, 1000, uv);
-    CHECK(std::fabs(uv[0]) < 1e-5f && std::fabs(uv[1] - 1) < 1e-5f);
+    CHECK(std::fabs(uv[0] - 1) < 1e-5f && std::fabs(uv[1]) < 1e-5f);
     water_bump_uv(1000, 0, 1, 0.5f, 0, 2, 1000, uv);
-    CHECK(std::fabs(uv[0] - 2) < 1e-5f && std::fabs(uv[1]) < 1e-5f);
+    CHECK(std::fabs(uv[0] - 1.032f) < 1e-5f && std::fabs(uv[1]) < 1e-5f);
+    water_bump_uv(1000, 0, 2, 0.5f, 3.14159265f / 2, 2, 1000, uv);
+    CHECK(std::fabs(uv[0] - 2) < 1e-5f && std::fabs(uv[1] - 0.064f) < 1e-5f);
+    CHECK_EQ(WorldMaterialSettings{}.waterTileUnit, 3072.0f);
 }
 
 CM_TEST(world_materials, water_bump_angle_and_strength_settings) {
@@ -1229,17 +1330,14 @@ CM_TEST(world_materials, water_bump_angle_and_strength_settings) {
     CHECK(std::fabs(water_bump_strength(23.7268f, 0.02f) - 0.474536f) < 1e-5f);
     CHECK_EQ(water_bump_strength(23.7268f, 0.0f), 0.0f);
     CHECK_EQ(water_bump_strength(-1.0f, 0.02f), 0.0f);   // a negative amount flips no normals
-    bool angle = false, scale = false, sign = false;
+    bool scale = false, sign = false;
     for (const std::string& l : material_setting_warnings(cfg)) {
-        angle = angle || (l.find("waterBumpAngleDegrees = on") != std::string::npos &&
-                          l.find("UNPROVEN") != std::string::npos && l.find("\xc2\xa7" "6") != std::string::npos);
         sign = sign || (l.find("water bump: castlemist's choice") != std::string::npos &&
                         l.find("sign UNPROVEN") != std::string::npos && l.find("§" "6") != std::string::npos);
         scale = scale || (l.find("waterBumpStrengthScale = 0.02") != std::string::npos &&
                           l.find("castlemist's choice") != std::string::npos &&
                           l.find("\xc2\xa7" "6") != std::string::npos);
     }
-    CHECK(angle);
     CHECK(scale);
     CHECK(sign);
 }
@@ -1372,9 +1470,9 @@ CM_TEST(world_materials, textured_foliage_draws_and_dithers) {
     const std::string full = temp_path("cm_wm_foliage_full.bmp");
     CHECK(v.save_screenshot(full.c_str()));
 
-    // fade 0.5: the range [d - 500, d + 500], with the quality factor undone.
+    // fade 0.5: a reach of d + 250 (whole to d - 250), with the quality factor undone.
     v.set_foliage_distance_scale(1.0f / v.foliage_fade_quality_scale());
-    v.set_world(zone_cube_scene(d - 500, d + 500));
+    v.set_world(zone_cube_scene(d - 1000, d + 250));
     v.add_models({{0u, split_cube()}});
     v.add_textures(cube_textures());
     v.render(cam);
@@ -1564,6 +1662,100 @@ CM_TEST(world_materials, ingame_animated_prop_draws_on_its_skinned_game_shader) 
     bool named = false;
     for (const std::string& w : v.warnings()) named = named || w.find("grbones") != std::string::npos;
     CHECK(named);
+}
+
+// A cube on a bone that turns to the camera looks the same from every level direction, on its game shaders
+// (one Smooth, one Rigid mesh) and on the Materials pass its broken twin falls back to.
+CM_TEST(world_materials, ingame_prop_turns_to_the_camera) {
+    for (const SkinFeed feed : {SkinFeed::Good, SkinFeed::Broken}) {
+        HWND wnd = hidden_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(cube_scene());   // no clip: it is posed for the turn alone
+        auto mp = std::make_shared<ModelPreview>(*game_rigged_cube(feed));
+        mp->joints[1].billboard = 2;
+        v.add_models({skinned_load(mp)});
+        v.add_game_materials({{0u, mp}});
+        for (const WorldShading look : {WorldShading::InGame, WorldShading::Shader}) {
+            v.set_shading(look);
+            std::vector<long> seen;
+            for (const float side : {0.0f, 1.0f, 2.2f, 4.0f}) {
+                WorldCamera c = cube_camera();
+                c.pos[0] = -300 * std::cos(side); c.pos[1] = -300 * std::sin(side); c.pos[2] = -500;
+                c.fwd[0] = std::cos(side); c.fwd[1] = std::sin(side); c.fwd[2] = 0;
+                v.prepare_shader(c, 0);
+                v.render(c);
+                const std::string p = temp_path("cm_wm_game_turns.bmp");
+                CHECK(v.save_screenshot(p.c_str()));
+                const std::vector<uint8_t> b = read_file(p);
+                seen.push_back(feed == SkinFeed::Good ? pure_pixels(b, false) + pure_pixels(b, true) : non_clear(b));
+                CHECK_EQ(v.stats().billboards, 1);
+                CHECK_EQ(v.stats().shaderInstances, feed == SkinFeed::Good ? 1 : 0);
+                CHECK_EQ(v.stats().shaderAnimated, feed == SkinFeed::Good ? 0 : 1);
+                CHECK_EQ(v.stats().shaderSkinned, 0);   // no clip plays
+            }
+            std::printf("    turning cube, look %d: %ld %ld %ld %ld px\n", int(look), seen[0], seen[1], seen[2], seen[3]);
+            CHECK(seen[0] > 100);
+            for (const long n : seen) CHECK(std::abs(n - seen[0]) <= seen[0] / 50 + 2);
+        }
+    }
+}
+
+// The clip a prop plays sets its materials too: its bones went by it, its glow stayed as the file has it.
+CM_TEST(world_materials, a_prop_glows_by_its_own_clip) {
+    // "glow" as the material constants name it: base 23, the first letter last.
+    const uint32_t glow = 0x30000000u + 6 + 23 * (10 + 23 * (13 + 23 * 20));
+    CHECK_EQ(castlemist::model::decodeToken23(glow), std::string("glow"));
+    for (const bool bones : {true, false}) {
+        HWND wnd = hidden_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+        auto mp = std::make_shared<ModelPreview>(*game_rigged_cube(SkinFeed::Good));
+        if (!bones) {
+            mp->joints.clear();
+            for (ModelMeshCPU& m : mp->meshes) m.hasSkin = false;
+        }
+        mp->materials.resize(std::max<size_t>(mp->materials.size(), 2));
+        for (uint32_t k = 0; k < 2; ++k) mp->materials[k].index = k, mp->materials[k].materialId = 70 + k;
+        GameMaterial& red = mp->gameMaterials[1];
+        red.psDXBC = compile_hlsl("cbuffer U : register(b0) { float4 glow; };\n"
+                                  "float4 PSMain(float4 pos : SV_Position) : SV_Target { return float4(glow.r, 0, 0, 1); }\n", "PSMain", "ps_5_0");
+        red.psUniforms = {{"glow", 2, 1, 0, 1}};
+        ModelMatConstAnimCPU k;
+        k.materialId = 71;
+        k.constToken = glow;
+        k.hasTrack = true;
+        k.curve.fmt = 1;
+        k.curve.degree = 1;
+        k.curve.dim = 1;
+        k.curve.knots = {0, 0.4f, 1};
+        k.curve.controls = {0, 1, 1};
+        mp->animClipConsts = {{k}};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        castlemist::world::WorldScene s = cube_scene();
+        s.props[0].animSequence = 463;
+        v.set_world(s);
+        v.add_models({skinned_load(mp)});
+        v.add_game_materials({{0u, mp}});
+        v.set_shading(WorldShading::InGame);
+        const WorldCamera cam = cube_camera();
+        v.prepare_shader(cam, 0);
+        const auto shot = [&](double at) {
+            v.set_time(at);
+            v.render(cam);
+            const std::string p = temp_path("cm_wm_game_glow.bmp");
+            CHECK(v.save_screenshot(p.c_str()));
+            return pure_pixels(read_file(p), false);
+        };
+        CHECK_EQ(shot(0), 0L);
+        CHECK(shot(0.45) > 100);
+        CHECK_EQ(shot(1.02), 0L);   // round again
+        CHECK(v.animating());
+        CHECK_EQ(v.stats().unresolvedClips, 0);
+    }
 }
 
 CM_TEST(world_materials, ingame_animated_prop_fallbacks) {

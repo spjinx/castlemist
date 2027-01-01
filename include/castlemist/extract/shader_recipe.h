@@ -21,9 +21,15 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "castlemist/extract/sprite_law.h"
+
 namespace castlemist::model {
 struct AmatSet;
 }
+
+struct GameConstOverride;
+
+struct ModelMaterialCPU;
 
 namespace castlemist::extract {
 
@@ -102,6 +108,12 @@ struct RecipeAlpha {
     std::string diffuseAlpha = "unknown";
     std::vector<std::string> curves;
     std::string transOutput;          ///< the blended effect's PS alpha, when the AMAT has one
+    /// A blended shader that writes texture x colour x opacity and leaves the texture's own alpha out of the
+    /// colour: how many times that sum (2 in most of the game's particle shaders). 0: it does something else.
+    float wholeColour = 0;
+    /// A blended shader that takes the red of the vertex colour for the opacity and no other of it for the
+    /// colour (the splash of AMAT 24297): as a colour it would paint its particles red.
+    bool redIsOpacity = false;
 };
 
 struct RecipeInputs {
@@ -166,11 +178,30 @@ std::shared_ptr<const ShaderRecipe> build_shader_recipe(const castlemist::model:
                                                         uint64_t renderState, uint32_t passFlags, bool blendedEffect);
 
 /// True when a pixel shader (a bgfx blob, as AmatShader::dxbc holds it) multiplies a texture
-/// sample by an input (the vertex colour) and then adds the result to itself (into the same
-/// register or another): it writes 2 x texture x colour, as the particle shaders of AMAT 19255
-/// and 1861600 do. Only this pattern counts;
+/// sample by an input (the vertex colour), and by light, opacity or a soft edge as well, and then adds
+/// the result to itself (into the same register or another): it writes 2 x texture x colour, as the
+/// particle shaders of AMAT 19255, 1861600 and 53182 do. Only this pattern counts;
 /// anything else, or a blob that does not decode, is false. Never throws.
 bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob);
+
+/// True when a pixel shader (a bgfx blob) with a sampler of AMAT texture role 35 takes it for the
+/// scene's depth. The others take the same slot for a stipple's noise: those either declare
+/// StippleDensity or have no ScreenDims, and every depth reader has ScreenDims, whose z and w are
+/// the near and far planes it turns the texel into a distance with.
+template <class Uniforms> bool reads_scene_depth(const Uniforms& psUniforms) {
+    bool dims = false;
+    for (const auto& u : psUniforms) {
+        if (u.name == "StippleDensity") return false;
+        dims = dims || u.name == "ScreenDims";
+    }
+    return dims;
+}
+
+/// Over how many game units a pixel shader (a bgfx blob) fades out before the scene's depth: the
+/// divisor of its saturate((texel * far - near - own depth) / divisor), the game's DepthFade.
+/// The divisor is a constant of the shader or one of @p psConsts. 0 when the shader does no such
+/// thing, or its divisor is computed or not set. Never throws.
+float shader_depth_fade(const std::vector<uint8_t>& psBlob, const std::vector<GameConstOverride>& psConsts);
 
 /// True when ModelColor, the colour a map gives a placement, multiplies everything the drawn
 /// shaders take from the material's own textures. False when it is on a part only: the glow
@@ -183,6 +214,15 @@ bool placement_colours_all(const castlemist::model::AmatSet& set, int vsIdx, int
 /// role 36, the copy refracting glass and heat haze read): one of its r, g, b reaches the
 /// output colour. Reading that texture only for a discard or the alpha does not count.
 bool samples_scene(const ShaderRecipe& r);
+
+/// How a particle's sprite takes its material's colour.
+struct SpriteColour {
+    float gain = 1;       ///< x the colour of its vertices; -1: it is not drawn as a sprite
+    bool whole = false;   ///< texture x colour x opacity, without the texture's own alpha (RecipeAlpha::wholeColour)
+    SpriteLaw law;        ///< the shader's own rule, instead of the gain: measured (ModelMaterialCPU::spriteLaw), else made from `whole`
+};
+/// Not drawn: what bends the scene behind it, and what shows nothing but a reflection (its picture is a normal map).
+SpriteColour sprite_colour(const ::ModelMaterialCPU& material);
 
 /// The materials.json `shaderFacts` v1 object for a recipe (docs/research/gw2-shader-facts.md).
 /// Not written by the exporter in this package.

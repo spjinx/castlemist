@@ -30,11 +30,12 @@ provenance, samples, implementation paths) and are grouped by topic hubs in
 | [building.md](building.md) | first build, or when a build fails in a way the compiler will not explain |
 | [testing.md](testing.md) | writing a test, or working out why one skipped instead of running |
 | [generating-data.md](generating-data.md) | the index, struct template, string keys and Bink runtime that unlock features |
+| [startup-speed.md](startup-speed.md) | changing what the app does at its start: the steps, their time and memory, and how to measure them |
 | [texture-index.md](texture-index.md) | querying the index's texture surface and mip-level tables, and how a build fills them |
 
 ## The formats
 
-[research/](research) is where the reverse-engineering lives -- 30-odd notes on
+[research/](research) is where the reverse-engineering lives -- hundreds of notes on
 the dat codec, the texture containers, model geometry and skinning, map terrain
 and lighting, the shader cache, the string-table encryption, and the client's
 own login and network layers.

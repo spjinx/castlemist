@@ -291,7 +291,7 @@ CM_TEST(shell_font, a_glyph_file_finds_its_range_and_fonts) {
     CHECK(shell::glyph_page_label(place, p, cjk.glyphs.size(), 27).find("U+9F00-U+9FA5") != std::string::npos);
     const std::string summary = shell::glyph_file_summary(cjk);
     CHECK(summary.find("20,902 glyphs") != std::string::npos);
-    CHECK(summary.find("grey") != std::string::npos);
+    CHECK(summary.find("gray") != std::string::npos);
 
     // No table: 20,902 glyphs fit one range only, so it is still known.
     const shell::GlyphPlace alone = shell::glyph_place(cjk, font::AfntUse{});

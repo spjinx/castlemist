@@ -1,0 +1,11 @@
+// A gadget's States alone in a window, for tests/test_shell_ui_gadget.cpp.
+import { GadgetStatesView, GadgetStatesBox } from "../../src/shell/ui/gadget_states.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { GadgetStatesView, GadgetStateItem } from "../../src/shell/ui/gadget_states.slint";
+
+export component GadgetWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    out property <length> box-height: box.preferred-height;
+    box := GadgetStatesBox { x: 0px; y: 0px; width: 320px; height: self.preferred-height; }
+}

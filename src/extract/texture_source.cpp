@@ -579,6 +579,28 @@ bool castlemist::extract::read_dds_cube_by_fileid(Gw2Dat& dat, uint32_t fileId, 
     }
 }
 
+std::shared_ptr<const std::vector<uint8_t>> castlemist::extract::read_material_cube(Gw2Dat& dat, uint32_t fileId) {
+    std::vector<uint8_t> bytes;
+    if (!read_dds_cube_by_fileid(dat, fileId, bytes)) return nullptr;
+    return std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+}
+
+bool cap_texture(std::vector<uint8_t> px, int w, int h, int maxSize, CappedTexture& out) {
+    if (maxSize <= 0 || w <= 0 || h <= 0 || px.size() < static_cast<size_t>(w) * h * 4) return false;
+    while (std::max(w, h) > maxSize && (w > 1 || h > 1)) {
+        std::vector<uint8_t> next;
+        int nw = 0, nh = 0;
+        halve_rgba(px, w, h, next, nw, nh);
+        px = std::move(next);
+        w = nw;
+        h = nh;
+    }
+    out.mips = build_mips(std::move(px), w, h);
+    out.width = w;
+    out.height = h;
+    return !out.mips.empty();
+}
+
 bool decode_texture_capped(Gw2Dat& dat, uint32_t fileId, int maxSize, CappedTexture& out, bool full) {
     out = CappedTexture{};
     out.fileId = fileId;
@@ -592,22 +614,8 @@ bool decode_texture_capped(Gw2Dat& dat, uint32_t fileId, int maxSize, CappedText
             std::vector<uint8_t> bytes;
             if (!read_mft_atex_bytes(dat, i0, bytes) || !decode_dds_bytes(bytes, i0, tex)) return false;
         }
-        int w = tex.width, h = tex.height;
-        std::vector<uint8_t> px = std::move(tex.rgba);
-        if (w <= 0 || h <= 0 || px.size() < static_cast<size_t>(w) * h * 4) return false;
-        while (std::max(w, h) > maxSize && (w > 1 || h > 1)) {
-            std::vector<uint8_t> next;
-            int nw = 0, nh = 0;
-            halve_rgba(px, w, h, next, nw, nh);
-            px = std::move(next);
-            w = nw;
-            h = nh;
-        }
-        out.mips = build_mips(std::move(px), w, h);
-        if (out.mips.empty()) return false;
+        if (!cap_texture(std::move(tex.rgba), tex.width, tex.height, maxSize, out)) return false;
         out.baseId = tex.baseId;
-        out.width = w;
-        out.height = h;
         out.isNormal = tex.isNormal;
         out.hasCutout = !out.isNormal && compute_alpha_cutout(out.mips[0]);
         out.looksLikeEffect = looks_like_effect(out.mips[0]);

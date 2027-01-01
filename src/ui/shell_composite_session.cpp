@@ -26,7 +26,7 @@
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/thumbnail.h"
 

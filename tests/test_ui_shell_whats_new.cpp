@@ -248,7 +248,7 @@ CM_TEST(ui_whats_new, a_picture_of_the_list_before_is_dropped) {
 
     tool.pick_update(1);
     CHECK(tool.busy());
-    CHECK(tool.picture(0) == nullptr);
+    CHECK(tool.picture(0, 36) == nullptr);
     CHECK_EQ(tool.pictures_waiting(), size_t(1));
     // Its timer first, so that it is on its way; then the list, then the picture.
     Sleep(500);
@@ -260,7 +260,7 @@ CM_TEST(ui_whats_new, a_picture_of_the_list_before_is_dropped) {
     CHECK(pump_until([&] { return !tool.busy() && tool.pictures_waiting() == 0; }));
     CHECK_EQ(tool.row_count(), size_t(3));
     CHECK_EQ(came, size_t(0));
-    CHECK(tool.picture(0) == nullptr);
+    CHECK(tool.picture(0, 36) == nullptr);
     CHECK_EQ(tool.pictures_waiting(), size_t(1));   // asked for: nobody answered for it
     CHECK(pump_until([&] { return came == 1; }));
 }

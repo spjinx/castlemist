@@ -1,0 +1,581 @@
+// The dye helper of Character Creation (castlemist/ui/shell_dye_helper.h; src/shell/dyes_window.cpp fills it in).
+//
+// Every control can be reached with Tab and says its name to a screen reader. Esc closes.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { PField, PScroll } from "popup_widgets.slint";
+import { KButton, Head, FocusRing } from "panel_widgets.slint";
+
+export { Theme }
+
+export struct DyeBox {
+    kind: int,         // 0 no such channel, 1 the skin color, 2 each piece's own color, 3 a dye
+    rgb: color,
+    name: string,
+}
+export struct DyeRow {
+    label: string,
+    a: DyeBox,
+    b: DyeBox,
+    c: DyeBox,
+    d: DyeBox,
+}
+export struct DyeFound {
+    label: string,
+    how-near: string,
+    rgb: color,
+    cloth: color,
+    leather: color,
+    metal: color,
+    worn: bool,
+}
+export struct DyeReady {
+    label: string,
+    a: color,
+    b: color,
+    c: color,
+    d: color,
+}
+export struct DyePart {
+    rgb: color,
+    share: float,      // of the skin, 0 to 1
+}
+export struct DyeSkin {
+    label: string,
+    detail: string,
+    share: string,     // how much of it has the color looked for
+    parts: [DyePart],
+}
+export struct DyeMain {
+    rgb: color,
+    share: string,
+}
+
+component ColorBar inherits Rectangle {
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.edge(20%);
+}
+
+// One channel of one piece.
+component BoxCell inherits Rectangle {
+    in property <DyeBox> box;
+    in property <string> piece;
+    in property <int> channel;
+    in property <bool> selected;
+    callback clicked;
+    property <bool> able: root.box.kind >= 2;
+    width: 56px;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.piece + ", channel " + (root.channel + 1) + ": "
+        + (root.box.kind == 0 ? "no dye" : root.box.kind == 1 ? "skin color" : root.box.kind == 2 ? "its own color" : root.box.name);
+    accessible-checked: root.selected;
+    accessible-enabled: root.able;
+    accessible-action-default => { if root.able { root.clicked(); } }
+    Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-radius: 4px;
+        border-width: root.able ? 1px : 0px;
+        border-color: Theme.edge(20%);
+        background: root.box.kind == 3 ? root.box.rgb : transparent;
+        if root.box.kind != 3 : Text {
+            text: root.box.kind == 0 ? "\u{2013}" : root.box.kind == 1 ? "skin" : "own";
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: root.selected ? 2px : touch.has-hover && root.able ? 1px : 0px;
+        border-color: root.selected ? Theme.accent : Theme.muted;
+    }
+    keys := FocusScope {
+        enabled: root.able;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+        touch := TouchArea { enabled: root.able; clicked => { root.clicked(); } }
+    }
+    FocusRing { on: keys.has-focus; }
+}
+
+export component DyesWindow inherits Window {
+    title: "Dye helper";
+    preferred-width: 860px;
+    preferred-height: 760px;
+    min-width: 780px;
+    min-height: 480px;
+    background: Theme.panel;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[DyeRow]> rows;
+    in property <int> row-count;
+    in property <int> at-row;
+    in property <int> at-channel;
+    in property <string> target;
+    in property <bool> can-undo;
+    in property <string> undo-tip;      // "Undo: Dyes (Ctrl+Z)"
+    in property <bool> can-own;
+    in property <[DyeReady]> ready;
+    in property <string> ready-from;
+    in property <bool> has-want;
+    in property <color> want;
+    in-out property <string> hex <=> hex-field.text;
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <bool> reading;
+    in property <[DyeMain]> mains;
+    in-out property <string> words <=> search.text;
+    in property <int> material: -1;
+    in property <[DyeFound]> found;
+    in property <int> found-count;
+    in property <string> status;
+    // The page Skins
+    in property <bool> skins-page;
+    in property <[DyeSkin]> skins;
+    in property <int> skins-count;
+    in property <string> skins-empty;   // in the list's place
+    in property <string> skins-note;    // below it
+    in property <int> skins-kind;       // 0 all, 1 armor, 2 weapons, 3 back items
+    in property <bool> can-wear;
+    callback page-picked(bool);
+    callback skins-kind-picked(int);
+    callback skin-open(int);
+    callback skin-wear(int);
+
+    callback close-window();
+    callback select(int, int);
+    callback put-on();
+    callback clear-set();
+    callback own-color();
+    callback undo();
+    callback redo();
+    callback use-ready(int);
+    callback hex-edited(string);
+    callback hex-entered(string);
+    callback palette();
+    callback want-none();
+    callback drop(int, bool);           // 0 pressed, 1 moved, 2 let go, 3 stopped; the pointer is on the button
+    callback open-picture();
+    callback paste-picture();
+    callback close-picture();
+    callback picture-room(length, length);
+    ScaleWatch { }
+    callback in-picture(float, float);  // 0 to 1
+    callback use-main(int);
+    callback picture-set();
+    callback searched(string);
+    callback material-picked(int);
+    callback pick(int);
+
+    public function list-top() { list.content-y = 0px; }
+    public function skins-top() { skin-list.content-y = 0px; }
+
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            if e.modifiers.control && (e.text == "y" || (e.modifiers.shift && (e.text == "Z" || e.text == "z"))) {
+                root.redo();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "z" { root.undo(); return accept; }
+            if e.modifiers.control && e.text == "v" { root.paste-picture(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // Left: what is worn, and the set.
+                PScroll {
+                    width: 390px;
+                    content-height: max(self.height, left.preferred-height);
+                    left := VerticalLayout {
+                        width: parent.width;
+                        height: max(parent.height, self.preferred-height);
+                        padding: 14px;
+                        padding-top: 10px;
+                        spacing: 6px;
+                        alignment: start;
+                        Text {
+                            text: root.row-count == 0 ? "Build a character and dress it first. Then its dyes show here."
+                                : "Pick a box. Then click a dye on the right. The top row is your set for all pieces.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                        if root.row-count > 0 : HorizontalLayout {
+                            spacing: 6px;
+                            Head { text: "DYE CHANNEL"; horizontal-stretch: 1; }
+                            for n in 4 : Text { width: 56px; text: n + 1; color: Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: bottom; }
+                        }
+                        for r[i] in root.rows : Rectangle {
+                            height: i == 0 ? 38px : 30px;
+                            border-radius: Theme.radius;
+                            background: i == 0 ? Theme.raised : transparent;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                padding-left: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: r.label;
+                                    color: Theme.text;
+                                    font-weight: i == 0 ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                VerticalLayout { alignment: center; BoxCell { box: r.a; piece: r.label; selected: root.at-row == i && root.at-channel == 0; clicked => { root.select(i, 0); } } }
+                                VerticalLayout { alignment: center; BoxCell { box: r.b; piece: r.label; channel: 1; selected: root.at-row == i && root.at-channel == 1; clicked => { root.select(i, 1); } } }
+                                VerticalLayout { alignment: center; BoxCell { box: r.c; piece: r.label; channel: 2; selected: root.at-row == i && root.at-channel == 2; clicked => { root.select(i, 2); } } }
+                                VerticalLayout { alignment: center; BoxCell { box: r.d; piece: r.label; channel: 3; selected: root.at-row == i && root.at-channel == 3; clicked => { root.select(i, 3); } } }
+                            }
+                        }
+                        Text { text: root.target; color: Theme.text; font-size: Theme.small; font-weight: 600; wrap: word-wrap; min-height: 20px; vertical-alignment: center; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            KButton { horizontal-stretch: 1; text: "Put on"; tip: "Put the set on all pieces"; primary: true; enabled: root.row-count > 0; clicked => { window-keys.focus(); root.put-on(); } }
+                            KButton { text: "Own color"; tip: "Give the box its own color again"; enabled: root.can-own; clicked => { window-keys.focus(); root.own-color(); } }
+                            KButton { text: "Clear"; tip: "Empty the set"; enabled: root.row-count > 0; clicked => { root.clear-set(); } }
+                            KButton { text: "Undo"; tip: root.undo-tip; enabled: root.can-undo; clicked => { window-keys.focus(); root.undo(); } }
+                        }
+                        Text {
+                            text: "\"own\": each piece keeps its own color. \"skin\": the color of the character's skin, you cannot dye it.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                        Head { text: "SETS THAT GO TOGETHER"; }
+                        Text {
+                            text: root.ready-from == "" ? "Pick a dye. Then you see a few sets made from it." : "Made from " + root.ready-from + ". Click one to use it.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                        for s[i] in root.ready : Rectangle {
+                            height: 32px;
+                            border-radius: Theme.radius;
+                            background: set-touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Use the set: " + s.label;
+                            accessible-action-default => { root.use-ready(i); }
+                            set-keys := FocusScope {
+                                key-pressed(e) => {
+                                    if e.text == " " || e.text == Key.Return { root.use-ready(i); return accept; }
+                                    reject
+                                }
+                                set-touch := TouchArea { clicked => { root.use-ready(i); } }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 3px;
+                                spacing: 12px;
+                                Text { horizontal-stretch: 1; text: s.label; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                VerticalLayout { alignment: center; ColorBar { width: 50px; height: 20px; background: s.a; } }
+                                VerticalLayout { alignment: center; ColorBar { width: 50px; height: 20px; background: s.b; } }
+                                VerticalLayout { alignment: center; ColorBar { width: 50px; height: 20px; background: s.c; } }
+                                VerticalLayout { alignment: center; ColorBar { width: 50px; height: 20px; background: s.d; } }
+                            }
+                            FocusRing { on: set-keys.has-focus; }
+                        }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.hairline; }
+                // Right: a dye by its color.
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding: 14px;
+                    padding-top: 6px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Head { horizontal-stretch: 1; text: root.skins-page ? "FIND A SKIN BY COLOR" : "FIND A DYE BY COLOR"; }
+                        VerticalLayout { alignment: center; KButton { text: "Dyes"; tip: "Dyes near the color"; checked: !root.skins-page; clicked => { root.page-picked(false); } } }
+                        VerticalLayout { alignment: center; KButton { text: "Skins"; tip: "Armor, weapons and back items that have the color"; checked: root.skins-page; clicked => { root.page-picked(true); } } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ColorBar {
+                            width: 40px;
+                            height: 28px;
+                            background: root.has-want ? root.want : Theme.bg;
+                            if !root.has-want : Text { text: "?"; color: Theme.muted; }
+                        }
+                        hex-field := PField {
+                            width: 92px;
+                            height: 28px;
+                            placeholder: "#RRGGBB";
+                            label: "Color as a number";
+                            edited(t) => { root.hex-edited(t); }
+                            accepted(t) => { root.hex-entered(t); }
+                        }
+                        KButton { text: "Colors..."; tip: "Pick a color"; clicked => { root.palette(); } }
+                        // Hold, pull to any place on the screen, let go.
+                        Rectangle {
+                            height: 28px;
+                            min-width: drop-text.preferred-width + 20px;
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: drop-touch.pressed ? Theme.accent : Theme.hairline;
+                            background: drop-touch.pressed ? Theme.selected : drop-touch.has-hover ? Theme.raised : Theme.bg;
+                            accessible-role: button;
+                            accessible-label: "Pick from the screen: hold the mouse button here, move to a color, let go";
+                            drop-text := Text {
+                                text: drop-touch.pressed ? "Let go on a color" : "Hold and pull to a color";
+                                font-size: Theme.small;
+                                color: drop-touch.pressed ? Theme.accent : Theme.text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            drop-touch := TouchArea {
+                                mouse-cursor: crosshair;
+                                property <bool> inside: self.mouse-x >= 0 && self.mouse-y >= 0 && self.mouse-x < self.width && self.mouse-y < self.height;
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.cancel { root.drop(3, true); }
+                                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.drop(0, true); }
+                                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.drop(2, self.inside); }
+                                }
+                                moved => { root.drop(1, self.inside); }
+                            }
+                        }
+                        KButton { text: root.skins-page ? "None" : "All"; tip: root.skins-page ? "Look for no color" : "Show all dyes again"; enabled: root.has-want; clicked => { root.want-none(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KButton { horizontal-stretch: 1; text: "Open picture..."; enabled: !root.reading; clicked => { root.open-picture(); } }
+                        KButton { horizontal-stretch: 1; text: "Paste picture"; tip: "Paste picture (Ctrl+V)"; enabled: !root.reading; clicked => { root.paste-picture(); } }
+                        if root.has-picture : KButton { text: "Close picture"; clicked => { root.close-picture(); } }
+                    }
+                    if root.has-picture : HorizontalLayout {
+                        height: 190px;
+                        spacing: 8px;
+                        frame := Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.bg;
+                            border-radius: Theme.radius;
+                            property <float> k: min(self.width / 1px / max(1, root.picture.width), self.height / 1px / max(1, root.picture.height));
+                            // The picture is made to fit in here.
+                            init => { root.picture-room(self.width, self.height); }
+                            changed width => { root.picture-room(self.width, self.height); }
+                            changed height => { root.picture-room(self.width, self.height); }
+                            Image {
+                                width: root.picture.width * frame.k * 1px;
+                                height: root.picture.height * frame.k * 1px;
+                                source: root.picture;
+                                image-fit: fill;
+                                accessible-role: image;
+                                accessible-label: "Your picture. Click in it to pick a color.";
+                                TouchArea {
+                                    mouse-cursor: crosshair;
+                                    clicked => { root.in-picture(self.mouse-x / self.width, self.mouse-y / self.height); }
+                                    moved => { root.in-picture(self.mouse-x / self.width, self.mouse-y / self.height); }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            width: 104px;
+                            spacing: 4px;
+                            alignment: start;
+                            Text { text: "Main colors"; color: Theme.muted; font-size: Theme.small; }
+                            for m[i] in root.mains : Rectangle {
+                                height: 24px;
+                                border-radius: 4px;
+                                background: main-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: "Main color " + (i + 1) + ", " + m.share;
+                                accessible-action-default => { root.use-main(i); }
+                                main-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if e.text == " " || e.text == Key.Return { root.use-main(i); return accept; }
+                                        reject
+                                    }
+                                    main-touch := TouchArea { clicked => { root.use-main(i); } }
+                                }
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 6px;
+                                    ColorBar { width: 48px; background: m.rgb; }
+                                    Text { text: m.share; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                                }
+                                FocusRing { on: main-keys.has-focus; }
+                            }
+                            KButton { text: "Use as a set"; tip: "Make a set from the main colors"; enabled: root.row-count > 0; clicked => { root.picture-set(); } }
+                        }
+                    }
+                    search := SearchBox {
+                        height: 28px;
+                        placeholder: root.skins-page ? "Search skin names" : "Search dye names";
+                        name: self.placeholder;
+                        key(e) => {   // no redo of the character's while somebody types
+                            if e.modifiers.control && e.modifiers.shift && (e.text == "Z" || e.text == "z") { return accept; }
+                            return reject;
+                        }
+                        edited(t) => { root.searched(t); }
+                    }
+                    if root.skins-page : HorizontalLayout {
+                        spacing: 4px;
+                        for name[i] in ["All", "Armor", "Weapons", "Back items"] : KButton {
+                            horizontal-stretch: 1;
+                            text: name;
+                            tip: i == 0 ? "All skins" : "Only " + name;
+                            checked: root.skins-kind == i;
+                            clicked => { root.skins-kind-picked(i); }
+                        }
+                    }
+                    if !root.skins-page : HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: "Color on"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        for name[i] in ["This box", "Cloth", "Leather", "Metal"] : KButton {
+                            horizontal-stretch: 1;
+                            text: name;
+                            tip: i == 0 ? "The color on what the box is made of" : "The color on " + name;
+                            checked: root.material == i - 1;
+                            clicked => { root.material-picked(i - 1); }
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 120px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        border-radius: Theme.radius;
+                        background: Theme.bg;
+                        clip: true;
+                        if !root.skins-page && root.found-count == 0 : Text { text: "No dye has that name."; color: Theme.muted; font-size: Theme.small; }
+                        if root.skins-page && root.skins-count == 0 : Text {
+                            width: parent.width - 32px;
+                            text: root.skins-empty;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        skin-list := ListView {
+                            visible: root.skins-page;
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "Skins";
+                            for f[i] in root.skins : Rectangle {
+                                height: 42px;
+                                background: skin-keys.has-focus || skin-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: f.label + ", " + f.detail + ", " + f.share + " of it has the color";
+                                accessible-item-index: i;
+                                accessible-action-default => { root.skin-open(i); }
+                                skin-keys := FocusScope {
+                                    enabled: root.skins-page;
+                                    key-pressed(e) => {
+                                        if e.text == " " || e.text == Key.Return { root.skin-open(i); return accept; }
+                                        reject
+                                    }
+                                    skin-touch := TouchArea { clicked => { root.skin-open(i); } }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 16px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {   // its colors, each as wide as its share
+                                            width: 84px;
+                                            height: 22px;
+                                            border-radius: 4px;
+                                            clip: true;
+                                            background: Theme.raised;
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                for p in f.parts : Rectangle { width: p.share * 84px; background: p.rgb; }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text { min-width: 60px; horizontal-stretch: 1; text: f.label; color: Theme.text; overflow: elide; }
+                                        Text { min-width: 60px; horizontal-stretch: 1; text: f.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                    }
+                                    Text { text: f.share; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                                    if root.can-wear : VerticalLayout { alignment: center; KButton { text: "Wear"; tip: "Put " + f.label + " on the character"; clicked => { root.skin-wear(i); } } }
+                                }
+                            }
+                        }
+                        if root.skins-page : ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> skin-list.content-y;
+                            content-height: skin-list.content-height;
+                            visible-height: skin-list.visible-height;
+                        }
+                        list := ListView {
+                            visible: !root.skins-page;
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "Dyes";
+                            for f[i] in root.found : Rectangle {
+                                height: 30px;
+                                background: f.worn ? Theme.selected : list-keys.has-focus || list-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: f.label + (f.how-near == "" ? "" : ", " + f.how-near);
+                                accessible-item-index: i;
+                                accessible-item-selected: f.worn;
+                                accessible-action-default => { root.pick(i); }
+                                list-keys := FocusScope {
+                                    enabled: !root.skins-page;
+                                    key-pressed(e) => {
+                                        if e.text == " " || e.text == Key.Return { root.pick(i); return accept; }
+                                        reject
+                                    }
+                                    list-touch := TouchArea { clicked => { root.pick(i); } }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 16px;
+                                    spacing: 6px;
+                                    VerticalLayout { alignment: center; ColorBar { width: 44px; height: 20px; background: f.rgb; } }
+                                    Text { horizontal-stretch: 1; min-width: 60px; text: f.label; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                    Text { text: f.how-near; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                                    VerticalLayout { alignment: center; ColorBar { width: 16px; height: 16px; background: f.cloth; } }
+                                    VerticalLayout { alignment: center; ColorBar { width: 16px; height: 16px; background: f.leather; } }
+                                    VerticalLayout { alignment: center; ColorBar { width: 16px; height: 16px; background: f.metal; } }
+                                }
+                            }
+                        }
+                        if !root.skins-page : ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> list.content-y;
+                            content-height: list.content-height;
+                            visible-height: list.visible-height;
+                        }
+                    }
+                    Text { text: root.skins-page ? root.skins-note : "The small boxes: cloth, leather, metal. The game's own dye window shows the cloth color."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                height: 34px;
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: root.status;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: root.status;
+                }
+            }
+        }
+    }
+}

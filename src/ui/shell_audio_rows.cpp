@@ -5,7 +5,12 @@
 
 #include "castlemist/ui/shell_audio.h"
 
+#include "castlemist/extract/echo_settings.h"
+#include "castlemist/extract/sound_mixes.h"
+
 #include "castlemist/media/audio_tune.h"
+#include "castlemist/extract/character_sound.h"
+#include "castlemist/ui/sound_programs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -186,15 +191,26 @@ std::vector<ex::ScriptField> stored_fields(const ex::ScriptSound& s) {
 /// A fade up to this long only takes the click off a sound's edge: the row leaves it out.
 constexpr float kRowFade = 0.05f;
 
+// Bits of a sound's flags (docs/research/gw2-proofs-sound.md, chapter 2).
+constexpr uint32_t kFlagForever = 0x8, kFlagEndless = 0x10, kFlagLimit = 0x4000;
+
 std::string loop_words(const ex::ScriptSound& s) {
     if (s.loopMode == 0) return {};
     if (!ex::script_loop_mode(s.loopMode).named) return "Loop mode " + std::to_string(s.loopMode) + " (meaning unknown)";
-    return s.loopCount > 1 ? "Loops " + std::to_string(s.loopCount) + " times (guess)" : std::string("Loops");
+    return s.loopCount > 1 && !(s.flags & kFlagEndless) ? "Loops " + std::to_string(s.loopCount) + " times" : std::string("Loops");
 }
 
 std::string limit_words(const ex::ScriptSound& s) {
-    if (s.channelMax == 1) return "One at a time";
-    return s.channelMax ? "At most " + std::to_string(s.channelMax) + " at once" : std::string("Any number at once (guess)");
+    if (!(s.flags & kFlagLimit)) return "Any number at once";   // the stored number does not count then
+    return s.channelMax == 1 ? std::string("One at a time") : "At most " + std::to_string(s.channelMax) + " at once";
+}
+
+/// When it plays again by itself: the time runs from the start of a play, or from its end.
+std::string repeat_words(const ex::ScriptSound& s) {
+    if (!s.repeatTime.set()) return {};
+    std::string t = "Plays again ";
+    if (!(s.flags & kFlagForever) && s.repeatCount.set()) t += span_text(s.repeatCount, " times") + ", ";
+    return t + span_text(s.repeatTime, " s") + " after " + (s.repeatTimeFrom ? "its end" : "its start");
 }
 
 /// The fades longer than @p over seconds.
@@ -208,22 +224,28 @@ std::string fade_words(const ex::ScriptSound& s, float over) {
 
 /// What a click on the row says: the whole of it in words, the normal things too.
 std::string sound_tip(const ex::ScriptSound& s) {
-    std::string t = s.loopMode == 0 ? std::string("Does not loop (guess)") : loop_words(s);
-    if (s.repeatTime.set()) t += ". Plays again after " + span_text(s.repeatTime, " s") + " (guess)";
+    std::string t = s.loopMode == 0 ? std::string("Does not loop") : loop_words(s);
+    if (const std::string again = repeat_words(s); !again.empty()) t += ". " + again;
     t += ". " + script_enum_label(ex::script_channel_priority(s.channelPriority)) + ". " + limit_words(s) + ".";
     if (s.bone) t += " On bone " + s.boneLabel + ".";
     if (s.positionMode != 0) t += " " + script_enum_label(ex::script_position_mode(s.positionMode)) + ".";
     if (s.positionRange.set()) t += " Offset range " + span_text(s.positionRange, "") + ".";
     if (s.positionAngle.set()) t += " Offset angle " + span_text(s.positionAngle, "\xC2\xB0") + ".";
     if (s.startOffset.set()) t += " Starts " + span_text(s.startOffset, " s") + " into the file.";
-    if (s.initialDelay.set()) t += " Waits " + span_text(s.initialDelay, " s") + " before it starts (guess).";
-    if (s.playLength.set()) t += " Stops after " + span_text(s.playLength, " s") + " (guess).";
+    if (s.initialDelay.set()) t += " Waits " + span_text(s.initialDelay, " s") + " before it starts.";
+    if (s.playLength.set()) t += " Stops after " + span_text(s.playLength, " s") + ".";
     if (const std::string fades = fade_words(s, 0.0f); !fades.empty()) t += " " + fades + ".";
     if (s.channelFadeIn > 0.0f || s.channelFadeOut > 0.0f)
         t += " Channel fade " + number(s.channelFadeIn) + " s in, " + number(s.channelFadeOut) + " s out.";
     if (s.volume.time.set()) t += " New volume every " + span_text(s.volume.time, " s") + ".";
     if (s.pitch.time.set()) t += " New pitch every " + span_text(s.pitch.time, " s") + ".";
     if (std::any_of(s.curves.begin(), s.curves.end(), [](const ex::ScriptCurve& c) { return c.param.type != 0 || c.param.value != 0.0f; })) t += " Changes with distance.";
+    if (const ex::EchoCurve echo = ex::sound_echo_curve(s); echo.any()) {
+        const auto share = [&](float metres) { return number(std::lround(echo.at(metres) * 100.0f)) + " %"; };
+        t += " Its own echo: " + share(echo.offset);
+        if (echo.envelope) t += " near, " + share(echo.offset + echo.scale) + " from " + number(echo.offset + echo.scale) + " m";
+        t += ".";
+    }
     return t;
 }
 
@@ -258,7 +280,7 @@ void sound_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, 
         r.tip = sound_tip(s);
         if (const std::string step = script_step_label(script, static_cast<int>(i)); !step.empty()) r.tip = step + ". " + r.tip;
         if (own && std::any_of(own->sounds.begin(), own->sounds.end(), [&](const ex::ScriptSound& x) { return x.name == s.name; }))
-            r.tip += " This script has a sound of the same name; that one likely plays instead (guess).";
+            r.tip += " This script has a sound of the same name; that one plays instead.";
         r.expandable = !s.files.empty() || !s.fields.empty();
         r.expanded = r.expandable && o.expanded.count(r.key) != 0;
         r.playable = !s.files.empty();
@@ -323,6 +345,8 @@ void shared_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script,
 
 void trigger_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, const ScriptRowOptions& o) {
     const Needle needle(o.filter);
+    ex::SoundRunOptions start;   // what a run starts from: your own character on dirt
+    if (o.programs) start.properties = ex::sound_run_defaults(o.programs->set);
     for (size_t i = 0; i < script.triggers.size(); ++i) {
         const ex::ScriptTrigger& t = script.triggers[i];
         bool hit = needle({&t.label});
@@ -350,28 +374,29 @@ void trigger_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script
             mr.item = static_cast<int>(i);
             mr.sub = static_cast<int>(j);
             mr.name = named(m.label, "cue");
-            mr.a = "at " + number(m.time) + " s";
+            // Type 1 starts once and runs while the clip plays; its time does not count.
+            mr.a = m.type == 0 ? "at " + number(m.time) + " s" : std::string("while it plays");
             mr.c = "type " + std::to_string(m.type);
             if (!m.endLabel.empty()) mr.c += "  end " + m.endLabel;
-            // A cue named as a handler of this script, a handler that names sounds: both
-            // links are by name only (extract/audio_view.h).
+            // As the game does it: a cue runs the handler of its name, else plays the sound of
+            // its name, and looks in the scripts this one uses last.
             if (m.handler >= 0 && static_cast<size_t>(m.handler) < script.handlers.size()) {
                 const ex::ScriptHandler& h = script.handlers[static_cast<size_t>(m.handler)];
                 mr.b = std::string(kArrow) + " handler " + named(h.label, "name");
-                if (!h.sounds.empty()) {
-                    mr.sound = h.sounds.front();
-                    mr.b += std::string("  ") + kArrow + " sound " + named(script.sounds[static_cast<size_t>(mr.sound)].label, "name");
-                }
-                mr.unproven = true;
-            } else if (m.sound >= 0 && static_cast<size_t>(m.sound) < script.sounds.size()) {
+                if (!h.sounds.empty()) mr.sound = h.sounds.front();
+            } else {
                 mr.sound = m.sound;
-                mr.b = std::string(kArrow) + " sound " + named(script.sounds[static_cast<size_t>(m.sound)].label, "name");
-                mr.unproven = true;
             }
-            if (mr.unproven)
-                mr.tip = "UNPROVEN: linked by name only. The cue has the name of a handler or a sound of this script; "
-                         "what the engine does with it was not read from the client.";
-            mr.playable = mr.sound >= 0 && !script.sounds[static_cast<size_t>(mr.sound)].files.empty();
+            if (o.programs) {
+                const ex::SoundRunResult run = ex::run_sound_cue(o.programs->set, m.cue, start);
+                mr.sound = run.plays.empty() ? -1 : played_sound(run.plays.front());
+                if (run.plays.size() > 1) mr.tip = "It starts " + std::to_string(run.plays.size()) + (run.cut ? " or more" : "") + " sounds. Play plays the first.";
+            }
+            if (const ScriptSoundAt at = script_sound_at(&script, o.uses, mr.sound)) {
+                mr.b += (mr.b.empty() ? "" : "  ") + std::string(kArrow) + " sound " + named(at.sound().label, "name");
+                if (at.shared) mr.b += " (" + at.shared->name + ")";
+                mr.playable = !at.sound().files.empty();
+            }
             out.push_back(std::move(mr));
         }
     }
@@ -391,42 +416,31 @@ void handler_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script
         r.item = static_cast<int>(i);
         r.key = script_row_key(ScriptRowKind::Handler, r.item);
         r.name = named(h.label, "name");
-        r.a = plural(h.code.size(), "byte", "bytes") + " of byte code";
+        r.a = plural(h.code.size(), "byte", "bytes") + " of code";
         if (!sounds.empty()) {
             r.b = std::string(kArrow) + " sound " + sounds;
-            r.unproven = true;
             r.sound = h.sounds.front();
-            r.playable = !script.sounds[static_cast<size_t>(r.sound)].files.empty();
-            r.tip = "UNPROVEN: the byte code holds the name of this sound as a token literal (after the bytes 04 02). "
-                    "What the code does with it was not read from the client.";
+            r.tip = "It can play these sounds. Which one depends on the choices above the list; open the row to read what it does.";
         } else {
-            r.tip = "The byte code is not decoded; open the row for its bytes.";
+            r.tip = "Open the row to read what it does.";
         }
+        if (o.programs && i < o.programs->first.size() && o.programs->first[i] >= 0) r.sound = o.programs->first[i];
+        const ScriptSoundAt at = script_sound_at(&script, o.uses, r.sound);
+        r.playable = at && !at.sound().files.empty();
         r.c = "flags " + hex32(h.flags);
         r.expandable = !h.code.empty();
         r.expanded = r.expandable && o.expanded.count(r.key) != 0;
         const bool open = r.expanded;
         out.push_back(std::move(r));
         if (!open) continue;
-        for (size_t at = 0; at < h.code.size(); at += 16) {
+        const std::vector<ex::SoundCodeLine> lines = ex::sound_code_text(ex::decode_sound_code(h.code)).lines;
+        for (size_t k = 0; k < lines.size(); ++k) {
             ScriptRow c;
             c.kind = ScriptRowKind::Code;
-            c.depth = 1;
+            c.depth = 1 + std::min(lines[k].depth, 12);
             c.item = static_cast<int>(i);
-            c.sub = static_cast<int>(at / 16);
-            char off[16];
-            std::snprintf(off, sizeof off, "%04zX", at);
-            c.name = off;
-            std::string text;
-            for (size_t k = at; k < at + 16 && k < h.code.size(); ++k) {
-                char b[4];
-                std::snprintf(b, sizeof b, "%02X ", h.code[k]);
-                c.a += b;
-                const unsigned char ch = h.code[k];
-                text.push_back(ch >= 0x20 && ch < 0x7F ? static_cast<char>(ch) : '.');
-            }
-            if (!c.a.empty()) c.a.pop_back();
-            c.b = text;
+            c.sub = static_cast<int>(k);
+            c.name = lines[k].text;
             out.push_back(std::move(c));
         }
     }
@@ -509,6 +523,163 @@ void playlist_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& scrip
         if (!open) continue;
         for (size_t j = 0; j < p.files.size(); ++j) out.push_back(file_row(p.files[j], static_cast<int>(i), static_cast<int>(j), o));
     }
+}
+
+std::string db_words(float volume) { return volume > 0 ? number(std::round(200.0 * std::log10(volume)) / 10) + " dB" : std::string("silent"); }
+
+/// What the two filters take away, "" for none.
+std::string filter_words(const ex::MixKind& k) {
+    std::string t;
+    if (k.low > 0) t = "dull: little is left above " + audio_count_label(static_cast<uint64_t>(std::lround(ex::dull_hz(k.low) / 10) * 10)) + " Hz";
+    if (k.high > 0) t += std::string(t.empty() ? "" : ", ") + "thin: little is left below " + audio_count_label(static_cast<uint64_t>(std::lround(ex::thin_hz(k.high) / 10) * 10)) + " Hz";
+    return t;
+}
+
+/// The game's mixes; an open one has a line for each kind of sound it changes.
+void mix_rows(std::vector<ScriptRow>& out, const ex::SoundMixes& all, const ScriptRowOptions& o) {
+    const Needle needle(o.filter);
+    if (all.empty()) return;
+    const ex::SoundMix& normal = all.mixes.front();
+    bool game = false, scripts = false;
+    for (size_t i = 0; i < all.mixes.size(); ++i) {
+        const ex::SoundMix& m = all.mixes[i];
+        const bool base = i == 0;
+        if (!needle({&m.title, &m.label, &m.when})) continue;
+        if (!std::exchange(m.game ? game : scripts, true))
+            heading(out, m.game ? "The game turns these on by itself" : "Scripts turn these on", "one is on at a time: the most important one");
+        std::vector<ScriptRow> kinds;
+        size_t same = 0;
+        for (const ex::MixKind& usual : normal.kinds) {
+            const ex::MixKind k = all.of(m.label, usual.name);
+            if (!base && k.volume == usual.volume && k.low == usual.low && k.high == usual.high) {
+                ++same;
+                continue;
+            }
+            ScriptRow r;
+            r.kind = ScriptRowKind::Field;
+            r.depth = 1;
+            r.chip = ex::script_token_label(k.name);
+            r.name = ex::sound_kind_title(r.chip);
+            const std::string filters = filter_words(k);
+            if (base) {
+                r.a = db_words(k.volume);
+                r.b = filters;
+            } else {
+                const double by = k.volume > 0 && usual.volume > 0 ? std::round(200.0 * std::log10(k.volume / usual.volume)) / 10 : 0;
+                r.a = !(k.volume > 0) ? "silent" : by == 0 ? "as loud as usual" : number(std::fabs(by)) + (by < 0 ? " dB softer" : " dB louder");
+                r.b = db_words(k.volume) + ", usually " + db_words(usual.volume) + (filters.empty() ? "" : "  \xC2\xB7  " + filters);
+            }
+            kinds.push_back(std::move(r));
+        }
+        if (same) {
+            ScriptRow r;
+            r.kind = ScriptRowKind::Field;
+            r.depth = 1;
+            r.name = kinds.empty() ? "All kinds" : "All others";
+            r.a = "as usual";
+            r.b = plural(same, "kind", "kinds") + " of sound";
+            kinds.push_back(std::move(r));
+        }
+        ScriptRow r;
+        r.kind = ScriptRowKind::Mix;
+        r.item = static_cast<int>(i);
+        r.key = script_row_key(ScriptRowKind::Mix, r.item);
+        r.name = m.title;
+        r.chip = m.label == m.title ? std::string() : m.label;
+        const std::string when = m.when.empty() ? std::string() : "when " + m.when;
+        r.a = base ? when : "in " + number(m.in) + " s, out " + number(m.out) + " s";
+        if (!base) r.b = when;
+        r.c = base ? plural(kinds.size(), "kind", "kinds") : plural(normal.kinds.size() - same, "change", "changes");
+        r.tip = "Of the mixes that are asked for, the one with the highest number is on. This one has " + std::to_string(m.rank);
+        r.expandable = !kinds.empty();
+        r.expanded = r.expandable && o.expanded.count(r.key) != 0;
+        const bool open = r.expanded;
+        out.push_back(std::move(r));
+        if (open) out.insert(out.end(), std::make_move_iterator(kinds.begin()), std::make_move_iterator(kinds.end()));
+    }
+}
+
+/// Which kinds of sound the script turns down while it plays, how much, how near and how fast.
+void quieter_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, const ScriptRowOptions& o) {
+    const Needle needle(o.filter);
+    const ex::SoundDucks ducks = ex::sound_ducks(script);
+    if (!ducks.any) return;
+    heading(out, "Makes others quieter", "how far away it is from you counts");
+    for (const ex::SoundDuck& d : ducks.rows) {
+        ScriptRow r;
+        r.kind = ScriptRowKind::Field;
+        r.chip = ex::script_token_label(d.kind);
+        r.name = ex::sound_kind_title(r.chip);
+        if (!needle({&r.name, &r.chip})) continue;
+        const auto softer = [](float db) { return db < 0 ? number(-db) + " dB softer" : std::string("as usual"); };
+        r.a = softer(d.near_db);
+        r.b = d.near_db == d.far_db ? std::string("at any distance") : "up to " + number(d.near_m) + " m, " + softer(d.far_db) + " from " + number(d.far_m) + " m on";
+        r.c = "in " + number(d.in) + " s, out " + number(d.out) + " s";
+        r.tip = "Set by ";
+        for (size_t i = 0; i < d.handlers.size(); ++i) r.tip += (i ? ", " : "") + named(d.handlers[i], "name");
+        out.push_back(std::move(r));
+    }
+    if (!ducks.rows.empty()) return;
+    ScriptRow r;
+    r.kind = ScriptRowKind::Field;
+    r.name = "Set while it plays";
+    r.b = "The game gives the numbers then, so the file does not say how much";
+    out.push_back(std::move(r));
+}
+
+/// The echo part of the audio settings: places, grounds, kinds of sound, mixing groups.
+void echo_rows(std::vector<ScriptRow>& out, const ex::EchoSettings& e, const ScriptRowOptions& o) {
+    const Needle needle(o.filter);
+    std::vector<ScriptRow> rows;
+    const auto add = [&](std::string name, std::string chip, std::string a, std::string b, std::string tip) {
+        if (!needle({&name, &chip})) return;
+        ScriptRow r;
+        r.kind = ScriptRowKind::Field;
+        r.name = std::move(name);
+        r.chip = std::move(chip);
+        r.a = std::move(a);
+        r.b = std::move(b);
+        r.tip = std::move(tip);
+        rows.push_back(std::move(r));
+    };
+    const auto part = [&](const char* title, const char* note) {
+        if (!rows.empty()) {
+            heading(out, title, note);
+            out.insert(out.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+        }
+        rows.clear();
+    };
+    const auto share = [](float v) { return number(std::lround(v * 100.0f)) + " %"; };
+    for (const ex::EchoRoom& r : e.rooms) {
+        const auto& n = r.numbers;
+        add(r.title, r.label, ex::echo_words(n), "",
+            "Levels in 1/100 dB: all " + number(n.room) + ", high part " + number(n.roomHF) + " (at " + number(n.referenceHF) + " Hz), low part " +
+                number(n.roomLF) + " (at " + number(n.referenceLF) + " Hz), first echoes " + number(n.reflections) + ", late echo " + number(n.reverb) +
+                ". Times: rings " + number(n.decayTime) + " s (high part x" + number(n.decayHFRatio) + "), first echoes after " +
+                number(n.reflectionsDelay) + " s, late echo " + number(n.reverbDelay) + " s later. Spread " + number(n.diffusion) + " %, density " +
+                number(n.density) + " %. A repeating echo is stored too (every " + number(n.echoDelay) + " s, keeps " + share(n.echoDecayRatio) +
+                ", level " + share(n.echoWetMix) + "); the game likely does not play it.");
+    }
+    part("Places", "a script can turn one on by its name");
+    for (const ex::EchoMaterial& m : e.materials)
+        add(m.title, m.label, share((m.low + m.middle + m.high) / 3.0f), share(m.low) + " of the low, " + share(m.middle) + " middle, " + share(m.high) + " high",
+            "The game sends out rays around you and looks at what they hit. Hard ground gives back more sound than soft ground. Blocks " +
+                share(m.occlusion) + " (likely: how much gets lost behind it).");
+    part("Grounds", "how much sound each one swallows");
+    for (const ex::EchoCategory& c : e.categories) {
+        const float near = std::clamp(c.curve.at(c.curve.offset) * castlemist::audio::mb_gain(c.room), 0.0f, 1.0f);
+        const float far = std::clamp(c.curve.at(c.curve.offset + c.curve.scale) * castlemist::audio::mb_gain(c.room), 0.0f, 1.0f);
+        add(c.label, "", far <= 0.0f ? std::string("no echo") : share(far),
+            far > 0.0f && c.curve.envelope ? share(near) + " near, " + share(far) + " from " + number(c.curve.offset + c.curve.scale) + " m" : std::string(),
+            "How much of this kind of sound goes into the echo, when the sound itself does not say.");
+    }
+    part("Kinds of sound", "how much of each goes into the echo");
+    for (const ex::EchoBuss& b : e.busses) {
+        add(b.label, "", b.output.empty() ? std::string("the output") : "into " + b.output,
+            b.threshold < 0 ? "loud sounds are held down above " + number(b.threshold) + " dB" : std::string(), "A mixing group. Loud sounds are held down (threshold " + number(b.threshold) + " dB, attack " + number(b.attack) +
+                                " ms, release " + number(b.release) + " ms, then " + number(b.makeup) + " dB louder). It has no echo of its own.");
+    }
+    part("Mixing groups", "the game calls them busses");
 }
 
 } // namespace
@@ -713,6 +884,9 @@ std::vector<ScriptTabInfo> script_tabs(const ex::SoundScriptView& script) {
         {ScriptTab::Properties, "Properties", script.properties.size()},
     };
     if (!script.playlists.empty()) tabs.push_back({ScriptTab::Playlists, "Playlists", script.playlists.size()});
+    if (const ex::SoundDucks ducks = ex::sound_ducks(script); ducks.any) tabs.push_back({ScriptTab::Quieter, "Makes others quieter", ducks.rows.size()});
+    if (script.mixes && !script.mixes->empty()) tabs.push_back({ScriptTab::Mixes, "Mixes", script.mixes->mixes.size()});
+    if (script.echo) tabs.push_back({ScriptTab::Echo, "Echo", script.echo->rooms.size()});
     return tabs;
 }
 
@@ -721,6 +895,7 @@ std::string script_summary(const ex::SoundScriptView& script) {
                     plural(script.triggers.size(), "trigger", "triggers") + ", " +
                     plural(script.handlers.size(), "handler", "handlers");
     if (!script.playlists.empty()) s += ", " + plural(script.playlists.size(), "playlist", "playlists");
+    if (script.reverbOverride) s += ", turns on the echo \xE2\x80\x9C" + ex::echo_room_title(ex::script_token_label(script.reverbOverride)) + "\xE2\x80\x9D";
     if (script.truncated) s += " (some shared lists left out)";
     return s;
 }
@@ -739,9 +914,9 @@ std::string script_sound_words(const ex::ScriptSound& s) {
         if (!w.empty()) t += (t.empty() ? "" : "  \xC2\xB7  ") + w;
     };
     add(loop_words(s));
-    if (s.repeatTime.set()) add("Repeats after " + span_text(s.repeatTime, " s") + " (guess)");
+    add(repeat_words(s));
     if (s.channelPriority != 2) add(script_enum_label(ex::script_channel_priority(s.channelPriority)));
-    if (s.channelMax != 1) add(limit_words(s));
+    if (s.flags & kFlagLimit) add(limit_words(s));
     add(fade_words(s, kRowFade));
     return t;
 }
@@ -749,7 +924,7 @@ std::string script_sound_words(const ex::ScriptSound& s) {
 // ---------------------------------------------------------- volume, pitch --
 
 const char* const kTuneUnitsNote =
-    "Units UNPROVEN: volume as a linear gain, pitch as a rate (speed changes too)";
+    "Volume is a straight factor. Pitch is a rate: 2 is twice as fast and an octave up";
 
 // The slider reaches exactly as far as playback does: no value it shows plays otherwise.
 static_assert(kTuneVolumeTop == castlemist::snd::kMaxGain);
@@ -853,6 +1028,35 @@ float tune_file_gain(const ex::SoundScriptView& script, int sound, uint32_t file
     return gain;
 }
 
+// ------------------------------------------------------------------ echo --
+
+std::vector<EchoChoice> echo_choices(const ex::EchoSettings& settings, const ex::SoundScriptView& script) {
+    std::vector<EchoChoice> out;
+    for (const ex::EchoRoom& r : settings.rooms) {
+        const bool own = r.name == script.reverbOverride;
+        EchoChoice c{r.name, own ? r.title + " (from this script)" : r.title, own};
+        out.insert(own ? out.begin() : out.end(), std::move(c));
+    }
+    return out;
+}
+
+float echo_send(const ex::EchoSettings& settings, const ex::ScriptSound& sound) {
+    return settings.send(sound.category, ex::sound_echo_curve(sound), ex::echo_listen_distance(settings, sound));
+}
+
+std::string echo_note(const ex::EchoSettings& settings, const ex::SoundScriptView& script, uint64_t place, float send, bool on) {
+    if (!(send > 0.0f)) return "The game plays this sound without echo";
+    const ex::EchoRoom* room = settings.room(place);
+    if (!room) return {};
+    if (!on) {
+        return script.reverbOverride == place ? "This script turns on this echo: " + ex::echo_words(room->numbers)
+                                              : std::string("Hear it as in one of the game's places");
+    }
+    std::string words = ex::echo_words(room->numbers);
+    words[0] = 'R';
+    return words + ". Near the game's echo, not the same";
+}
+
 std::vector<ScriptGroundChoice> script_ground_choices(const ex::SoundScriptView& script) {
     std::vector<ScriptGroundChoice> out;
     const ex::ScriptFootsteps& f = script.footsteps;
@@ -861,7 +1065,7 @@ std::vector<ScriptGroundChoice> script_ground_choices(const ex::SoundScriptView&
     for (const std::string& g : f.grounds) {
         ScriptGroundChoice c;
         c.word = g;
-        c.label = ex::script_ground(g).name;
+        c.label = ex::ground_name(g);
         for (const ex::ScriptStep& st : f.steps)
             if (st.ground == g) ++c.count;
         out.push_back(std::move(c));
@@ -877,7 +1081,7 @@ int script_ground_sound(const ex::SoundScriptView& script, const std::string& gr
 std::string script_step_label(const ex::SoundScriptView& script, int sound) {
     for (const ex::ScriptStep& st : script.footsteps.steps) {
         if (st.sound != sound) continue;
-        std::string t = "Step on " + ex::script_ground(st.ground).name;
+        std::string t = "Step on " + ex::ground_name(st.ground);
         auto lower = [](std::string v) {
             if (!v.empty() && v[0] >= 'A' && v[0] <= 'Z') v[0] = static_cast<char>(v[0] - 'A' + 'a');
             return v;
@@ -885,7 +1089,8 @@ std::string script_step_label(const ex::SoundScriptView& script, int sound) {
         if (!st.size.empty()) t += ", " + lower(ex::script_step_size(st.size).name);
         if (!st.part.empty()) t += ", part \"" + st.part + "\"";   // front / rear is a guess: as the name has it
         if (!st.action.empty()) t += ", " + lower(ex::script_step_action(st.action).name);
-        if (!st.foot.empty()) t += ", foot type " + st.foot;
+        if (const std::string foot = ex::foot_name(st.foot); !foot.empty()) t += ", " + lower(foot);
+        else if (!st.foot.empty()) t += ", foot type " + st.foot;
         if (st.who == 'l') t += ", your own character";
         if (st.who == 'n') t += ", other characters";
         return t;
@@ -944,6 +1149,13 @@ std::vector<ScriptRow> script_rows(const ex::SoundScriptView& script, const Scri
     case ScriptTab::References: reference_rows(out, script, options); break;
     case ScriptTab::Properties: property_rows(out, script, options); break;
     case ScriptTab::Playlists: playlist_rows(out, script, options); break;
+    case ScriptTab::Quieter: quieter_rows(out, script, options); break;
+    case ScriptTab::Mixes:
+        if (script.mixes) mix_rows(out, *script.mixes, options);
+        break;
+    case ScriptTab::Echo:
+        if (script.echo) echo_rows(out, *script.echo, options);
+        break;
     }
     return out;
 }

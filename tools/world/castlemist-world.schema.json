@@ -11,6 +11,19 @@
     "format": { "const": "castlemist-world" },
     "version": { "description": "Integer major; importers refuse an unknown one.", "const": 1 },
     "castlemist": { "description": "The castlemist version that wrote the export.", "type": "string" },
+    "piece": {
+      "description": "Only when the export is a piece of the map: which one. A whole map does not have it. rect and mapBounds are x0, y0, x1, y1 in the map's own numbers. moved is what the middle was moved by (0, 0 = not moved): a place in these files plus moved is its place in the map. Heights are never moved. map.bounds is then the piece as the files have it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rect", "sizeMetres", "moved", "mapBounds", "note"],
+      "properties": {
+        "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "sizeMetres": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+        "moved": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+        "mapBounds": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "note": { "type": "string" }
+      }
+    },
     "map": {
       "type": "object",
       "additionalProperties": false,
@@ -258,7 +271,7 @@
         "deep": { "$ref": "#/$defs/rgba" },
         "depthAttenuation": { "type": "number" },
         "material": {
-          "description": "The preset's surface as stored (2026-10-25): textures[k] = textureFilenames[k]'s environment/water_<fileId>.png or null (0: the runtime reflection); bump / pattern tiles, speeds and angles, fresnel, foam. Units UNPROVEN (gw2-world-materials.md §6).",
+          "description": "The preset's surface as stored (2026-10-25): textures[k] = textureFilenames[k]'s environment/water_<fileId>.png or null (0: the runtime reflection); bump / pattern tiles, speeds and angles, fresnel, foam; tileUnit = the map units bumpTile and patternTile repeat over (gw2-proofs-maps.md §1).",
           "type": "object"
         },
         "flatColour": { "$ref": "#/$defs/rgba" },
@@ -1195,7 +1208,7 @@
             },
             "farTriangles": { "description": "Optional: the stand-in meshes' triangles.", "$ref": "#/$defs/count" },
             "hiddenMeshes": {
-              "description": "Optional: the flag-1 ('lod01') stand-ins of a model that also has flag-4 ones; the importer draws them at no level.",
+              "description": "Optional: the flag-1 ('lod01') stand-ins of a model that also has flag-4 ones, or (2026-12-29) stand-ins without a flag that cover only a part of the model; the importer draws them at no level.",
               "type": "array", "items": { "type": "string" }
             }
           }
@@ -1375,6 +1388,7 @@
           }
         },
         "clip": { "type": ["string", "null"] },
+        "once": { "description": "Optional, true: the clip plays once and holds its end (prp2 flag 0x2). Absent: it loops.", "type": "boolean" },
         "lod": {
           "description": "Task 15b (optional): the placement's own switch distances, model units: prp2 lod1 / lod2 when its flags have bit 16 (OVERRIDE_LOD) and they are not both 0 (negatives 0, clamped to 100000). Absent: the model's lods.distances apply.",
           "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 2, "maxItems": 2

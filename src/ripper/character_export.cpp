@@ -1,3 +1,4 @@
+#include "castlemist/core/long_path.h"
 #include "castlemist/ripper/character_export.h"
 
 #include <cctype>
@@ -9,6 +10,7 @@
 
 #include "castlemist/character/manifest_json.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 namespace castlemist::ripper {
@@ -40,6 +42,12 @@ size_t CharacterExportReport::exported() const {
     return n;
 }
 
+size_t CharacterExportReport::far_copies() const {
+    size_t n = 0;
+    for (const auto& [slot, r] : pieces) n += r.far_copies;
+    return n;
+}
+
 std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* error) {
     if (error) error->clear();
     uint32_t base = 0;
@@ -63,7 +71,8 @@ std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* err
 }
 
 CharacterExportReport export_character(const character::CharacterManifest& manifest, const std::string& dat_path,
-                                       const std::string& out_dir, core::JobProgress* progress) {
+                                       const std::string& out_dir, core::JobProgress* progress,
+                                       bool keep_far_copies) {
     CharacterExportReport rep;
     Gw2Dat dat;
     try {
@@ -75,14 +84,14 @@ CharacterExportReport export_character(const character::CharacterManifest& manif
     std::optional<composite::Composite> comp = load_composite(dat, &rep.error);
     if (!comp) return rep;
     std::error_code ec;
-    fs::create_directories(from_utf8(out_dir), ec);
+    core::make_dirs(from_utf8(out_dir), ec);
     if (ec) {
         rep.error = "cannot create " + out_dir + ": " + ec.message();
         return rep;
     }
 
     if (manifest.infusion) rep.note = "Single pieces do not carry the infusion. Export the whole character to take it along.";
-    PieceContext ctx{&dat, &*comp, manifest.race + manifest.gender};
+    PieceContext ctx{&dat, &*comp, manifest.race + manifest.gender, keep_far_copies};
     json report = json::array();
     for (size_t i = 0; i < manifest.pieces.size(); ++i) {
         if (progress) {
@@ -100,8 +109,10 @@ CharacterExportReport export_character(const character::CharacterManifest& manif
         report.push_back({{"slot", p.slot}, {"status", r.status}, {"file", r.ok ? to_utf8(file.filename()) : std::string()},
                           {"mesh", r.mesh}, {"texture_base", r.texture_base}, {"dyed_channels", r.dyed_channels},
                           {"undyed_channels", r.undyed_channels}, {"reason", r.reason}});
+        if (r.far_copies) report.back()["far_copies_left_out"] = r.far_copies;
         rep.pieces.emplace_back(p.slot, std::move(r));
     }
+    if (const size_t n = rep.far_copies()) rep.note += (rep.note.empty() ? "" : " ") + exportgltf::far_copies_note(n);
 
     // The undergarments the character wears under its armor (shown in game
     // wherever no armor covers them): top (female races) and bottom.

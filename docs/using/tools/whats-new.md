@@ -1,6 +1,6 @@
-# What's new
+# What's new in the update
 
-**Tools > What's new in the last game update...**
+**Tools > What's new in the update**
 
 Shows what a game update added, changed or took away.
 
@@ -26,6 +26,16 @@ when Castlemist asks. The list then fills by itself.
   Castlemist before.
 - If you skip some game updates, the list covers all of them together.
 
+## What changed on a map
+
+Pick a map that changed. One line says what is different, like "41 props new,
+3 gone, ground changed in 2 places". **Show on the map** opens the
+[Map Window](map-window.md#changes) and shows you where.
+
+For this, Castlemist writes down what every map is like. It does that in the
+background after you open or build the index. The first time takes a minute or
+two. Changes show from the next game update on.
+
 ## Old pictures
 
 The game does not keep old files. Often the old bytes are still in `Gw2.dat`
@@ -39,7 +49,8 @@ are gone, you see the old size and type.
 - Some skins and items have no name because the game keeps their text locked.
   They show their number.
 - The history is a small file next to the index: `gw2_index.db.history.db`.
-  Keep it. Without it the list starts over.
+  Keep it. Without it the list starts over. What the maps were like is in
+  `gw2_index.db.mapnotes.db`, about 30 MB.
 
 **See also:** [Data status](data-status.md),
 [Command line: changes between patches](../../cli/template-index.md#track-changes-between-patches).

@@ -1,3 +1,4 @@
+#include "castlemist/core/long_path.h"
 #include "castlemist/ripper/vrchat.h"
 
 #include <optional>
@@ -16,6 +17,7 @@
 #include <unordered_map>
 
 #include "castlemist/character/key_store.h"
+#include "castlemist/core/problem_report.h"
 #include "castlemist/exportgltf/humanoid_map.h"
 #include "castlemist/exportgltf/png_cache.h"
 #include "castlemist/exportgltf/vrchat_export.h"
@@ -543,6 +545,20 @@ bool run_blender(const std::string& blender, const std::string& script, const st
         log = "Blender stopped: export cancelled";
         return false;
     }
+    // The log stays in the export, and Blender writes whole paths: without the user's folders.
+    struct TidyLog {
+        fs::path path;
+        ~TidyLog() {
+            if (path.empty()) return;
+            try {
+                std::ifstream in(path, std::ios::binary);
+                const std::string text(std::istreambuf_iterator<char>(in), {});
+                in.close();
+                const std::string clean = report::log_text(text, path.parent_path());
+                if (clean != text) std::ofstream(path, std::ios::binary | std::ios::trunc) << clean;
+            } catch (const std::exception&) {}   // the log only
+        }
+    } tidy{from_utf8(logPathIn)};
     // --python-exit-code: an uncaught exception in the script exits non-zero
     // (Blender's default is 0).
     std::wstring cmd = quote_arg(from_utf8(blender).wstring()) + L" -b --factory-startup --python-exit-code 1 -P " +
@@ -739,7 +755,7 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
         maps.push_back({file, w, h, i, std::move(rgba), nullptr});
     };
     auto write = [&](const Map& m) {
-        fs::create_directories(dir, ec);
+        core::make_dirs(dir, ec);
         const fs::path path = dir / from_utf8(m.file + ".png");
         if (m.png->empty()) return failed("cannot encode " + to_utf8(path));
         bool ok = false;
@@ -998,7 +1014,7 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     VrchatReport r;
     std::error_code ec;
     const fs::path dir = from_utf8(out_dir);
-    fs::create_directories(dir, ec);
+    core::make_dirs(dir, ec);
     const std::string name = safe_name(manifest.name);
     r.glb = to_utf8(dir / from_utf8(name + ".glb"));
     options.metres = true;
@@ -1087,6 +1103,7 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
       << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n";
     if (!r.assembly.infusion_notes.empty()) n << "\nInfusion\n";
     for (const std::string& note : r.assembly.infusion_notes) n << "  " << note << "\n";
+    if (!r.assembly.back_note.empty()) n << "\nBack item\n  " << r.assembly.back_note << "\n";
     n << "\nBones and blend shapes are generated from the game's own rig; visemes and blink are\n"
       << "approximations (GW2 has none) -- tweak in Blender if a mouth shape looks off.\n";
     n.close();

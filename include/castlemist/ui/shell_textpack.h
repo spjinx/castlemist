@@ -23,10 +23,12 @@
 
 #include "castlemist/extract/audio_view.h"
 #include "castlemist/format/cntc_pack.h"
+#include "castlemist/format/text_voices.h"
 #include "castlemist/media/audio_player.h"
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -98,6 +100,8 @@ public:
     };
     /// Sorted, each pair once. Empty unless keep_creatures was asked for.
     std::vector<CreatureLine> creature_lines() const;
+    /// The textIds that are the name of a creature, sorted, each once.
+    std::vector<uint32_t> creature_names() const;
 
 private:
     struct Link {
@@ -167,6 +171,13 @@ enum class PackVoice {
     NoBank,      ///< the bank index names no bank file, or the file is not in the archive
     NotInBank,   ///< the bank has no sound for this voice
     Unplayable,  ///< a sound of a kind the player does not decode
+};
+/// A voice's sound, as its bank tells it.
+struct PackSound {
+    uint32_t file = 0;      ///< the bank's file id; 0 = none
+    float seconds = 0.0f;   ///< as stored; 0 = not told
+    PackVoice state = PackVoice::None;
+    bool operator==(const PackSound&) const = default;
 };
 /// The button's word ("Play", "Locked", "No sound") and the plain reason.
 const char* pack_voice_action(PackVoice v);
@@ -258,9 +269,19 @@ public:
     void open(const std::vector<uint8_t>& bytes, const std::string& dat_path, const PackCancel& cancel);
     /// Opens the voice table (kVoiceTableFile) of the archive at @p dat_path.
     void open_voice_table(const std::string& dat_path, const PackCancel& cancel);
+    /// The same with the lines of the variant table (kVoiceVariantsFile) after the voice table's.
+    /// Its speakers also know which creatures share a line (speaker_index().creature_lines()).
+    void open_all_voices(const std::string& dat_path, const PackCancel& cancel);
+    /// The lines of the open table: {textId, voice id}, one per voice, in the file's order.
+    const std::vector<txtv::TextVoice>& lines() const;
+    /// Who says each line, as far as load_speakers() came.
+    const SpeakerIndex& speaker_index() const;
+    /// Content packs that are there and did not read.
+    uint32_t packs_failed() const;
     /// Walks the content packs for who says each line (slow: every pack is read).
     /// Nothing to do for a manifest. Cancelled, it stops between two packs and the
     /// next call goes on from there; until one finishes the speakers count as unread.
+    /// Another thread may read voices of the same browser meanwhile (voice_state, decode).
     void load_speakers(const PackCancel& cancel);
     bool speakers_ready() const;
     /// The content packs failed to read: every speaker counts as not known, and pages say why.
@@ -276,14 +297,28 @@ public:
     /// The game's own number for the language on show (0 English, 2 French, 3 German, 4 Spanish).
     uint32_t language_number() const;
     /// The texts of @p ids in the language on show, in the order asked for. Reads each text
-    /// file once. Cut short when cancelled.
-    std::vector<PackName> texts(const std::vector<uint32_t>& ids, const PackCancel& cancel);
+    /// file once. Cut short when cancelled. @p threads: how many read the files side by side
+    /// (@p cancel is then called on each).
+    std::vector<PackName> texts(const std::vector<uint32_t>& ids, const PackCancel& cancel, unsigned threads = 1);
     /// The text file that holds @p id in the language on show (file id); 0 = none.
     uint32_t text_file(uint32_t id) const;
     /// A file of the archive, decompressed; empty when it is not there or does not read.
     std::vector<uint8_t> read_file(uint32_t file_id);
     PackVoice voice_state(uint32_t voice);
     bool decode(uint32_t voice, snd::Pcm& pcm);
+    /// The language whose voices play in the language on show: that one when the archive has a
+    /// bank file of it, else English (0).
+    uint32_t sound_language() const;
+    /// What each of @p voices leads to, in the order of @p voices. Reads every bank they are in, on
+    /// @p threads threads, so it takes a while: another thread may use this browser meanwhile, but
+    /// not open another file in it. @p cancel and @p progress(banks read, of how many) are called on
+    /// those threads. Empty when cancelled.
+    std::vector<PackSound> sounds(const std::vector<uint32_t>& voices, uint32_t language, unsigned threads, const PackCancel& cancel,
+                                  const std::function<void(size_t, size_t)>& progress = {}) const;
+    /// The same walk on the caller's thread, for the sound files themselves: @p take(place in @p voices,
+    /// the file as the bank holds it, its codec: "MP3") for each voice that plays, bank by bank.
+    void each_sound(const std::vector<uint32_t>& voices, uint32_t language, const PackCancel& cancel,
+                    const std::function<void(size_t, std::span<const uint8_t>, const std::string&)>& take) const;
     /// Walks every line; reads the bank of every @p stride-th (0: none).
     /// Lines are checked in voice order, so each bank is read once.
     PackCounts count(size_t stride, const PackCancel& cancel);

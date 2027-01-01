@@ -30,6 +30,8 @@ struct DressSlot {
 inline constexpr const char* kOutfitSlot = "Outfit";
 /// The infusion's name in CharacterManifest::look_slots. No slot of its own: DressLook::infusion.
 inline constexpr const char* kInfusionSlot = "Infusion";
+/// The same for the guild emblem: DressLook::emblem.
+inline constexpr const char* kEmblemSlot = "Emblem";
 /// Every slot that can be dressed, in the page's order.
 inline constexpr std::array<DressSlot, 14> kDressSlots = {{{"Helm", "Head"}, {"Shoulders", "Shoulders"}, {"Coat", "Chest"},
     {"Gloves", "Hands"}, {"Leggings", "Legs"}, {"Boots", "Feet"}, {"Backpack", "Back"}, {"WeaponA1", "Main hand"},

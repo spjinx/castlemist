@@ -12,7 +12,7 @@
 #include "castlemist/format/content_schema.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ripper/character_export.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/ripper/piece_export.h"
 #include "castlemist/ripper/vrchat.h"
@@ -270,6 +270,31 @@ CM_TEST(export, weapon_exports_own_model) {
     CHECK_EQ(r.status, std::string("model"));
     CHECK_EQ(r.mesh, 2163020u);
     CHECK(fs::exists(out));
+}
+
+CM_TEST(export, a_weapon_leaves_out_its_far_copies) {
+    castlemist::test_ripper::real_dat();
+    PieceContext ctx{&live().dat, &*live().comp, "SylvariFemale"};
+    ch::ManifestPiece p;
+    p.slot = "WeaponA1";
+    p.skin_id = 8045;
+    p.skin_type = "Weapon";
+    p.file_ids = {1947287};
+    p.status = ch::PieceStatus::Ok;
+    const fs::path dir = scratch("farcopy");
+    const PieceExportResult cut = export_piece(ctx, p, (dir / "cut.glb").string());
+    ctx.keep_far_copies = true;
+    const PieceExportResult kept = export_piece(ctx, p, (dir / "kept.glb").string());
+    CHECK(cut.ok && kept.ok);
+    CHECK_EQ(cut.far_copies, size_t{2});
+    CHECK_EQ(kept.far_copies, size_t{0});
+    CHECK(fs::file_size(dir / "cut.glb") < fs::file_size(dir / "kept.glb"));
+
+    ch::CharacterManifest m;
+    m.race = "Sylvari";
+    m.gender = "Female";
+    m.pieces.push_back(p);
+    CHECK(export_character(m, dat_env(), (dir / "all").string()).note.starts_with("2 far copies were left out"));
 }
 
 CM_TEST(export, export_character_writes_report) {

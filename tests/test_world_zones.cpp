@@ -698,6 +698,119 @@ CM_TEST(scatter, exact_tiling_path) {
     CHECK(total > 200 && total < 800);
 }
 
+namespace {
+
+/// make_zon2 with one painted page of its def at chunk (@p cx, @p cy): @p points ((c, r) in the page -> flag).
+Ex::MapZon2 painted_zon2(const std::vector<std::pair<std::pair<int, int>, uint8_t>>& points, uint32_t cx, uint32_t cy,
+                         uint8_t seed) {
+    Ex::MapZon2 z = make_zon2({});
+    z.defs[0].layers[1].tiling = 4;
+    for (int k = 0; k < 2; ++k) z.defs[0].layers[1].scaleRange[k] = 1;
+    Ex::Zon2Page p;
+    p.chunk[0] = cx;
+    p.chunk[1] = cy;
+    p.seed = seed;
+    p.flags.resize(1024);
+    for (const auto& [cr, f] : points) p.flags[size_t(cr.second) * 32 + size_t(cr.first)] = f;
+    z.defs[0].pages.push_back(p);
+    return z;
+}
+
+} // namespace
+
+// A painted page is a zone of 32 x 32 raw cells at chunk * 32, after the zoneArray's zones.
+CM_TEST(zones, painted_page_cells) {
+    WorldScene s = make_scene();
+    build_zones(painted_zon2({{{0, 0}, 0x21}, {{31, 0}, 0x21}, {{3, 31}, 0x23}, {{4, 31}, 0x31}}, 5, 2, 77), Ex::MapHavok{}, {}, s);
+    const ZoneScatter& z = s.zones;
+    CHECK_EQ(z.zones.size(), size_t(2));
+    CHECK_EQ(z.paintedPages, 1u);
+    CHECK_EQ(z.paintedPlacements, 4u);
+    if (z.zones.size() != 2) return;
+    CHECK(!z.zones[0].painted);
+    const Zone& P = z.zones[1];
+    CHECK(P.painted);
+    CHECK_EQ(P.defToken, 7u);
+    CHECK_EQ(int(P.seed), 77);
+    const int32_t want[4] = {160, 64, 192, 96};
+    for (int k = 0; k < 4; ++k) CHECK_EQ(P.vertRect[k], want[k]);
+    CHECK_EQ(P.placementCount, 4u);
+    const ZonePlacement* p = &z.placements[P.firstPlacement];
+    CHECK(p[0].c == 160 && p[0].r == 64 && p[0].layer == 1u && p[0].zone == 1u);
+    CHECK(p[1].c == 191 && p[1].r == 64);
+    CHECK(p[2].c == 163 && p[2].r == 95);
+    CHECK_EQ(p[3].layer, UINT32_MAX);        // layer 3 of two
+    CHECK_EQ(z.placementsUnresolved, 1u);
+}
+
+// A page that is not 1024 cells, or is off any map, is left out and said; the good one stays.
+CM_TEST(zones, painted_page_not_whole) {
+    WorldScene s = make_scene();
+    Ex::MapZon2 z = painted_zon2({{{1, 1}, 0x21}}, 0, 0, 1);
+    Ex::Zon2Page small = z.defs[0].pages[0], none = small, far = small;
+    small.flags.resize(1023);
+    none.flags.clear();
+    far.chunk[1] = 0xFFFFFFFFu;
+    for (const Ex::Zon2Page& p : {small, none, far}) z.defs[0].pages.push_back(p);
+    build_zones(z, Ex::MapHavok{}, {}, s);
+    CHECK_EQ(s.zones.paintedPages, 1u);
+    CHECK_EQ(s.zones.paintedPlacements, 1u);
+    CHECK_EQ(zone_warnings_with(s, {"3 painted pages", "left out"}), size_t(1));
+}
+
+// A page draws as a zone with the same cells, seed and width does (0x140cd38d0 calls the zones' own
+// tiling function), and stays on the tiling path when bit 0 is clear.
+CM_TEST(scatter, painted_page_draws_as_a_zone) {
+    std::vector<std::pair<std::pair<int, int>, uint8_t>> cells;
+    for (int i = 0; i < 60; ++i) cells.push_back({{(i * 7) % 32, i / 2}, uint8_t(0x21)});
+    std::sort(cells.begin(), cells.end(), [](const auto& a, const auto& b) {
+        return std::pair(a.first.second, a.first.first) < std::pair(b.first.second, b.first.first);
+    });
+    WorldScene page = make_scene();
+    build_zones(painted_zon2(cells, 1, 3, 41), Ex::MapHavok{}, {}, page);
+
+    Ex::MapZon2 z = painted_zon2({}, 0, 0, 0);
+    z.defs[0].pages.clear();
+    Ex::Zon2Zone& zone = z.zones[0];
+    zone.vertRect[0] = 32; zone.vertRect[1] = 96; zone.vertRect[2] = 64; zone.vertRect[3] = 128;
+    zone.seed = 41;
+    zone.flags = rle_flags(cells, 32);
+    zone.encodeData.resize(32);
+    WorldScene plain = make_scene();
+    build_zones(z, Ex::MapHavok{}, {}, plain);
+
+    WorldScene even = make_scene();
+    for (auto& c : cells) c.second = 0x20;
+    build_zones(painted_zon2(cells, 1, 3, 41), Ex::MapHavok{}, {}, even);
+
+    CHECK_EQ(page.zones.placements.size(), size_t(60));
+    CHECK_EQ(plain.zones.placements.size(), size_t(60));
+    CHECK_EQ(even.zones.placements.size(), size_t(60));
+    size_t total = 0, multi = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        std::vector<ZoneScatterDraw> a, b, c;
+        zone_scatter_exact(page, i, zone_scatter_rule_in_force(), {}, a);
+        zone_scatter_exact(plain, i, zone_scatter_rule_in_force(), {}, b);
+        zone_scatter_exact(even, i, zone_scatter_rule_in_force(), {}, c);
+        CHECK(!a.empty());
+        CHECK_EQ(a.size(), b.size());
+        CHECK_EQ(a.size(), c.size());
+        for (size_t k = 0; k < std::min({a.size(), b.size(), c.size()}); ++k)
+            for (int e = 0; e < 3; ++e) {
+                CHECK_EQ(a[k].pos[e], b[k].pos[e]);
+                CHECK_EQ(a[k].rot[e], b[k].rot[e]);
+                CHECK_EQ(a[k].pos[e], c[k].pos[e]);
+            }
+        total += a.size();
+        multi += a.size() > 1;
+    }
+    CHECK(multi > 0);
+    CHECK_EQ(scatter_instances(page, zone_scatter_rule_in_force()), total);
+    const nlohmann::json j = world_summary(page)["zones"];
+    CHECK_EQ(j["paintedPages"].get<size_t>(), size_t(1));
+    CHECK_EQ(j["paintedPlacements"].get<size_t>(), size_t(60));
+}
+
 // subModel (0x140cbc210): probability 1 always adds a second instance at the same transform; -1 never does.
 CM_TEST(scatter, exact_submodel) {
     WorldScene s = sample_scene(kSamples[2]);

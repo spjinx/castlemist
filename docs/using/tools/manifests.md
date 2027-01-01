@@ -1,6 +1,6 @@
 # Manifests
 
-**Tools > Manifests (the game's load lists)...**
+**Tools > Manifests**
 
 Shows which files the game loads together. The game keeps about 300 lists,
 like `Global`, `Ui`, `Audio` and one for each map.

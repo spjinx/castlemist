@@ -8,6 +8,7 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/ui/frame_pacer.h"
 #include "castlemist/ui/shell_image.h"
 
 #include <algorithm>
@@ -36,6 +37,8 @@ void set_export_enabled(bool enabled) {
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL_ATLAS,
                    modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_VRCHAT_MODEL, modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_PRINT3D, modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_SIMPLE_OBJ, modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
     // Greyed while an Export World (Map) runs: one export at a time.
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_WORLD_MAP,
                    mapReady && !world_export_running() ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
@@ -122,16 +125,64 @@ bool view_moves_by_itself() {
     return g_app->bgfx_view_active ? castlemist::gw2bgfxview::moves_by_itself() : castlemist::render::moves_by_itself();
 }
 
+namespace {
+
+// The next frame of the 3D view on screen, and only while it has something that moves (skeleton
+// playback, scrolling materials, particle and light effects). Repainting otherwise -- with the
+// bind pose or a still clip, effects that are over or paused -- burns a frame on the UI thread
+// and makes dragging and list selection feel unresponsive.
+void anim_tick() {
+    if (g_app == nullptr) return stop_anim_timer();
+    sync_anim_timer();
+    if (!anim_timer_on()) return;
+    InvalidateRect(g_app->bgfx_view_active ? g_app->hwnd_model_bgfx : g_app->hwnd_model, nullptr, FALSE);
+    // The scrub bar follows playback on whichever surface is shown.
+    if (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()) update_anim_seek_ui(false);
+}
+
+FrameTicker& anim_ticker() {
+    static auto* ticker = new FrameTicker(anim_tick);   // outlives the window, never the thread's last message
+    return *ticker;
+}
+
+// Clips in a row (render::ClipRun) go on in the view on screen alone. The other view, the clip chooser and
+// Play follow it here, and once more when the row is over.
+void follow_clip_run() {
+    namespace r = castlemist::render;
+    namespace gv = castlemist::gw2bgfxview;
+    static bool followed = false;
+    const bool game = g_app->bgfx_view_active && gv::has_model();
+    const bool on = game ? gv::clip_run().on() : r::clip_run().on();
+    if (!on && !followed) return;
+    const bool over = !on;
+    followed = on;
+    const int clip = game ? gv::current_animation() : r::current_animation();
+    if (over || r::current_animation() != gv::current_animation()) {
+        if (game) carry_anim_from_bgfx();
+        else carry_anim_to_bgfx();
+    }
+    if (SendMessageW(g_app->hwnd_anim_combo, CB_GETCURSEL, 0, 0) != clip + 1)
+        SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, static_cast<WPARAM>(clip + 1), 0);
+    const bool playing = game ? gv::is_playing() : r::is_playing();
+    if ((SendMessageW(g_app->hwnd_anim_play, BM_GETCHECK, 0, 0) == BST_CHECKED) != playing)
+        SendMessageW(g_app->hwnd_anim_play, BM_SETCHECK, playing ? BST_CHECKED : BST_UNCHECKED, 0);
+    update_anim_seek_ui(false);
+}
+
+} // namespace
+
 void sync_anim_timer() {
     if (g_app == nullptr || g_app->hwnd_main == nullptr) return;
+    follow_clip_run();
     follow_model_sounds();
     // Only the surface on screen counts: the other paints nothing.
-    const bool moving = view_moves_by_itself();
-    if (moving == g_app->anim_timer_on) return;   // SetTimer again would start its 16 ms over
-    g_app->anim_timer_on = moving;
-    if (moving) SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);   // ~60 fps
-    else KillTimer(g_app->hwnd_main, TIMER_ANIM);
+    const HWND surface = g_app->bgfx_view_active ? g_app->hwnd_model_bgfx : g_app->hwnd_model;
+    anim_ticker().run_while(surface, view_moves_by_itself());
 }
+
+void stop_anim_timer() { anim_ticker().stop(); }
+
+bool anim_timer_on() { return anim_ticker().running(); }
 
 void update_anim_seek_ui(bool reset) {
     if (g_app == nullptr || g_app->hwnd_anim_seek == nullptr) return;
@@ -160,17 +211,22 @@ void carry_anim_to_bgfx() {
     namespace gv = castlemist::gw2bgfxview;
     if (!gv::has_model()) return;
     const int clip = r::current_animation();
-    gv::set_animation(clip);   // -1 when this view could not decode that clip
+    if (r::clip_run().on()) gv::play_clip_run(r::clip_run());
+    else gv::set_animation(clip);   // -1 when this view could not decode that clip
     if (clip >= 0 && gv::current_animation() == clip) gv::set_anim_time(r::anim_time());
     gv::set_playing(r::is_playing());
     gv::set_playback_speed(r::playback_speed());
     shell::carry_parts_to_game_view();
+    shell::carry_pose_to_game_view();
 }
 
 void carry_anim_from_bgfx() {
     namespace r = castlemist::render;
     namespace gv = castlemist::gw2bgfxview;
     if (!gv::has_model()) return;
+    // Clips in a row may have gone on to the next one there.
+    if (gv::clip_run().on()) r::play_clip_run(gv::clip_run());
+    else if (gv::current_animation() >= 0 && r::clip_run().on()) r::set_animation(gv::current_animation());
     const int clip = r::current_animation();
     if (clip >= 0 && gv::current_animation() == clip) r::set_anim_time(gv::anim_time());
     r::set_playing(gv::is_playing());   // re-anchors the clock: hidden, it was not ticking
@@ -183,6 +239,7 @@ void home_main_view() {
 }
 
 void reset_model_view() {
+    shell::end_portrait();
     // Reset whichever surface is actually on screen.
     if (g_app != nullptr && g_app->bgfx_view_active) {
         castlemist::gw2bgfxview::reset_view();

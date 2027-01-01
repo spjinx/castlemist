@@ -125,6 +125,28 @@ CM_TEST(world_decals_view, draws_on_the_ground) {
     v.add_textures({red()});
     v.render(cam);
     CHECK_EQ(v.stats().decals, 1);
+    CHECK_FALSE(v.animating());
+    // One that slides half its picture a second: left red, right black.
+    cw::WorldScene s = decal_scene();
+    s.extras.decalLooks[0].motion.colour = true;
+    s.extras.decalLooks[0].motion.slide[0] = 0.5f;
+    auto half = std::make_shared<CappedTexture>(*red());
+    for (int k = 0; k < 16; ++k)
+        if (k % 4 >= 2) half->mips[0][static_cast<size_t>(k) * 4] = 0;
+    v.set_world(s);
+    v.add_textures({half});
+    int left[2][3], right[2][3];
+    for (int k = 0; k < 2; ++k) {
+        v.set_time(k);
+        v.render(cam);
+        CHECK(pixel(v, W, H, W / 2 - 12, H / 2, left[k]));
+        CHECK(pixel(v, W, H, W / 2 + 12, H / 2, right[k]));
+    }
+    CHECK(v.animating());
+    CHECK((left[0][0] > 200) != (right[0][0] > 200));
+    CHECK((left[0][0] > 200) == (right[1][0] > 200) && (left[1][0] > 200) == (right[0][0] > 200));
+    v.set_world(decal_scene());
+    v.add_textures({red()});
     // Not without the ground it lies on, and not in the plain shape view.
     v.set_layer(WorldLayer::Terrain, false);
     v.render(cam);

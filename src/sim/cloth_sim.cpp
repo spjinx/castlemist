@@ -283,7 +283,8 @@ void ClothSim::writeBackProxy()
     const std::vector<glm::vec3>& pos = m_cloth.positions();
     const std::vector<glm::vec3>& nrm = m_cloth.normals();
     for (size_t i = 0; i < m_proxy.size() && i < pos.size(); ++i) {
-        m_proxy[i].px = pos[i].x; m_proxy[i].py = pos[i].y; m_proxy[i].pz = pos[i].z;
+        const glm::vec3 p = m_cloth.shown(i);
+        m_proxy[i].px = p.x; m_proxy[i].py = p.y; m_proxy[i].pz = p.z;
         if (i < nrm.size()) { m_proxy[i].nx = nrm[i].x; m_proxy[i].ny = nrm[i].y; m_proxy[i].nz = nrm[i].z; }
     }
 }
@@ -311,14 +312,14 @@ void ClothSim::update(float dt, const float windWorld[3])
 void ClothSim::writeBack(std::vector<GVertex>& verts) const
 {
     if (!m_active) return;
-    const std::vector<glm::vec3>& pos = m_cloth.positions();
     const std::vector<glm::vec3>& nrm = m_cloth.normals();
     const uint32_t n = (uint32_t)m_toMesh.size();
     for (uint32_t ni = 0; ni < n; ++ni) {
         uint32_t mi = m_toMesh[ni];
         if (mi >= verts.size()) continue;
         GVertex& v = verts[mi];
-        v.px = pos[ni].x; v.py = pos[ni].y; v.pz = pos[ni].z;
+        const glm::vec3 p = m_cloth.shown(ni);
+        v.px = p.x; v.py = p.y; v.pz = p.z;
         if (ni < nrm.size()) { v.nx = nrm[ni].x; v.ny = nrm[ni].y; v.nz = nrm[ni].z; }
     }
 }

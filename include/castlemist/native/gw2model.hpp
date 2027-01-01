@@ -12,6 +12,8 @@
 //                   ModelMaterialDataV*.textures[] -> ModelTextureDataV*.filename
 //
 // The FVF bitmask decode follows GW2_Vertex_FVF_Notes.md (GrFvf).
+//
+// The types it fills are in gw2model_types.hpp: include that one where no file is read.
 #ifndef GW2MODEL_HPP
 #define GW2MODEL_HPP
 
@@ -25,6 +27,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -34,1523 +37,14 @@
 
 #include "castlemist/core/tangent_frame.h"
 #include "castlemist/native/amat_shader_stage.h"
+#include "castlemist/native/bone_offset.hpp"
 #include "castlemist/native/dxbc_ir.hpp"
+#include "castlemist/native/gw2_reverb.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::model {
 
 using nlohmann::json;
-
-/// @brief GrFvf bits Extractor::decodeVertices has no decoder for and declines (no vertices, one
-///        stderr line): 24 (+48 B), 25 (+4 B) and 29 (+12 B) by the client's DDI stride, whose place in
-///        the vertex is unknown, and the undocumented 30-31. Bits 26 and 28 are declined separately.
-///        docs/research/vertex-fvf.md §4.3 and §8 (the census).
-inline constexpr uint32_t kFvfBitsWithoutDecoder = 0x01000000u | 0x02000000u | 0x20000000u | 0xC0000000u;
-
-struct Vertex {
-    float px, py, pz;         // offset 0
-    float nx, ny, nz;         // 12
-    float tx, ty, tz; // tangent from float3 or packed frame          // 24
-    float bx, by, bz; // bitangent from float3 or packed frame        // 36
-    float u, v;               // 48  UV0 (TEXCOORD0) — kept named for gw2viewer
-    float uv[7][2];           // 56  UV1..UV7 (TEXCOORD1..7); channel c>=1 -> uv[c-1]
-    // GrFvf supports 8 UV channels (bits 8-15); absent channels copy UV0.
-    uint8_t boneIdx[4] = {0, 0, 0, 0};   // BlendIndices (FVF 0x4): index into Mesh.boneBindings
-    float   boneWt[4] = {1, 0, 0, 0};    // BlendWeights (FVF 0x2): normalized [0,1]
-    uint8_t color[4] = {255, 255, 255, 255}; // Color (FVF 0x10), RGBA (stored BGRA)
-};
-
-/// @brief One ModelMeshMorphTargetV*: a blend shape as the file stores it, the moved
-///        vertices only. V47+ keep {word index, float3 vector} records and a token64
-///        "mesh"; V17..V46 keep separate index and vector arrays (V18+ with a "meshName"
-///        string). Both are read into the same lists.
-struct MorphTargetRaw {
-    struct Vert {
-        uint32_t index = 0;            // into the mesh's vertices
-        float v[3] = {0, 0, 0};
-    };
-    uint64_t token = 0;                // "mesh" (token64), V47+
-    std::string name;                  // "meshName", V18..V46
-    std::vector<Vert> positions, normals;
-    uint32_t dropped = 0;              // records left out: index past the mesh, or not a finite number
-};
-
-struct Mesh {
-    uint32_t fvf = 0;
-    uint32_t vertexCount = 0;
-    uint32_t materialIndex = 0;
-    // ModelMeshDataV66.flags. Bit 2 (0x4) is set on every mesh named "lod" (token 0x11EC)
-    // measured (2026-10-21, 10 Mists models): a low-detail stand-in covering the model's
-    // bounds, textured from a shared atlas -- see extract/model_lod_view.h kMeshFlagLodProxy.
-    uint32_t flags = 0;
-    bool hasTangents = false;
-    std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;         // LOD0 (full detail) index buffer
-    // Additional lower-detail LOD index buffers (LOD1, LOD2, ...), each indexing
-    // the SAME `vertices`. Empty when the mesh has no extra LODs. GW2 stores these
-    // in ModelMeshGeometryV1.lods[]; LOD0 is `indices` above.
-    std::vector<std::vector<uint32_t>> lods;
-    float minB[3] = {0, 0, 0}, maxB[3] = {0, 0, 0};
-    // Per-mesh bone binding table: a vertex's BlendIndices index into this, and
-    // each entry is a token64 identifying a skeleton bone (matched by name hash).
-    std::vector<uint64_t> boneBindings;
-    std::vector<int> boneBindingSkelIndex; // boneBindings[k] -> skeleton bone index (-1 = unresolved)
-    bool hasSkin = false;                 // FVF carries blend weights + indices
-    bool hasColor = false;                // FVF carries a vertex colour (0x10)
-
-    // ModelMeshDataV66.meshName (token64, decoded via detokenizeName64 below)
-    // and .materialName (a real char_ptr C string) -- an artist-authored label
-    // per submesh/material, e.g. "hull_plank_04". spjinx/t3d's exporter prefers
-    // materialName over any numeric fallback for its glTF material names
-    // (RenderUtils.ts: `finalMaterial.name = rawMesh.materialName || ...`).
-    // Both are frequently empty/zero on real models (not every mesh is named),
-    // in which case the caller falls back to a numeric identifier.
-    std::string meshName;      // decoded from the token64, letters only (see detokenizeName64)
-    // The same token as the engine prints it (labelName64): "rig  shield01" where meshName is
-    // "rig". For display and the name guesses only; meshName stays the glTF node name.
-    std::string meshLabel;
-    std::string materialName;  // read directly, whatever the file stores
-    // ModelMeshDataV34+.visBone (token64, the tokenizeBoneName packing): the bone whose clip
-    // visibility keys (AnimClip::visTracks) show and hide this mesh, e.g. 84108's "good" /
-    // "demolish" sets (2026-10-25). 0 when absent.
-    uint64_t visBone = 0;
-    uint64_t meshToken = 0;    // meshName as stored (token64); bindingToken reads it
-    int sourceIndex = -1;      // its place in GEOM.meshes; a mesh that does not parse leaves a gap
-    std::vector<MorphTargetRaw> morphTargets;  // ModelMeshDataV*.morphTargets
-};
-
-/// @brief The bone token of @p mesh 's binding @p slot, as stored, or the one a rigid detail
-///        takes from the piece around it.
-///
-/// A small rigid mesh can store a null binding though the prop it sits on is animated: the food
-/// (TraySnack / TraySnck) on the Tray of 17582 and 17576, which stayed in the air while the tray
-/// moved. It takes the binding of a rigid mesh that is bound to a bone of its own name, whose
-/// name starts the detail's name, which shares its material and whose bounds hold it. No such
-/// mesh, or two that disagree: null, as stored. Works on Mesh and GeosetRaw.
-/// After upstream castlemist 2551388 (Ridwan Hidayatullah, MIT).
-template <class M>
-uint64_t bindingToken(const M& mesh, size_t slot, const std::vector<M>& meshes) {
-    constexpr uint32_t kSkinned = 0x6, kStandIn = 0x5;   // fvf weights | group; flags: a LOD stand-in
-    const uint64_t token = mesh.boneBindings[slot];
-    if (token || mesh.boneBindings.size() != 1 || (mesh.fvf & kSkinned) || !mesh.meshToken) return token;
-    uint64_t parent = 0;
-    for (const M& other : meshes) {
-        const uint64_t name = other.meshToken;
-        if (!name || name >> 60 || name == mesh.meshToken || (other.flags & kStandIn) || (other.fvf & kSkinned) ||
-            other.materialIndex != mesh.materialIndex || other.boneBindings.size() != 1 || other.boneBindings[0] != name)
-            continue;
-        uint64_t mask = 31;   // five bits a letter, the first one lowest
-        while (mask < name) mask = (mask << 5) | 31;
-        if ((mesh.meshToken & mask) != name) continue;
-        bool inside = true;
-        for (int k = 0; k < 3; ++k) inside = inside && other.minB[k] <= mesh.minB[k] && mesh.maxB[k] <= other.maxB[k];
-        if (!inside) continue;
-        if (parent && parent != name) return 0;
-        parent = name;
-    }
-    return parent;
-}
-
-// GW2 bone-name -> token64 (reverse of engine sub_140E3B5E0, ModelBones.cpp).
-// The engine tokenizes a bone name by 5-bit-packing its letters (a-z/A-Z -> 1..26,
-// LSB-first, up to 12 chars) and, if the name ends in two decimal digits, storing
-// that number in the top nibble (bits 60-63). The "bone:" display prefix is
-// stripped first. Verified: matches every boneBindings entry on real models.
-inline uint64_t tokenizeBoneName(const std::string& name) {
-    const char* s = name.c_str();
-    size_t n = name.size();
-    // Strip the namespace prefix up to and including the LAST ':' and tokenize only
-    // the leaf. GW2 bone names are namespaced ("bone:COG", "Rig1:bone:BCOG" for a
-    // merged multi-rig model, "ignore:FK_LowTeeth"/"actionpoint:MountA" for facial /
-    // helper bones); the engine keys on the leaf, and only the leaf is unique. A prior
-    // "strip up to last 'bone:'" left non-"bone:" namespaces mis-tokenized: their long
-    // prefixes overflowed the 12-char/60-bit pack and COLLIDED (e.g. "ignore:FK_LowTeeth"
-    // aliased "ignore:FK_LowlidR"), so a mesh vertex bound to the jaw/teeth bone resolved
-    // to the wrong bone and the mouth geometry skinned onto the body. Verified: fileId
-    // 1762011 (springer) 88/101 -> 101/101 bindings resolve with 0 collisions; fileId
-    // 904350 (Marjory & Kasmeer) 200/203 -> 203/203, 0 collisions. Unprefixed names
-    // (rfind == npos) are unchanged.
-    if (size_t p = name.rfind(':'); p != std::string::npos) { s += p + 1; n -= p + 1; }
-    size_t end = n;
-    uint64_t top = 0;
-    if (n >= 2) {
-        unsigned char last = (unsigned char)s[n - 1], sec = (unsigned char)s[n - 2];
-        if (last >= '0' && last <= '9' && sec >= '0' && sec <= '9') {
-            end = n - 2;
-            top = ((uint64_t)last + 10ull * (uint64_t)sec) & 0xFull; // engine's v6<<60 keeps low nibble
-        }
-    }
-    uint64_t tok = top << 60;
-    int i = 0;
-    for (size_t k = 0; k < end && i < 60; ++k, i += 5) {
-        unsigned char c = (unsigned char)s[k];
-        uint64_t val = (c >= 'a' && c <= 'z') ? (c - 96) : (c >= 'A' && c <= 'Z') ? (c - 64) : 0;
-        tok |= val << i;
-    }
-    return tok;
-}
-
-/// @brief Inverse of ::tokenizeBoneName, for any token64 built the same way --
-///        used on `ModelMeshDataV66.meshName` (see the Mesh::meshName doc
-///        comment), which is the same field family (token64, alongside
-///        `visBone` and `boneBindings[]`) and almost certainly the same
-///        engine-wide name-packing scheme, not the unrelated base-23
-///        ::decodeToken23 used for short shader-constant names.
-///
-/// Lossy in one respect the forward direction is too: a-z and A-Z pack to the
-/// same 1..26 codes, so the original capitalization never round-trips and
-/// this always returns lowercase. The two-digit numeric suffix (top nibble)
-/// is lossier still -- `tokenizeBoneName` folds it through `(last + 10*sec) &
-/// 0xF`, a many-to-one hash of the two ASCII digit bytes into 4 bits, which
-/// has no unique inverse -- so it is not reconstructed here at all; a name
-/// like "Wing01" decodes back as "wing" with the suffix silently dropped.
-/// Empty for a zero token (GW2's own "unnamed" convention).
-///
-/// It also stops at the first 0 group, which the encoder writes for any
-/// non-letter, so "mod2x" comes back as "mod". Texture roles, the sound and
-/// effect exports and the glTF node names rely on that result; labels people
-/// read use ::labelName64, which keeps the rest.
-inline std::string detokenizeName64(uint64_t tok) {
-    std::string out;
-    for (int i = 0; i < 60; i += 5) {
-        uint64_t val = (tok >> i) & 0x1Full;
-        if (val == 0) break; // encoder never writes 0 for a real character; 0 = end of name
-        if (val <= 26) out.push_back(static_cast<char>('a' + val - 1));
-    }
-    return out;
-}
-
-/// @brief A token64 as the engine prints it, for labels people read: the
-///        whole name, where ::detokenizeName64 stops at the first 0 group.
-///
-/// Token_Decode64 (tools/gw2_ida_symbols.json, 0x140e46e50) maps 1..26 to
-/// 'a'..'z' and 0 to a space, and prints the top nibble as two decimal digits.
-/// The encoder writes 0 for any non-letter (::tokenizeBoneName), so a 0 group
-/// marks a lost character ("mod2x" is stored as "mod", 0, "x") and the name
-/// goes on after it. Here each 0 group is one space, trailing spaces (the
-/// padding of a short name) are stripped, and a nonzero top nibble is
-/// appended as "01".."15". Groups 27..31 never occur in the archive (GV2
-/// census) and are skipped, as ::detokenizeName64 skips them. So
-/// ::detokenizeName64's result is always this one's up to its first space,
-/// without the digits.
-///
-///   0x1011854A26001D32 -> "rig  shield01"  (detokenizeName64: "rig")
-///   0x0905032148E0C840 -> " brandedchar"   (detokenizeName64: "")
-///
-/// Display and the name guesses only. detokenizeName64 stays the key that
-/// texture roles, the sound and effect exports and the exported glTF node
-/// names compare and write (GV3 item 3): about 532k texture-slot comparisons
-/// depend on its cut-off result ("diffuse", not "diffuse tex").
-inline std::string labelName64(uint64_t tok) {
-    std::string out;
-    for (int i = 0; i < 60; i += 5) {
-        const uint64_t val = (tok >> i) & 0x1Full;
-        if (val == 0) out.push_back(' ');
-        else if (val <= 26) out.push_back(static_cast<char>('a' + val - 1));
-    }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    if (const unsigned top = static_cast<unsigned>(tok >> 60)) {
-        out.push_back(static_cast<char>('0' + top / 10));
-        out.push_back(static_cast<char>('0' + top % 10));
-    }
-    return out;
-}
-
-struct MatTexture {
-    uint32_t fileId = 0;    // decoded texture reference
-    uint64_t token = 0;     // sampler token (binds to the shader's AmatSamplerConstant)
-    uint32_t flags = 0;     // textureFlags
-    uint8_t  uvIndex = 0;   // uvPSInputIndex (which UV channel)
-    uint8_t  uvAnimId = 0;  // uvAnimId: the clips' uvAnimData entry that moves this texture's UVs
-    // blitId (token64 name, "propmata".."propmatf" on map props, 0 = not replaceable): a map placement's
-    // blitTextures[] swaps this texture (2026-11-10, Comosus Isle's rock tops; see MapProp::blit)
-    uint64_t blitId = 0;
-};
-struct MatConstant {
-    uint32_t name = 0;      // token32 hash of the constant name
-    float    value[4] = {0, 0, 0, 0};
-};
-// One `matConstLinks` entry (ModelMatConstLinkV*), as stored: the constant
-// `constantToken` (a MatConstant name) is linked to `linkToken`, which names what
-// drives it at runtime (map 506583's vortex links every constant it has).
-struct MatConstLink {
-    uint64_t linkToken = 0;
-    uint32_t constantToken = 0;
-};
-// One `texTransforms` entry of a MODL material (ModelMaterialTexTransformV*),
-// as stored; a field the version lacks stays 0 (V45-V62 have `random` where
-// V63+ have `flags`, and V45-V63 have no scrollFreq..rotate). Static per-UV-set
-// animation: docs/research/gw2-world-materials.md §4 (how it reaches the shader
-// is UNPROVEN).
-struct MatTexTransform {
-    uint32_t flags = 0;
-    uint8_t  uvIndex = 0, columns = 0, rows = 0;
-    uint16_t count = 0;
-    float    fps = 0;
-    float    scroll[2] = {0, 0}, scrollFreq[2] = {0, 0}, scale[2] = {0, 0}, scaleFreq[2] = {0, 0};
-    float    rotate = 0, rotate2 = 0;  // the template names two fields `rotate`: first, second
-};
-struct Material {
-    uint32_t index = 0;
-    // The material's own token64 -- the key the engine matches against
-    // AmatEffectV1::token to choose which shader in the AMAT draws this material
-    // (sub_140BFAD20, passed as `materialToken64` from the draw object at +64).
-    // Without it, effect selection has to guess from shader content.
-    uint64_t token = 0;
-    uint32_t materialId = 0;    // selects the built-in shader (0..57) or 58=custom
-    uint32_t materialFile = 0;  // fileId of the material's .amat/GRMT file (0 if none)
-    uint32_t materialFlags = 0;
-    uint32_t sortOrder = 0;     // draw/render order
-    uint32_t sortLayer = 0;     // transparent/sort hint
-    std::vector<MatTexture> textures;
-    std::vector<MatConstant> constants;
-    std::vector<MatConstLink> constLinks;        // matConstLinks[], stored order
-    std::vector<MatTexTransform> texTransforms;  // texTransforms[], stored order
-    // convenience: just the fileIds, file order
-    std::vector<uint32_t> textureFileIds() const {
-        std::vector<uint32_t> v; for (auto& t : textures) v.push_back(t.fileId); return v;
-    }
-};
-
-// --- skeleton (bind pose) ---
-// One rig bone. Bind-pose joint origin in model space (worldPos) is what the
-// viewer draws; localPos/localQuat/scaleShear + parent are kept so an animation
-// system can later re-pose the hierarchy per frame.
-struct Bone {
-    std::string name;
-    int32_t parent = -1;                                  // index into bones[]; <0 or out-of-range = root
-    float localPos[3] = {0, 0, 0};                        // LocalTransform.Position
-    float localQuat[4] = {0, 0, 0, 1};                    // LocalTransform.Orientation (x,y,z,w)
-    float scaleShear[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};    // LocalTransform.ScaleShear (row-major 3x3)
-    float invWorld[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; // InverseWorld4x4 (bind, model->bone), row-major
-    float worldPos[3] = {0, 0, 0};                        // bind-pose joint origin in model space
-};
-// Nearly half of the models have one root bone, "Invalid", whose LocalTransform is all zero while
-// its InverseWorld is a plain shift. Used as it is, a zero scale folds the whole mesh into one
-// point. Such a transform is "not set": the bone rests where InverseWorld puts it (worldPos).
-inline void fillUnsetTransform(Bone& b) {
-    for (float v : b.localQuat) if (v != 0) return;
-    for (float v : b.scaleShear) if (v != 0) return;
-    b.localQuat[3] = 1;
-    b.scaleShear[0] = b.scaleShear[4] = b.scaleShear[8] = 1;
-    if (b.parent < 0) for (int k = 0; k < 3; ++k) b.localPos[k] = b.worldPos[k];
-}
-struct Skeleton {
-    bool present = false;
-    int fileVersion = -1;             // ModelFileSkeletonV0/V1 chunk version (0 or 1)
-    std::string skelDataType;         // resolved ModelSkeletonDataV* type key
-    uint32_t externalRef = 0;         // fileId of a referenced external skeleton (0 = inline)
-    std::vector<Bone> bones;
-};
-
-// --- embedded animation bank (MODL ANIM chunk) ---
-// The actual keyframe curves are Granny-compressed (not decoded here); we expose
-// the chunk version and the per-clip token so a UI can list/select clips and a
-// future decoder can fill in the curves.
-struct AnimClip {
-    uint64_t token = 0;               // token64 name hash of the clip
-    float moveSpeed = 0;              // ModelAnimationData.moveSpeed (if present)
-    // Raw serialized Granny animation blob (self-relative pointers unresolved)
-    // + the pointer-fixup table. Decoded lazily by the granny reader.
-    std::vector<uint8_t> rawGranny;
-    std::vector<uint32_t> fixups;     // byte offsets into rawGranny holding pointers
-    size_t grannyFileOffset = 0;      // absolute offset of rawGranny[0] within the packfile
-    int ptrSize = 4;                  // blob pointer width (4=32-bit packfile, 8=64-bit)
-    uint32_t bankFileId = 0;          // 0 = this file's own bank; else the imported file it came from
-    // ModelAnimationData.animLod (ModelAnimationLodV25): `fileFull` names an
-    // animation-only file holding the full-quality clip, streamed in by the
-    // client. Imported banks keep no inline `data` at all, only this, so their
-    // clips are empty until resolveAnimImports loads the file. `lodOnly`: the
-    // blob above is animLod.data (the reduced clip) standing in until then.
-    uint32_t lodFileId = 0;
-    bool lodOnly = false;
-    // ModelAnimationData.visTrackData: per bone, the clip times (seconds) its
-    // visibility toggles at. GW2 switches a bone's particle clouds with it
-    // (GrCloud: an emitter spawns while its bone is visible; a burst emitter
-    // fires on each hidden -> visible change). castlemist's reading of the keys,
-    // from the data (an "on" clip keys nothing, an "off" clip keys 0 alone):
-    // visible at the start, each key toggles.
-    struct VisTrack { uint64_t bone = 0; std::vector<float> keys; };
-    std::vector<VisTrack> visTracks;
-    // ModelAnimationData.matConstAnim (ModelMatConstAnimV25), as stored: the
-    // material constant `constToken` of material `materialId` follows the granny
-    // vector track (trackGroupIndex, vectorTrackIndex) of this clip; initialValue
-    // is its value before the clip runs.
-    struct MatConstAnim {
-        uint32_t materialId = 0, constToken = 0, trackGroup = 0, vectorTrack = 0;
-        float initial[4] = {0, 0, 0, 0};
-    };
-    std::vector<MatConstAnim> matConstAnims;
-    // ModelAnimationData cloudAnim / lightAnimData / streakAnim (per anchor) / lightningAnim /
-    // windAnimData: each ModelTrackTypeData follows the granny vector track (trackGroup,
-    // vectorTrack) from `initial`; `type` is as stored (what it drives: research note).
-    struct EffectTrack {
-        uint8_t target = 0;   // 0 cloud, 1 light, 2 streak anchor, 3 lightning, 4 wind
-        uint64_t bone = 0;    // the anim entry's bone (the anchor's, for streaks)
-        uint8_t type = 0;
-        uint32_t trackGroup = 0, vectorTrack = 0;
-        float initial[4] = {0, 0, 0, 0};
-    };
-    std::vector<EffectTrack> effectTracks;
-    // ModelAnimationData.uvAnimData, as stored: each uvTransformData of entry
-    // `uvAnimId` (the MatTexture::uvAnimId of the textures it moves) follows the
-    // granny vector track (trackGroupIndex, vectorTrackIndex), initialValue before
-    // the clip runs. `type` 4 is a V translation by initial[0] (castlemist's
-    // reading: haunted door 499261's vines, on the texture's bottom half, show at
-    // -0.5 in Open / Close and hide at 0 in zeropose; UNPROVEN for other types).
-    struct UvAnim {
-        uint32_t uvAnimId = 0, type = 0, trackGroup = 0, vectorTrack = 0;
-        float initial[4] = {0, 0, 0, 0};
-    };
-    std::vector<UvAnim> uvAnims;
-};
-
-// One entry of ModelFileAnimationBank.imports -- the geometry<->animation link.
-// A character/weapon MODL ships GEOM plus at most a couple of local clips and
-// names the animation-only .modl files holding the rest of its locomotion here.
-// That is why some MODLs are "geometry only" and others "animation only": same
-// container, different chunks, joined by this array.
-//
-// Engine side (Gw2-64.exe): Model_CreateAnimationBanksFromImports @0x140CDB750
-// walks it and calls Model_AddAnimationBank @0x140CDA760 per entry, which loads
-// `filename` as another ModelFile and chains it onto the model's
-// m_animationBanks list. Clip lookup then walks that chain, root bank first
-// (ModelAnimBank_FindAnimation @0x140D327A0).
-struct AnimImportSequence {
-    uint64_t token = 0;   // token64 clip name the import declares
-    float duration = 0;   // seconds; 0 on <=V24, whose imports list bare tokens
-};
-struct AnimImport {
-    uint32_t fileId = 0;                        // MODL fileId of the animation-only file
-    std::vector<AnimImportSequence> sequences;  // clips it is declared to provide
-};
-
-struct AnimInfo {
-    bool present = false;
-    uint16_t chunkVersion = 0;        // ANIM chunk version (selects the format variant)
-    std::string typeKey;              // resolved ModelFileAnimation*/Bank* type key
-    // Clips readable from this file alone. resolveAnimImports() appends the
-    // imported banks' clips here, each tagged with its AnimClip::bankFileId.
-    std::vector<AnimClip> clips;
-    std::vector<AnimImport> imports;  // external banks, unresolved (fileId only)
-    uint32_t modelReference = 0;      // BankV19..V21 only: the model this anim file animates
-};
-
-// --- particle / effect system (MODL cloudData + lightData) ---
-// GW2 bakes runtime visual effects into the model file: particle clouds
-// (fire/spark/smoke/infusion shimmer), effect lights (glow), streaks and
-// lightning. These run on their own timers, so they animate even on an idle,
-// un-posed model. Parsed straight from ModelFileData.cloudData/lightData.
-//
-// KEY (reverse-engineered from GrCloud.cpp, sub_140ACA4B0 / sub_140AC5A40):
-//  * every emitter float2 is a {base, span} range, sampled as base + rand01()*span
-//    (engine helper sub_140E12DE0: r.x + rand()*r.y), NOT {min,max}.
-//  * velocity[4]/acceleration[4] = (dirX, dirY, dirZ, magnitude) each {base,span};
-//    direction is normalized then scaled by magnitude.
-//  * colorBegin/colorEnd = {min RGBA, max RGBA} (GrCloud.cpp loads them as base = min, span = max - min);
-//    the single-colour layout (V<=66) is min = max.
-//  * spawnShape: 0 cylinder, 1 disc, 2 line, 3 box, 4/5 mesh-surface, 6 point.
-struct ParticleFlipbook {
-    bool present = false;
-    uint8_t columns = 1, count = 1, rows = 1, start = 0;
-    float fps = 0;
-};
-struct ParticleEmitter {
-    // spawning
-    float spawnPeriod = 0, spawnProbability = 1;
-    float spawnGroupSize[2] = {1, 0};   // {base, span}
-    float spawnRadius[2] = {0, 0};
-    uint8_t spawnShape = 6;
-    float lifetime[2] = {1, 0};
-    // motion (each row = {base, span})
-    float velocity[4][2] = {};          // dirX, dirY, dirZ, speed
-    float acceleration[4][2] = {};      // dirX, dirY, dirZ, magnitude
-    float drag = 0;
-    // color
-    float colorBegin[2][4] = {};        // {min rgba, max rgba}; min = max on the old float4 layout
-    float colorEnd[2][4] = {};
-    float colorPeriod = 0;              // in life fractions (0x140ad3a30: colour ping-pongs every period)
-    float colorFalloff[2] = {0, 0};
-    float offset = 0;                   // sprite moved along the camera ray, world units (0x140ad11b0)
-    // wind: sand/dust/leaves blown by the environment wind. windInfluence (byte)
-    // scales how strongly the global wind pushes the particle; spawnWindSpeed
-    // {base,span} is an initial wind-aligned kick, spawnWindEmit a spawn bias.
-    float spawnWindEmit[2] = {0, 0}, spawnWindSpeed[2] = {0, 0};
-    uint8_t windInfluence = 0;
-    // lifetime curves: keys (t in [0,1], value); empty -> use preset / linear
-    std::vector<std::pair<float, float>> opacityCurve;
-    std::vector<std::pair<float, float>> scaleCurve;
-    uint32_t opacityCurvePreset = 0, scaleCurvePreset = 0;
-    uint32_t emitterFlags = 0, flags = 0;
-    uint64_t bone = 0;                   // attachment bone (token64), 0 = model origin
-    float transform[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0}; // ModelMatrix43 (3 rows of float4)
-    bool hasTransform = false;
-    // plane (billboard) emitter
-    bool hasPlane = false;
-    uint8_t alignmentType = 0;
-    float alignmentDir[3] = {0, 0, 1};
-    float rotationInitial[2] = {0, 0}, rotationChange[2] = {0, 0}, rotationDrag = 0;
-    float scaleInitial[2][2] = {{1,0},{1,0}}; // 2 axes, each {base, span}
-    float scaleChange[2][2] = {};
-    float texCoordRect[4] = {0, 0, 1, 1};
-    ParticleFlipbook flipbook;
-    // mesh emitter
-    bool hasMesh = false;
-    uint32_t meshFileId = 0;
-    // V70 fields, as stored ({min, max} pairs); hasV70Extras = the version has them
-    float accelerationDistRange[2] = {0, 0}, accelerationDistSpeed[2] = {0, 0};
-    float velocityDistRange[2] = {0, 0}, velocityDistSpeed[2] = {0, 0};
-    float velocityInherit[2] = {0, 0};
-    uint32_t affinity = 0;
-    bool hasV70Extras = false;
-    // MeshEmitterSettingsV*, whole; present = the pointer is set (hasMesh / meshFileId mirror it)
-    struct MeshEmitter {
-        bool present = false;
-        uint32_t fileId = 0, alignment = 0;
-        float bankThreshold = 0, bankScale = 0, obstacleRadius = 0;
-        float rotation[3][2] = {}, rotationDrag[3] = {}, scaleChange[3][2] = {}, scaleInitial[3][2] = {}, spin[3][2] = {};
-    } mesh;
-};
-struct ParticleCloud {
-    uint32_t materialIndex = 0, flags = 0, fvf = 0;
-    uint64_t bone = 0;
-    float acceleration[3] = {0, 0, 0};  // external/gravity accel on the whole cloud
-    float velocity[3] = {0, 0, 0};
-    float drag = 0;
-    std::vector<uint32_t> emitterIndices; // -> indices into CloudSystem.emitters
-    std::vector<uint32_t> obstacleIndices; // -> indices into CloudSystem.obstacles
-};
-// MODL streakData (ModelStreakDataV*): a streak is a ribbon through its anchors.
-struct StreakAnchor {
-    uint64_t bone = 0;
-    uint32_t colorStart = 0, colorEnd = 0;   // packed colours, as stored
-    float falloff = 0, lifetime = 0, texV = 0;
-    uint32_t flags = 0;
-};
-struct Streak {
-    uint64_t bone = 0;
-    float acceleration[3] = {0, 0, 0}, velocity[3] = {0, 0, 0};
-    std::vector<uint32_t> anchorIndices;     // -> CloudSystem.streakAnchors
-    uint32_t flags = 0, materialIndex = 0;
-    float jitter = 0, noise = 0, spawnDist = 0, texScale = 0, wind = 0;
-};
-// ModelFileData.obstacles (ModelObstacleDataV*): shapes particles collide with.
-struct Obstacle {
-    uint64_t bone = 0;
-    uint32_t affinity = 0, flags = 0;
-    uint8_t type = 0, response = 0;
-    float dragCoef = 0, gravityCoef = 0, length = 0, width = 0, height = 0, radius = 0;
-    float transform[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
-    bool hasTransform = false;
-};
-// ModelFileData.windData.effectWind (ModelEffectWindV*).
-struct EffectWind {
-    uint64_t bone = 0;
-    float farDistance = 0, intensity = 0, nearDistance = 0;
-};
-struct EffectLight {
-    uint64_t bone = 0;
-    float color[3] = {1, 1, 1};         // 0..1
-    float intensity = 1, nearDistance = 0, farDistance = 1;
-};
-// MODL lightningData (ModelLightningDataV*): a system draws its bolts with one
-// material; a bolt runs along a tree of nodes, each node at a bone.
-struct LightningNode {
-    uint64_t bone = 0;
-    std::vector<uint16_t> children;     // -> indices into CloudSystem.lightningNodes
-    uint32_t flags = 0;
-    uint8_t shape = 0;
-    float radius[2] = {0, 0};           // {min, max}
-    float probability = 100;            // percent
-    float updatePos = 0;                // 1: the point goes with its bone, 0: it stays where it struck
-};
-struct LightningBolt {
-    uint64_t bone = 0;
-    std::vector<uint16_t> nodes;        // -> CloudSystem.lightningNodes; nodes[0] is the root
-    uint32_t colorBegin[3] = {0, 0, 0}, colorEnd[3] = {0, 0, 0};   // packed colours, as stored
-    uint32_t flags = 0;
-    float lifetime[2] = {0, 0}, opacity[2] = {1, 1};
-    float texOffset = 0, texRange[2] = {0, 1}, texScale = 0, texSpeed = 0;
-    float thicknessRange[2] = {0, 0}, variance = 0, noise = 0;
-    uint16_t numSegments = 0;
-    uint8_t type = 0;
-    float colorPeriod = 0, colorFalloff[2] = {0, 0};
-    float fps = 0, frequency = 0, probability = 0;   // new shapes a second, strikes a second, percent
-    uint32_t groupMin = 0, groupMax = 0;             // bolts a strike
-    uint8_t opacityPreset = 0, thicknessPreset = 0, variancePreset = 0;
-    ParticleFlipbook flipbook;
-};
-struct LightningSystem {
-    uint64_t bone = 0;
-    std::vector<uint16_t> bolts;        // -> CloudSystem.lightningBolts
-    uint32_t flags = 0, materialIndex = 0;
-};
-struct CloudSystem {
-    std::vector<ParticleCloud> clouds;
-    std::vector<ParticleEmitter> emitters;
-    std::vector<EffectLight> lights;
-    std::vector<LightningSystem> lightningSystems;
-    std::vector<LightningBolt> lightningBolts;
-    std::vector<LightningNode> lightningNodes;
-    std::vector<Streak> streaks;
-    std::vector<StreakAnchor> streakAnchors;
-    std::vector<Obstacle> obstacles;
-    std::vector<EffectWind> winds;
-    bool present() const {
-        return !clouds.empty() || !lights.empty() || !lightningSystems.empty() || !streaks.empty();
-    }
-};
-
-// One authored cloth simulation piece (ModelFileData.clothData[i]). GW2 cloth is
-// a self-contained low-res proxy: it carries its OWN vertex mesh (positions +
-// tangent frame), triangle indices, and distance constraints. `lockCount` verts
-// at the FRONT are skeleton-driven anchors (the runtime treats the front prefix
-// as locked); the rest are simulated. `materialIndex` binds the piece to the
-// render submesh(es) it deforms (via barycentric/binding at draw time).
-struct ClothEdge {
-    uint16_t a = 0, b = 0;
-    uint16_t relationship = 0;   // 0/1 = distance edge, 2 = weld (GR_..RELATIONSHIP_WELD)
-    float    restLength = 0.0f;  // decoded from the half-float `distance`
-};
-struct ClothPiece {
-    uint32_t materialIndex = 0;
-    uint32_t lockCount = 0;
-    float drag = 0, gravity = 0, wind = 0, weight = 1, rigidness = 0, translateWeight = 0;
-    std::vector<Vertex>   verts;    // the cloth's own proxy mesh (locked verts first)
-    std::vector<uint32_t> indices;  // proxy triangle list
-    std::vector<ClothEdge> edges;   // lod0Constraints
-    // The file's own skin weights (ModelClothData.groups: one ModelClothMeshGroup per vertex, each a
-    // list of {bone token64, weight byte}). hasWeights: every vertex had a group and verts[i].boneIdx /
-    // boneWt hold its four heaviest bones, boneIdx indexing boneBindings exactly as on a Mesh.
-    // docs/research/gw2-cloth-weights.md. Reading them follows upstream castlemist 92f9ed7
-    // (Ridwan Hidayatullah, MIT).
-    bool hasWeights = false;
-    std::vector<uint64_t> boneBindings;
-    std::vector<int> boneBindingSkelIndex; // boneBindings[k] -> skeleton bone index (-1 = unresolved)
-    // Census facts, as stored: groups in the file, the most bones on one vertex (before the cut to
-    // four), vertices whose weight bytes do not add up to 255, and vertices with no bone at all.
-    uint32_t groupCount = 0, maxInfluences = 0, offSumVerts = 0, unweightedVerts = 0;
-    uint32_t groupBindingCount = 0;        // ModelClothData.groupBindings (V60+), not used for skinning
-    uint32_t weightedVerts = 0;            // verts[0 .. weightedVerts) have a group; the rest copy the nearest of those
-    uint32_t fvf = 0;                      // its vertex format, as Mesh::fvf
-    bool hasColor = false;                 // Mesh::hasColor
-    uint64_t visBone = 0;                  // as Mesh::visBone: the bone whose clip keys show and hide the piece
-    uint32_t barycentricCoordCount = 0, barycentricCount = 0, lod1VertexCount = 0;   // barycentricCoords, barycentricIndices
-};
-
-struct Model {
-    std::vector<Mesh> meshes;
-    std::vector<Material> materials;
-    std::vector<uint64_t> permutations;    // MODL permutations[].token, stored order: each one a set of materials
-    uint64_t permutation = 0;              // the one `materials` is of, when one was asked for by name; else 0 (the first)
-    Skeleton skeleton;
-    AnimInfo anim;
-    CloudSystem effects;
-    std::vector<ClothPiece> clothPieces;   // ModelFileData.clothData
-    uint16_t modlVersion = 0;              // the MODL chunk's version, set by parseCloth
-    // ModelFileData.lodOverride (V16+, float[2]) as stored: the LOD0->LOD1 and
-    // LOD1->LOD2 switch distances in model units (docs/research/gw2-model-lods.md).
-    // 0 where the version has no field; the client then uses 3500 / 7500.
-    float lodOverride[2] = {0, 0};
-    bool hasLodOverride = false;           // the field exists in this version
-    // ModelFileData.soundScript: the AMSP sound script (fileId) the model's clips trigger
-    // sounds from (Extractor::parseSoundScript; 2026-10-25). 0 = none.
-    uint32_t soundScript = 0;
-};
-
-// --- AMSP sound scripts (ScriptFileData; 2026-10-25) ---
-// What a model's soundScript holds, as stored. Names (sounds, trigger keys, cues, categories)
-// are token64 values in the bone-name packing (tokenizeBoneName); a trigger key whose token is
-// a clip's token plays its markers' cues (metaSound names) at their times into that clip.
-/// RangeData: `max:float, min:float, min:byte`. The template names the byte `min` a second
-/// time; ArenaNet's audio tool labels it "Bias" (a dropdown beside every Min / Max pair).
-/// Real files hold 0..4 there. What each bias value does to the draw is NOT known.
-struct SoundRange { float min = 0, max = 0; uint8_t bias = 0; };
-struct SoundEnvelope {                       // EnvelopeData: output = f(input), points (offset, value)
-    uint8_t inputType = 0;
-    float inputScale = 1, inputOffset = 0, outputScale = 1, outputOffset = 0;
-    std::vector<std::pair<float, float>> points;
-    /// The named value that drives the envelope (token64: "timeofday", "smoothspeed" ...); 0 = none.
-    uint64_t inputParameter = 0;
-    /// Script properties that replace the four scale / offset numbers (token64); 0 = none.
-    uint64_t inputOffsetProperty = 0, inputScaleProperty = 0, outputOffsetProperty = 0, outputScaleProperty = 0;
-    /// Before AMSP version 30 the struct held only `offsetType` and `offsetParameter`; they are
-    /// read into inputType / inputParameter and this is set. That the old pair means the same
-    /// as the new one is a GUESS.
-    bool legacy = false;
-};
-struct SoundParam {                          // DynamicParamData: type 0 value, 1 random, 2 envelope
-    float value = 0;
-    uint8_t type = 0;
-    float randomMin = 0, randomMax = 0;      // RandomParamData.value (type 1)
-    bool hasEnvelope = false;
-    SoundEnvelope envelope;                  // type 2
-    bool hasRandom = false;                  // randomParamData is set
-    SoundRange randomValue;                  // RandomParamData.value, with its bias (min / max as randomMin / randomMax)
-    SoundRange randomTime;                   // RandomParamData.time: the tool's "Time Min / Max" (seconds; what it times is a GUESS: how often a new value is drawn)
-};
-/// The curves of AttenuationData, in the order of the tool's "Override ..." rows.
-enum SoundCurve { kCurveLowPass, kCurveHighPass, kCurvePan3D, kCurveReverb, kCurveSpread3D, kCurveVolumeA, kCurveVolumeB, kCurveLfe, kSoundCurveCount };
-inline const char* soundCurveField(int c) {
-    static const char* const n[kSoundCurveCount] = {"lowPass", "highPass", "pan3D", "reverb", "spread3D", "volumeA", "volumeB", "lfe"};
-    return c >= 0 && c < kSoundCurveCount ? n[c] : "";
-}
-struct SoundAttenuation {                    // AttenuationData (MetaSoundData.attenuation ->)
-    bool hasDoppler = false;                 // version 14+
-    float doppler = 0;
-    bool has[kSoundCurveCount] = {};         // the file's version has this curve
-    SoundParam curve[kSoundCurveCount];
-    bool hasCone = false;                    // versions before 14
-    float coneInsideAngle = 0, coneOutsideAngle = 0, coneOutsideVolume = 0;
-};
-struct SoundFile {
-    uint32_t fileId = 0; float weight = 1, volume = 1; uint64_t language = 0, condition = 0;
-    uint8_t audioType = 0, noteBase = 0, noteMin = 0, noteMax = 0;
-};
-struct MetaSound {                           // MetaSoundData
-    uint64_t name = 0, category = 0;
-    std::vector<SoundFile> files;
-    SoundParam volume, pitch;
-    bool hasAttenuation = false;
-    SoundParam attenuationVolume;            // attenuation->volumeA: the distance falloff
-    float fadeIn = 0, fadeOut = 0;
-    float playLength[2] = {0, 0}, replayDelay[2] = {0, 0}, initialDelay[2] = {0, 0};   // {min, max}
-    uint32_t loopCount = 1, flags = 0;
-    uint8_t loopMode = 0, playbackMode = 0, fileIterateMode = 0;
-    // --- 2026-12-22: the rest of the struct, as stored. A field the file's version
-    // does not have keeps its default; the has* flags say which groups the version carries.
-    uint8_t playLengthBias = 0, replayDelayBias = 0, initialDelayBias = 0;
-    bool hasOffsetBone = false;              // version 7+
-    uint64_t offsetBone = 0;                 // token64 of a skeleton name, lower case ("mouth"); 0 = none
-    uint8_t positionMode = 0;
-    float positionOffset[3] = {0, 0, 0};
-    SoundRange positionOffsetAngle, positionRange;
-    bool hasChannelLimit = false;            // version 17+: channelMax and the two channel fades
-    uint32_t channelMax = 0;
-    float channelFadeIn = 0, channelFadeOut = 0;
-    uint8_t channelMode = 0, channelPriority = 0, musicPriority = 0, repeatTimeFrom = 0;
-    SoundRange startTimeOffset;
-    // How often the sound plays again by itself: how many times, and the seconds between plays.
-    SoundRange repeatCount, repeatTime;
-    bool hasReplayDelay = false;             // version 28+
-    uint64_t endCue = 0, playlistId = 0;
-    float endCueOffset = 0, modelScaleSizeFactor = 0;
-    SoundParam pan, depth, pitchMS, volumeMS;
-    uint32_t dspCount = 0;
-    SoundAttenuation attenuationData;        // every curve; valid when hasAttenuation
-};
-struct SoundMarker { uint64_t cue = 0; float time = 0; uint8_t type = 0; uint64_t end = 0; };   // end: TriggerMarkerData.end
-struct SoundTrigger { uint64_t name = 0; std::vector<SoundMarker> markers; };
-struct SoundScript {
-    bool present = false;
-    float volume = 1;                        // ScriptFileData.volume
-    std::vector<MetaSound> sounds;
-    std::vector<SoundTrigger> triggers;
-    std::vector<uint64_t> handlers;          // handler names (bytecode not decoded)
-};
-
-// --- AMAT (bgfx shader package) extraction ---
-struct AmatSamplerBind {
-    uint64_t token = 0;
-    uint32_t stateIndex = 0;   // -> AmatTree::samplerStates[] (bgfx sampler flags)
-    /// @brief Which material texture to bind.
-    ///
-    /// `0xFFFFFFFF` is meaningful, not "absent": the engine's uniform-count
-    /// assert (BgfxShader.cpp:336) subtracts exactly these, because a sampler
-    /// with textureIndex -1 consumes no bgfx uniform. Getting that wrong
-    /// shifts every later sampler binding by one.
-    uint32_t textureIndex = 0;
-    uint32_t textureSlot = 0;  // -> sampler register (t#/s#)
-};
-struct AmatShader {
-    bool isPixel = false;
-    AmatShaderStage stage = AmatShaderStage::Unknown;
-    std::vector<uint8_t> dxbc;  // bgfx VSH/FSH blob (contains DXBC)
-    std::vector<AmatSamplerBind> samplers;
-    // Ordered list of material-constant name tokens (AmatShaderConstant.token,
-    // token32). Same order as the shader's material-constant uniforms in the bgfx
-    // uniform table, so index i pairs constantTokens[i] <-> the i-th non-global
-    // uniform. A MODL MatConstant whose token matches one of these binds its value
-    // to that uniform (no name-hash needed: token-to-token match).
-    std::vector<uint32_t> constantTokens;
-
-    // ---- role classification (filled by classifyShader) --------------------
-    // An AMAT holds every shader the engine may bind for this material across the
-    // whole frame, not just the one that paints it: the deferred NORMAL PREPASS
-    // (frame pass 1), depth-only and depth-peel passes, and the real COLOUR pass
-    // (frame pass 4). Only the colour pass may be used to draw the model; picking
-    // a prepass renders the world-space normal as RGB, which is the flat
-    // green/yellow/blue "normal map" look. See classifyShader for how each is told
-    // apart.
-    bool writesNormalEncode = false; // outputs normal*0.5+0.5 -> G-buffer prepass, NOT a colour pass
-    bool hasShLighting = false;      // uniform table carries the SH sun/ambient rig -> real lit material
-    bool samplesSlot0 = false;       // binds a material texture at t0 (depth-only passes do not)
-    bool usesBones = false;          // vertex shader reads the `grbones` matrix palette (GPU skinning)
-    bool hasDiscard = false;         // contains a `discard` (alpha cutout / stipple fade)
-    bool hasTextureDiscard = false;  // a `discard` after a material texture sample (cutout, not the stipple)
-    // The pixel shader's SV_TARGET alpha is a CONSTANT -- `mov o0.w, cb0[k].x` (the
-    // engine's StencilId / submodel id) or a literal -- rather than a computed
-    // opacity. Such a shader must never be blended by a SRC_ALPHA-family factor: the
-    // id is not coverage, so the whole surface would come out uniformly see-through.
-    // See dxbcAlphaIsConstant.
-    bool alphaIsConstant = false;
-};
-struct AmatSet {
-    int vsIndex = -1, psIndex = -1;      // best OPAQUE colour effect
-    uint64_t renderState = 0;            // bgfx 64-bit state word of the picked opaque effect
-    uint32_t passFlags = 0;              // shaderPassFlags of the picked opaque effect
-    // best BLENDED colour effect, if the AMAT defines one whose renderState carries
-    // real blend bits (see isBlendState).
-    bool hasTrans = false;
-    int transVsIndex = -1, transPsIndex = -1;
-    uint64_t transRenderState = 0;
-    uint32_t transPassFlags = 0;         // shaderPassFlags of the picked blended effect
-    /// The same effects' GPU-skinned vertex shader: the variant whose id is 1
-    /// (kVsSkinned, the one BgfxDraw_MeshDrawLoop @ 0x140AB2CA0 asks for when a
-    /// mesh carries weights and indices) when its shader reads `grbones`; -1
-    /// when the effect offers none (the client then draws variant 0, unskinned,
-    /// BgfxShader_FindVsVariant's fallback).
-    int skinVsIndex = -1, transSkinVsIndex = -1;
-    std::vector<AmatShader> shaders;     // full shader list
-    // Does this material's own deferred NORMAL PREPASS cut geometry away? True only
-    // when the AMAT actually ships a prepass shader containing a `discard`. This is
-    // the authority on whether a reconstructed prepass should alpha-test: guessing it
-    // from the albedo's alpha histogram misfires on the many materials that store a
-    // GLOSS map in alpha, and punching those full of holes corrupts the light buffer.
-    bool prepassCutout = false;
-    /// A normal-prepass shader discards based on a material texture (dxbcHasTextureDiscard):
-    /// a real cutout; prepassCutout is also true for the stipple fade every world prepass has.
-    bool prepassTextureCutout = false;
-    bool hasPrepass = false;             // a normal-prepass shader was found at all
-    /// @brief The effect was chosen by the engine's token rule, not by heuristic.
-    ///
-    /// False means this AMAT offered no effect matching the material's token, the
-    /// remap chain, or the default -- so the content heuristic picked instead.
-    /// Tracking it is what makes "how often are we still guessing?" measurable.
-    bool tokenMatched = false;
-    /// @name Structure counts (for surveying the archive, not for rendering)
-    /// @{
-    uint32_t techniqueCount = 0;  ///< quality levels present
-    uint32_t maxPassCount = 0;    ///< largest `passes[]` across techniques
-    uint32_t effectCount = 0;     ///< total effects across every technique/pass
-    int selectedQuality = -1;     ///< ::amatQualityRank of the tier selection used
-    /// @}
-    std::string error;
-};
-
-// --- AMAT, whole tree ------------------------------------------------------
-//
-// `AmatSet` above is a *decision*: it walks the tree and hands back one
-// vs/ps pair chosen by content heuristics. That is the right shape for the
-// reconstruction renderer, which has no material token to work with.
-//
-// `AmatTree` is the tree itself, unflattened, so a renderer that DOES have the
-// MODL material's token can run the engine's own selection over it -- technique
-// by quality, effect by token64 with the remap chain, vertex shader by the
-// mesh-derived variant id. See docs/research/gw2-amat-draw-state.md and
-// tools/viewer/gw2bgfx.
-//
-// Field names and nesting are the packfile schema's; the layouts were
-// cross-checked against the runtime structs the client indexes (AmatEffectV1 is
-// 36 bytes: 8+8+4+4+12).
-
-/// @brief `AmatVertexShaderVariantV1`. `variant` is the small integer 0..4 the
-///        draw loop derives from mesh flags, NOT a Token.
-struct AmatVsVariantRaw {
-    uint32_t variant = 0;
-    uint32_t vertexShaderIndex = 0;
-};
-
-/// @brief `AmatEffectV1`.
-struct AmatEffectRaw {
-    uint64_t token = 0;            ///< The engine's selection key.
-    uint64_t renderState = 0;      ///< PARTIAL bgfx state: blend + ALPHA_REF only.
-    uint32_t shaderPassFlags = 0;  ///< Write-mask / depth / cull bits.
-    uint32_t pixelShaderIndex = 0;
-    std::vector<AmatVsVariantRaw> vertexShaderVariants;
-};
-
-/// @brief `AmatPassV1`.
-struct AmatPassRaw { std::vector<AmatEffectRaw> effects; };
-
-/// @brief `AmatTechniqueV1` -- a quality level, not a frame pass.
-struct AmatTechniqueRaw {
-    uint32_t quality = 0;          ///< token32 decoding to ultra/high/medium/low
-    std::vector<AmatPassRaw> passes;
-};
-
-/// @brief `AmatShaderBinaryV1`.
-struct AmatShaderBinaryRaw {
-    std::vector<uint8_t> data;              ///< bgfx blob: 'VSH'/'FSH' + 0x0b, then DXBC
-    std::vector<uint32_t> constants;        ///< one token32 per non-sampler uniform
-    std::vector<AmatSamplerBind> samplers;  ///< one per sampler uniform
-};
-
-/// @brief `AmatShaderV1`.
-///
-/// The second binary is `osxShader` (Metal), not a shading-model variant; the
-/// client selects it on a platform flag that is clear on the D3D11 backend.
-struct AmatShaderRaw {
-    bool isPixelShader = false;
-    uint32_t isPixelShaderRaw = 0;   ///< the dword as stored (the material viewer reports it)
-    AmatShaderBinaryRaw dx11Shader;
-    AmatShaderBinaryRaw osxShader;
-};
-
-/// @brief `AmatMaterialV1` -- the AMAT's whole BGFX chunk.
-struct AmatTree {
-    std::vector<AmatShaderRaw> shaders;
-    std::vector<uint32_t> samplerStates;   ///< AmatSamplerStateV1::state, bgfx sampler flags
-    std::vector<AmatTechniqueRaw> techniques;
-    std::string error;
-    bool ok() const { return error.empty() && !shaders.empty(); }
-};
-
-/// @brief An AMAT's other chunks, as stored: the material header (`GRMT`,
-///        AmatGrV*), the tool parameters (`TOOL`, AmatToolParamsV*) and every
-///        chunk's fourcc and version. Read by template field name, so a field
-///        an older version lacks stays zero. The material viewer shows these
-///        beside ::AmatTree (castlemist/extract/material_view.h).
-struct AmatHeader {
-    struct Chunk { std::string fourcc; uint16_t version = 0; uint32_t size = 0; };
-    std::vector<Chunk> chunks;
-    bool hasGrmt = false;
-    uint8_t texArrayRange = 0, texCount = 0, sortOrder = 0, sortTri = 0, procAnim = 0;
-    uint32_t debugFlags = 0, flags = 0;
-    std::vector<uint64_t> texTokens;     ///< GRMT texTokens: one token64 per texture slot
-    bool hasTool = false;
-    std::string toolDescription;
-    uint32_t toolFlags = 0;
-    uint8_t texCoordCount = 0, texTransformCount = 0;
-    struct ToolTexture { std::string name, defaultFile; uint32_t flags = 0; };
-    std::vector<ToolTexture> toolTextures;
-    struct ToolConstant {
-        uint32_t token = 0;
-        std::string displayName;
-        float defaultValue[4] = {0, 0, 0, 0}, minValue[4] = {0, 0, 0, 0}, maxValue[4] = {0, 0, 0, 0};
-        uint32_t flags = 0;
-    };
-    std::vector<ToolConstant> toolConstants;
-    /// The second binary of each BGFX shader (`osxShader`, or `pbrShader` in
-    /// templates that name it so): which field the template has, and each size.
-    std::string secondBinaryField;
-    std::vector<uint32_t> secondBinarySizes;
-};
-
-// --- Geometry, undecoded ---------------------------------------------------
-
-/// @brief One geoset with its vertex buffer left exactly as the file stores it.
-///
-/// `Mesh` above decodes into the fat 144-byte ::Vertex, which is what the
-/// reconstruction renderer wants. This does not decode at all, because it does
-/// not have to: `GrFvf_CreateVertexLayout` asserts, in the shipping client,
-/// that `DDI_STRIDE(fvf) == vertexLayout->CalcStride()`, so the bytes in the
-/// file are already in GPU layout. Repacking them can only lose information --
-/// packed tangent frames and half-precision UVs both widen on the way through
-/// ::Vertex.
-struct GeosetRaw {
-    uint32_t fvf = 0;
-    uint32_t vertexCount = 0;
-    uint32_t materialIndex = 0;
-    /// @brief ModelMeshDataV66.flags, as Mesh::flags (0x4, 0x1: LOD stand-ins).
-    uint32_t flags = 0;
-    /// @brief `vertexCount * DDI_STRIDE(fvf)` bytes, verbatim.
-    std::vector<uint8_t> vertexBytes;
-    /// @brief LOD0 indices, 16-bit as stored. Index 0 of ::lodIndices.
-    std::vector<uint16_t> indices;
-    /// @brief LOD1..N over the same vertices. Empty entries are kept so the
-    ///        LOD numbering stays meaningful.
-    std::vector<std::vector<uint16_t>> lodIndices;
-    /// @brief token64 per bone slot; vertex BlendIndices index into this.
-    std::vector<uint64_t> boneBindings;
-    float minB[3] = {0, 0, 0}, maxB[3] = {0, 0, 0};
-    /// @brief ModelMeshDataV66.meshName as stored (token64), for ::bindingToken.
-    uint64_t meshToken = 0;
-    uint64_t visBone = 0;    ///< Mesh::visBone.
-    int sourceIndex = -1;    ///< Mesh::sourceIndex: its place in GEOM.meshes.
-
-    /// @brief Byte stride implied by the buffer, or 0 when the file disagrees
-    ///        with itself. Compare against `grFvfDdiStride(fvf)`.
-    uint32_t stride() const {
-        return vertexCount ? (uint32_t)(vertexBytes.size() / vertexCount) : 0;
-    }
-};
-
-// --- Animation machine ("mach") ----------------------------------------------
-//
-// PackAnimMachinesV0/V1: binds a model to a named-state graph -- states,
-// transitions between them, and "action blocks" attached to both (see
-// docs/research/gw2-anim-blend-trees.md). Each action's `actionData` is a
-// template "variant": {u32 index; ptr} to one of five structs, named by the
-// template's `alternatives` list (PackAnimMachineActionPlayAnimationV1, ...).
-// Consumers: gw2dat_cli's `animmach` command and the anic preview.
-struct AnimMachineAction {
-    enum Kind : uint32_t {
-        PlayAnimation = 0,       ///< sequence, blendIn, blendOut, flags
-        PlayBlendTree = 1,       ///< blendTree (content GUID), blendIn
-        PlayBlendTreeAlias = 2,  ///< blendTreeAlias (token64 name), blendIn
-        SetAnimationOptions = 3, ///< blendIn, blendOut, flags
-        SetRotation = 4,         ///< rotation
-    };
-    uint32_t kind = 0;          ///< the variant index
-    std::string type;           ///< alternatives[kind], empty if out of range or null
-    uint64_t sequence = 0;      ///< PlayAnimation.sequence, or PlayBlendTreeAlias.blendTreeAlias
-    uint8_t blendTree[16] = {}; ///< PlayBlendTree.blendTree
-    float blendInTime = 0.0f;
-    float blendOutTime = 0.0f;
-    uint32_t flags = 0;
-    float rotation[4] = {0, 0, 0, 0};
-};
-
-/// @brief Shared shape of `PackAnimMachineActionVariantV*` (per action-block
-///        variant) and `PackAnimMachineTransitionVariantV*` (per transition
-///        variant): a token64 selector plus the action block it swaps in.
-struct AnimMachineActionVariant {
-    uint64_t token = 0;
-    std::vector<AnimMachineAction> actions;
-};
-
-struct AnimMachineTransition {
-    std::string name;
-    std::string targetStateName;
-    std::vector<AnimMachineAction> actions;
-    std::vector<AnimMachineActionVariant> variants; ///< PackAnimMachineTransitionVariantV*
-};
-
-struct AnimMachineStateVariant {
-    uint64_t token = 0;
-    std::vector<AnimMachineAction> actions;
-    std::vector<AnimMachineActionVariant> actionVariants;
-    std::vector<AnimMachineTransition> transitions;
-};
-
-struct AnimMachineState {
-    std::string name;
-    std::vector<AnimMachineAction> actions;
-    std::vector<AnimMachineActionVariant> actionVariants;
-    std::vector<AnimMachineTransition> transitions;
-    std::vector<AnimMachineStateVariant> variants;
-};
-
-struct AnimMachine {
-    std::vector<AnimMachineState> states;
-};
-
-/// @brief `PackAnimModelV0/V1` -- binds one model file to `machines[machineIndex]`.
-struct AnimMachineModelRef {
-    /// @brief The model's fileId. `fileref` is a self-relative pointer to the
-    ///        compressed fileId pair, decoded like `filename` (decodeFilenameAt).
-    uint32_t modelFileId = 0;
-    uint32_t machineIndex = 0;
-};
-
-/// @brief One emote of the `emoc` file's `anim` chunk (PackEmoteAnimationsV*):
-///        the clip token it plays and, per model (a race's skeleton file), how.
-struct EmoteAnimation {
-    uint64_t token = 0;  ///< token64 of the clip (the variant nibble included)
-    struct Timing {
-        uint32_t modelFileId = 0;   ///< the model these timings are for
-        float blendIn = 0, blendOut = 0;
-        /// Milliseconds into the clip: the intro, then a loop played while the emote
-        /// lasts (0 = none: a one-shot), then the outro; startOffset as stored.
-        uint32_t intro = 0, loop = 0, outro = 0, startOffset = 0;
-    };
-    std::vector<Timing> timings;
-};
-
-/// @brief `mach` chunk (PackAnimMachinesV0/V1) -- the whole moveset graph.
-struct AnimMachineSet {
-    std::vector<AnimMachine> machines;
-    std::vector<AnimMachineModelRef> models;
-    std::string machineType;  ///< resolved struct name, e.g. "PackAnimMachinesV1"; empty if no mach chunk
-    uint16_t chunkVersion = 0;
-};
-
-// --- Animation events: what a banked clip and an anic sequence key on a time ---
-//
-// Read for the animation viewer (2026-12-18). Everything here is stored data, by
-// template field name; what a field MEANS is stated only where it was checked, and
-// the rest is passed through as stored for the viewer to label UNPROVEN.
-
-/// @brief One `ModelAnimPropertyData*` of a banked clip: a named value keyed on a time.
-struct AnimClipProperty {
-    uint64_t id = 0;       ///< token64 name
-    uint32_t type = 0;     ///< as stored
-    float time = 0.0f;     ///< as stored
-    uint64_t val = 0;      ///< as stored
-    uint32_t strFile = 0;  ///< `strVal`, a file reference; 0 = none
-};
-
-/// @brief The fields of one `ModelAnimationData*` that Extractor::extract leaves out:
-///        the clip's triggers and properties, its variant and bounds fields, and how
-///        many entries its other per-clip tables hold.
-struct AnimClipExtras {
-    uint64_t token = 0;
-    std::vector<float> triggerTimes;      ///< as stored, one float per entry
-    std::vector<uint64_t> triggerTokens;  ///< as stored, one qword per entry
-    std::vector<AnimClipProperty> properties;
-    uint32_t isAdditive = 0;              ///< a token32; 0 = not additive
-    uint32_t variantCount = 0;
-    uint32_t variantIndices[3] = {0, 0, 0};
-    float center[3] = {0, 0, 0};
-    float radius = 0.0f;
-    std::vector<uint64_t> tokenMapLinks;  ///< `tokenMapAnims[].linkToken`
-    std::vector<uint64_t> constraintBones; ///< `bcAnim[].bone`
-    std::vector<uint16_t> morphGroups;    ///< `morphTrackGroups`: word[], indices of the Granny blob's track groups
-    uint32_t morphTrackGroups = 0;        ///< entry counts of the tables not read further
-    uint32_t lightAnims = 0, cloudAnims = 0, streakAnims = 0, lightningAnims = 0, windAnims = 0;
-};
-
-/// @brief `ModelCompoundAnimationData*`: one name that plays three clips in a row.
-struct AnimCompound {
-    uint64_t token = 0, start = 0, loop = 0, end = 0;
-};
-
-/// @brief The ANIM bank's tables beside the clips' curves (Extractor::parseAnimBankExtras).
-struct AnimBankExtras {
-    bool hasBank = false;  ///< false for an animation-only file (one inline clip, no bank)
-    /// One per bank animation, in the order of AnimInfo::clips before imports resolve.
-    std::vector<AnimClipExtras> clips;
-    std::vector<AnimCompound> compounds;
-    std::vector<uint64_t> fallbacks;  ///< `fallbacks`: token64[], as stored
-};
-
-/// @brief `PackAnimSequenceStepV0`. `action` and `move` are optional sub-structs.
-struct AnimSequenceStep {
-    uint8_t type = 0;            ///< as stored
-    float animationSpeed = 0.0f;
-    uint32_t flags = 0;
-    bool hasAction = false, hasMove = false;
-    uint32_t actionDuration = 0; ///< `action.duration`
-    uint32_t moveDuration = 0;   ///< `move.duration`
-    float moveRotation[4] = {0, 0, 0, 0};
-    float facingRotation[4] = {0, 0, 0, 0};
-    float velocity[2] = {0, 0};
-};
-
-/// @brief `PackAnimSequenceTriggerV0`: a trigger number keyed on a time.
-struct AnimSequenceTrigger {
-    uint8_t trigger = 0;  ///< as stored
-    uint32_t time = 0;    ///< as stored (a dword)
-    uint32_t flags = 0;
-};
-
-struct AnimSequenceChargeStage {
-    uint16_t duration = 0;
-    uint8_t endingChargeLevel = 0;
-};
-
-/// @brief `PackAnimSequenceDataV0`: one clip of a sequence, with its steps and triggers.
-struct AnimSequenceData {
-    uint64_t token = 0;
-    uint32_t flags = 0;
-    float blendInTime = 0.0f, blendOutTime = 0.0f;
-    std::vector<AnimSequenceChargeStage> chargeStages;
-    std::vector<AnimSequenceStep> steps;
-    std::vector<AnimSequenceTrigger> triggers;
-};
-
-/// @brief `PackAnimSequenceV0`: the sequence id a machine's PlayAnimation names.
-struct AnimSequence {
-    uint64_t sequence = 0;
-    std::vector<AnimSequenceData> animationData;
-};
-
-/// @brief `PackAnimFallbackV0`: the clips to try when `source` is missing.
-struct AnimFallback {
-    uint64_t source = 0;
-    std::vector<uint64_t> targets;
-};
-
-/// @brief The anic file's chunks beside `mach` (Extractor::parseAnimGraphExtras).
-struct AnimGraphExtras {
-    bool hasSeqn = false, hasFall = false, hasCnfg = false;
-    std::vector<AnimSequence> sequences;  ///< chunk `seqn`
-    std::vector<AnimFallback> fallbacks;  ///< chunk `fall`
-    std::vector<uint64_t> aimIkConfigs;   ///< chunk `cnfg`: aimIKConfigs[].name
-    std::vector<uint64_t> ikChainGroups;  ///< chunk `cnfg`: chainGroups[].name
-};
-
-// shaderPassFlags decoded from the engine's own draw path (Gw2-64
-// sub_140AAFDB0, BgfxDraw.cpp). It is a bag of RENDER-TARGET/DEPTH bits, which
-// is why it never worked as an opaque/transparent or colour/prepass label:
-//
-//   0x0004  colour write mask = 0   -> depth-only pass, never a colour shader
-//   0x0008  do not write RGB
-//   0x0020  depth test off
-//   0x0040  depth write off         (the translucent marker)
-//   0x4000  do not write ALPHA      -> D3D11 write mask 7
-//   0x8000  depth bias -65          (decal push)
-//
-// The engine builds the write mask as
-//     (flags & 4) ? 0 : ((noRGB ? 0 : 7) | (noAlpha ? 0 : 8))
-// and takes blending purely from the effect's renderState.
-enum : uint32_t {
-    kAmatPassNoColor = 0x0004,
-    kAmatPassNoRGB   = 0x0008,
-    kAmatPassNoDepthTest = 0x0020,
-    kAmatPassNoDepthWrite = 0x0040,
-    kAmatPassNoAlpha = 0x4000,
-    kAmatPassDepthBias = 0x8000,
-};
-// The old note, kept because the conclusion still stands for effect SELECTION:
-// bit 0x4000 marks the colour effects in some AMATs (135429:
-// colour=0xc041, prepass=0x8041) and is absent from the colour effects in others
-// (643276: colour=0x1). Measured over 40 AMATs / 999 pixel shaders it disagreed
-// with the shaders' own content 48 times out of 80. The split is therefore taken
-// from the effect's bgfx renderState blend bits instead -- see isBlendState.
-inline bool isBlendState(uint64_t st) { return ((st >> 12) & 0xffffu) != 0; }
-// BGFX_STATE_BLEND_MASK -- the four blend-factor nibbles at BLEND_SHIFT 12.
-inline constexpr uint64_t kBgfxBlendMask = 0x000000000ffff000ull;
-// Does the COLOUR (rgb) side of this blend read the source alpha? Only these
-// factors turn the pixel shader's o0.w into coverage; ONE/INV_SRC_COLOR-style
-// premultiplied blends do not care what alpha holds. Table indices match
-// bgfx's s_blendFactor: 5 = SRC_ALPHA, 6 = INV_SRC_ALPHA, 11 = SRC_ALPHA_SAT.
-inline bool blendFactorUsesSrcAlpha(uint32_t f) { return f == 5 || f == 6 || f == 11; }
-inline bool blendReadsSrcAlpha(uint64_t st) {
-    uint32_t blend = (uint32_t)((st >> 12) & 0xffffu);
-    return blendFactorUsesSrcAlpha(blend & 0xf) || blendFactorUsesSrcAlpha((blend >> 4) & 0xf);
-}
-
-// --- effect selection by token (the engine's own rule) ---------------------
-//
-// `sub_140BFAD20` (BgfxShader.cpp ~1069-1200) picks the effect inside
-// `techniques[quality].passes[passIdx]` by looking its **token** up
-// (`sub_140BF4630(pass, token, &idx)`) -- never by sampler count or shader
-// content. The token comes from the draw object at +64, which is
-// `ModelMaterialDataV*::token`.
-//
-// A token that is not present in the pass falls through a hardcoded remap chain
-// and finally to the default below. That default is not a rare edge case: in
-// every AMAT sampled it is `effects[0]`, and on AMAT 19896 it resolves to
-// pixelShaderIndex 3 -- independently confirmed as that material's real colour
-// shader. So honouring the default alone already beats guessing.
-inline constexpr uint64_t kAmatDefaultEffectToken = 183330ull;
-
-/// @brief Decode a base-23 packed GW2 token32 to its lowercase name.
-///
-/// Engine: `Token::Decode` (sub_140E3B360, Token.cpp:30). The alphabet has 23
-/// letters -- no j/q/z -- and the subtraction wraps unsigned exactly as there.
-/// Verified against known values: 805394902 -> "high", 881522146 -> "medium",
-/// 805317257 -> "low".
-inline std::string decodeToken23(uint32_t token) {
-    static const char* kAlpha = "abcdefghiklmnopvrstuwxy";
-    uint32_t v = token - 0x30000000u;
-    std::string out;
-    while (v) { out.push_back(kAlpha[v % 23]); v /= 23; }
-    return out;
-}
-
-/// @brief A name as its token would decode: lowercase, with `q` read as `v`,
-///        `j` as `k` and `z` as `x`.
-///
-/// The decode alphabet has 23 letters and lacks exactly `j`, `q` and `z`, so no
-/// token can give those back; the encoder sends each to another letter's digit.
-/// Which one is not in the alphabet itself: it is read off the AMATs, whose
-/// per-shader `constants[]` tokens sit in the same order as the DXBC uniforms
-/// they name.
-///
-/// - `q` -> `v` (digit 15). The alphabet carries `v` in the slot alphabetical
-///   order gives `q` ("...p v r s t u w x y"). AMAT 543769's `stafreq` is fed
-///   by token 0xB628D31D, which decodes to `stafrev`.
-/// - `j` -> `k` (digit 9). AMAT 69856 ps 64 lists token 2350094666 (`prkfall`)
-///   where its uniform is `prjfall`.
-/// - `z` -> `x` (digit 21). AMAT 728777 ps 12 lists token 833957328 (`xotile`)
-///   where its uniform is `zotile`.
-///
-/// A shader uniform spelled with one of the three therefore shares its token
-/// with the MODL constant that feeds it, yet ::decodeToken23 can only give back
-/// the other letter. Compare names through this, never raw, or every such
-/// uniform stays unbound. Over the whole dat (census of 2026-12-15) every AMAT
-/// uniform of at most seven letters pairs this way: 1,715 `j`, 718 `z`. The
-/// client's encoder is not annotated, so its alias rule is inferred from those
-/// serialized pairs, not read off code. Castlemist's own inverse,
-/// `gw2bgfx::tokenEncode32` (tools/viewer/gw2bgfx/gr_token.h), takes only a
-/// spelling the alphabet can hold and returns 0 for any `j`, `q` or `z`
-/// (`prjfall`): to get a uniform's token, encode this function's result.
-///
-/// Trailing `a`s are dropped too. `a` is digit 0 and the last letter is the most
-/// significant digit, so a trailing `a` adds nothing: `hsmnta` packs to the same
-/// token as `hsmnt`, and ::decodeToken23 gives back `hsmnt`. Without this the
-/// first mount-dye row (`hsmnta`) and the prism colour (`layera`) never bound.
-inline std::string canonicalTokenName23(std::string name) {
-    for (char& ch : name) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (ch == 'q') ch = 'v';
-        else if (ch == 'j') ch = 'k';
-        else if (ch == 'z') ch = 'x';
-    }
-    while (!name.empty() && name.back() == 'a') name.pop_back();
-    return name;
-}
-
-/// @brief Rank an AMAT technique's quality token; higher is better.
-///
-/// `techniques[]` are QUALITY LEVELS, not passes (selector `sub_140BFBFD0`
-/// against GR_SHADER_QUALITIES; the game picks one via `m_techniqueIndex` from
-/// the graphics settings). A viewer has no such slider, so it takes the best on
-/// offer. Unknown tokens rank lowest but stay usable.
-///
-/// @par Switch on the FIRST CHARACTER, never the whole word
-///
-/// `BgfxShader_BuildPasses` (0x140BFFB20) decodes the token and switches on
-/// `name[0]` alone -- `u`/`h`/`m`/`l` -- and that is not a shortcut we may
-/// "improve" on, because the full words are not all recoverable.
-/// ::decodeToken23 peels base-23 digits while `v != 0`, and `a` is digit **0**,
-/// so a trailing `a` contributes nothing to the token and cannot be decoded
-/// back: `ultra` and `ultr` both encode to 805510811, which decodes to `ultr`.
-///
-/// Comparing against the string `"ultra"` therefore never matched. The top tier
-/// fell through to 0 -- ranked *below* `low` -- and the tier filter in
-/// ::Extractor::extractAmat, which keeps only candidates at the best rank,
-/// silently discarded every ultra technique and drew `high` instead. Measured
-/// over 30 models / 63 materials: 18 AMATs carry 4 techniques, and the
-/// `selectedQualityHistogram` contained no 4 at all before this fix.
-inline int amatQualityRank(uint32_t qualityToken) {
-    const std::string q = decodeToken23(qualityToken);
-    if (q.empty()) return 0;
-    switch (q[0]) {
-        case 'u': return 4;   // "ultr" -- see above, the trailing 'a' is unrecoverable
-        case 'h': return 3;
-        case 'm': return 2;
-        case 'l': return 1;
-        default:  return 0;   // client logs "Invalid shader technique name '%s'."
-    }
-}
-
-/// @brief One hop of the engine's hardcoded effect-token fallback chain.
-/// @return The token to try next, or ::kAmatDefaultEffectToken to stop.
-inline uint64_t amatRemapEffectToken(uint64_t t) {
-    switch (t) {
-        case 0x1481311ECull:       return 0x51C59061370654ull;
-        case 0x1779028991ECull:    return 0x5DE40A268A40A4ull;
-        case 0x2C26C0B64F711ECull: return 0x6584D816C9EEull;
-        default:                   return kAmatDefaultEffectToken;
-    }
-}
-
-// The uniforms that only a forward-lit GW2 material shader declares: the SH
-// ambient rig plus the sun. Verified across 40 AMATs -- 291 shaders carry these
-// and not one of them is a normal prepass.
-inline bool isShLightingUniform(const std::string& n) {
-    return n == "shRed" || n == "shGreen" || n == "shBlue" ||
-           n == "shSun" || n == "shSunColor" || n == "shSunData";
-}
-
-
-// --- shader role classification -------------------------------------------
-//
-// Walks the DXBC container of a bgfx blob and reports whether its pixel shader
-// ends by writing an ENCODED WORLD NORMAL, i.e.
-//
-//     mad o0.xyz, r?.xyzx, l(0.5,0.5,0.5,0.0), l(0.5,0.5,0.5,0.0)
-//
-// which is the signature of GW2's deferred normal G-buffer prepass (frame pass 1
-// in a real capture; its output feeds the light-accumulation pass that every
-// colour material then samples). Such a shader must never be chosen to draw a
-// model -- doing so paints the normal buffer, which reads as flat green/yellow.
-//
-// Detected on the raw SHEX token stream rather than by disassembling: an
-// immediate32 4-component operand is 16 bytes of float, and the two literals in
-// that `mad` are separated by exactly one 4-byte operand token, so the pattern is
-// two copies of {0.5,0.5,0.5,0.0} exactly 20 bytes apart. Validated against
-// D3DDisassemble output over 999 pixel shaders from 40 AMATs: 91 prepass, 908
-// not, ZERO disagreements.
-inline bool dxbcWritesNormalEncode(const uint8_t* d, size_t n) {
-    if (!d || n < 32 || std::memcmp(d, "DXBC", 4) != 0) return false;
-    uint32_t chunkCount;
-    std::memcpy(&chunkCount, d + 28, 4);
-    if (chunkCount > 32 || 32 + (size_t)chunkCount * 4 > n) return false;
-    static const uint8_t kHalfHalfHalfZero[16] = {
-        0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x3f,
-        0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x00};
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        uint32_t off;
-        std::memcpy(&off, d + 32 + i * 4, 4);
-        if ((size_t)off + 8 > n) continue;
-        if (std::memcmp(d + off, "SHEX", 4) != 0 && std::memcmp(d + off, "SHDR", 4) != 0) continue;
-        uint32_t sz;
-        std::memcpy(&sz, d + off + 4, 4);
-        const uint8_t* b = d + off + 8;
-        if ((size_t)off + 8 + sz > n) sz = (uint32_t)(n - off - 8);
-        if (sz < 36) continue;
-        for (size_t p = 0; p + 36 <= sz; ++p) {
-            if (std::memcmp(b + p, kHalfHalfHalfZero, 16) == 0 &&
-                std::memcmp(b + p + 20, kHalfHalfHalfZero, 16) == 0)
-                return true;
-        }
-    }
-    return false;
-}
-
-// Does this shader contain a `discard`? Walks the SHEX/SHDR instruction stream
-// without decoding operands. CUSTOMDATA carries its length in the next DWORD.
-//
-// Used to decide whether a material's NORMAL PREPASS really cuts geometry away.
-// That cannot be inferred from the albedo's alpha histogram: plenty of GW2 materials
-// put a GLOSS map in alpha (the shader feeds it to `pow` as a specular exponent), and
-// a gloss map is mostly-low and near-binary, so a histogram test calls it a coverage
-// mask and the prepass then punches the surface full of holes.
-inline bool dxbcHasDiscard(const uint8_t* d, size_t n) {
-    if (!d || n < 32 || std::memcmp(d, "DXBC", 4) != 0) return false;
-    uint32_t chunkCount;
-    std::memcpy(&chunkCount, d + 28, 4);
-    if (chunkCount > 32 || 32 + (size_t)chunkCount * 4 > n) return false;
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        uint32_t off;
-        std::memcpy(&off, d + 32 + i * 4, 4);
-        if ((size_t)off + 8 > n) continue;
-        if (std::memcmp(d + off, "SHEX", 4) != 0 && std::memcmp(d + off, "SHDR", 4) != 0) continue;
-        uint32_t sz;
-        std::memcpy(&sz, d + off + 4, 4);
-        if ((size_t)off + 8 + sz > n) sz = (uint32_t)(n - off - 8);
-        const dxbc::detail::Reader code{d + off + 8, sz / 4};
-        size_t words = code.at(1);
-        if (words > code.words || words < 2) words = code.words;
-        for (size_t w = 2; w < words;) {   // skip the version + length header tokens
-            const uint32_t len = dxbc::detail::instructionLength(code, w, words);
-            if (len == 0) break;
-            if ((code.at(w) & 0x7ff) == dxbc::kDiscard) return true;
-            w += len;
-        }
-    }
-    return false;
-}
-
-// The engine's t12 screen-door fade does not make a material a texture cutout.
-inline bool dxbcHasTextureDiscard(const uint8_t* d, size_t n) {
-    return dxbc::legacyHasTextureDiscard(dxbc::decode(d, n));
-}
-
-// Is this pixel shader's SV_TARGET alpha a CONSTANT rather than a computed opacity?
-//
-// GW2's ordinary world materials end with `mov o0.w, cb0[k].x` -- the engine's
-// StencilId / submodel id, an IDENTIFIER the later passes read, not coverage.
-// Confirmed against a real frame (sample1.rdc, material pass eid 1650, PS 17726:
-// instruction 33 is exactly `mov o0.w, cb0[1].x`) where the game draws that shader
-// with BLENDING DISABLED and write mask 15. Blending such a shader by a
-// SRC_ALPHA-family factor multiplies the whole surface by an id -- typically a
-// fraction near zero -- and the model turns uniformly see-through. That is the
-// "everything went transparent" failure, and this is the test that tells the two
-// kinds of alpha apart. A shader that computes its alpha (glass fresnel, particle
-// falloff, an alpha-cutout mask) is genuinely translucent and keeps its blend.
-//
-// Walks the SHEX/SHDR token stream: every instruction whose FIRST (destination)
-// operand is an OUTPUT register with the .w component in its write mask must be a
-// `mov` sourced from a constant buffer or an immediate. Anything else -- a `mul`,
-// a `mad`, a `mov` from a temp -- means alpha is computed. A shader that never
-// writes o#.w leaves alpha undefined, which is equally not an opacity, so it
-// counts as constant too. Anything the scanner cannot decode with certainty
-// (extended operand tokens, non-immediate register indices) returns false, i.e.
-// keeps the material's declared blend -- the conservative direction.
-inline bool dxbcAlphaIsConstant(const uint8_t* d, size_t n) {
-    if (!d || n < 32 || std::memcmp(d, "DXBC", 4) != 0) return false;
-    uint32_t chunkCount;
-    std::memcpy(&chunkCount, d + 28, 4);
-    if (chunkCount > 32 || 32 + (size_t)chunkCount * 4 > n) return false;
-    enum : uint32_t { kOpMov = 54, kOpDclOutput = 101, kOpDclOutputSgv = 102, kOpDclOutputSiv = 103 };
-    enum : uint32_t { kTypeImmediate32 = 4, kTypeOutput = 2, kTypeConstantBuffer = 8 };
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        uint32_t off;
-        std::memcpy(&off, d + 32 + i * 4, 4);
-        if ((size_t)off + 8 > n) continue;
-        if (std::memcmp(d + off, "SHEX", 4) != 0 && std::memcmp(d + off, "SHDR", 4) != 0) continue;
-        uint32_t sz;
-        std::memcpy(&sz, d + off + 4, 4);
-        if ((size_t)off + 8 + sz > n) sz = (uint32_t)(n - off - 8);
-        const uint8_t* b = d + off + 8;
-        size_t words = sz / 4;
-        auto word = [&](size_t w) { uint32_t v = 0; std::memcpy(&v, b + w * 4, 4); return v; };
-        for (size_t w = 2; w + 1 < words;) {   // skip the version + length header tokens
-            uint32_t tok = word(w);
-            uint32_t op = tok & 0x7ff;
-            uint32_t len = (tok >> 24) & 0x7f;
-            if (len == 0 || w + len > words) break;
-            if (op == kOpDclOutput || op == kOpDclOutputSgv || op == kOpDclOutputSiv) { w += len; continue; }
-            uint32_t dst = word(w + 1);
-            uint32_t dstType = (dst >> 12) & 0xff;
-            uint32_t selMode = (dst >> 2) & 3;
-            uint32_t mask = (dst >> 4) & 0xf;
-            // Not a write to o#.w -> irrelevant to the alpha question.
-            if (dstType != kTypeOutput || selMode != 0 || !(mask & 0x8)) { w += len; continue; }
-            if (op != kOpMov) return false;              // alpha is computed
-            if (dst & 0x80000000u) return false;         // extended dest token: cannot locate the source
-            if (((dst >> 20) & 3) != 1) return false;    // expect exactly one register index
-            if (((dst >> 22) & 7) != 0) return false;    // ... encoded as a plain immediate32
-            if (w + 3 >= words) return false;
-            uint32_t src = word(w + 3);                  // opcode, dest token, dest index, source token
-            uint32_t srcType = (src >> 12) & 0xff;
-            if (srcType != kTypeConstantBuffer && srcType != kTypeImmediate32) return false;
-            w += len;
-        }
-    }
-    return true;
-}
-
-// Reads a bgfx shader blob's uniform-name table and locates the inner DXBC, then
-// fills in the AmatShader's role flags. Mirrors the blob layout parsed in
-// castlemist's game_shader.cpp::parse_bgfx (magic+ver, hashes, uniform table,
-// codeSize, DXBC, attrs, constBufSize) but reads only what classification needs.
-inline void classifyShader(AmatShader& sh) {
-    const std::vector<uint8_t>& d = sh.dxbc;
-    for (const auto& b : sh.samplers)
-        if (b.textureSlot == 0) { sh.samplesSlot0 = true; break; }
-    if (d.size() < 8 || (d[0] != 'V' && d[0] != 'F' && d[0] != 'C')) return;
-    size_t p = 3;
-    int ver = d[p++];
-    p += 4;
-    if (ver >= 6) p += 4;
-    if (p + 2 > d.size()) return;
-    uint16_t cnt = (uint16_t)(d[p] | (d[p + 1] << 8));
-    p += 2;
-    for (int i = 0; i < cnt; ++i) {
-        if (p >= d.size()) return;
-        int nl = d[p++];
-        if (p + (size_t)nl > d.size()) return;
-        std::string nm((const char*)&d[p], (size_t)nl);
-        p += nl;
-        if (p + 6 > d.size()) return;
-        p += 2;      // type, pad
-        p += 2 + 2;  // reg, regCount
-        if (ver >= 8) p += 2;
-        if (ver >= 10) p += 2;
-        if (isShLightingUniform(nm)) sh.hasShLighting = true;
-        if (nm == "grbones") sh.usesBones = true;
-    }
-    if (p + 4 > d.size()) return;
-    uint32_t cs = (uint32_t)(d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24));
-    p += 4;
-    if (p + cs > d.size()) return;
-    sh.writesNormalEncode = dxbcWritesNormalEncode(d.data() + p, cs);
-    sh.hasDiscard = dxbcHasDiscard(d.data() + p, cs);
-    sh.hasTextureDiscard = sh.hasDiscard && dxbcHasTextureDiscard(d.data() + p, cs);
-    sh.alphaIsConstant = dxbcAlphaIsConstant(d.data() + p, cs);
-}
-
-/// Re-evaluate the DXBC flags from the native decoder and retain the uniform-table
-/// facts from classifyShader. Both paths use the same texture-discard analysis.
-/// Returns false (and keeps the scanner answers) when the decoder stops on an unhandled opcode.
-inline bool classifyShaderIR(AmatShader& sh) {
-    classifyShader(sh);  // uniform-table facts, and the scanner flags as the fallback
-    castlemist::dxbc::Program p = castlemist::dxbc::decodeBgfx(sh.dxbc.data(), sh.dxbc.size());
-    if (!p.complete) return false;
-    sh.writesNormalEncode = castlemist::dxbc::legacyWritesNormalEncode(p);
-    sh.hasDiscard = castlemist::dxbc::legacyHasDiscard(p);
-    sh.hasTextureDiscard = sh.hasDiscard && castlemist::dxbc::legacyHasTextureDiscard(p);
-    sh.alphaIsConstant = castlemist::dxbc::legacyAlphaIsConstant(p);
-    return true;
-}
-
-/// @brief A light's colour bytes as stored (B, G, R) -> R, G, B 0..1. The one place that
-///        decides the byte order of light colours: the env lights (read in the client's
-///        lighting import, 0x140c8f60e: byte 2 is red), the env backlight, and the map's
-///        `lght` point and spot lights and a model's own lights (both read in the client too:
-///        docs/research/gw2-map-lighting.md, "The light maths"). For the backlight the
-///        order is likely, not read in the client.
-inline void lightColorFromStored(const uint8_t bgr[3], float rgb[3]) {
-    rgb[0] = bgr[2] / 255.f;
-    rgb[1] = bgr[1] / 255.f;
-    rgb[2] = bgr[0] / 255.f;
-}
 
 // --------------------------------------------------------------------------
 class Extractor {
@@ -1571,14 +65,18 @@ public:
     ///        when the model has none of that name.
     Model extract(uint64_t permutation = 0) {
         Model m;
+        beginModelBudget();
         size_t geom = findChunk("GEOM"), modl = findChunk("MODL");
         if (modl) parseMaterials(modl, m, permutation);
         if (geom) parseGeometry(geom, m);
+        markFarCopies(m.meshes);
         try { if (modl) parseCloth(modl, m); } catch (const std::exception&) { /* cloth is optional */ }
         try { parseSkeleton(m); } catch (const std::exception&) { /* skeleton is optional */ }
         try { parseAnim(m); }     catch (const std::exception&) { /* animation is optional */ }
         try { parseEffects(m); }  catch (const std::exception&) { /* effects are optional */ }
         try { if (modl) parseLodOverride(modl, m); } catch (const std::exception&) { /* optional */ }
+        try { if (modl) parseBoneOffsets(modl, m); } catch (const std::exception&) { m.boneOffsets.clear(); }
+        m.gearSize = gearSizeOfBody(d_, n_);
         try {
             std::string root;
             size_t mc = findChunk("MODL", &root);
@@ -1602,6 +100,7 @@ public:
     // Effects and clips only (no geometry or materials): what the fx census reads.
     Model extractEffects() {
         Model m;
+        beginModelBudget();
         try { parseAnim(m); }    catch (const std::exception&) { /* animation is optional */ }
         try { parseEffects(m); } catch (const std::exception&) { /* effects are optional */ }
         return m;
@@ -1715,6 +214,12 @@ public:
             return fieldSlot(t, n) != nullptr;
         };
         if (fieldOffset(root, "volume", o, f)) out.volume = rdf(s + o);
+        out.reverbOverride = u64(root, "reverbOverride", s);
+        out.snapshot = u64(root, "snapshot", s);
+        if ((u32(root, "flags", s, 0) & 0x20) && u8(root, "interpolation", s) == 2) {
+            out.joinMetres = f32(root, "radialLimit", s, 0);
+            if (!std::isfinite(out.joinMetres) || out.joinMetres < 0) out.joinMetres = 0;
+        }
         try {
             FieldArray ms = fieldArray(root, "metaSound", s);
             for (uint32_t i = 0; i < ms.n; ++i) {
@@ -1857,8 +362,12 @@ public:
         bool hasSubModel = false;                   ///< `subModel` (a ptr) is non-null
         Zon2LayerModel subModel;                    ///< as stored when hasSubModel
     };
-    /// @brief One `zoneDefArray` entry: its `token` and layer defs.
-    struct Zon2Def { uint32_t token = 0; std::vector<Zon2Layer> layers; };
+    /// @brief One `pageTable.pageArray` entry of a zone def: ground cover painted on one 32 x 32-cell
+    ///        chunk (1536 units a side), one byte per cell, never run-length coded
+    ///        (docs/research/gw2-terrain-to-unity.md §1.3, "Painted pages").
+    struct Zon2Page { uint32_t chunk[2]{}; uint8_t seed = 0; std::vector<uint8_t> flags; };
+    /// @brief One `zoneDefArray` entry: its `token`, layer defs and painted pages.
+    struct Zon2Def { uint32_t token = 0; std::vector<Zon2Layer> layers; std::vector<Zon2Page> pages; };
     /// @brief One `encodeData` entry: row r's first cell is in pair `index`, `offset` cells into it
     ///        (Gw2-64.exe 0x140cd0410; 687 / 687 encoded zones, research note §1.3 2026-10-16).
     struct Zon2EncodeRow { uint16_t index = 0; uint8_t offset = 0; };
@@ -2027,6 +536,28 @@ public:
             }
         }
 
+        // The painted pages. A def without any has a null `pageTable`; old chunk versions have no such field.
+        for (uint32_t i = 0; i < defs.n; ++i) {
+            const size_t de = defs.base + (size_t)i * defs.stride;
+            size_t to; json tf;
+            if (!fieldOffset(defs.type, "pageTable", to, tf) || tf.value("kind", std::string()) != "ptr") break;
+            const std::string tt = ptrTargetStruct(tf);
+            const size_t te = follow(de + to);
+            if (tt.empty() || !te || te >= n_) continue;
+            const FieldArray pages = fieldArray(tt, "pageArray", te);
+            expect(pages.type, {"flags", "chunkCoord", "seed"});
+            out.defs[i].pages.resize(pages.n);
+            for (uint32_t k = 0; k < pages.n; ++k) {
+                const size_t pe = pages.base + (size_t)k * pages.stride;
+                Zon2Page& P = out.defs[i].pages[k];
+                size_t p;
+                if (at(pages.type, "chunkCoord", pe, p)) for (int c = 0; c < 2; ++c) P.chunk[c] = rd32(p + 4ull * c);
+                byteField(pages.type, "seed", pe, P.seed);
+                const FieldArray fl = fieldArray(pages.type, "flags", pe);
+                if (fl.stride == 1 && fl.n) P.flags.assign(d_ + fl.base, d_ + fl.base + fl.n);
+            }
+        }
+
         const FieldArray zones = fieldArray(root, "zoneArray", z);
         const std::string& zt = zones.type;
         expect(zt, {"defToken", "vertRect", "seed", "range", "zPos", "waterHeight", "zoneFlags", "broadId", "flags",
@@ -2089,8 +620,8 @@ public:
     ///   the phase-1 walk's "c - 1" was its off-by-one run position);
     /// - the model is `layerDefArray[(f >> 4) - 1].modelArray[(f >> 1) & 7]` (M3).
     ///
-    /// The Tyria3D-derived reader this replaces used `modelArray[0]` and read the
-    /// pairs as (skip, flag); both were wrong (M3, the research amendment). A placement whose layer or slot does
+    /// An earlier reader of ours used `modelArray[0]` and read the pairs as (skip, flag);
+    /// both were wrong (M3, the research amendment). A placement whose layer or slot does
     /// not resolve, or whose model has no fileId, is skipped. The per-layer scatter
     /// (`scaleRange`, `rotRange`, `instanceScaleJitter`, `probability`, `noise`,
     /// bit 0 of `f`) is NOT reproduced: every instance is unrotated at scale 1, and
@@ -2129,6 +660,9 @@ public:
         float waterZ = 0; bool hasWater = false;
         std::vector<float> verts;      // x,y,z triples (Z-up, world space)
         std::vector<uint32_t> indices; // triangle list
+        /// parseHavok() only: `surfaces` as stored, one word for the whole hull or one per triangle. An index
+        /// into the surf chunk's attributeData, 0xFFFF = none (docs/research/gw2-sound-echo.md).
+        std::vector<uint16_t> surfaces;
         /// @brief Sizes of the havk sub-arrays, reported by `gw2dat_cli map`.
         ///
         /// Kept because the placement arrays are what this parser still ignores
@@ -2238,6 +772,11 @@ public:
             if (ix.stride == 2) {
                 hull.indices.reserve(ix.n);
                 for (uint32_t k = 0; k < ix.n; ++k) hull.indices.push_back(rd16(ix.base + 2ull * k));
+            }
+            const FieldArray sf = fieldArray(coll.type, "surfaces", e);
+            if (sf.stride == 2) {
+                hull.surfaces.reserve(sf.n);
+                for (uint32_t k = 0; k < sf.n; ++k) hull.surfaces.push_back(rd16(sf.base + 2ull * k));
             }
             hull.present = !hull.verts.empty() && !hull.indices.empty();
         }
@@ -3087,15 +1626,52 @@ public:
         };
         std::vector<Playlist> playlists;
         std::vector<uint64_t> musicConditions;      ///< names only (bytecode not decoded)
-        /// A sound category (`propsmall`, `ambient`...) and the distance falloff it gives a sound
-        /// that stores none: attenuation->volumeA's envelope (inputOffset, inputScale, points).
+        /// A sound category (`propsmall`, `ambient`...) and the curves it gives a sound whose flags do
+        /// not name its own (world/sound_curves.h): volumeA by distance, volumeB by angle or hour.
         struct Category {
             uint64_t name = 0;
-            bool hasRange = false;
-            float rangeOffset = 0, rangeScale = 0;
-            std::vector<std::pair<float, float>> points;
+            bool hasCurves = false;
+            SoundParam volumeA, volumeB;
+            SoundParam reverb;                      ///< attenuation->reverb: how much of it goes to the echo, by distance
+            SoundParam lowPass, highPass;           ///< how dull and how thin it gets, 0 = clear
+            SoundParam pan3D = [] { SoundParam p; p.value = 1; return p; }();   ///< how much of it comes from its place
+            SoundParam spread3D;                    ///< ... and from all around
+            uint32_t maxAudible = 0;                ///< how many may sound at once, at the middle quality step; 0 = not stored
+            uint8_t priority = 0;                   ///< its rank, 0 to 4
+            /// The default snapshot's levels for it, in mB: the sound itself and its echo.
+            float reverbDirect = 0, reverbRoom = 0;
         };
         std::vector<Category> categories;
+        // ---- echo (docs/research/gw2-sound-echo.md) ----
+        /// One echo by name ("cavea", "citya"): what a script's reverbOverride names.
+        struct Reverb { uint64_t name = 0; castlemist::audio::ReverbNumbers numbers; };
+        std::vector<Reverb> reverbs;
+        /// How much of a sound a ground swallows (low, middle, high; 0 .. 1), by the ground's name ("stn").
+        struct Material { uint64_t name = 0; float absorptionLF = 0, absorptionMF = 0, absorptionHF = 0, occlusion = 0; };
+        std::vector<Material> materials;
+        /// A mixing group: what it runs into, its automatic volume and its compressor.
+        struct Buss {
+            uint64_t name = 0, output = 0;
+            uint32_t flags = 0;
+            float normalizeFadeTime = 0, normalizeThreshold = 0, normalizeMaxAmp = 0;
+            float compressorThreshold = 0, compressorAttack = 0, compressorRelease = 0, compressorGainMakeup = 0;
+        };
+        std::vector<Buss> busses;
+        /// One of the game's mixes ("combat", "underwtr"): what each kind of sound does while it is on.
+        struct Snapshot {
+            uint64_t name = 0;
+            float blendIn = 0, blendOut = 0;        ///< seconds
+            uint8_t priority = 0;
+            struct Category {
+                uint64_t name = 0;
+                float volume = 1, lowPass = 0, highPass = 0;
+                uint32_t flags = 0;                 ///< 1: the mix sets this kind; else it stays as in the normal one
+            };
+            std::vector<Category> categories;
+        };
+        std::vector<Snapshot> snapshots;
+        uint64_t defaultSnapshot = 0;               ///< the normal one
+        float echoLevel = 0, reverbLevel = 0;       ///< as stored; the client reads 0 as "not set": 1
     };
 
     AudioSettings parseAudioSettings() {
@@ -3159,36 +1735,126 @@ public:
                 auto target = [](const json& f) {
                     return (f.contains("target") && f["target"].is_object()) ? f["target"].value("struct", std::string()) : std::string();
                 };
-                size_t po, vo, eo; json pj, vj, ej;
-                if (fieldOffset(ca.type, "attenuation", po, pj) && pj.value("kind", std::string()) == "ptr") {
-                    const std::string att = target(pj);
-                    const size_t ab = att.empty() ? 0 : follow(e + po);
-                    if (ab && fieldOffset(att, "volumeA", vo, vj) && vj.value("kind", std::string()) == "struct") {
-                        const std::string pt = vj.value("type", std::string());
-                        if (fieldOffset(pt, "envelopeData", eo, ej) && ej.value("kind", std::string()) == "ptr") {
-                            const std::string et = target(ej);
-                            const size_t eb = et.empty() ? 0 : follow(ab + vo + eo);
-                            if (eb) {
-                                c.rangeOffset = rdFloat1(et, "inputOffset", eb);
-                                c.rangeScale = rdFloat1(et, "inputScale", eb);
-                                FieldArray pts = fieldArray(et, "envelopePoint", eb);
-                                if (pts.n > 64) pts.n = 64;
-                                if (!spend(pts)) pts.n = 0;
-                                for (uint32_t k = 0; k < pts.n; ++k) {
-                                    const size_t pe = pts.base + (size_t)k * pts.stride;
-                                    c.points.emplace_back(rdFloat1(pts.type, "offset", pe), rdFloat1(pts.type, "value", pe));
-                                }
-                                c.hasRange = c.rangeScale > 0;
-                            }
-                        }
+                size_t po; json pj;
+                const std::string att = fieldOffset(ca.type, "attenuation", po, pj) && pj.value("kind", std::string()) == "ptr" ? target(pj) : std::string();
+                const size_t ab = att.empty() ? 0 : follow(e + po);
+                auto curve = [&](const char* name, SoundParam& p) {
+                    size_t vo, eo; json vj, ej;
+                    if (!fieldOffset(att, name, vo, vj) || vj.value("kind", std::string()) != "struct") return;
+                    const std::string pt = vj.value("type", std::string());
+                    p.value = rdFloat1(pt, "value", ab + vo);
+                    p.type = rdByteField(pt, "type", ab + vo);
+                    if (!fieldOffset(pt, "envelopeData", eo, ej) || ej.value("kind", std::string()) != "ptr") return;
+                    const std::string et = target(ej);
+                    const size_t eb = et.empty() ? 0 : follow(ab + vo + eo);
+                    if (!eb) return;
+                    p.hasEnvelope = true;
+                    p.envelope.inputType = rdByteField(et, "inputType", eb);
+                    p.envelope.inputParameter = rdQword(et, "inputParameter", eb);
+                    p.envelope.inputOffset = rdFloat1(et, "inputOffset", eb);
+                    p.envelope.inputScale = rdFloat1(et, "inputScale", eb, 1);
+                    p.envelope.outputOffset = rdFloat1(et, "outputOffset", eb);
+                    p.envelope.outputScale = rdFloat1(et, "outputScale", eb, 1);
+                    FieldArray pts = fieldArray(et, "envelopePoint", eb);
+                    if (pts.n > 64) pts.n = 64;
+                    if (!spend(pts)) pts.n = 0;
+                    for (uint32_t k = 0; k < pts.n; ++k) {
+                        const size_t pe = pts.base + (size_t)k * pts.stride;
+                        p.envelope.points.emplace_back(rdFloat1(pts.type, "offset", pe), rdFloat1(pts.type, "value", pe));
                     }
+                };
+                if (ab) {
+                    c.hasCurves = true;
+                    curve("volumeA", c.volumeA);
+                    curve("volumeB", c.volumeB);
+                    curve("reverb", c.reverb);
+                    curve("lowPass", c.lowPass);
+                    curve("highPass", c.highPass);
+                    curve("pan3D", c.pan3D);
+                    curve("spread3D", c.spread3D);
                 }
+                c.maxAudible = rdDword(ca.type, "maxAudible", e);
+                c.priority = rdByteField(ca.type, "priority", e);
                 out.categories.push_back(std::move(c));
             }
+        } catch (const std::exception&) {}
+        try {
+            readEchoSettings(at, a, out);
         } catch (const std::exception&) {}
         const FieldArray mc = fieldArray(at, "musicCondition", a);
         for (uint32_t i = 0; i < mc.n && i < 100000; ++i) out.musicConditions.push_back(rdQword(mc.type, "name", mc.base + (size_t)i * mc.stride));
         return out;
+    }
+
+    /// The echo part of the audio settings struct at @p a: reverb[], material[], buss[], the two levels and
+    /// the default snapshot's echo levels of each category (out.categories is filled before).
+    void readEchoSettings(const std::string& at, size_t a, AudioSettings& out) {
+        out.echoLevel = rdFloat1(at, "echoLevel", a);
+        out.reverbLevel = rdFloat1(at, "reverbLevel", a);
+        const FieldArray rv = fieldArray(at, "reverb", a);
+        for (uint32_t i = 0; i < rv.n && i < 4096; ++i) {
+            const size_t e = rv.base + (size_t)i * rv.stride;
+            const std::string& t = rv.type;
+            AudioSettings::Reverb r;
+            r.name = rdQword(t, "name", e);
+            auto& n = r.numbers;
+            for (const auto& [field, to] : {std::pair<const char*, float*>{"room", &n.room}, {"roomHF", &n.roomHF}, {"roomLF", &n.roomLF},
+                     {"decayTime", &n.decayTime}, {"decayHFRatio", &n.decayHFRatio}, {"reflections", &n.reflections},
+                     {"reflectionsDelay", &n.reflectionsDelay}, {"reverb", &n.reverb}, {"reverbDelay", &n.reverbDelay},
+                     {"referenceHF", &n.referenceHF}, {"referenceLF", &n.referenceLF}, {"diffusion", &n.diffusion},
+                     {"density", &n.density}, {"echoDelay", &n.echoDelay}, {"echoDecayRatio", &n.echoDecayRatio},
+                     {"echoWetMix", &n.echoWetMix}, {"echoDryMix", &n.echoDryMix}})
+                *to = rdFloat1(t, field, e, *to);
+            out.reverbs.push_back(r);
+        }
+        const FieldArray mt = fieldArray(at, "material", a);
+        for (uint32_t i = 0; i < mt.n && i < 4096; ++i) {
+            const size_t e = mt.base + (size_t)i * mt.stride;
+            out.materials.push_back({rdQword(mt.type, "name", e), rdFloat1(mt.type, "absorptionLF", e), rdFloat1(mt.type, "absorptionMF", e),
+                                     rdFloat1(mt.type, "absorptionHF", e), rdFloat1(mt.type, "occlusion", e)});
+        }
+        const FieldArray bs = fieldArray(at, "buss", a);
+        for (uint32_t i = 0; i < bs.n && i < 4096; ++i) {
+            const size_t e = bs.base + (size_t)i * bs.stride;
+            const std::string& t = bs.type;
+            AudioSettings::Buss b;
+            b.name = rdQword(t, "name", e);
+            b.output = rdQword(t, "output", e);
+            b.flags = rdDword(t, "flags", e);
+            b.normalizeFadeTime = rdFloat1(t, "normalizeFadeTime", e);
+            b.normalizeThreshold = rdFloat1(t, "normalizeThreshold", e);
+            b.normalizeMaxAmp = rdFloat1(t, "normalizeMaxAmp", e);
+            b.compressorThreshold = rdFloat1(t, "compressorThreshold", e);
+            b.compressorAttack = rdFloat1(t, "compressorAttack", e);
+            b.compressorRelease = rdFloat1(t, "compressorRelease", e);
+            b.compressorGainMakeup = rdFloat1(t, "compressorGainMakeup", e);
+            out.busses.push_back(b);
+        }
+        // The snapshot the settings name as the normal one.
+        const uint64_t normal = out.defaultSnapshot = rdQword(at, "defaultSnapshot", a);
+        const FieldArray sn = fieldArray(at, "snapshot", a);
+        for (uint32_t i = 0; i < sn.n && i < 4096; ++i) {
+            const size_t e = sn.base + (size_t)i * sn.stride;
+            AudioSettings::Snapshot shot;
+            shot.name = rdQword(sn.type, "name", e);
+            shot.blendIn = rdFloat1(sn.type, "blendInTime", e);
+            shot.blendOut = rdFloat1(sn.type, "blendOutTime", e);
+            shot.priority = rdByteField(sn.type, "priority", e);
+            const FieldArray sc = fieldArray(sn.type, "category", e);
+            for (uint32_t k = 0; k < sc.n && k < 4096; ++k) {
+                const size_t ce = sc.base + (size_t)k * sc.stride;
+                const uint64_t name = rdQword(sc.type, "name", ce);
+                shot.categories.push_back({name, rdFloat1(sc.type, "volume", ce, 1), rdFloat1(sc.type, "lowPass", ce),
+                                           rdFloat1(sc.type, "highPass", ce), rdDword(sc.type, "flags", ce)});
+                if (shot.name != normal) continue;
+                for (AudioSettings::Category& c : out.categories)
+                    if (c.name == name) {
+                        c.reverbDirect = rdFloat1(sc.type, "reverbDirect", ce);
+                        c.reverbRoom = rdFloat1(sc.type, "reverbRoom", ce);
+                    }
+            }
+            out.snapshots.push_back(std::move(shot));
+        }
     }
 
     /// @brief The map-level fields of an AMSP the model sidecar does not carry (WP13): musicCue, scriptRef[]
@@ -3299,7 +1965,7 @@ public:
         return out;
     }
 
-    // Map environment lighting: the dominant sun + accumulated sky/fill lights of
+    // Map environment lighting: the sun (the preset's first light) + accumulated sky/fill lights of
     // the `env` chunk's day preset. Reconstructs the real per-map light rig the
     // game feeds its lighting shaders. Path (all template-navigated, so field
     // packing is exact): env -> dataGlobal -> PackMapEnvDataGlobalV* -> lighting[]
@@ -3417,16 +2083,11 @@ public:
             readPreset(usedPi, lights);
         }
 
-        // The sun: the first lit light, as stored (the key; the rest are fills, which is how the
-        // Unity scene setup reads environment.lights too). Until 2026-10-23 the strongest, which in
-        // the Wizard Vault's slot 0 is a blue fill shining up from the void: the key went unused.
-        int bestIdx = -1;
-        for (int i = 0; i < (int)lights.size() && bestIdx < 0; ++i)
-            if (lights[i].inten > 0) bestIdx = i;
-        if (bestIdx < 0)
-            for (int i = 0; i < (int)lights.size(); ++i)
-                if (bestIdx < 0 || lights[i].inten > lights[bestIdx].inten) bestIdx = i;
-        if (bestIdx < 0) return out;
+        // The sun: the preset's first light, whatever its strength (the client takes index 0 and
+        // writes colour times intensity, Gw2-64.exe 2026-12-20, 0x140c71bc0). A first light of
+        // strength 0 is a dark sun, not the next light's turn; the rest are fills.
+        if (lights.empty()) return out;
+        const int sunIdx = 0;
 
         for (const L& l : lights) {
             MapEnvLight::Light o;
@@ -3446,7 +2107,7 @@ public:
             }
         } catch (const std::exception&) {}
 
-        const L& sun = lights[bestIdx];
+        const L& sun = lights[sunIdx];
         for (int k = 0; k < 3; ++k) { out.sunColor[k] = sun.c[k]; out.sunDir[k] = sun.dir[k]; }
         out.sunIntensity = sun.inten;
         float len = std::sqrt(out.sunDir[0]*out.sunDir[0] + out.sunDir[1]*out.sunDir[1] + out.sunDir[2]*out.sunDir[2]);
@@ -3454,7 +2115,7 @@ public:
 
         float fc[3] = {0, 0, 0}, fw = 0;
         for (int i = 0; i < (int)lights.size(); ++i) {
-            if (i == bestIdx) continue;
+            if (i == sunIdx) continue;
             float w = lights[i].inten > 0 ? lights[i].inten : 0;
             fc[0] += lights[i].c[0]*w; fc[1] += lights[i].c[1]*w; fc[2] += lights[i].c[2]*w; fw += w;
         }
@@ -3473,6 +2134,22 @@ public:
     // clouds->layers[] / skyCards->cards[] / sky. A field the resolved version
     // lacks keeps its default: skyModeCubeTex only exists from env v76, so older
     // maps come back with every cube face 0.
+    // A card half's lens flare (PackMapEnvLensFlareV*), as stored (docs/research/gw2-sky-motion.md).
+    // The client never reads its reverseFadeBand and constants[], nor an atom's flags, so they are left out.
+    struct MapLensFlare {
+        struct Atom {
+            uint32_t rows = 1, columns = 1, start = 0;
+            float fps = 0;
+            uint8_t color[4] = {0, 0, 0, 0};     // stored B, G, R, A
+            float offset[2] = {0, 0}, scale[2] = {0, 0}, baseRotation = 0, cameraRotation = 0;
+        };
+        bool present = false;
+        std::vector<Atom> atoms;
+        std::vector<uint32_t> textures;          // fileIds
+        uint32_t materialFile = 0;
+        float fadeBand[2] = {0, 0}, opacityCoeff = 0;
+        uint8_t flags = 0;
+    };
     struct MapSkyCardAttr {                  // PackMapEnvDataSkyCardAttributesV*
         uint32_t texture = 0;
         float azimuth = 0, latitude = 0, density = 0, hazeDensity = 0, minHaze = 0,
@@ -3480,6 +2157,7 @@ public:
         float scale[2] = {0, 0};
         float textureUV[4] = {0, 0, 1, 1};
         uint8_t flags = 0;
+        MapLensFlare flare;
     };
     struct MapSkyCard {                      // PackMapEnvDataSkyCardV*
         std::string name;
@@ -3493,6 +2171,13 @@ public:
         struct Texture { uint32_t fileId = 0; float textureUV[4] = {0, 1, 1, 0}; };
         std::vector<Constant> materialConstants;
         std::vector<Texture> materialTextures;
+        // material->textureAnimation (used with flag 0x20) and ->flipbook (flag 0x40), as stored.
+        struct TextureAnimation {
+            float translation[2] = {0, 0}, scaleRangeX[2] = {1, 1}, scaleRangeY[2] = {1, 1}, scaleSpeed[2] = {0, 0};
+            float rotation = 0;
+            uint32_t texCoords = 0;              // bit j: UV set j moves
+        } textureAnimation;
+        struct Flipbook { uint32_t rows = 1, columns = 1, start = 0, count = 1; float fps = 0; } flipbook;
     };
     struct MapSkyCloudAttr { float brightness = 0, density = 0, haze = 0, lightIntensity = 0,
                              velocity[2] = {0, 0}, fadeWidth = 0, fadeEnd = 0; };
@@ -3528,8 +2213,8 @@ public:
         float depthCue = 0;
     };
     // Post-processing (PackMapEnvDataEffect*, dataGlobal->effect[]), as stored.
-    // Colours are byte4 read B, G, R, A like the haze's (that the effect import
-    // swaps the same way is UNPROVEN: not traced in the client). Older versions
+    // Colours are byte4 read B, G, R, A like the haze's, as the client's effect
+    // import does (0x140c94790; gw2-colour-filter.md). Older versions
     // have fewer fields (V29: glow, tintColor, saturation, tintAmount, glowLevel,
     // glowAmplify; V50 adds tintTargetColor, tintFocus, focalDepth, focalRange;
     // V76 the ssao*, flags and clutTexturePath): `has` names the ones this
@@ -3549,9 +2234,15 @@ public:
         uint32_t flags = 0;
         uint32_t clutFile = 0;                   // clutTexturePath fileId, 0 if null
     };
-    // Wind (PackMapEnvDataWind*, dataGlobal->wind[]), the raw bytes as stored (V29 has no
-    // gustSpeed: hasGustSpeed false). How the client turns them into the vegetation shaders'
-    // Wind / WindGust uniforms is not traced.
+    // The numbers of the light adjustment (the env block's `ext`, PackMapEnvDataBaseExV*): how the picture gets used
+    // to dark and bright. As stored; the defaults are the client's own (docs/research/gw2-engine-last-picture.md).
+    struct MapEnvEye {
+        bool present = false;
+        float brightTime = 2.5f, dimTime = 5, darkCoeff = 1.2f, darkExp = 0.8f, darkMin = 0.1f, darkMax = 0.3f,
+              brightMin = 0.3f, brightMax = 0.5f, brightScale = 1, darkScale = 1;
+    };
+    // Wind (PackMapEnvDataWind*, wind[] of the map and of a zone), the raw bytes as stored (V29 has
+    // no gustSpeed: hasGustSpeed false). What they mean: castlemist/world/map_wind.h.
     struct MapWind {
         uint8_t azimuth = 0, elevation = 0, noise = 0, speed = 0, gust = 0, gustFreq = 0, gustSpeed = 0;
         bool hasGustSpeed = false;
@@ -3575,25 +2266,49 @@ public:
         float x[4] = {0, 0, 0, 0}, y[4] = {0, 0, 0, 0}, z[4] = {0, 0, 0, 0};
     };
     // One per-zone env block (dataLocalArray[i]): its haze and the shapes
-    // (2D polygons) it covers. An empty `haze` means the zone has none of its
+    // (balls, drums and outlines) it covers. An empty `haze` means the zone has none of its
     // own; the client then takes its parent's (EnvEnvironment 0x140c60340).
     struct MapEnvZone {
         std::string name;
         std::vector<MapHaze> haze;                          // as stored, slot 0 day, 1 night, 2 alternate
-        std::vector<std::vector<std::array<float, 2>>> shapes;   // shapeArray[k].vertexArray (x, y)
-        float area = 0;                                     // summed shoelace area of the shapes
+        std::vector<std::vector<std::array<float, 2>>> shapes;   // shapeArray[k].vertexArray (x, y); empty for a ball or a drum
+        float area = 0;                                     // summed shoelace area of the outlines; a round shape adds 0
         // per shape (as `shapes`): center (map space), height (map units, vertical extent around center.z),
-        // fadeHorizInner / fadeHorizOuter / fadeVertical (map units) and shapeType, as stored (2026-11-10)
+        // fadeHorizInner / fadeHorizOuter / fadeVertical (map units) and shapeType, as stored (2026-11-10).
+        // The type is its low byte (0 a ball, 1 a drum, 2 an outline); the file leaves junk in the other three.
         struct ShapeInfo { float center[3] = {0, 0, 0}; float height = 0, fadeInner = 0, fadeOuter = 0, fadeVertical = 0; uint32_t type = 0; };
         std::vector<ShapeInfo> shapeInfo;
         std::vector<MapEnvEffect> effect;                   // its effect[] (same slots), empty = the parent's
+        MapEnvEye eye;                                      // its ext; present false = none
         std::vector<MapEnvLight> lighting;                  // its lighting[k], k = 0..2; present false = none
         uint64_t token = 0;                                 // dataOverrideArray: its `token`, as stored
+        uint32_t flags = 0;                                 // as stored (75+); bit 0: while one such zone counts, only they do
+        uint8_t type = 0;                                   // dataLocalArray, as stored; 3 and 4 are switched on by the game
+        std::vector<uint8_t> nightMods;                     // as MapSky::nightMods; empty = none stored
+        std::vector<MapParticleField> particleFields;       // dataLocalArray: its own ambient particles (mist, dust, rain)
+        std::vector<MapParticleFieldCutout> particleFieldCutouts;   // and the boxes that hide those
+        std::vector<MapWind> wind;                          // its wind[] (same slots), empty = the map's
+        uint64_t guid = 0, bindTarget = 0;                  // dataLocalArray, as stored: its id; the id of the block the game can lay over it
+        // dataLocalArray: its own sky numbers, sky cards and clouds. has...: it points at its own, which then
+        // stand in for the map's; an empty list of its own shows none (0x140c6d1b0, 0x140c4fde0 of 2026-12-20).
+        bool hasSky = false, hasCards = false, hasClouds = false;
+        MapSkyParams params;
+        std::vector<MapSkyCard> cards;
+        std::vector<MapSkyCloudLayer> clouds;
     };
     struct MapSky {
         bool present = false;                    // env chunk + dataGlobal found
         uint16_t envVersion = 0;
-        std::vector<MapSkyMode> modes;           // index = sky mode; max(len(skyModeTex), len(skyModeCubeTex))
+        std::vector<MapSkyMode> modes;           // index = picture set; max(len(skyModeTex), len(skyModeCubeTex))
+        // The picture set the map shows by day or by night: sets 0 and 1, or 2 and 3 when bit 0 of
+        // the sky's `flags` is set (Gw2-64.exe 2026-12-20, 0x140c7a850). A map with the flag but no
+        // picture in that set keeps set 0 or 1 (ours: the client draws its missing-texture squares).
+        size_t setFor(bool night) const {
+            const size_t plain = night ? 1 : 0, second = plain + 2;
+            const bool use = (params.flags & 1) && second < modes.size() &&
+                             (modes[second].hasPanorama() || modes[second].hasCube());
+            return use ? second : plain;
+        }
         uint32_t starFile = 0;
         std::vector<MapSkyCloudLayer> clouds;
         std::vector<MapSkyCard> cards;
@@ -3609,15 +2324,41 @@ public:
         std::vector<MapHaze> haze;
         // dataGlobal->effect[] (same slots as haze, as stored).
         std::vector<MapEnvEffect> effect;
-        // dataGlobal->wind[] (as stored; which slot the client uses is not traced).
+        // dataGlobal->ext.
+        MapEnvEye eye;
+        // dataGlobal->wind[] as stored: slot 0 day, 1 night, 2 alternate, as the haze.
         std::vector<MapWind> wind;
         // dataGlobal->particleFields[] and particleFieldCutouts[].
         std::vector<MapParticleField> particleFields;
         std::vector<MapParticleFieldCutout> particleFieldCutouts;
         // dataLocalArray[]: per-zone blocks (haze and shapes only).
         std::vector<MapEnvZone> zones;
+        // Whether zone z counts where its shapes are: types 3 and 4 wait for the game to switch them on.
+        static bool zoneCounts(const MapEnvZone& z) { return !z.shapeInfo.empty() && z.type != 3 && z.type != 4; }
+        bool hasPlaces() const { return std::any_of(zones.begin(), zones.end(), zoneCounts); }
+        // The second block of zone z (its bindTarget); null: it names none, itself or one that is not there.
+        const MapEnvZone* secondOf(const MapEnvZone& z) const {
+            if (z.bindTarget == 0) return nullptr;
+            for (const MapEnvZone& t : zones)
+                if (t.guid == z.bindTarget) return &t != &z ? &t : nullptr;
+            return nullptr;
+        }
+        // Every zone whose block can show: those that count, and the second blocks they lead to.
+        std::vector<const MapEnvZone*> shownZones() const {
+            std::vector<const MapEnvZone*> out;
+            for (const MapEnvZone& z : zones)
+                if (zoneCounts(z)) out.push_back(&z);
+            for (size_t i = 0; i < out.size(); ++i)
+                if (const MapEnvZone* t = secondOf(*out[i]); t && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+            return out;
+        }
         // dataOverrideArray[]: named whole-map presets (no shapes; `token` names them)
         std::vector<MapEnvZone> overrides;
+        // dataGlobal->nightMods[], as stored: under water at night the lights, the glow and the haze colours
+        // are taken times byte 0, 1 and 2 over 255 (gw2-colour-filter.md); empty = none stored.
+        std::vector<uint8_t> nightMods;
+        // parm.flags, as stored; bit 1: the filter's glow is added, not screened (0x140c4fc70).
+        uint32_t mapFlags = 0;
         // parm.rect (x0, y0, x1, y1), the map's extent; all 0 without a parm chunk.
         float mapRect[4] = {0, 0, 0, 0};
         // dataGlobal->lighting[k] for k = 0..2, read like parseMapEnv(k) (colour
@@ -3702,9 +2443,12 @@ public:
 
         try { out.starFile = fileAt(gt, "starFile", g); } catch (const std::exception&) {}
 
-        try {
+        // Clouds, sky cards and sky numbers: any env block can have them (dataGlobal, a zone). @p has: the block
+        // points at a list of its own, be it an empty one.
+        auto readClouds = [&](const std::string& t, size_t at0, std::vector<MapSkyCloudLayer>& to, bool& has) {
             std::string ct;
-            size_t c = ptrField(gt, "clouds", g, ct);
+            size_t c = ptrField(t, "clouds", at0, ct);
+            has = c != 0;
             Arr layers = c ? arrayField(ct, "layers", c) : Arr{};
             for (uint32_t i = 0; i < layers.n; ++i) {
                 size_t e = layers.base + (size_t)i * layers.size;
@@ -3730,11 +2474,13 @@ public:
                     a.fadeEnd = rdFloat1(at.type, "fadeEnd", ae);
                     l.attributes.push_back(a);
                 }
-                out.clouds.push_back(std::move(l));
+                to.push_back(std::move(l));
             }
-        } catch (const std::exception&) {}
+        };
+        bool mapHas = false;
+        try { readClouds(gt, g, out.clouds, mapHas); } catch (const std::exception&) {}
 
-        try {
+        auto readCards = [&](const std::string& bt, size_t at0, std::vector<MapSkyCard>& to, bool& has) {
             // day/night are inline structs (kind "struct", type in "type").
             auto readAttr = [&](const std::string& t, const char* name, size_t base, MapSkyCardAttr& a) {
                 size_t o; json fj;
@@ -3754,9 +2500,37 @@ public:
                 rdFloat4(at, "textureUV", s, a.textureUV);
                 size_t fa; json ffj;
                 if (fOff(at, "flags", s, fa, ffj)) a.flags = rd8(fa);
+                std::string ft;
+                const size_t fl = ptrField(at, "lensFlare", s, ft);
+                if (!fl) return;
+                MapLensFlare& L = a.flare;
+                L.present = true;
+                L.materialFile = fileAt(ft, "material", fl);
+                rdFloat2(ft, "fadeBand", fl, L.fadeBand);
+                L.opacityCoeff = rdFloat1(ft, "opacityCoeff", fl);
+                if (fOff(ft, "flags", fl, fa, ffj)) L.flags = rd8(fa);
+                const Arr tx = arrayField(ft, "textures", fl);
+                for (uint32_t k = 0; k < tx.n && k < 16; ++k)
+                    L.textures.push_back(fileAt(tx.type, "texture", tx.base + (size_t)k * tx.size));
+                const Arr atoms = arrayField(ft, "atoms", fl);
+                for (uint32_t k = 0; k < atoms.n && k < 256; ++k) {
+                    const size_t e = atoms.base + (size_t)k * atoms.size;
+                    MapLensFlare::Atom o;
+                    o.rows = rdDword(atoms.type, "rows", e);
+                    o.columns = rdDword(atoms.type, "columns", e);
+                    o.start = rdDword(atoms.type, "start", e);
+                    o.fps = rdFloat1(atoms.type, "fps", e);
+                    if (fOff(atoms.type, "color", e, fa, ffj)) for (int c = 0; c < 4; ++c) o.color[c] = rd8(fa + c);
+                    rdFloat2(atoms.type, "offset", e, o.offset);
+                    rdFloat2(atoms.type, "scale", e, o.scale);
+                    o.baseRotation = rdFloat1(atoms.type, "baseRotation", e);
+                    o.cameraRotation = rdFloat1(atoms.type, "cameraRotation", e);
+                    L.atoms.push_back(o);
+                }
             };
             std::string sct;
-            size_t sc = ptrField(gt, "skyCards", g, sct);
+            size_t sc = ptrField(bt, "skyCards", at0, sct);
+            has = sc != 0;
             Arr cards = sc ? arrayField(sct, "cards", sc) : Arr{};
             for (uint32_t i = 0; i < cards.n; ++i) {
                 size_t e = cards.base + (size_t)i * cards.size;
@@ -3788,16 +2562,34 @@ public:
                         rdFloat4(ts.type, "textureUV", te, tx.textureUV);
                         c.materialTextures.push_back(tx);
                     }
+                    // Inline structs, as day and night are.
+                    size_t ao; json aj;
+                    if (fieldOffset(mt, "textureAnimation", ao, aj)) {
+                        const std::string at = aj.value("type", std::string());
+                        MapSkyCard::TextureAnimation& a = c.textureAnimation;
+                        rdFloat2(at, "textureAnimTranslation", m + ao, a.translation);
+                        rdFloat2(at, "textureAnimScaleRangeX", m + ao, a.scaleRangeX);
+                        rdFloat2(at, "textureAnimScaleRangeY", m + ao, a.scaleRangeY);
+                        rdFloat2(at, "textureAnimScaleSpeed", m + ao, a.scaleSpeed);
+                        a.rotation = rdFloat1(at, "textureAnimRotation", m + ao);
+                        a.texCoords = rdDword(at, "texCoords", m + ao);
+                    }
+                    if (fieldOffset(mt, "flipbook", ao, aj)) {
+                        const std::string ft = aj.value("type", std::string());
+                        c.flipbook = {rdDword(ft, "rows", m + ao), rdDword(ft, "columns", m + ao), rdDword(ft, "start", m + ao),
+                                      rdDword(ft, "count", m + ao), rdFloat1(ft, "fps", m + ao)};
+                    }
                 }
-                out.cards.push_back(std::move(c));
+                to.push_back(std::move(c));
             }
-        } catch (const std::exception&) {}
+        };
+        try { readCards(gt, g, out.cards, mapHas); } catch (const std::exception&) {}
 
-        try {
+        auto readNumbers = [&](const std::string& bt, size_t at0, MapSkyParams& p, bool& has) {
             std::string st;
-            size_t s = ptrField(gt, "sky", g, st);
+            size_t s = ptrField(bt, "sky", at0, st);
+            has = s != 0;
             if (s) {
-                MapSkyParams& p = out.params;
                 size_t fa; json ffj;
                 if (fOff(st, "flags", s, fa, ffj)) p.flags = rd8(fa);
                 p.dayBrightness = rdFloat1(st, "dayBrightness", s);
@@ -3814,7 +2606,8 @@ public:
                 p.nightStarDensity = rdFloat1(st, "nightStarDensity", s);
                 p.verticalOffset = rdFloat1(st, "verticalOffset", s);
             }
-        } catch (const std::exception&) {}
+        };
+        try { readNumbers(gt, g, out.params, mapHas); } catch (const std::exception&) {}
 
         // Haze, per env block (gw2-sky.md amendment 2026-10-17). A haze
         // ptr_array_ptr holds pointers to PackMapEnvDataHaze*; several blocks
@@ -3848,8 +2641,8 @@ public:
             }
         };
         try { readHaze(gt, g, out.haze); } catch (const std::exception&) { out.haze.clear(); }
-        // Wind: a ptr_array_ptr of PackMapEnvDataWind*, byte fields.
-        try {
+        // Wind: a ptr_array_ptr of PackMapEnvDataWind*, byte fields (any env block: dataGlobal, a zone).
+        auto readWind = [&](const std::string& gt, size_t g, std::vector<MapWind>& windOut) {
             size_t o; json fj;
             const std::string wt = fieldOffset(gt, "wind", o, fj) ? subType(fj, "element") : std::string();
             uint32_t n = 0;
@@ -3871,9 +2664,10 @@ public:
                 byte("gust", w.gust);
                 byte("gustFreq", w.gustFreq);
                 w.hasGustSpeed = byte("gustSpeed", w.gustSpeed);
-                out.wind.push_back(w);
+                windOut.push_back(w);
             }
-        } catch (const std::exception&) { out.wind.clear(); }
+        };
+        try { readWind(gt, g, out.wind); } catch (const std::exception&) { out.wind.clear(); }
         // Effect: a ptr_array_ptr of PackMapEnvDataEffect*, like haze (any env block: dataGlobal, a zone).
         auto readEffects = [&](const std::string& gt, size_t g, std::vector<MapEnvEffect>& effOut) {
             size_t o; json fj;
@@ -3918,12 +2712,41 @@ public:
             }
         };
         try { readEffects(gt, g, out.effect); } catch (const std::exception&) { out.effect.clear(); }
-        // Particle fields: a ptr_array_ptr of PackMapEnvDataPField*, like effect.
-        try {
+        auto readEye = [&](const std::string& t, size_t at0, MapEnvEye& eye) {
+            std::string xt;
+            const size_t x = ptrField(t, "ext", at0, xt);
+            if (!x) return;
+            MapEnvEye v;
+            const std::pair<const char*, float*> all[] = {
+                {"brightTime", &v.brightTime}, {"dimTime", &v.dimTime}, {"darkCoeff", &v.darkCoeff}, {"darkExp", &v.darkExp},
+                {"darkMin", &v.darkMin}, {"darkMax", &v.darkMax}, {"brightMin", &v.brightMin}, {"brightMax", &v.brightMax},
+                {"brightScale", &v.brightScale}, {"darkScale", &v.darkScale}};
+            for (const auto& [name, to] : all) {
+                size_t a; json cf;
+                if (!fOff(xt, name, x, a, cf)) return;
+                *to = rdf(a);
+            }
+            v.present = true;
+            eye = v;
+        };
+        try { readEye(gt, g, out.eye); } catch (const std::exception&) {}
+        auto readBytes = [&](const std::string& t, const char* name, size_t e) {
+            std::vector<uint8_t> v;
             size_t o; json fj;
-            const std::string pt = fieldOffset(gt, "particleFields", o, fj) ? subType(fj, "element") : std::string();
             uint32_t n = 0;
-            const size_t base = pt.empty() ? 0 : arrayAt(g + o, n);
+            const size_t base = fieldOffset(t, name, o, fj) ? arrayAt(e + o, n) : 0;
+            if (base && n <= 64 && base + n <= n_)
+                for (uint32_t i = 0; i < n; ++i) v.push_back(rd8(base + i));
+            return v;
+        };
+        try { out.nightMods = readBytes(gt, "nightMods", g); } catch (const std::exception&) {}
+        // Particle fields: a ptr_array_ptr of PackMapEnvDataPField*, like effect. The zones have lists of their own.
+        auto readFields = [&](const std::string& ot, size_t oe, std::vector<MapParticleField>& fieldsOut,
+                              std::vector<MapParticleFieldCutout>& cutsOut) {
+            size_t o; json fj;
+            const std::string pt = fieldOffset(ot, "particleFields", o, fj) ? subType(fj, "element") : std::string();
+            uint32_t n = 0;
+            const size_t base = pt.empty() ? 0 : arrayAt(oe + o, n);
             for (uint32_t i = 0; base && n <= 256 && i < n; ++i) {
                 const size_t e = follow(base + (size_t)i * ptr_);
                 if (!e) continue;
@@ -3958,9 +2781,9 @@ public:
                 word("particleCount", x.particleCount);
                 word("seed", x.seed);
                 x.texFile = fileAt(pt, "texPath", e);
-                out.particleFields.push_back(x);
+                fieldsOut.push_back(x);
             }
-            Arr cut = arrayField(gt, "particleFieldCutouts", g);
+            Arr cut = arrayField(ot, "particleFieldCutouts", oe);
             for (uint32_t i = 0; i < cut.n; ++i) {
                 const size_t e = cut.base + (size_t)i * cut.size;
                 MapParticleFieldCutout c;
@@ -3968,9 +2791,11 @@ public:
                 rdFloat4(cut.type, "x", e, c.x);
                 rdFloat4(cut.type, "y", e, c.y);
                 rdFloat4(cut.type, "z", e, c.z);
-                out.particleFieldCutouts.push_back(c);
+                cutsOut.push_back(c);
             }
-        } catch (const std::exception&) { out.particleFields.clear(); out.particleFieldCutouts.clear(); }
+        };
+        try { readFields(gt, g, out.particleFields, out.particleFieldCutouts); }
+        catch (const std::exception&) { out.particleFields.clear(); out.particleFieldCutouts.clear(); }
         try {
             size_t lo; json lfj;
             if (fieldOffset(root, "dataLocalArray", lo, lfj)) {
@@ -3987,6 +2812,21 @@ public:
                         // 2026-11-10: the zone's own post effect and lighting (Comosus Isle's cave: a purple rig and
                         // its own clut); the slots as dataGlobal's
                         try { readEffects(zt, e, z.effect); } catch (const std::exception&) { z.effect.clear(); }
+                        try { readWind(zt, e, z.wind); } catch (const std::exception&) { z.wind.clear(); }
+                        try { readEye(zt, e, z.eye); } catch (const std::exception&) {}
+                        try {
+                            size_t a; json cf;
+                            if (fOff(zt, "flags", e, a, cf)) z.flags = rd32(a);
+                            if (fOff(zt, "type", e, a, cf)) z.type = rd8(a);
+                            z.nightMods = readBytes(zt, "nightMods", e);
+                            if (fOff(zt, "guid", e, a, cf)) z.guid = rd64(a);
+                            if (fOff(zt, "bindTarget", e, a, cf)) z.bindTarget = rd64(a);
+                        } catch (const std::exception&) {}
+                        try { readFields(zt, e, z.particleFields, z.particleFieldCutouts); }
+                        catch (const std::exception&) { z.particleFields.clear(); z.particleFieldCutouts.clear(); }
+                        try { readNumbers(zt, e, z.params, z.hasSky); } catch (const std::exception&) { z.params = {}; z.hasSky = false; }
+                        try { readCards(zt, e, z.cards, z.hasCards); } catch (const std::exception&) { z.cards.clear(); z.hasCards = false; }
+                        try { readClouds(zt, e, z.clouds, z.hasClouds); } catch (const std::exception&) { z.clouds.clear(); z.hasClouds = false; }
                         for (int k = 0; k < 3; ++k) {
                             try { z.lighting.push_back(lightingFrom(zt, e, k)); } catch (const std::exception&) { z.lighting.push_back({}); }
                         }
@@ -3998,7 +2838,8 @@ public:
                                 if (!fieldOffset(shapes.type, "vertexArray", vo, vfj)) continue;
                                 uint32_t nv = 0;
                                 size_t vb = arrayAt(se + vo, nv);   // float2 elements, 8 bytes each
-                                if (!vb || nv > 4096 || vb + (uint64_t)nv * 8 > n_) continue;
+                                // A ball and a drum have no corners, only a centre and radii.
+                                if (nv && (!vb || nv > 4096 || vb + (uint64_t)nv * 8 > n_)) continue;
                                 std::vector<std::array<float, 2>> poly;
                                 for (uint32_t v = 0; v < nv; ++v) poly.push_back({rdf(vb + 8 * v), rdf(vb + 8 * v + 4)});
                                 double a2 = 0;
@@ -4058,6 +2899,7 @@ public:
             size_t ro; json rf;
             if (parm && !pr.empty() && fieldOffset(pr, "rect", ro, rf))
                 for (int k = 0; k < 4; ++k) out.mapRect[k] = rdf(parm + ro + 4 * k);
+            if (parm && !pr.empty() && fieldOffset(pr, "flags", ro, rf)) out.mapFlags = rd32(parm + ro);
         } catch (const std::exception&) {}
         for (int k = 0; k < 3; ++k) {
             try { out.lighting.push_back(parseMapEnv(k)); } catch (const std::exception&) { out.lighting.push_back({}); }
@@ -4169,6 +3011,10 @@ public:
         // A propInstanceArray transform's struct has none: it carries its base record's,
         // which is what the laye chunk lists (its layers are the base's).
         uint64_t guid = 0;
+        // The placement's own number: `guid`, and for a propInstanceArray transform its entry of
+        // `origGuidArray` (as long as `transforms` on every map; 0 = none). The laye chunk lists the
+        // transforms by it one by one, and a copy can be on other layers than its base.
+        uint64_t own = 0;
         // `lod1`, `lod2` (float) and `flags` (MapPropFlags dword), as stored; a
         // propInstanceArray transform has its base record's. Bit 16 is OVERRIDE_LOD:
         // the client passes lod1 / lod2 to the model only when it is set and they are
@@ -4210,6 +3056,9 @@ public:
         // chunkArray[].chunkFlags, chunk order (row-major from the north-west), as stored (the client keeps bits
         // 2, 4, 8 and 0x20 and inverts bit 1; world/terrain.cpp reads holes from them).
         std::vector<uint32_t> chunkFlags;
+        // chunkArray[].surfaceIndexArray, chunk order: the row of `surf` each of the four tile codes stands for
+        // (0xFFFF = none; also where a chunk stores fewer). Empty when the version has no such field.
+        std::vector<std::array<uint16_t, 4>> chunkSurfaces;
     };
 
     /// @brief Every chunk in the packfile, in file order, as (fourcc, version).
@@ -4265,6 +3114,13 @@ public:
             size_t fo; json ff;
             if (cs > 0 && fieldOffset(ct, "chunkFlags", fo, ff))
                 for (uint32_t i = 0; base && i < n && i < 65536; ++i) out.chunkFlags.push_back(rd32(base + (size_t)i * cs + fo));
+            if (cs > 0 && fieldOffset(ct, "surfaceIndexArray", fo, ff))
+                for (uint32_t i = 0; base && i < n && i < 65536; ++i) {
+                    std::array<uint16_t, 4> own{0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+                    uint32_t m = 0; const size_t at = arrayAt(base + (size_t)i * cs + fo, m);
+                    for (uint32_t k = 0; at && k < m && k < 4; ++k) own[k] = rd16(at + 2u * k);
+                    out.chunkSurfaces.push_back(own);
+                }
         }
         out.present = !out.heights.empty() && out.dimX > 0 && out.dimY > 0;
         return out;
@@ -4468,9 +3324,10 @@ public:
     // Map water: the rendered water-surface mesh(es) from the `watr` chunk --
     // distinct from the flat gameplay water-plane height parseMapCollision()
     // already reads out of `havk` (that one is a single number for physics;
-    // this is the actual per-surface geometry a renderer draws). Field names
-    // (waterSurfaceZ, waterSurfaceFlags, vertices, on a PackMapWaterV1-shaped
-    // root) cross-checked against spjinx/t3d's parser/definitions/WATR.ts.
+    // this is the actual per-surface geometry a renderer draws). The field names
+    // (waterSurfaceZ, waterSurfaceFlags, vertices) are the game's own: they are in
+    // the struct table of its program (PackMapWaterV1, PackMapWaterSurfaceV1), which
+    // `gw2dat_cli gen-template` reads.
     // Only the V1 shape (versioned, per-surface) is read; V0's flat
     // waterFoamData/waterChunks arrays aren't decoded here -- fieldOffset()
     // simply won't find "waterSurfaces" on a V0 file, so this comes back
@@ -4549,10 +3406,11 @@ public:
 
     // Shoreline geometry from the `shor` chunk: per-chain 2D point strips
     // (edgeSize-wide foam/wave bands along a coastline) plus the material and
-    // texture(s) they're rendered with. Field names cross-checked against
-    // spjinx/t3d's parser/definitions/SHOR.ts (V2/V3 -- V3 only adds three
-    // simplify* floats this doesn't need, so both versions read identically
-    // here).
+    // texture(s) they're rendered with. The field names are the game's own, from
+    // the struct table of its program (MapShore / MapShoreChain; version 3 only
+    // adds three simplify* floats this doesn't need, so versions 2 and 3 read the
+    // same here). No map of the archive has the chunk, so nothing is proven on
+    // real data.
     struct MapShoreChain {
         float offsetDist = 0, opacity = 0, animationSpeed = 0;
         float edgeSize[2] = {0, 0};
@@ -4620,19 +3478,20 @@ public:
     }
 
     /// @brief The `havk` chunk's water fields (docs/research/gw2-world-frame.md §6).
-    /// @brief One havk `waterVolumes` element (PackMapCollideWaterVolumeV*), as stored (WP07). What it
-    ///        drives (a swim / underwater volume?) is UNPROVEN.
+    /// @brief One havk `waterVolumes` element (PackMapCollideWaterVolumeV*), as stored: a pool, or a dry room in the
+    ///        sea (gw2-day-night.md, "Under water").
     struct MapWaterVolume {
         uint64_t guid = 0;
         std::string name;
-        uint32_t flags = 0;
-        float verticalRange[2] = {0, 0};      ///< as stored, map-space z (order UNPROVEN)
+        uint32_t flags = 0;                   ///< bit 0: a dry room
+        float verticalRange[2] = {0, 0};      ///< as stored, map-space z: its top, its bottom
         std::vector<float> vertices;          ///< x,y pairs, map space
     };
     struct MapHavokWater {
         bool present = false;                 ///< the map has a havk chunk
         bool hasSurfaceZ = false;             ///< the version has `waterSurfaceZ` (15+)
         float surfaceZ = 0;                   ///< `waterSurfaceZ` as stored, map-space z
+        uint32_t flags = 0;                   ///< `flags` as stored; bit 0: there is water everywhere below `surfaceZ`
         uint32_t waterVolumes = 0;            ///< `waterVolumes` count (15+)
         std::vector<MapWaterVolume> volumes;  ///< the elements, read by field name (WP07)
     };
@@ -4650,6 +3509,7 @@ public:
             out.surfaceZ = rdf(h + off);
             out.hasSurfaceZ = true;
         }
+        if (fieldOffset(root, "flags", off, f)) out.flags = rd32(h + off);
         const FieldArray wv = fieldArray(root, "waterVolumes", h);
         out.waterVolumes = wv.n;
         json fj;
@@ -4916,11 +3776,9 @@ public:
     // Map navigation mesh, bounding-box level only: from `nm15` (falling back
     // to `pnvm`, the physics variant, if `nm15` isn't present). Each chunk's
     // `navMeshData`/`coarseGraphData`/`queryMediatorMoppData` payload is an
-    // OPAQUE byte blob in a binary sub-format that is not decoded here -- it
-    // isn't decoded by spjinx/t3d's parser either (their definitions type it
-    // as raw `DynArray(Uint8)` with no further structure), so unlike every
-    // other chunk this file reads, there is no independent source to check
-    // an offset guess against. Reading the actual walkable-triangle mesh
+    // OPAQUE byte blob in a binary sub-format that is not decoded here: the
+    // struct table of the game's program names it as plain bytes, with no
+    // further structure. Reading the actual walkable-triangle mesh
     // would need new reverse engineering this project hasn't done. What IS
     // decoded -- each chunk's boundsMin/boundsMax -- at least shows WHERE
     // navmesh data exists on the map.
@@ -5162,7 +4020,7 @@ public:
         // them identically. Only propArray used to be read, which silently
         // dropped every animated prop (doors, windmills, banners) and every
         // meta/glom prop (the grouped set-dressing that makes up a lot of a
-        // city map); Tyria3D renders all four lists.
+        // city map).
         for (const char* arrayName : {"propArray", "propAnimArray", "propMetaArray"}) {
             if (!fieldOffset(root, arrayName, off, fj)) continue;
             std::string objType = fj["element"].value("struct", std::string());
@@ -5171,6 +4029,7 @@ public:
             for (uint32_t i = 0; base && objSize > 0 && i < n; ++i) {
                 MapProp p; readProp(objType, base + (size_t)i * objSize, p);
                 p.group = arrayName;
+                p.own = p.guid;
                 if (p.fileId) out.push_back(p);
             }
         }
@@ -5183,6 +4042,7 @@ public:
                 size_t e = base + (size_t)i * instSize;
                 MapProp p; readProp(instType, e, p);
                 p.group = "propInstanceArray";
+                p.own = p.guid;
                 if (!p.fileId) continue;
                 out.push_back(p); // the base placement
                 // Extra transforms[] (position/rotation/scale) reusing the same model.
@@ -5191,11 +4051,13 @@ public:
                     std::string trType = tf["element"].value("struct", std::string());
                     int trSize = typeSize(trType);
                     uint32_t tn = 0; size_t tb = arrayAt(e + to, tn);
+                    const FieldArray own = fieldArray(instType, "origGuidArray", e);
                     for (uint32_t j = 0; tb && trSize > 0 && j < tn; ++j) {
                         size_t te = tb + (size_t)j * trSize;
                         MapProp q; q.fileId = p.fileId; q.group = p.group;
                         q.lod1 = p.lod1; q.lod2 = p.lod2; q.flags = p.flags;   // the transform struct has none
                         q.guid = p.guid;   // nor a guid: the laye chunk's layers are the base record's (2026-10-26)
+                        if (own.stride == 8 && j < own.n) q.own = rd64(own.base + 8ull * j);
                         std::copy(std::begin(p.blit), std::end(p.blit), std::begin(q.blit));   // nor blits: the base's
                         q.blitCount = p.blitCount;
                         q.constants = p.constants;
@@ -5257,6 +4119,7 @@ public:
                             // 64-bit PF v5 so rdPtr read it correctly, but relying on
                             // that couples an 8-byte field to an unrelated property.)
                             if (fieldOffset(smT, "token", o3, f3)) b.token = rd64(se2 + o3);
+                            if (fieldOffset(smT, "stateIndex", o3, f3)) b.stateIndex = rd32(se2 + o3);
                             if (fieldOffset(smT, "textureIndex", o3, f3)) b.textureIndex = rd32(se2 + o3);
                             if (fieldOffset(smT, "textureSlot", o3, f3)) b.textureSlot = rd32(se2 + o3);
                             sh.samplers.push_back(b);
@@ -5305,7 +4168,15 @@ public:
             uint64_t tok;    // AmatEffectV1::token -- the engine's selection key
             int qrank;       // quality of the technique this came from (higher = better)
         };
-        std::vector<Cand> cands;
+        std::vector<Cand> normals;        // the effects of the normal pass, one or none per technique
+        std::vector<Cand> cands, plain;   // plain: default effects without a material texture, for a material with no other
+        bool paints = false;              // some effect writes colour
+        {
+            std::string sT; int sS = 0; uint32_t sN = 0; size_t o; json f;
+            const size_t sb = iter(root, bgfx, "samplers", sT, sS, sN);
+            if (sb && fieldOffset(sT, "state", o, f))
+                for (uint32_t i = 0; i < sN; ++i) out.samplerStates.push_back(rd32(sb + (size_t)i * sS + o));
+        }
         std::string tT, pT, eT, vT; int tS = 0, pS = 0, eS = 0, vS = 0; uint32_t tN = 0, pN = 0, eN = 0, vN = 0;
         size_t tb = iter(root, bgfx, "techniques", tT, tS, tN);
         for (uint32_t ti = 0; tb && ti < tN; ++ti) {
@@ -5326,6 +4197,7 @@ public:
                     if (fieldOffset(eT, "pixelShaderIndex", o, f)) ps = (int)rd32(ee + o);
                     uint32_t spf = 0;
                     if (fieldOffset(eT, "shaderPassFlags", o, f)) spf = rd32(ee + o);
+                    paints = paints || !(spf & (kAmatPassNoColor | kAmatPassNoRGB));
                     uint64_t etok = 0;
                     if (fieldOffset(eT, "token", o, f)) etok = rd64(ee + o);
                     if (getenv("AMATDBG")) { uint64_t rsv=0; size_t ro; json rf;
@@ -5404,15 +4276,23 @@ public:
                         // engine draws exactly this combination with blending OFF
                         // (sample1.rdc material pass, PS 17726 `mov o0.w, cb0[1].x`,
                         // blend disabled, mask 15), so drop the blend nibbles and let
-                        // the effect be what it really is: opaque.
-                        if (psh.alphaIsConstant && blendReadsSrcAlpha(rstate)) rstate &= ~kBgfxBlendMask;
+                        // the effect be what it really is: opaque. Not when the constant is an
+                        // opacity: AMAT 2419094 writes 0 over ONE / INV_SRC_ALPHA (it only adds
+                        // light) and was drawn as a solid black-backed surface.
+                        if (psh.alphaIsConstant && !psh.constantAlphaFades && blendReadsSrcAlpha(rstate)) rstate &= ~kBgfxBlendMask;
                         // 0x8 (no RGB) paints nothing visible either: what is left of
                         // the mask is alpha, a StencilId. AMAT 543769 (the Holographic
                         // Dawn blade) fills its whole pass 0 with 0x9 effects and
                         // paints only in pass 1; taking one of them drew it invisible.
+                        if (etok == kAmatNormalEffectToken && pi == 0 && !(spf & (kAmatPassNoColor | kAmatPassNoRGB)))
+                            normals.push_back({ps, vs, skinVs, 0, spf, ns, false, false, etok, qrank});
                         if (spf & (kAmatPassNoColor | kAmatPassNoRGB)) { /* depth / stencil pass */ }
                         else if (psh.samplesSlot0 && (psh.hasShLighting || !psh.writesNormalEncode))
                             cands.push_back({ps, vs, skinVs, rstate, spf, ns, psh.hasShLighting, isBlendState(rstate), etok, qrank});
+                        // The engine takes the first pass's default effect whatever it samples: AMAT 46230
+                        // paints one colour (light buffer x dcolor) and has no texture at all.
+                        else if (pi == 0 && etok == kAmatDefaultEffectToken)
+                            plain.push_back({ps, vs, skinVs, rstate, spf, ns, psh.hasShLighting, isBlendState(rstate), etok, qrank});
                         if (getenv("AMATDBG")) std::fprintf(stderr,
                             "[amat] effT=%s ef=%d@%zu=0x%llx  varT=%s vf=%d@%zu=0x%llx blend=%d "
                             "cand=%d normalPrepass=%d sh=%d slot0=%d nsamp=%d passFlags=0x%x\n",
@@ -5423,6 +4303,8 @@ public:
                 }
             }
         }
+
+        out.paintsNothing = out.effectCount > 0 && !paints;
 
         // Choose between the candidates in two TIERS.
         //
@@ -5459,9 +4341,15 @@ public:
         // shaders -- AMAT 19896 carries the default token 183330 in all three
         // (ps 3 / 46 / 94) -- so matching across a pooled candidate list would let a
         // `low` shader win the tie on sampler count.
+        if (cands.empty()) cands = std::move(plain);
         int bestQ = -1;
         for (const auto& c : cands) if (c.qrank > bestQ) bestQ = c.qrank;
         out.selectedQuality = bestQ;
+        for (const auto& c : normals)
+            if (c.qrank == bestQ && out.normalPsIndex < 0) {
+                out.normalPsIndex = c.ps; out.normalVsIndex = c.vs; out.normalSkinVsIndex = c.skinVs;
+                out.normalPassFlags = c.pflags;
+            }
         std::vector<Cand> tier;
         for (const auto& c : cands) if (c.qrank == bestQ) tier.push_back(c);
 
@@ -5746,6 +4634,7 @@ public:
                 out.back().sourceIndex = (int)i;
             } catch (const std::exception&) { /* skip a bad geoset, keep going */ }
         }
+        markFarCopies(out);
         return out;
     }
 
@@ -5907,6 +4796,11 @@ public:
                 AnimMachineModelRef r;
                 if (fieldOffset(modType, "modelFileId", o, f)) r.modelFileId = decodeFilenameAt(e + o);
                 if (fieldOffset(modType, "machineIndex", o, f)) r.machineIndex = rd32(e + o);
+                if (fieldOffset(modType, "listeners", o, f))
+                    for (size_t k = 0; k < 4; ++k) {
+                        const uint32_t part = rd32(e + o + 4 * k);
+                        std::memcpy(r.listeners + 4 * k, &part, 4);
+                    }
                 out.models.push_back(r);
             }
         }
@@ -5919,6 +4813,7 @@ public:
     ///        whose tables fail to read keeps its token and the rest stays empty.
     AnimBankExtras parseAnimBankExtras() {
         AnimBankExtras out;
+        beginModelBudget();
         std::string root; uint16_t ver = 0;
         const size_t anim = findChunk("ANIM", &root, &ver);
         if (!anim || root.empty()) return out;
@@ -6150,6 +5045,7 @@ private:
     bool win_ = false;
     size_t winLo_ = 0, winHi_ = 0;
     // Copy budget for readers that may encounter multiple references to the same data.
+    uint64_t modelRoom_ = UINT64_MAX;   // beginModelBudget()
     bool budgetSet_ = false, budgetHit_ = false;
     uint64_t budget_ = 0;
 
@@ -6396,6 +5292,19 @@ private:
         return true;
     }
 
+    /// A model's lists each have bytes of their own. In a damaged file thousands of meshes or clips can name one
+    /// long list: 265 KB took 6 GB and a minute. So what is read is paid for, four times the file's size at most.
+    void beginModelBudget() {
+        modelRoom_ = 4ull * n_ + (1u << 20);
+    }
+    void spendModel(uint64_t cost) {
+        if (cost > modelRoom_) {
+            modelRoom_ = 0;
+            throw std::runtime_error("the model's lists lie over each other");
+        }
+        modelRoom_ -= cost;
+    }
+
     void beginAmatBudget() {
         if (budgetSet_) return;
         // Shared by the header and tree. Charge for each visit to aliased data and
@@ -6636,11 +5545,12 @@ private:
         if (!base) return;
         // meshes is ptr_array_ptr: array of pointers to ModelMeshData*
         std::string meshType = fj["element"].value("struct", std::string());
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count && modelRoom_; ++i) {
             size_t elemPtrPos = base + (size_t)i * ptr_;
             size_t meshStart = follow(elemPtrPos);
             if (!meshStart) continue;
             try {
+                spendModel(sizeof(uint64_t));
                 out.meshes.push_back(parseMesh(meshType, meshStart));
                 out.meshes.back().sourceIndex = (int)i;
             } catch (const std::exception&) { /* skip a bad mesh, keep going */ }
@@ -6661,6 +5571,7 @@ private:
         const uint32_t n = joined ? rec.n : std::min(rec.n, idx.n);
         // A target moves a vertex once, so more records than vertices is damage: the rest is left out.
         const uint32_t take = std::min(n, vertexCount);
+        spendModel(take * uint64_t(joined ? rec.stride : 14));
         dropped += n - take;
         out.reserve(take);
         for (uint32_t i = 0; i < take; ++i) {
@@ -6715,6 +5626,7 @@ private:
         if (fieldOffset(meshType, "boneBindings", off, fj)) {
             uint32_t bc = 0; size_t bb = arrayAt(s + off, bc);
             if (bc > 4096) bc = 4096;
+            if (bb) spendModel(8ull * bc);
             for (uint32_t i = 0; bb && i < bc; ++i) mesh.boneBindings.push_back(rd64(bb + 8u * i));
         }
         if (!fieldOffset(meshType, "geometry", off, fj)) throw std::runtime_error("no geometry field");
@@ -6746,6 +5658,7 @@ private:
         fieldOffset(pvt, "vertices", poff, pfj); // array_ptr<byte>, count = byte length
         uint32_t vbytes = 0;
         size_t vbase = arrayAt(ps + poff, vbytes);
+        if (vbase) spendModel(vbytes);
 
         // indices (inline struct ModelMeshIndexDataV1)
         std::string iType;
@@ -6755,6 +5668,7 @@ private:
             if (fieldOffset(iType, "indices", ioff, ifj)) {
                 uint32_t icount = 0;
                 size_t ibase = arrayAt(is + ioff, icount);
+                if (ibase) spendModel(2ull * icount);
                 if (ibase)
                     for (uint32_t i = 0; i < icount; ++i) mesh.indices.push_back(rd16(ibase + 2u * i));
             }
@@ -6777,6 +5691,7 @@ private:
                     std::vector<uint32_t> idx;
                     if (fieldOffset(lodElem, "indices", lioff, lifj)) {
                         uint32_t ic = 0; size_t ib = arrayAt(elem + lioff, ic);
+                        if (ib) spendModel(2ull * ic);
                         if (ib) for (uint32_t i = 0; i < ic; ++i) idx.push_back(rd16(ib + 2u * i));
                     }
                     mesh.lods.push_back(std::move(idx)); // keep even if empty to preserve LOD numbering
@@ -6798,6 +5713,33 @@ private:
         out.lodOverride[0] = rdf(modl + off);
         out.lodOverride[1] = rdf(modl + off + 4);
         out.hasLodOverride = true;
+    }
+
+    // ModelFileData.boneOffsetData -> Model.boneOffsets. Older files name the move `offset` and have no turn.
+    // Their `boneInverseOffset` (what takes the move back out of a skinned mesh) is not needed: nothing here
+    // skins a mesh to a moved bone.
+    void parseBoneOffsets(size_t modl, Model& out) {
+        std::string root;
+        (void)findChunk("MODL", &root, nullptr);
+        size_t off, at; json f, ff;
+        if (root.empty() || !fieldOffset(root, "boneOffsetData", off, f)) return;
+        const std::string type = f.contains("element") && f["element"].is_object() ? f["element"].value("struct", std::string()) : std::string();
+        const int size = type.empty() ? 0 : typeSize(type);
+        uint32_t n = 0;
+        const size_t base = arrayAt(modl + off, n);
+        if (!base || size <= 0 || !fieldOffset(type, "bone", at, ff)) return;
+        size_t move = 0, turn = 0;
+        const bool moves = fieldOffset(type, "translation", move, ff) || fieldOffset(type, "offset", move, ff);
+        const bool turns = fieldOffset(type, "rotation", turn, ff);
+        for (uint32_t i = 0; moves && i < n; ++i) {
+            const size_t e = base + (size_t)i * size;
+            BoneOffset o;
+            o.bone = rd64(e + at);
+            bool good = true;
+            for (int k = 0; k < 3; ++k) good = std::isfinite(o.move[k] = rdf(e + move + 4 * (size_t)k)) && good;
+            for (int k = 0; turns && k < 4; ++k) good = std::isfinite(o.turn[k] = rdf(e + turn + 4 * (size_t)k)) && good;
+            if (good) out.boneOffsets.push_back(o);
+        }
     }
 
     // Parse ModelFileData.clothData -> Model.clothPieces. Each piece carries its
@@ -6850,10 +5792,7 @@ private:
                     if (vb) decodeVertices(vbase, vb, tmp);
                 }
             }
-            // The archive's cloth carries no tangent frame (none of the 317 pieces of the player races' hair,
-            // 2026-12-21; the client's cloth step makes one). Left at zero, a normal-mapped shader draws the
-            // cloth black: normalize(0) is NaN. The rest shape gets the frame of its own UVs.
-            if (!tmp.hasTangents) repairTangentFrames(tmp, std::vector<bool>(tmp.vertices.size(), true));
+            clothFrames(e, ct, tmp);
             cp.fvf = tmp.fvf;
             cp.hasColor = tmp.hasColor;
             cp.verts = std::move(tmp.vertices);
@@ -6880,6 +5819,53 @@ private:
             }
             out.clothPieces.push_back(std::move(cp));
         }
+    }
+
+    /// Normals and tangents of a piece at rest. The archive's cloth has positions and UVs alone (all 9,210 pieces,
+    /// 2026-12-29): the client makes the rest from the faces each frame, except for the vertices pinned to the
+    /// skeleton, whose frame the file keeps apart (`lockedNormals` ..., packed as in a mesh). Those equal the frame of
+    /// the plain mesh the cloth hangs on, so the light runs on over the seam.
+    void clothFrames(size_t piece, const std::string& type, Mesh& mesh) {
+        using namespace castlemist::tangent_frame;
+        std::vector<Vertex>& verts = mesh.vertices;
+        const auto each = [&](const char* name, const auto& set) {
+            const FieldArray a = fieldArray(type, name, piece);
+            for (uint32_t i = 0; a.stride == 4 && i < a.n && i < verts.size(); ++i) {
+                const size_t p = a.base + 4u * (size_t)i;
+                Direction d{d_[p + 2] / 127.5f - 1.0f, d_[p + 1] / 127.5f - 1.0f, d_[p] / 127.5f - 1.0f};
+                if (normalize(d)) set(verts[i], d);
+            }
+        };
+        if (!(mesh.fvf & (0x8 | 0x80))) {
+            const auto position = [](const Vertex& v) -> Direction { return {v.px, v.py, v.pz}; };
+            std::vector<Direction> own(verts.size(), Direction{0, 0, 0});
+            const auto add = [](Direction& to, const Direction& d) { to.x += d.x, to.y += d.y, to.z += d.z; };
+            for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                const uint32_t a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+                if (std::max({a, b, c}) >= verts.size()) continue;
+                const Direction at = position(verts[a]), face = cross(position(verts[b]) - at, position(verts[c]) - at);
+                if (std::isfinite(dot(face, face))) for (uint32_t v : {a, b, c}) add(own[v], face);
+            }
+            // The vertices of one place (a UV seam) share their normal, but not with a back side.
+            std::map<std::array<float, 3>, std::vector<uint32_t>> places;
+            for (uint32_t i = 0; i < verts.size(); ++i)
+                if (std::isfinite(verts[i].px + verts[i].py + verts[i].pz)) places[{verts[i].px, verts[i].py, verts[i].pz}].push_back(i);
+            for (const auto& [at, here] : places)
+                for (uint32_t i : here) {
+                    Direction n{0, 0, 0};
+                    const Direction mine = own[i];
+                    for (uint32_t k : here)
+                        if (dot(mine, own[k]) >= -0.5f * std::sqrt(dot(mine, mine) * dot(own[k], own[k]))) add(n, own[k]);
+                    n = unit_normal(n);
+                    verts[i].nx = n.x, verts[i].ny = n.y, verts[i].nz = n.z;
+                }
+            each("lockedNormals", [](Vertex& v, const Direction& d) { v.nx = d.x, v.ny = d.y, v.nz = d.z; });
+        }
+        if (mesh.hasTangents) return;
+        repairTangentFrames(mesh, std::vector<bool>(verts.size(), true));
+        for (const char* name : {"lockedTangents", "lockedTanegents"})   // the second is the client's own spelling
+            each(name, [](Vertex& v, const Direction& d) { v.tx = d.x, v.ty = d.y, v.tz = d.z; });
+        each("lockedBitangents", [](Vertex& v, const Direction& d) { v.bx = d.x, v.by = d.y, v.bz = d.z; });
     }
 
     static void clearClothWeights(ClothPiece& cp) {
@@ -7176,6 +6162,21 @@ private:
         }
         if (!badFrames.empty()) repairTangentFrames(mesh, badFrames);
         mesh.hasTangents = tfOff >= 0 || hasFloatFrame;
+    }
+
+    // ::markNamedFarCopies by the first set of materials, whatever set is asked for: a mesh is a
+    // far copy in every look. The materials are read only when a name asks for it, which few do.
+    template <class M>
+    void markFarCopies(std::vector<M>& meshes) {
+        if (std::none_of(meshes.begin(), meshes.end(), [](const M& m) {
+                return !(m.flags & 0x5) && (nameSaysLod(m.meshToken) || nameSaysLod(m.visBone));
+            }))
+            return;
+        Model first;
+        try {
+            if (const size_t modl = findChunk("MODL")) parseMaterials(modl, first);
+        } catch (const std::exception&) { return; }
+        markNamedFarCopies(meshes, first.materials);
     }
 
     // ---- materials / textures ----
@@ -7791,6 +6792,11 @@ private:
         size_t off; json fj;
         // Optional external skeleton reference (this .modl uses another rig).
         if (fieldOffset(root, "fileReference", off, fj)) out.skeleton.externalRef = decodeFilenameAt(skel + off);
+        if (fieldOffset(root, "overrides", off, fj)) {
+            const std::string t = ptrTargetStruct(fj);
+            if (const size_t at = t.empty() ? 0 : follow(skel + off)) out.skeleton.springOverrides = readSprings(at, t);
+            for (SpringBone& s : out.skeleton.springOverrides) s.own = true;
+        }
         if (!fieldOffset(root, "skeletonData", off, fj)) return;
         std::string sdType = ptrTargetStruct(fj);
         out.skeleton.skelDataType = sdType;
@@ -7830,9 +6836,60 @@ private:
             if (fieldOffset(boneType, "InverseWorld4x4", o, f)) for (int k=0;k<16;++k) bone.invWorld[k] = rdf(be+o+4*k);
             out.skeleton.bones.push_back(std::move(bone));
         }
+        readBoneFlags(sd, sdType, out.skeleton.bones);
         computeBonePositions(out.skeleton);
         for (Bone& bone : out.skeleton.bones) fillUnsetTransform(bone);
+        applySpringOverrides(out.skeleton, readSprings(sd, sdType));
+        applySpringOverrides(out.skeleton, out.skeleton.springOverrides);
         out.skeleton.present = !out.skeleton.bones.empty();
+    }
+
+    // One number per bone, or no list at all. The client stops on a list of another length; here it is left out.
+    void readBoneFlags(size_t skeletonData, const std::string& type, std::vector<Bone>& bones) {
+        size_t off; json f;
+        uint32_t n = 0;
+        if (!fieldOffset(type, "boneFlags", off, f)) return;
+        const size_t at = arrayAt(skeletonData + off, n);
+        if (!at || n != bones.size()) return;
+        for (uint32_t i = 0; i < n; ++i) bones[i].flags = rd32(at + (size_t)i * 4);
+    }
+
+    // The `boneConstraints` list of the struct of type @p type at @p at (skeletonData or overrides).
+    std::vector<SpringBone> readSprings(size_t at, const std::string& type) const {
+        std::vector<SpringBone> out;
+        const FieldArray list = fieldArray(type, "boneConstraints", at);
+        if (list.type.empty()) return out;
+        for (uint32_t i = 0; i < list.n && i < 4096; ++i) {
+            const size_t e = list.base + (size_t)i * list.stride;
+            const std::string& t = list.type;
+            using V = SpringValue;
+            SpringBone s;
+            size_t o; json f;
+            if (fieldOffset(t, "token", o, f)) s.bone = rd64(e + o);
+            if (fieldOffset(t, "flags", o, f)) s.flags = rd16(e + o);
+            const auto one = [&](V v, const char* name) { s[v] = rdFloat1(t, name, e); };
+            const auto two = [&](V v, const char* name) { rdFloat2(t, name, e, &s[v]); };   // start and stop are neighbours
+            const auto curve = [&](const char* name) -> uint8_t { return fieldOffset(t, name, o, f) ? rd8(e + o) : 0; };
+            one(V::AnimBlend, "animBlend"); one(V::CollisionRadius, "collisionRadius"); one(V::Drag, "drag");
+            one(V::EllipseRatio, "ellipseRatio"); one(V::Gravity, "gravity"); one(V::TwistOffset, "twistOffset"); one(V::Wind, "wind");
+            two(V::AngleStart, "angle"); one(V::AngleStrength, "angleStrength"); s.angleCurve = curve("angleType");
+            two(V::InnerStart, "distanceInner"); one(V::InnerStrength, "distanceInnerStrength"); s.innerCurve = curve("distanceInnerType");
+            two(V::OuterStart, "distanceOuter"); one(V::OuterStrength, "distanceOuterStrength"); s.outerCurve = curve("distanceOuterType");
+            two(V::TwistStart, "twist"); one(V::TwistStrength, "twistStrength"); s.twistCurve = curve("twistType");
+            for (float& v : s.value) if (!std::isfinite(v)) v = 0;
+            const FieldArray links = fieldArray(t, "links", e);
+            for (uint32_t k = 0; k < links.n && k < 4 && !links.type.empty(); ++k) {   // the client holds four at most
+                const size_t l = links.base + (size_t)k * links.stride;
+                SpringLink link;
+                if (fieldOffset(links.type, "token", o, f)) link.bone = rd64(l + o);
+                link.angle = rdFloat1(links.type, "angle", l);
+                link.azimuth = rdFloat1(links.type, "azimuth", l);
+                rdFloat2(links.type, "distance", l, link.distance);
+                s.links.push_back(link);
+            }
+            out.push_back(std::move(s));
+        }
+        return out;
     }
 
     // decode a raw "filename" pointer field at position p (like decodeFilename but by offset)
@@ -7888,6 +6945,26 @@ private:
     }
 
     // ---- embedded animation bank ----
+    void readSpringTracks(const std::string& clipType, size_t clip, AnimClip& c) {
+        const FieldArray bones = fieldArray(clipType, "bcAnim", clip);
+        for (uint32_t i = 0; i < bones.n && !bones.type.empty() && i < 4096; ++i) {
+            const size_t e = bones.base + (size_t)i * bones.stride;
+            size_t o; json f;
+            const uint64_t bone = fieldOffset(bones.type, "bone", o, f) ? rd64(e + o) : 0;
+            const FieldArray tracks = fieldArray(bones.type, "bcTrackData", e);
+            spendModel(bones.stride + uint64_t(tracks.stride) * std::min(tracks.n, 256u));
+            for (uint32_t k = 0; k < tracks.n && !tracks.type.empty() && k < 256; ++k) {
+                const size_t r = tracks.base + (size_t)k * tracks.stride;
+                AnimClip::SpringTrack t;
+                t.bone = bone;
+                if (fieldOffset(tracks.type, "type", o, f)) t.value = rd8(r + o);
+                t.trackGroup = rdDword(tracks.type, "trackGroupIndex", r);
+                t.vectorTrack = rdDword(tracks.type, "vectorTrackIndex", r);
+                t.initial = rdFloat1(tracks.type, "initialValue", r);
+                if (t.value < kSpringValues && std::isfinite(t.initial)) c.springTracks.push_back(t);
+            }
+        }
+    }
     // A clip's effect tracks: cloudAnim, lightAnimData, streakAnim (its anchorAnim entries),
     // lightningAnim, windAnimData; each entry is {bone, <x>TrackData: ModelTrackTypeData[]}.
     void readEffectTracks(const std::string& clipType, size_t clip, AnimClip& c) {
@@ -7899,6 +6976,7 @@ private:
             const int ts = tt.empty() ? 0 : typeSize(tt);
             uint32_t tn = 0; size_t tb = arrayAt(e + lo, tn);
             size_t o; json f;
+            if (tb && ts > 0) spendModel(uint64_t(ts) * std::min(tn, 256u));
             for (uint32_t k = 0; tb && ts > 0 && k < tn && k < 256; ++k) {
                 const size_t r = tb + (size_t)k * ts;
                 AnimClip::EffectTrack t;
@@ -7916,6 +6994,7 @@ private:
             const std::string et = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
             const int es = et.empty() ? 0 : typeSize(et);
             uint32_t n = 0; size_t b = arrayAt(clip + o, n);
+            if (b && es > 0) spendModel(uint64_t(es) * std::min(n, 1024u));
             for (uint32_t k = 0; b && es > 0 && k < n && k < 1024; ++k) fn(et, b + (size_t)k * es);
         };
         each("cloudAnim", [&](const std::string& et, size_t e) { tracks(et, e, "cloudTrackData", 0); });
@@ -7928,6 +7007,7 @@ private:
             const std::string at = af.contains("element") ? af["element"].value("struct", std::string()) : std::string();
             const int as = at.empty() ? 0 : typeSize(at);
             uint32_t an = 0; size_t ab = arrayAt(e + ao, an);
+            if (ab && as > 0) spendModel(uint64_t(as) * std::min(an, 1024u));
             for (uint32_t k = 0; ab && as > 0 && k < an && k < 1024; ++k) tracks(at, ab + (size_t)k * as, "anchorTrackData", 2);
         });
     }
@@ -7939,6 +7019,7 @@ private:
         const std::string ut = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
         const int us = ut.empty() ? 0 : typeSize(ut);
         uint32_t un = 0; size_t ub = arrayAt(clip + o, un);
+        if (ub && us > 0) spendModel(uint64_t(us) * std::min(un, 256u));
         for (uint32_t k = 0; ub && us > 0 && k < un && k < 256; ++k) {
             const size_t e = ub + (size_t)k * us;
             size_t fo; json ff;
@@ -7948,6 +7029,7 @@ private:
             const std::string tt = ff.contains("element") ? ff["element"].value("struct", std::string()) : std::string();
             const int ts = tt.empty() ? 0 : typeSize(tt);
             uint32_t tn = 0; size_t tb = arrayAt(e + fo, tn);
+            if (tb && ts > 0) spendModel(uint64_t(ts) * std::min(tn, 64u));
             for (uint32_t q = 0; tb && ts > 0 && q < tn && q < 64; ++q) {
                 const size_t te = tb + (size_t)q * ts;
                 AnimClip::UvAnim u;
@@ -7991,6 +7073,7 @@ private:
         uint32_t an = 0;
         size_t abase = arrayAt(listStart + off, an);
         if (an > 8192) an = 8192;
+        const uint64_t aimPresetId = tokenizeBoneName("aimikpreset"), legChainsId = tokenizeBoneName("ikenabled");
         for (uint32_t i = 0; abase && i < an; ++i) {
             size_t clip = follow(abase + (size_t)i * ptr_); // ptr_array_ptr: array of pointers
             if (!clip) continue;
@@ -8000,6 +7083,9 @@ private:
             if (!clipType.empty()) {
                 if (fieldOffset(clipType, "token", o, f)) c.token = rd64(clip + o);
                 if (fieldOffset(clipType, "moveSpeed", o, f)) c.moveSpeed = rdf(clip + o);
+                c.aimPreset = clipToken(clipType, clip, aimPresetId);
+                bool said = false;
+                if (const uint64_t on = clipToken(clipType, clip, legChainsId, 0, &said); said) c.legChains = uint32_t(on) != 0;
                 if (fieldOffset(clipType, "visTrackData", o, f)) {
                     const std::string vt = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
                     const int vs = vt.empty() ? 0 : typeSize(vt);
@@ -8008,10 +7094,12 @@ private:
                     const bool tok = fieldOffset(vt, "boneToken", bo, bf) || fieldOffset(vt, "token", bo, bf);
                     for (uint32_t k = 0; vb && vs > 0 && tok && k < vn && k < 1024; ++k) {
                         const size_t e = vb + (size_t)k * vs;
+                        spendModel(vs);
                         AnimClip::VisTrack t;
                         t.bone = rd64(e + bo);
                         if (fieldOffset(vt, "keys", ko, kf)) {
                             uint32_t kn = 0; size_t kb = arrayAt(e + ko, kn);
+                            if (kb) spendModel(4ull * std::min(kn, 256u));
                             for (uint32_t q = 0; kb && q < kn && q < 256 && kb + 4u * q + 4 <= n_; ++q) t.keys.push_back(rdf(kb + 4u * q));
                         }
                         c.visTracks.push_back(std::move(t));
@@ -8021,6 +7109,7 @@ private:
                     const std::string mt = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
                     const int ms = mt.empty() ? 0 : typeSize(mt);
                     uint32_t mn = 0; size_t mb = arrayAt(clip + o, mn);
+                    if (mb && ms > 0) spendModel(uint64_t(ms) * std::min(mn, 4096u));
                     for (uint32_t k = 0; mb && ms > 0 && k < mn && k < 4096; ++k) {
                         const size_t e = mb + (size_t)k * ms;
                         AnimClip::MatConstAnim m;
@@ -8037,6 +7126,9 @@ private:
                 try { readEffectTracks(clipType, clip, c); } catch (const std::exception&) { c.effectTracks.clear(); }
                 // uvAnimData's entries are ModelTrackTypeData too: the same containment
                 try { readUvAnims(clipType, clip, c); } catch (const std::exception&) { c.uvAnims.clear(); }
+                try { c.morphGroups = readMorphGroups(clipType, clip); } catch (const std::exception&) {}
+                try { readSpringTracks(clipType, clip, c); } catch (const std::exception&) { c.springTracks.clear(); }
+                try { readMarks(clipType, clip, c); } catch (const std::exception&) { c.marks.clear(); }
                 // data (PackGrannyAnimationType*) -> raw granny blob + fixup table
                 if (fieldOffset(clipType, "data", o, f)) readGrannyBlob(f.value("type", std::string()), clip + o, c);
                 // animLod -> the full clip's file, and the reduced clip as a stand-in
@@ -8065,6 +7157,7 @@ private:
         if (fieldOffset(gt, "animation", go, gf)) {
             uint32_t bn = 0; size_t bb = arrayAt(gs + go, bn);
             if (bb && bn && bb + bn <= n_) {
+                spendModel(bn);
                 c.rawGranny.assign(d_ + bb, d_ + bb + bn);
                 c.grannyFileOffset = bb;
             }
@@ -8072,6 +7165,7 @@ private:
         if (fieldOffset(gt, "pointers", go, gf)) {
             uint32_t pn = 0; size_t pb = arrayAt(gs + go, pn);
             c.fixups.clear();
+            if (pb) spendModel(4ull * std::min<uint64_t>(pn, n_ / 4));
             for (uint32_t k = 0; pb && k < pn && pb + 4u*k + 4 <= n_; ++k)
                 c.fixups.push_back(rd32(pb + 4u*k));
         }
@@ -8142,6 +7236,7 @@ private:
 
             if (fieldOffset(impType, "sequenceTokens", o, f)) {          // <= V24
                 uint32_t sn = 0; size_t sb = arrayAt(e + o, sn);
+                if (sb) spendModel(8ull * std::min<uint64_t>(sn, n_ / 8));
                 for (uint32_t k = 0; sb && k < sn && sb + 8ull * k + 8 <= n_; ++k)
                     imp.sequences.push_back({rd64(sb + 8ull * k), 0.0f});
             } else if (fieldOffset(impType, "sequences", o, f)) {        // >= V25
@@ -8154,6 +7249,7 @@ private:
                 for (uint32_t k = 0; sb && seqSize > 0 && k < sn; ++k) {
                     size_t se = sb + (size_t)k * (size_t)seqSize;
                     if (se + (size_t)seqSize > n_) break;
+                    spendModel(seqSize);
                     AnimImportSequence s;
                     if (hasName) s.token = rd64(se + no);
                     if (hasDur)  s.duration = rdf(se + dofs);
@@ -8192,9 +7288,56 @@ private:
     // ---- animation events, see ::parseAnimBankExtras and ::parseAnimGraphExtras ----
 
     // One ModelAnimationData* at `clip` -> the fields parseAnim leaves out.
+    // The value a clip's property `id` holds when it is of type `want` (2 a token, 0 a whole number), or 0.
+    uint64_t clipToken(const std::string& clipType, size_t clip, uint64_t id, uint32_t want = 2, bool* found = nullptr) {
+        size_t o; json f;
+        try {
+            const FieldArray pr = fieldArray(clipType, "properties", clip);
+            for (uint32_t k = 0; k < pr.n && !pr.type.empty() && k < 4096; ++k) {
+                const size_t e = pr.base + (size_t)k * pr.stride;
+                spendModel(pr.stride);
+                if (fieldOffset(pr.type, "id", o, f) && rd64(e + o) == id && rdDword(pr.type, "type", e) == want &&
+                    fieldOffset(pr.type, "val", o, f)) {
+                    if (found) *found = true;
+                    return rd64(e + o);
+                }
+            }
+        } catch (const std::exception&) {}
+        return 0;
+    }
+
+    // A clip's morphTrackGroups (AnimClip::morphGroups); @p declared: how many the file says.
+    std::vector<uint16_t> readMorphGroups(const std::string& clipType, size_t clip, uint32_t* declared = nullptr) {
+        std::vector<uint16_t> out;
+        const FieldArray mg = fieldArray(clipType, "morphTrackGroups", clip);
+        if (declared) *declared = mg.n;
+        if (mg.stride == 2) spendModel(2ull * std::min(mg.n, 4096u));
+        for (uint32_t k = 0; k < mg.n && mg.stride == 2 && k < 4096; ++k) out.push_back(rd16(mg.base + 2ull * k));
+        return out;
+    }
+
+    // Of a clip's triggers those at which a foot or a hand leaves something behind (AnimClip::marks).
+    void readMarks(const std::string& clipType, size_t clip, AnimClip& c) {
+        static const uint64_t kinds[] = {tokenizeBoneName("lfootdown"), tokenizeBoneName("rfootdown"), tokenizeBoneName("lfootup"),
+                                         tokenizeBoneName("rfootup"), tokenizeBoneName("lhandsplash"), tokenizeBoneName("rhandsplash")};
+        const FieldArray tk = fieldArray(clipType, "triggerTokens", clip);
+        if (tk.n == 0 || tk.stride != 8) return;
+        const FieldArray tt = fieldArray(clipType, "triggerTimes", clip);
+        if (tt.stride == 4) spendModel(12ull * std::min({tk.n, tt.n, 4096u}));
+        for (uint32_t k = 0; k < tk.n && k < tt.n && tt.stride == 4 && k < 4096; ++k) {
+            const uint64_t token = rd64(tk.base + 8ull * k);
+            const float at = rdf(tt.base + 4ull * k);
+            if (std::find(std::begin(kinds), std::end(kinds), token) != std::end(kinds) && at >= 0 && at <= 1) c.marks.push_back({token, at});
+        }
+    }
+
     void readClipExtras(const std::string& clipType, size_t clip, AnimClipExtras& c) {
         size_t o; json f;
         if (fieldOffset(clipType, "token", o, f)) c.token = rd64(clip + o);
+        for (const char* list : {"triggerTimes", "triggerTokens", "properties", "tokenMapAnims", "bcAnim"}) {
+            const FieldArray a = fieldArray(clipType, list, clip);
+            spendModel(uint64_t(a.stride > 0 ? a.stride : 0) * std::min(a.n, 4096u));
+        }
         const FieldArray tt = fieldArray(clipType, "triggerTimes", clip);
         for (uint32_t k = 0; k < tt.n && tt.stride == 4 && k < 4096; ++k) c.triggerTimes.push_back(rdf(tt.base + 4ull * k));
         const FieldArray tk = fieldArray(clipType, "triggerTokens", clip);
@@ -8223,9 +7366,7 @@ private:
         const FieldArray bc = fieldArray(clipType, "bcAnim", clip);
         if (!bc.type.empty() && fieldOffset(bc.type, "bone", o, f))
             for (uint32_t k = 0; k < bc.n && k < 4096; ++k) c.constraintBones.push_back(rd64(bc.base + (size_t)k * bc.stride + o));
-        const FieldArray mg = fieldArray(clipType, "morphTrackGroups", clip);
-        c.morphTrackGroups = mg.n;
-        for (uint32_t k = 0; k < mg.n && mg.stride == 2 && k < 4096; ++k) c.morphGroups.push_back(rd16(mg.base + 2ull * k));
+        c.morphGroups = readMorphGroups(clipType, clip, &c.morphTrackGroups);
         c.lightAnims = fieldArray(clipType, "lightAnimData", clip).n;
         c.cloudAnims = fieldArray(clipType, "cloudAnim", clip).n;
         c.streakAnims = fieldArray(clipType, "streakAnim", clip).n;

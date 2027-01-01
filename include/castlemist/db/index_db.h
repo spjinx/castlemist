@@ -24,6 +24,8 @@ struct sqlite3;
 
 namespace castlemist::db {
 
+struct ModelFactsClue;
+
 // Validation (N10). open() accepts any readable index, including a partial or a legacy
 // one, so it can always be inspected; status() says what it is. Once the process binds
 // the archive it reads entries from (bind_archive), every data query below answers
@@ -297,6 +299,23 @@ bool load_model_rig_links(const std::function<void(uint32_t base_id, uint32_t ri
 /// (else 0), in base-id order. Nothing for an index from before clue revision 8. False when
 /// the index could not be read, or changed. Call on a worker.
 bool load_model_shapes(const std::function<void(uint32_t base_id, std::span<const uint8_t> shape, uint32_t rig_base)>& cb);
+
+/// Why there are no facts for the list's filters.
+enum class FactsAnswer {
+    Ok,
+    NoIndex,
+    OldIndex,  ///< an index from before these facts: an update adds them
+    Failed,    ///< it could not be read, or changed
+};
+/// Every model of the index with what it is (index_builder.h ModelFactsClue): one with all of it
+/// kUnread was not read. @p rig_file is the file that holds its skeleton when that is another one,
+/// and @p rig_base that file's entry; 0 for none. In base-id order. Call on a worker.
+FactsAnswer load_model_facts(const std::function<void(uint32_t base_id, const ModelFactsClue& facts, uint32_t rig_file,
+                                                      uint32_t rig_base)>& cb);
+/// Every picture (a texture, DDS, PNG, JPEG or WebP) with its size, 0 x 0 when that could not be
+/// read, and its format: the pixel format of a texture, else "DDS", "PNG", ... Call on a worker.
+FactsAnswer load_picture_facts(const std::function<void(uint32_t base_id, uint32_t width, uint32_t height,
+                                                        const std::string& format)>& cb);
 /// Per entry of @p base_ids, the texture entries its materials use, ascending and each once.
 /// No value when the index could not be read. Call on a worker.
 std::optional<std::vector<std::vector<uint32_t>>> model_texture_bases(const std::vector<uint32_t>& base_ids);
@@ -335,6 +354,7 @@ struct MaterialModel {
     uint32_t texture_count = 0;
     // Other slots in the same model can name this AMAT by a different file ID.
     std::vector<uint32_t> other_material_ids;
+    int slot = -1;   ///< only the parts that wear this slot of the model; -1: every part with the shader
 };
 
 /// Mesh-bearing models first, then the most textured uses. No value when the index
@@ -342,6 +362,55 @@ struct MaterialModel {
 /// On failure, @p why is empty for an absent or older index, otherwise it describes the error.
 std::optional<std::vector<MaterialModel>> material_models(uint32_t material_base_id,
                                                           std::string* why = nullptr);
+
+/// A different material on models: one row whatever number of models wear it
+/// (index_builder.h, materials and model_looks).
+struct MaterialRow {
+    uint64_t look = 0;              ///< its number: the same shader, textures and settings
+    uint32_t shader_file_id = 0;    ///< the shader's file id as the models name it
+    uint32_t shader_base_id = 0;    ///< 0: no such file in the archive
+    uint32_t texture_count = 0;     ///< slots that name a texture file
+    int32_t setting_count = -1;     ///< -1: could not be read
+    uint32_t main_texture = 0;      ///< file id; 0: none
+    uint32_t model_count = 0;       ///< how many models wear it
+};
+
+/// Why there is no list of materials.
+enum class MaterialsAnswer {
+    Ok,
+    NoIndex,   ///< no index in use, or one without clues
+    OldIndex,  ///< from before clue revision 9: updating the index fills the list
+    Changed,   ///< the index file changed under the app: open it again
+    Failed,
+};
+/// What the index in use can say about materials, without reading a row.
+MaterialsAnswer materials_state();
+
+/// Every different material, the most worn first, with its textures and settings
+/// (castlemist::extract::unpack_material(); valid during the callback only). With
+/// @p shader_base_id only those that name that shader, by any of its file ids. Call on a
+/// worker, as the four below.
+MaterialsAnswer load_materials(const std::function<void(const MaterialRow&, std::span<const uint8_t> data)>& cb,
+                               uint32_t shader_base_id = 0);
+/// How many different materials the index has, or name @p shader_base_id.
+MaterialsAnswer count_materials(size_t& count, uint32_t shader_base_id = 0);
+/// Every model that wears a material: (look, model base id), by look, each pair once.
+MaterialsAnswer load_material_wearers(const std::function<void(uint64_t look, uint32_t model_base_id)>& cb);
+
+/// One material whole.
+struct MaterialRecord {
+    MaterialRow row;
+    std::vector<uint8_t> data;             ///< castlemist::extract::unpack_material()
+    /// A model that wears it, and the first of its slots (from 0) that does.
+    struct Wearer {
+        uint32_t base_id = 0, file_id = 0, slot = 0;
+    };
+    std::vector<Wearer> models;            ///< those with meshes first
+};
+/// No value, with @p why, when the index has no such material.
+std::optional<MaterialRecord> material_record(uint64_t look, MaterialsAnswer* why = nullptr);
+/// The material in each slot of a model, by slot: (slot, look).
+MaterialsAnswer load_model_looks(uint32_t model_base_id, const std::function<void(uint32_t slot, uint64_t look)>& cb);
 
 // ---- the clue tables (index_builder.h ClueReader): clues for name guesses.
 // Through the same gate as the data queries, and empty unless status().clue_tables.
@@ -377,6 +446,18 @@ struct MapPlacement {
 /// The maps that place model @p base_id (any of its fileIds), most placements first, ties
 /// by baseId; at most @p max_maps. @p total, when given, gets how many maps place it.
 std::vector<MapPlacement> maps_placing(uint32_t base_id, size_t max_maps, size_t* total = nullptr);
+
+/// @brief A model that stands on a map.
+struct PlacedModel {
+    uint32_t base_id = 0;
+    uint32_t file_id = 0;     ///< its lowest fileId that a map names
+    uint32_t maps = 0;        ///< map files it stands on
+    uint32_t placements = 0;  ///< how often it stands there, all maps together
+};
+
+/// Every model that stands on a map, most placements first, ties by baseId. Takes most of a second:
+/// for a worker. None: the index cannot say (none is open, or it is older than the map lists).
+std::optional<std::vector<PlacedModel>> placed_models();
 
 /// @brief How model_clues() came out.
 enum class ClueAnswer : uint8_t {

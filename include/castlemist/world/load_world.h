@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,13 +39,12 @@ void build_water(const WaterSources& in, WorldScene& out);
 ///
 /// Reads the `watr` V1 water plane height and flags and its per-surface
 /// outlines, the `havk` water surface height, river centrelines and shore
-/// chains. Nothing is invented: no flood fill, no plane where the dat has
-/// none. What the dat holds and this does not read is named in
+/// chains. As in the game, a map with no `watr` chunk has a water plane at
+/// height 0, and one whose `waterFlags` lacks bit 0 has none
+/// (docs/research/gw2-proofs-maps.md §1). What this does not read is named in
 /// `out.warnings`: a V0 `watr` ("watr: V0 not read"), a chunk or struct the
 /// template cannot read, river widths and materials, `havk` water volumes,
-/// `env` water presets, the untested shore reader, the meaning of
-/// `waterFlags`, and that the water is drawn at `waterPlaneZ` over some
-/// area -- both UNPROVEN (§6.2). Never throws for bad data.
+/// `env` water presets and the untested shore reader. Never throws for bad data.
 /// Replaces anything previously in `out.water`. See build_water.
 void attach_water(castlemist::model::Extractor& ex, WorldScene& out);
 
@@ -122,6 +122,14 @@ std::vector<std::string> absent_chunk_warnings(const std::vector<std::pair<std::
 ///         map data never throws; a secondary file that does not decompress
 ///         or parse is a section warning.
 WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl, const LoadWorldOptions& opts = {});
+
+/// @brief The ground of a map alone, for a first picture while load_world reads the rest: `terrain` with its
+///        materials and `bounds`, as load_world gives them; everything else is empty, the light too.
+///
+/// Reads only the start of the map file, up to the end of its `trn` chunk (3 to 5 MB of a 69 MB map: the
+/// chunk comes second in the file, props and light last). May run beside load_world on the same @p dat.
+/// @return std::nullopt for a map without terrain, and for anything that cannot be read: load_world says what.
+std::optional<WorldScene> load_world_ground(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl);
 
 /// @brief A compact JSON description of a scene (no geometry):
 ///        {map, bounds ([x0, y0, x1, y1] or null), terrain:{present,

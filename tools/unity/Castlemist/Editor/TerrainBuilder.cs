@@ -77,6 +77,7 @@ namespace Castlemist
             int n = 0, missing = 0;
             foreach (Terrain t in Object.FindObjectsOfType<Terrain>(true))
             {
+                if (WorldTools.UsesTool(t)) continue;   // on MicroSplat: that has its own normals
                 string id = t.name.StartsWith("Tile_", StringComparison.Ordinal) ? t.name.Substring(5) : t.name;
                 if (!LayerNormal(root, root + "/terrain/" + id + "_normal.png", t.terrainData)) { ++missing; continue; }
                 t.materialTemplate = template;
@@ -138,6 +139,26 @@ namespace Castlemist
             AssetDatabase.SaveAssets();
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
             return report + " (" + outcome + ")" + (warnings.Count > 0 ? "; " + string.Join("; ", warnings) : "");
+        }
+
+        /// @p t on Castlemist's own ground again (its one baked layer), after a terrain tool; false without that layer.
+        public static bool OwnGround(string root, Terrain t)
+        {
+            string id = t.name.StartsWith("Tile_", StringComparison.Ordinal) ? t.name.Substring(5) : t.name;
+            var layer = AssetDatabase.LoadAssetAtPath<TerrainLayer>(root + "/TerrainLayers/" + id + ".terrainlayer");
+            if (layer == null || t.terrainData == null) return false;
+            TerrainData td = t.terrainData;
+            td.terrainLayers = new[] { layer };
+            td.alphamapResolution = 16;
+            if (layer.diffuseTexture != null) td.baseMapResolution = Mathf.Clamp(Mathf.NextPowerOfTwo(layer.diffuseTexture.width), 16, 2048);
+            bool withNormals = LayerNormal(root, root + "/terrain/" + id + "_normal.png", td);
+            Material lit = withNormals ? NormalTemplate(root) : null;
+            t.materialTemplate = lit != null ? lit : AssetDatabase.LoadAssetAtPath<Material>(root + "/Materials/terrain/TerrainStandard.mat");
+            t.drawInstanced = lit == null || lit.shader.name != GW2TerrainShader;
+            t.basemapDistance = t.drawInstanced ? 1000f : 20000f;
+            EditorUtility.SetDirty(t);
+            EditorUtility.SetDirty(td);
+            return true;
         }
 
         /// @p path (imported as a normal map) on the first layer of @p td, smoothness GroundSmoothness;

@@ -3,6 +3,7 @@
 
 #include "detail/posted_result.h"
 #include "detail/app_state.h"
+#include "detail/decoration_list.h"
 #include "detail/latest_job.h"
 #include "detail/name_guess_worker.h"
 #include "detail/struct_reader.h"
@@ -26,6 +27,7 @@
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/shader_dye.h"
 #include "castlemist/ui/shell_image.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 
@@ -139,7 +141,8 @@ std::wstring map_preview_text(const std::string& dat_path, uint32_t file_id) {
         body = "The map's summary could not be built.";
     }
     std::string text = "Map " + std::to_string(file_id) + " (mapc/area).\n\n"
-                       "Open it with Tools > Map Window...; export it with File > Export World (Map)...\n\n"
+                       "Open it with " + castlemist::ui::shell::menu_place("tools.map-window") + "; export it with File > Export World (Map)...\n\n"
+                       "The numbers are of all the file holds, every festival and every version of a building at once.\n\n"
                        "world_summary:\n" + body + "\n";
     std::wstring w = utf8_to_wide(text), out;
     out.reserve(w.size() + w.size() / 16);
@@ -278,18 +281,38 @@ std::array<castlemist::ripper::DyeChoice, 4>& current_dyes() {
     return g_app->dye_in_shader ? g_app->shader_dyes : g_app->armor_dyes;
 }
 
+std::array<castlemist::ripper::DyeChoice, 4> worn_dyes() {
+    std::array<castlemist::ripper::DyeChoice, 4> out = current_dyes();
+    if (g_app->dye_in_shader)
+        for (size_t ch = 0; ch < out.size(); ++ch)
+            if (out[ch].color_id == 0 && g_app->own_dyes[ch].color_id != 0) out[ch] = g_app->own_dyes[ch];
+    return out;
+}
+
+bool put_on_door_dyes() {
+    if (!g_app->dye_in_shader) return false;
+    const castlemist::cschema::DoorSkin* door = door_of_entry(g_app->current_mft_index);
+    if (!door) return false;
+    bool some = false;
+    for (size_t ch = 0; ch < door->dyes.size(); ++ch) {
+        g_app->own_dyes[ch] = {door->dyes[ch], static_cast<int>(door->materials[ch])};
+        some = some || door->dyes[ch] != 0;
+    }
+    return some;
+}
+
 namespace {
 
-// A mount's (shader-dyed model's) dyes: g_app->shader_dyes as the hsmnt*
+// A mount's (shader-dyed model's) dyes: worn_dyes() as the hsmnt*
 // uniforms, into the reconstruction and Shader mode through the model, and into
 // Game 1:1 as overrides. Colour 0 (or one the dye list lacks) stays as authored.
 castlemist::ripper::ShaderUniforms shader_dye_uniforms_now() {
     namespace rp = castlemist::ripper;
     std::array<std::optional<rp::ColorMatrix>, 4> m;
-    const auto dyes = rp::preview_dyes(g_app->shader_dyes);
+    const auto worn = worn_dyes();
+    const auto dyes = rp::preview_dyes(worn);
     for (size_t ch = 0; ch < 4; ++ch)
-        if (g_app->shader_dyes[ch].color_id != 0 && ch < dyes.size() && dyes[ch].shift &&
-            dyes[ch].color_id == g_app->shader_dyes[ch].color_id)
+        if (worn[ch].color_id != 0 && ch < dyes.size() && dyes[ch].shift && dyes[ch].color_id == worn[ch].color_id)
             m[ch] = rp::dye_matrix(*dyes[ch].shift);
     return rp::shader_dye_uniforms(m);
 }
@@ -480,6 +503,92 @@ void show_made_model(std::shared_ptr<ModelPreview> model, std::string title, std
     shell::notify(applied);
 }
 
+namespace {
+
+/// The dyes and the user's own material values on the model on show, before the views take it.
+void dress_shown_model(uint32_t mft_index) {
+    castlemist::gw2bgfxview::set_atlas_textures(nullptr, nullptr);
+    castlemist::gw2bgfxview::set_uniform_overrides({});
+    g_app->armor_pristine.reset();
+    g_app->armor_channels = {};
+    g_app->dye_in_shader = false;
+    g_app->own_dyes = {{{0, 0}, {0, 0}, {0, 0}, {0, 0}}};
+    if (!g_app->current_entry().model) return;
+    // Character armor samples an atlas the game composites at runtime;
+    // without a stand-in it previews flat white in every mode.
+    if (g_app->dat_loaded && mft_index != UINT32_MAX) {
+        try {
+            ModelPreview& model = *g_app->current_entry().model;
+            if (auto atlas = castlemist::ripper::build_armor_preview(
+                    g_app->data_gw2, mft_index, model, castlemist::ripper::preview_dyes(g_app->armor_dyes))) {
+                g_app->armor_pristine = std::make_shared<ModelPreview>(model);
+                g_app->armor_channels = atlas->channels;
+                std::vector<uint32_t> later;
+                castlemist::ripper::apply_armor_preview(model, *atlas, &later);
+                castlemist::gw2bgfxview::set_atlas_textures(&atlas->diffuse,
+                                                            atlas->normal ? &*atlas->normal : nullptr);
+                start_surface_job(std::move(later), std::make_shared<const castlemist::ripper::ArmorPreviewTextures>(
+                                                        std::move(*atlas)));
+            }
+        } catch (const std::exception&) { /* preview as authored */ }
+    }
+    // A mount dyes in its shader: shows as authored until a dye is
+    // picked, so only its channels are noted here.
+    if (!g_app->armor_pristine && castlemist::ripper::has_shader_dyes(*g_app->current_entry().model)) {
+        g_app->armor_pristine = std::make_shared<ModelPreview>(*g_app->current_entry().model);
+        g_app->armor_channels = castlemist::ripper::shader_dye_channels(*g_app->current_entry().model);
+        g_app->dye_in_shader = true;
+        // Dyes picked on an earlier mount carry over, as armor's do. A door wears its own until then.
+        put_on_door_dyes();
+        const auto worn = worn_dyes();
+        if (std::any_of(worn.begin(), worn.end(), [](const castlemist::ripper::DyeChoice& d) { return d.color_id != 0; })) {
+            const auto u = shader_dye_uniforms_now();
+            std::vector<uint32_t> later;
+            castlemist::ripper::set_shader_dyes(*g_app->current_entry().model, *g_app->armor_pristine, u, &later);
+            start_surface_job(std::move(later), nullptr);
+            castlemist::gw2bgfxview::set_uniform_overrides(u);
+        }
+    }
+    dye_dialog_model_changed();
+    {
+        const auto u = g_app->dye_in_shader ? shader_dye_uniforms_now() : castlemist::ripper::ShaderUniforms{};
+        material_edits_model_loaded(mft_index, g_app->dye_in_shader ? &u : nullptr);
+    }
+}
+
+/// The texture panel lists what the model on show has.
+void list_shown_textures() {
+    castlemist::texpanel::set_model(g_app->hwnd_tex_info, g_app->current_entry().model.get());
+    const bool on = castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0 && g_app->show_tex_panel;
+    SendMessageW(g_app->hwnd_tex_panel, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+} // namespace
+
+bool show_with_materials(std::shared_ptr<ModelPreview> model, uint64_t material_set) {
+    if (!g_app || !model || !g_app->has_loaded_entry || g_app->current_entry().kind != PreviewKind::Model || g_app->anim_host_base) return false;
+    namespace gv = castlemist::gw2bgfxview;
+    drop_surface_job();
+    if (g_app->bgfx_model_loaded && gv::has_model()) {   // it comes back as it was turned (sync_bgfx_view)
+        if (g_app->bgfx_view_active) carry_anim_from_bgfx();
+        g_app->bgfx_turn_kept = gv::view_turn();
+    }
+    g_app->bgfx_model_loaded = false;
+    g_app->material_set = material_set;
+    // Another model for whoever keeps the one before: exports that run, the panels.
+    g_app->current_entry().model = std::move(model);
+    dress_shown_model(g_app->current_mft_index);
+    castlemist::render::swap_model(*g_app->current_entry().model);
+    castlemist::render::set_mode(g_app->model_mode);
+    list_shown_textures();
+    populate_lod_controls();
+    sync_anim_timer();
+    request_entry_info_refresh();
+    if (g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+    if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
+    return true;
+}
+
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     if (g_app == nullptr) {
         return;
@@ -497,6 +606,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     g_app->set_current_entry(std::move(entry));
     g_app->has_loaded_entry = true;
     g_app->anim_host_base = 0;   // anim_show_host sets it again after this
+    g_app->material_set = 0;
     g_app->game_view_error.clear();
     update_game_view_state();
 
@@ -530,51 +640,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         // usually hidden, and loading a model it is not showing costs a full
         // archive read and a pile of GPU uploads for nothing.
         g_app->bgfx_model_loaded = false;
-        castlemist::gw2bgfxview::set_atlas_textures(nullptr, nullptr);
-        castlemist::gw2bgfxview::set_uniform_overrides({});
-        g_app->armor_pristine.reset();
-        g_app->armor_channels = {};
-        g_app->dye_in_shader = false;
+        dress_shown_model(mft_index);
         if (g_app->current_entry().model) {
-            // Character armor samples an atlas the game composites at runtime;
-            // without a stand-in it previews flat white in every mode.
-            if (g_app->dat_loaded && mft_index != UINT32_MAX) {
-                try {
-                    ModelPreview& model = *g_app->current_entry().model;
-                    if (auto atlas = castlemist::ripper::build_armor_preview(
-                            g_app->data_gw2, mft_index, model, castlemist::ripper::preview_dyes(g_app->armor_dyes))) {
-                        g_app->armor_pristine = std::make_shared<ModelPreview>(model);
-                        g_app->armor_channels = atlas->channels;
-                        std::vector<uint32_t> later;
-                        castlemist::ripper::apply_armor_preview(model, *atlas, &later);
-                        castlemist::gw2bgfxview::set_atlas_textures(&atlas->diffuse,
-                                                                    atlas->normal ? &*atlas->normal : nullptr);
-                        start_surface_job(std::move(later), std::make_shared<const castlemist::ripper::ArmorPreviewTextures>(
-                                                                std::move(*atlas)));
-                    }
-                } catch (const std::exception&) { /* preview as authored */ }
-            }
-            // A mount dyes in its shader: shows as authored until a dye is
-            // picked, so only its channels are noted here.
-            if (!g_app->armor_pristine && castlemist::ripper::has_shader_dyes(*g_app->current_entry().model)) {
-                g_app->armor_pristine = std::make_shared<ModelPreview>(*g_app->current_entry().model);
-                g_app->armor_channels = castlemist::ripper::shader_dye_channels(*g_app->current_entry().model);
-                g_app->dye_in_shader = true;
-                // Dyes picked on an earlier mount carry over, as armor's do.
-                if (std::any_of(g_app->shader_dyes.begin(), g_app->shader_dyes.end(),
-                                [](const castlemist::ripper::DyeChoice& d) { return d.color_id != 0; })) {
-                    const auto u = shader_dye_uniforms_now();
-                    std::vector<uint32_t> later;
-                    castlemist::ripper::set_shader_dyes(*g_app->current_entry().model, *g_app->armor_pristine, u, &later);
-                    start_surface_job(std::move(later), nullptr);
-                    castlemist::gw2bgfxview::set_uniform_overrides(u);
-                }
-            }
-            dye_dialog_model_changed();
-            {
-                const auto u = g_app->dye_in_shader ? shader_dye_uniforms_now() : castlemist::ripper::ShaderUniforms{};
-                material_edits_model_loaded(mft_index, g_app->dye_in_shader ? &u : nullptr);
-            }
             castlemist::render::set_model(*g_app->current_entry().model);
             home_main_view();
             // set_model hands the surface to the model but leaves any loaded
@@ -595,13 +662,10 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
             // bindings and the submesh list all live here -- the GPU side only ever
             // sees the two textures it binds. The toggle persists across models, but
             // a model whose textures didn't resolve has nothing to show.
-            castlemist::texpanel::set_model(g_app->hwnd_tex_info, g_app->current_entry().model.get());
-            bool texOn = castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0 && g_app->show_tex_panel;
-            SendMessageW(g_app->hwnd_tex_panel, BM_SETCHECK, texOn ? BST_CHECKED : BST_UNCHECKED, 0);
+            list_shown_textures();
 
             // Populate the animation clip selector (item 0 = bind pose).
-            KillTimer(g_app->hwnd_main, TIMER_ANIM);
-            g_app->anim_timer_on = false;
+            stop_anim_timer();
             SendMessageW(g_app->hwnd_anim_play, BM_SETCHECK, BST_UNCHECKED, 0);
             castlemist::render::set_playing(false);
             // Keep the "Game 1:1" surface in step: a new entry must not inherit
@@ -666,8 +730,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         castlemist::render::clear_model();
         SetWindowTextW(g_app->hwnd_text_preview,
                        g_app->current_entry().text_preview.empty()
-                           ? L"This is a map (mapc/area).\r\n\r\nOpen it with Tools > Map Window..., or export it with "
-                             L"File > Export World (Map)..."
+                           ? (L"This is a map (mapc/area).\r\n\r\nOpen it with " + castlemist::ui::shell::menu_place_w("tools.map-window") +
+                              L", or export it with File > Export World (Map)...").c_str()
                            : g_app->current_entry().text_preview.c_str());
         break;
     case PreviewKind::Text:
@@ -741,7 +805,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     }
 
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry(),
-                                      map_names_text_for(mft_index) + content_links_text(mft_index) +
+                                      map_names_text_for(mft_index) + map_pictures_text_for(mft_index) + content_links_text(mft_index) +
                                           asset_path_text(mft_index) +
                                       name_guess_text(mft_index) + submesh_names_text() +
                                           asset_age_text(mft_index));

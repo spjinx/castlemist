@@ -2,6 +2,7 @@
 /// @brief The text pack view's C++ half (shell_textpack.h).
 
 #include "shell_textpack.h"
+#include "shown_text.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,7 +21,7 @@ namespace snd = castlemist::snd;
 
 namespace {
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(s); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 /// One line for a cell: no line breaks, and no more than a cell can show.
 std::string cell_text(const std::wstring& w, size_t most) {

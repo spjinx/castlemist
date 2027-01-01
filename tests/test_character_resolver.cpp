@@ -7,6 +7,7 @@
 #include "fake_http.h"
 
 #include "castlemist/character/fetch.h"
+#include "castlemist/character/manifest_json.h"
 #include "castlemist/character/resolver.h"
 #include "castlemist/format/composite.h"
 
@@ -408,6 +409,48 @@ CM_TEST(fetch, fetch_character_end_to_end) {
     // Of the tab that is read: the active one has none that shows, the other has one in its helm.
     CHECK(r.infusions == std::vector<uint32_t>({87218, 49433, 49428}));
     CHECK_EQ(fetch_character(api, "Test Character", 2, a).infusions.front(), 101199u);
+}
+
+CM_TEST(fetch, the_guild_is_asked_only_for_what_shows_its_emblem) {
+    const std::string guild = "01234567-89AB-CDEF-0123-456789ABCDEF", at = std::string(kApiBase) + "/v2/guild/" + guild;
+    json core = json::parse(read_fixture("core.json")), tabs = json::parse(read_fixture("equipmenttabs.json"));
+    core["guild"] = guild;
+    const auto client = [&](bool guild_gear) {
+        FakeHttpClient f = fetch_client();
+        f.routes[std::string(kApiBase) + "/v2/characters/Test%20Character/core"] = {200, core.dump(), ""};
+        json t = tabs;
+        if (guild_gear)
+            for (json& tab : t)
+                for (json& e : tab["equipment"])
+                    if (e["slot"] == "Backpack") e["skin"] = 9051;   // the guild cape
+        f.routes[std::string(kApiBase) + "/v2/characters/Test%20Character/equipmenttabs?tabs=all"] = {200, t.dump(), ""};
+        f.routes[at] = {200, R"({"id":"x","name":"Made Up","tag":"MU","emblem":{"background":{"id":2,"colors":[473]},"foreground":{"id":40,"colors":[673,71]},"flags":[]}})", ""};
+        return f;
+    };
+    const auto asked = [&](const FakeHttpClient& f) {
+        size_t n = 0;
+        for (const auto& [url, headers] : f.calls)
+            if (url.find("/v2/guild") != std::string::npos) {
+                ++n;
+                CHECK_EQ(url, at);
+                CHECK(headers.empty());   // no key: anyone may ask this
+            }
+        return n;
+    };
+    FakeAssets a;
+    FakeHttpClient plain = client(false), cape = client(true), off = client(true), gone = client(true);
+    Gw2Api p(plain, "KEY"), c(cape, "KEY"), o(off, "KEY"), g(gone, "KEY");
+    CHECK_FALSE(fetch_character(p, "Test Character", std::nullopt, a).manifest.emblem.any());
+    CHECK_EQ(asked(plain), size_t{0});
+    const FetchResult r = fetch_character(c, "Test Character", std::nullopt, a);
+    CHECK((r.manifest.emblem == GuildEmblem{2, 40, {473, 673, 71}, 0}));
+    CHECK_EQ(asked(cape), size_t{1});
+    const std::string said = manifest_to_json(r.manifest).dump();
+    CHECK(said.find("Made Up") == std::string::npos && said.find(guild) == std::string::npos);
+    CHECK_FALSE(fetch_character(o, "Test Character", std::nullopt, a, false).manifest.emblem.any());   // turned off
+    CHECK_EQ(asked(off), size_t{0});
+    gone.routes.erase(at);
+    CHECK_FALSE(fetch_character(g, "Test Character", std::nullopt, a).manifest.emblem.any());   // no answer: the rest is there
 }
 
 CM_TEST(fetch, worn_infusions_leaves_out_what_does_not_show) {

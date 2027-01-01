@@ -4,11 +4,13 @@
 ///        of its status line, progress bar and data badge, and the queries the
 ///        shell's list and header make.
 
+#include "castlemist/core/problem_report.h"
 #include "castlemist/ui/shell_bridge.h"
 
 #include "detail/app_state.h"
 #include "detail/background_open.h"
 #include "detail/content_links.h"
+#include "detail/index_build.h"
 #include "detail/map_window.h"
 #include "detail/shell_pane_theme.h"
 
@@ -47,7 +49,6 @@ EventSink g_sink;
 HWND g_core = nullptr;
 HWND g_shell = nullptr;
 HMENU g_core_menu = nullptr;
-HMENU g_help_menu = nullptr;
 RECT g_core_at{};
 bool g_core_placed = false;
 
@@ -65,6 +66,7 @@ LRESULT CALLBACK mirror_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
     if (msg == WM_SETTEXT && (which == 0 || which == 2)) {
         Event e{which == 0 ? EventKind::StatusText : EventKind::DataBadge};
         e.text = lp ? reinterpret_cast<const wchar_t*>(lp) : L"";
+        if (which == 0) report::status(e.text);
         notify(e);
     } else if (which == 1 && (msg == WM_SHOWWINDOW || msg == PBM_SETPOS || msg == PBM_SETRANGE32 || msg == PBM_SETRANGE)) {
         Event e{EventKind::Busy};
@@ -172,16 +174,24 @@ HWND start_core(HINSTANCE instance, HWND shell_window) {
     g_start_embedded = false;
     if (!g_core) return nullptr;
 
-    g_help_menu = CreatePopupMenu();
+    // The last menu is Help: the classic window's items, and the shell's own around them.
+    const HMENU help = GetSubMenu(g_core_menu, GetMenuItemCount(g_core_menu) - 1);
+    while (DeleteMenu(help, 0, MF_BYPOSITION)) {}
     for (const Command& c : commands()) {
         if (std::string_view(c.menu) != "Help") continue;
-        if (std::string_view(c.id) == "shell.classic-next" || std::string_view(c.id) == "shell.about")
-            AppendMenuW(g_help_menu, MF_SEPARATOR, 0, nullptr);
+        if (std::string_view(c.id) == "tools.setup" || std::string_view(c.id) == "shell.classic-next" ||
+            std::string_view(c.id) == "shell.about")
+            AppendMenuW(help, MF_SEPARATOR, 0, nullptr);
         std::wstring title = utf8_to_wide(c.title);
         if (*c.shortcut) title += L"\t" + utf8_to_wide(c.shortcut);
-        AppendMenuW(g_help_menu, MF_STRING, c.shell_id, title.c_str());
+        const auto id = std::string_view(c.id) == "shell.problem-report" ? kProblemReportMenuId
+                        : c.legacy_id                                       ? c.legacy_id
+                                                                            : c.shell_id;
+        AppendMenuW(help, MF_STRING, id, title.c_str());
     }
-    check_help_item(find_command("shell.classic-next")->shell_id, classic_next_time());
+    check_menu_item(find_command("shell.classic-next")->shell_id, classic_next_time());
+    const Command* const bar = find_command("shell.hotbar");
+    AppendMenuW(GetSubMenu(g_core_menu, 1), MF_STRING, bar->shell_id, utf8_to_wide(bar->title).c_str());
 
     sync_theme_menu();
     install_mirrors();
@@ -212,6 +222,10 @@ void finish_startup(std::function<void()> then) {
     });
 }
 
+bool index_build_running() { return castlemist::ui::index_job_running(); }
+IndexBuildState index_build_state() { return castlemist::ui::index_build_state(); }
+void stop_index_build() { castlemist::ui::cancel_index_build(); }
+
 void request_close() {
     if (g_core && IsWindow(g_core)) PostMessageW(g_core, WM_CLOSE, 0, 0);
 }
@@ -239,7 +253,6 @@ bool busy() { return g_app && g_app->hwnd_progress && (GetWindowLongW(g_app->hwn
 
 HWND core_window() { return g_core; }
 HMENU core_menu() { return g_core_menu; }
-HMENU help_menu() { return g_help_menu; }
 
 void apply_titlebar(HWND top) { apply_titlebar_theme(top); }
 
@@ -332,19 +345,25 @@ bool begin_external_index_build() {
     // As Castlemist's own publish does (file_ops.cpp, start_index_publish): a dating
     // job holds the index open on its own connections, so it is cancelled and kept off.
     hold_asset_ages_for_publish();
+    hold_index(true);
     reject_open_index();
     return true;
 }
 
 bool end_external_index_build(const std::wstring& path) {
     release_asset_ages_hold();
-    if (path.empty() || !g_app || !g_core) return true;
+    hold_index(false);
+    if (!g_app || !g_core) return true;
+    if (path.empty()) {
+        open_index_of_archive(g_core);
+        return true;
+    }
     std::string error;
     if (!castlemist::db::open(path.c_str(), error)) {
         SetWindowTextW(g_app->hwnd_status_label, (L"The index could not be opened again: " + utf8_to_wide(error)).c_str());
         return false;
     }
-    start_open_index(g_core, /*silent=*/true, [] {});
+    start_open_index(g_core, /*silent=*/true, [] { open_index_of_archive(g_core); });   // another archive may be open now
     return true;
 }
 
@@ -528,8 +547,12 @@ bool run_legacy_command(UINT_PTR id) {
 
 std::string command_title_now(std::string_view id, std::string_view title) {
     std::string out(title);
-    if (id != "export.map-sounds" && id != "export.stars-3d") return out;
-    const bool on = id == "export.stars-3d" ? map_export_stars_3d() : map_export_sounds();
+    bool on = false;
+    if (id == "export.map-sounds") on = map_export_sounds();
+    else if (id == "export.stars-3d") on = map_export_stars_3d();
+    else if (id == "export.map-everything") on = map_export_everything();
+    else if (id == "export.far-copies") on = model_export_far_copies();
+    else return out;
     static constexpr std::string_view kBoth = "(on / off)";
     const size_t at = out.find(kBoth);
     if (at != std::string::npos) out.replace(at, kBoth.size(), on ? "(now on)" : "(now off)");
@@ -577,8 +600,8 @@ UINT_PTR track_menu(HMENU menu, int x, int y) {
     return static_cast<UINT_PTR>(picked);
 }
 
-void check_help_item(UINT_PTR id, bool on) {
-    if (g_help_menu) CheckMenuItem(g_help_menu, static_cast<UINT>(id), MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+void check_menu_item(UINT_PTR id, bool on) {
+    if (g_core_menu) CheckMenuItem(g_core_menu, static_cast<UINT>(id), MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
 }
 
 // ----------------------------------------------------------------- theme --

@@ -11,7 +11,7 @@ characters.
 
 ## Add it to Castlemist
 
-1. Open **Tools > Character Ripper (GW2 API)...**.
+1. Open **Characters > Character Ripper**.
 2. Click **Manage keys...**.
 3. Paste the key, give it a name, and click **Save / Add**.
 

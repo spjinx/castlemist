@@ -11,6 +11,7 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/db/archive_identity.h"
+#include "castlemist/db/fact_filter.h"
 #include "castlemist/db/index_builder.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/native/gw2dat.h"
@@ -477,7 +478,7 @@ CM_TEST(index_generation, a_finished_index_has_every_reader_index) {
     const std::set<std::string> all = {
         "ix_chunks_base", "ix_chunks_fourcc", "ix_entries_container", "ix_entries_type", "ix_entry_links_file",
         "ix_fileids_base", "ix_manifest_models_file", "ix_map_models_base", "ix_map_models_model_map",
-        "ix_model_materials_file", "ix_model_textures_base_tex", "ix_model_textures_tex_base", "ix_texture_flags",
+        "ix_materials_shader", "ix_model_looks_look", "ix_model_materials_file", "ix_model_textures_base_tex", "ix_model_textures_tex_base", "ix_texture_flags",
         "ix_texture_fourcc"};
     Sandbox s("reader_indexes");
     write_archive(s.dat, v1());
@@ -1941,6 +1942,220 @@ CM_TEST(index_clues, revision_eight_requires_the_shape_table) {
     CHECK(slurp(s.db) == damaged);
 }
 
+CM_TEST(index_clues, revision_ten_requires_the_model_facts) {
+    Sandbox s("fact_table");
+    write_archive(s.dat, clue_archive());
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    clue_build(s, fake.reader(), tpl, false, nullptr, "10");
+    CHECK(exec_on(s.db, "DROP TABLE model_facts"));
+    auto options = s.options();
+    options.template_path = tpl;
+    options.clues = fake.reader();
+    options.clue_revision = "10";
+    const auto result = build_index(options, nullptr, nullptr);
+    CHECK(result.outcome == BuildOutcome::Failed);
+    CHECK_MSG(result.message.find("missing model_facts") != std::string::npos, result.message);
+}
+
+// An index from before the facts answers that it needs an update, and the usual update reads
+// only the entries that have clues. A model nothing was read of is there, and says so.
+CM_TEST(index_clues, an_update_adds_the_model_facts_to_an_older_index) {
+    Sandbox s("fact_update");
+    Archive a = clue_archive();
+    write_archive(s.dat, a);
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    clue_build(s, fake.reader(), tpl, false, nullptr, "9");
+    CHECK(exec_on(s.db, "DROP TABLE model_facts"));
+    std::map<uint32_t, ModelFactsClue> rows;
+    const auto query = [&] {
+        castlemist::db::close();
+        std::string err;
+        CHECK_MSG(castlemist::db::open(s.db.wstring(), err), err);
+        bind_archive(identity_of(s.dat).to_string());
+        rows.clear();
+        const auto answer = load_model_facts([&](uint32_t base, const ModelFactsClue& f, uint32_t, uint32_t) { rows[base] = f; });
+        const auto table = load_fact_table();
+        CHECK(table != nullptr);
+        if (table) CHECK_EQ(table->has_models, answer == FactsAnswer::Ok);
+        castlemist::db::close();
+        bind_archive({});
+        return answer;
+    };
+    CHECK(query() == FactsAnswer::OldIndex);
+    ModelFactsClue f;
+    f.meshes = 2;
+    f.triangles = 70000;
+    f.vertices = 40000;
+    f.size[0] = 1.5f;
+    f.size[1] = 0;
+    f.size[2] = 300;
+    f.glow = 1;
+    f.shapes = 0;
+    f.materials = 4;
+    f.clips = 3;
+    f.imports = 0;
+    f.particles = 5;
+    f.lights = ModelFactsClue::kUnread;
+    f.streaks = 6;
+    f.lightning = 7;
+    f.bones = 8;
+    fake.answers[{"MODL", 1}].model = f;
+    const auto update = [&] { return clue_build(s, fake.reader(), tpl, false, nullptr, kIndexClueRevision); };
+    CHECK_EQ(update(), size_t{4});  // three models and the map, no other entries
+    CHECK(query() == FactsAnswer::Ok);
+    size_t same = 0, unread = 0;
+    for (const auto& [base, row] : rows) {
+        same += row == f;
+        unread += row == ModelFactsClue{};
+    }
+    CHECK_EQ(same, size_t{1});
+    CHECK_EQ(unread, rows.size() - 1);
+    CHECK(rows.size() >= 3);
+    CHECK_EQ(update(), size_t{0});
+    // The same row through a change of the archive, and a write that fails changes nothing.
+    const auto published = peek(s.db).meta;
+    f.triangles = 1;
+    fake.answers[{"MODL", 1}].model = f;
+    BuildTestHooks fail;
+    fail.fail = [](const char* site) { return std::strcmp(site, "insert_clue_model") == 0; };
+    BuildOptions opt = s.options(&fail);
+    opt.template_path = tpl;
+    opt.clues = fake.reader();
+    opt.clue_revision = "11";
+    CHECK_FALSE(build_index(opt, nullptr, nullptr).ok());
+    CHECK(peek(s.db).meta == published);
+    clue_build(s, fake.reader(), tpl, false, nullptr, "11");
+    CHECK(query() == FactsAnswer::Ok);
+    CHECK_EQ(std::count_if(rows.begin(), rows.end(), [&](const auto& r) { return r.second == f; }), 1);
+}
+
+CM_TEST(index_clues, revision_nine_requires_the_material_list) {
+    for (const char* table : {"model_looks", "materials"}) {
+        Sandbox s("look_tables");
+        write_archive(s.dat, clue_archive());
+        const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+        FakeClues fake;
+        clue_build(s, fake.reader(), tpl, false, nullptr, "9");
+        CHECK(exec_on(s.db, (std::string("DROP TABLE ") + table).c_str()));
+        auto options = s.options();
+        options.template_path = tpl;
+        options.clues = fake.reader();
+        options.clue_revision = "9";
+        const auto result = build_index(options, nullptr, nullptr);
+        CHECK(result.outcome == BuildOutcome::Failed);
+        CHECK_MSG(result.message.find("missing model_looks or materials") != std::string::npos, result.message);
+    }
+}
+
+// Each different material is kept once, whatever number of models wear it, and goes with
+// the last of them. An index from before the list opens and says that it is old.
+CM_TEST(index_clues, materials_upgrade_are_kept_once_and_follow_the_models) {
+    Sandbox s("materials");
+    auto a = clue_archive();
+    a.rows[0] = {tagged_packfile("AMAT", 0)};
+    a.table.emplace_back(8103, 3);
+    write_archive(s.dat, a);
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    struct Got {
+        MaterialsAnswer state{}, answer{};
+        std::vector<MaterialRow> rows, of_shader;
+        size_t count = 0, count_of_shader = 0;
+        std::vector<std::pair<uint64_t, uint32_t>> wearers;
+        std::optional<MaterialRecord> record;
+        std::vector<std::pair<uint32_t, uint64_t>> looks;
+    };
+    constexpr uint64_t kBig = 0xFFFF'FFFF'0000'0011ull;   // past what SQLite's signed numbers hold
+    auto query = [&] {
+        std::string err;
+        CHECK_MSG(castlemist::db::open(s.db.wstring(), err), err);
+        bind_archive(identity_of(s.dat).to_string());
+        Got g;
+        g.state = materials_state();
+        g.answer = load_materials([&](const MaterialRow& r, std::span<const uint8_t>) { g.rows.push_back(r); });
+        load_materials([&](const MaterialRow& r, std::span<const uint8_t>) { g.of_shader.push_back(r); }, 1);
+        count_materials(g.count);
+        count_materials(g.count_of_shader, 1);
+        load_material_wearers([&](uint64_t look, uint32_t base) { g.wearers.emplace_back(look, base); });
+        g.record = material_record(kBig);
+        load_model_looks(3, [&](uint32_t slot, uint64_t look) { g.looks.emplace_back(slot, look); });
+        castlemist::db::close();
+        bind_archive({});
+        return g;
+    };
+    clue_build(s, fake.reader(), tpl, false, nullptr, "8");
+    CHECK(exec_on(s.db, "DROP TABLE model_looks; DROP TABLE materials"));
+    Got old = query();
+    CHECK(old.state == MaterialsAnswer::OldIndex && old.answer == MaterialsAnswer::OldIndex);
+    CHECK(old.rows.empty() && old.wearers.empty() && !old.record && old.looks.empty());
+
+    auto material = [](uint32_t slot, uint32_t shader, uint64_t look, uint8_t tag) {
+        ModelMaterialClue m;
+        m.slot = slot, m.material_file_id = shader, m.texture_count = 3, m.look = look, m.file_count = 2;
+        m.setting_count = 4, m.main_texture = 7004, m.data = {tag, 1};
+        return m;
+    };
+    auto& first = fake.answers[{"MODL", 1}];
+    first.kind = "gm";
+    first.materials = {material(0, 7001, kBig, 1), material(2, 7001, kBig, 1), material(5, 999999, 22, 2)};
+    fake.answers[{"MODL", 2}].materials = {material(1, 7101, kBig, 1)};
+    auto upgrade = [&] { return clue_build(s, fake.reader(), tpl, false, nullptr, kIndexClueRevision); };
+    CHECK_EQ(upgrade(), size_t{4});
+    for (int i = 0; i < 2; ++i) {
+        const Got g = query();
+        CHECK(g.state == MaterialsAnswer::Ok && g.answer == MaterialsAnswer::Ok);
+        CHECK_EQ(g.rows.size(), size_t{2});
+        if (g.rows.size() == 2) {
+            CHECK_EQ(g.rows[0].look, kBig);
+            CHECK_EQ(g.rows[0].model_count, 2u);   // two slots of one model are one model
+            CHECK_EQ(g.rows[0].texture_count, 2u);
+            CHECK_EQ(g.rows[0].setting_count, 4);
+            CHECK_EQ(g.rows[0].main_texture, 7004u);
+            CHECK_EQ(g.rows[0].shader_base_id, 1u);
+            CHECK_EQ(g.rows[1].shader_file_id, 999999u);
+            CHECK_EQ(g.rows[1].shader_base_id, 0u);
+        }
+        CHECK(g.of_shader.size() == 1 && g.of_shader[0].look == kBig);
+        CHECK_EQ(g.count, size_t{2});
+        CHECK_EQ(g.count_of_shader, size_t{1});
+        CHECK(g.wearers.size() == 3);
+        CHECK(g.record.has_value());
+        if (g.record) {
+            CHECK(g.record->data == (std::vector<uint8_t>{1, 1}));
+            CHECK_EQ(g.record->models.size(), size_t{2});
+            if (g.record->models.size() == 2) {
+                CHECK_EQ(g.record->models[0].base_id, 3u);
+                CHECK_EQ(g.record->models[0].file_id, 8003u);
+                CHECK_EQ(g.record->models[0].slot, 0u);
+                CHECK_EQ(g.record->models[1].slot, 1u);
+            }
+        }
+        CHECK(g.looks == (std::vector<std::pair<uint32_t, uint64_t>>{{0, kBig}, {2, kBig}, {5, 22}}));
+        CHECK_EQ(upgrade(), size_t{0});
+    }
+    // A build that fails at a material leaves the published rows alone.
+    a.rows[2] = {tagged_packfile("MODL", 1), 41};
+    write_archive(s.dat, a);
+    first.materials = {material(0, 7001, 33, 3)};
+    BuildTestHooks fail;
+    fail.fail = [](const char* site) { return std::strcmp(site, "insert_clue_look") == 0; };
+    BuildOptions opt = s.options(&fail);
+    opt.template_path = tpl;
+    opt.clues = fake.reader();
+    opt.clue_revision = kIndexClueRevision;
+    CHECK_FALSE(build_index(opt, nullptr, nullptr).ok());
+    CHECK_EQ(upgrade(), size_t{1});
+    const Got after = query();
+    CHECK_EQ(after.rows.size(), size_t{2});   // 22 went with its last model
+    for (const MaterialRow& r : after.rows) CHECK(r.look != 22 && r.model_count == 1);
+    // Materials over the cap fail the model's clue read, not the build.
+    fake.answers[{"MODL", 2}].materials[0].data.assign(kMaxClueMaterialBytes + 1, 0);
+    clue_build(s, fake.reader(), tpl, true, nullptr, kIndexClueRevision);
+    CHECK_EQ(query().rows.size(), size_t{1});
+}
+
 CM_TEST(index_clues, model_shapes_upgrade_and_follow_the_model) {
     Sandbox s("model_shapes");
     auto a = clue_archive();
@@ -2433,11 +2648,26 @@ CM_TEST(index_clues, queries_answer_rare_textures_and_maps) {
     CHECK(castlemist::db::maps_placing(3, 0, &total).empty());
     CHECK_EQ(total, size_t{1});  // the total still counts
     CHECK(castlemist::db::maps_placing(1, 4).empty());
+    const auto placed = castlemist::db::placed_models();
+    CHECK(placed.has_value());
+    if (placed) {
+        CHECK(placed->size() >= 2);
+        for (size_t i = 0; i < placed->size(); ++i) {   // each as maps_placing() has it, most first
+            const auto& m = (*placed)[i];
+            uint32_t n = 0;
+            for (const auto& at : castlemist::db::maps_placing(m.base_id, 100, &total)) n += at.placements;
+            CHECK_EQ(m.placements, n);
+            CHECK_EQ(size_t{m.maps}, total);
+            CHECK(m.file_id != 0);
+            if (i) CHECK((*placed)[i - 1].placements >= m.placements);
+        }
+    }
 
     // Another revision bound: no answers.
     castlemist::db::bind_archive("cmrev1:1:1:00");
     CHECK(castlemist::db::rare_texture_shares(3, 3).empty());
     CHECK(castlemist::db::maps_placing(3, 4).empty());
+    CHECK(!castlemist::db::placed_models());
     castlemist::db::close();
 }
 
@@ -2970,7 +3200,8 @@ CM_TEST(index_clues, a_reader_of_a_working_file_answers_nothing_once_a_build_reu
     o.template_path = tpl.string();
     o.clues = fake.reader();
     o.clue_revision = "1";
-    CHECK(build_index(o, nullptr, nullptr).outcome == BuildOutcome::PendingPromotion);
+    const BuildResult deferred = build_index(o, nullptr, nullptr);
+    CHECK_MSG(deferred.outcome == BuildOutcome::PendingPromotion, deferred.message);
     CHECK_EQ(peek(s.working()).meta.at("generation_state"), std::string("complete"));
 
     // The candidate reader, bound to A: it answers A's clues.
@@ -3289,10 +3520,10 @@ CM_TEST(index_generation, every_phase_after_the_scan_is_reported) {
         }
     }, nullptr);
     CHECK(r.ok());
-    CHECK(seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Reading, BuildPhase::Checking,
-                                           BuildPhase::Finalizing, BuildPhase::Publishing}) ||
-          seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Checking, BuildPhase::Finalizing,
-                                           BuildPhase::Publishing}));  // too few rows for a Reading report
+    CHECK(seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Preparing, BuildPhase::Reading,
+                                           BuildPhase::Checking, BuildPhase::Finalizing, BuildPhase::Publishing}) ||
+          seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Preparing, BuildPhase::Checking,
+                                           BuildPhase::Finalizing, BuildPhase::Publishing}));  // too few rows for Reading
     // The check covers every file-id pair and every row: 5 + 6 here.
     CHECK_EQ(last_steps, size_t{11});
     CHECK_EQ(last_step, last_steps);
@@ -3715,4 +3946,244 @@ CM_TEST(index_generation, archive_path_metadata_uses_utf8) {
     opt.threads = 1;
     CHECK(build_index(opt, nullptr, nullptr).ok());
     CHECK_EQ(peek(sandbox.db).meta.at("dat_path"), utf8(sandbox.dat));
+}
+
+// ---- an update of the index in use: what it reads again, what it keeps, when it needs the file
+
+namespace {
+
+/// One text column of a query on @p p, a line per row; "(error)" when it cannot be asked.
+std::string answer(const fs::path& p, const char* sql) {
+    std::string out;
+    sqlite3* db = nullptr;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_open_v2(utf8(p).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* t = sqlite3_column_text(st, 0);
+            out += std::string(t ? reinterpret_cast<const char*>(t) : "(null)") + "\n";
+        }
+    } else {
+        out = "(error)";
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/// clue_build() with kinds to keep; returns how many entries the reader was asked about.
+int kept_build(const Sandbox& s, const FakeClues& fake, const fs::path& tpl, const char* rev,
+               const std::vector<ClueKind>& kinds) {
+    const int before = fake.calls->load();
+    BuildOptions o = s.options();
+    o.template_path = tpl.string();
+    o.clues = fake.reader();
+    o.clue_revision = rev;
+    o.clue_kinds = kinds;
+    const BuildResult r = build_index(o, nullptr, nullptr);
+    CHECK_MSG(r.ok(), r.message);
+    return fake.calls->load() - before;
+}
+
+} // namespace
+
+// A newer reader reads again only the kinds it reads differently. The archive has three models
+// and one map; the map's clues are the same since revision 2.
+CM_TEST(index_clues, an_update_keeps_the_kinds_a_newer_reader_reads_the_same) {
+    Sandbox s("kept_kinds");
+    Archive a = clue_archive();
+    write_archive(s.dat, a);
+    const FakeClues fake;
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    const std::vector<ClueKind> maps = {{"mapc", "", 2, true}};
+    clue_build(s, fake.reader(), tpl.string(), false, nullptr, "2");
+    const ClueDump before = clue_dump(s.db);
+
+    // No list: everything with clues is read again, as before.
+    const int all = kept_build(s, fake, tpl, "3", {});
+    CHECK(all >= 4);
+    // With the map on it, one entry fewer, and the same clues under the new revision.
+    CHECK_EQ(kept_build(s, fake, tpl, "4", maps), all - 1);
+    const ClueDump after = clue_dump(s.db);
+    CHECK(after.status == before.status);
+    CHECK(after.textures == before.textures);
+    CHECK(after.maps == before.maps);
+    std::set<std::string> stamps;
+    for (const auto& [id, how] : clue_provenance(s.db)) stamps.insert(how);
+    CHECK_EQ(stamps.size(), size_t{1});
+    CHECK(stamps.begin()->rfind("r4:", 0) == 0);
+    // Nothing is left to do.
+    CHECK_EQ(kept_build(s, fake, tpl, "4", maps), 0);
+
+    // A map with other bytes is read again, whatever the list says.
+    ++a.rows[6].crc;
+    write_archive(s.dat, a);
+    CHECK_EQ(kept_build(s, fake, tpl, "5", maps), all);
+    // Read by a revision before the one named: read again.
+    CHECK_EQ(kept_build(s, fake, tpl, "6", {{"mapc", "", 6, true}}), all);
+    // An older program does not take over what a newer one read.
+    CHECK_EQ(kept_build(s, fake, tpl, "5", maps), all);
+}
+
+// Another struct template can change every answer that is read with it, and no other.
+CM_TEST(index_clues, an_update_with_another_template_keeps_only_what_needs_none) {
+    Sandbox s("kept_template");
+    write_archive(s.dat, clue_archive());
+    const FakeClues fake;
+    const fs::path one = write_template(s, "one.json", R"({"chunks": {}})");
+    const fs::path two = write_template(s, "two.json", R"({"chunks": {}, "other": 1})");
+    clue_build(s, fake.reader(), one.string(), false, nullptr, "2");
+    const int all = kept_build(s, fake, one, "3", {});
+    CHECK_EQ(kept_build(s, fake, two, "3", {{"mapc", "", 2, true}}), all);
+    CHECK_EQ(kept_build(s, fake, one, "3", {{"mapc", "", 2, false}}), all - 1);
+}
+
+// Somebody's own tables in the index, and the files the app keeps beside it, are the same after
+// an update; after a stopped one too, and what was written in between is not lost.
+CM_TEST(index_generation, an_update_keeps_what_others_put_in_and_beside_the_index) {
+    Sandbox s("others");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    CHECK(exec_on(s.db, "CREATE TABLE \"my \"\"notes\"\"\" (id INTEGER PRIMARY KEY, base_id INT UNIQUE, note TEXT);"
+                        "CREATE INDEX my_notes_text ON \"my \"\"notes\"\"\" (note);"
+                        "INSERT INTO \"my \"\"notes\"\"\" VALUES (4, 3, 'a good hat'), (9, 6, NULL);"
+                        "CREATE TABLE empty_one (x)"));
+    const char* const beside[] = {".history.db", ".history.db-wal"};
+    for (const char* name : beside) std::ofstream(fs::path(utf8(s.db) + name), std::ios::binary) << "kept" << name;
+    std::ofstream(s.dir / "gw2_fx_index.bin", std::ios::binary) << "particles";
+    std::ofstream(s.dir / "my words.txt", std::ios::binary) << "mine";
+    const std::vector<std::string> files = listing(s.dir);
+    const char* const kNotes = "SELECT id || '/' || base_id || '/' || ifnull(note, 'none') FROM \"my \"\"notes\"\"\" ORDER BY id";
+    CHECK_EQ(answer(s.db, kNotes), std::string("4/3/a good hat\n9/6/none\n"));
+
+    // Stopped when the new index is complete: the old one is whole, notes and all.
+    write_archive(s.dat, v2());
+    const std::string old = slurp(s.db);
+    BuildTestHooks h;
+    h.stop = [](const char* at) { return std::strcmp(at, "before_complete") == 0; };
+    CHECK(s.build(&h).outcome == BuildOutcome::Failed);
+    CHECK(slurp(s.db) == old);
+    CHECK(exec_on(s.db, "UPDATE \"my \"\"notes\"\"\" SET note = 'a better hat' WHERE id = 4"));
+
+    CHECK(s.build().ok());
+    CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    CHECK_EQ(answer(s.db, kNotes), std::string("4/3/a better hat\n9/6/none\n"));
+    CHECK_EQ(answer(s.db, "SELECT name FROM sqlite_master WHERE name IN ('my_notes_text', 'empty_one') ORDER BY name"),
+             std::string("empty_one\nmy_notes_text\n"));
+    CHECK(listing(s.dir) == files);
+    for (const char* name : beside) CHECK_EQ(slurp(fs::path(utf8(s.db) + name)), std::string("kept") + name);
+    CHECK_EQ(slurp(s.dir / "gw2_fx_index.bin"), std::string("particles"));
+
+    // And a full build, which reads every entry again, keeps them as well.
+    CHECK(s.build(nullptr, nullptr, true).ok());
+    CHECK_EQ(answer(s.db, kNotes), std::string("4/3/a better hat\n9/6/none\n"));
+}
+
+// The program that has the index open answers from it until the new one is complete, and is
+// asked once to let go of it. A build that ends before that never asks.
+CM_TEST(index_generation, an_open_index_is_let_go_only_to_be_replaced) {
+    Sandbox s("release");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    std::string err;
+    CHECK(castlemist::db::open(s.db.wstring(), err));
+    write_archive(s.dat, v2());
+
+    int asked = 0;
+    bool complete = false;
+    BuildOptions o = s.options();
+    o.release_destination = [&] {
+        ++asked;
+        complete = published_is(peek(s.working()), identity_of(s.dat));
+        castlemist::db::close();
+    };
+    std::atomic<bool> cancel{false};
+    BuildResult r = build_index(o, [&](const BuildProgress& p) { if (p.publishing) cancel = true; }, &cancel);
+    CHECK(r.outcome == BuildOutcome::Cancelled);
+    CHECK_EQ(asked, 0);
+    CHECK(castlemist::db::is_open());
+
+    r = build_index(o, nullptr, nullptr);
+    CHECK_MSG(r.outcome == BuildOutcome::Completed, r.message);
+    CHECK_EQ(asked, 1);
+    CHECK(complete);
+    CHECK(published_is(peek(s.db), identity_of(s.dat)));
+
+    // The same when only the last step of an earlier build is left.
+    write_archive(s.dat, v3());
+    CHECK(leave_complete_candidate(s).outcome == BuildOutcome::Failed);
+    r = build_index(o, nullptr, nullptr);
+    CHECK_MSG(r.outcome == BuildOutcome::Completed, r.message);
+    CHECK_EQ(asked, 2);
+}
+
+// Somebody who is reading the index at that moment does not make the update read everything again.
+CM_TEST(index_generation, an_update_reuses_the_rows_of_an_index_that_is_being_read) {
+    Sandbox s("read_meanwhile");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    CHECK(exec_on(s.db, "CREATE TABLE mine (x); INSERT INTO mine VALUES ('kept')"));
+    sqlite3* db = nullptr;
+    sqlite3_stmt* st = nullptr;
+    CHECK(sqlite3_open_v2(utf8(s.db).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT base_id FROM entries", -1, &st, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    Archive a = v1();
+    a.rows[4].crc = 0x55;
+    write_archive(s.dat, a);
+    BuildOptions o = s.options();
+    o.release_destination = [&] {
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+    };
+    BuildTestHooks each;
+    each.batch_rows = 1;
+    o.hooks = &each;
+    size_t read = 0, kept = 0;
+    const BuildResult r = build_index(o, [&](const BuildProgress& p) {
+        if (p.phase == BuildPhase::Checking) read = p.processed, kept = p.skipped;
+    }, nullptr);
+    CHECK_MSG(r.outcome == BuildOutcome::Completed, r.message);
+    CHECK_EQ(read, size_t{1});
+    CHECK_EQ(kept, size_t{5});
+    CHECK_EQ(answer(s.db, "SELECT x FROM mine"), std::string("kept\n"));
+}
+
+// The time left is worked out from the work done: it grows to its total, and leaves out what
+// needs no reading.
+CM_TEST(index_generation, the_work_reported_covers_only_what_is_read) {
+    Sandbox s("work");
+    Archive a = v1();
+    a.rows.insert(a.rows.end(), 3000, Row{packfile()});
+    write_archive(s.dat, a);
+    const auto run = [&] {
+        uint64_t last = 0, total = 0;
+        CHECK(build_index(s.options(), [&](const BuildProgress& p) {
+            if (p.phase != BuildPhase::Reading) return;
+            CHECK(p.work >= last);
+            CHECK(p.work <= p.work_total);
+            last = p.work;
+            total = p.work_total;
+        }, nullptr).ok());
+        return std::pair{last, total};
+    };
+    const auto [done, total] = run();
+    CHECK(done > 0);
+    CHECK(total > 3000 * uint64_t{32768});
+    a.rows[4].crc = 0x55;
+    write_archive(s.dat, a);
+    CHECK(run().second < 2 * uint64_t{32768} + 1000);  // one entry
+}
+
+CM_TEST(index_generation, the_room_an_update_needs_is_known_before_it_starts) {
+    Sandbox s("room");
+    CHECK_EQ(index_update_bytes(utf8(s.db)), uint64_t{0});
+    const uint64_t spare = uint64_t{256} << 20;
+    std::ofstream(s.db, std::ios::binary) << std::string(100000, 'x');
+    CHECK_EQ(index_update_bytes(utf8(s.db)), 200000 + spare);
+    std::ofstream(s.working(), std::ios::binary) << std::string(50000, 'x');
+    std::ofstream(fs::path(utf8(s.working()) + "-wal"), std::ios::binary) << std::string(30000, 'x');
+    CHECK_EQ(index_update_bytes(utf8(s.db)), 120000 + spare);
+    std::ofstream(s.working(), std::ios::binary) << std::string(900000, 'x');
+    CHECK_EQ(index_update_bytes(utf8(s.db)), spare);
 }

@@ -275,3 +275,22 @@ CM_TEST(surface, terrain_texture_ids_order) {
     const std::vector<size_t> only{1};
     CHECK((terrain_texture_ids(t, &only) == std::vector<uint32_t>{11, 13}));
 }
+
+CM_TEST(anim, prop_play_once_or_round) {
+    using castlemist::world::PropPlay;
+    using castlemist::world::prop_play_at;
+    const std::vector<uint64_t> t{0x40000000000001CFull, 0x80000000000001CFull, 0xC0000000000001CFull};
+    CHECK(castlemist::world::resolve_prop_sequence(t, 0x1CF) == (std::vector<int>{0, 1}));
+    CHECK(castlemist::world::resolve_prop_sequence(t, 0x1CF, true) == (std::vector<int>{0, 1, 2}));
+    const std::vector<float> d{2.0f, 3.0f, 1.0f};
+    const PropPlay round{{0, 1}, false}, once{{0, 1, 2}, true}, door{{1}, true};
+    CHECK(prop_play_at(round, d, 1.5).clip == 0);
+    CHECK(prop_play_at(round, d, 12.0).clip == 1);
+    CHECK(prop_play_at(round, d, 12.0).seconds == 10.0);   // the pose wraps it
+    CHECK(prop_play_at(once, d, 4.0).clip == 1);
+    CHECK(prop_play_at(once, d, 100.0).clip == 2);
+    CHECK(prop_play_at(door, d, 1.0).seconds == 1.0);
+    const double end = prop_play_at(door, d, 100.0).seconds;
+    CHECK(end < 3.0 && end > 2.999);
+    CHECK(prop_play_at({}, d, 1.0).clip == -1);
+}

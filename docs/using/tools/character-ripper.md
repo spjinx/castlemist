@@ -1,11 +1,11 @@
 # Character Ripper
 
-**Tools > Character Ripper (GW2 API)...**
+**Characters > Character Ripper**
 
 Gets one of your characters from the GW2 API, then rebuilds it from your
 `Gw2.dat` as a rigged, dyed 3D model.
 
-![The Character Ripper](../../assets/v060/ripper.png)
+![The Character Ripper](../../assets/v064/ripper.webp)
 
 ## Get your character
 
@@ -20,10 +20,10 @@ Gets one of your characters from the GW2 API, then rebuilds it from your
 | **Pieces** | each slot's item, skin, dyes, and whether it found a model |
 | **Composition** | the body parts the character is built from |
 | **Dress up** | other skins and dyes on your character. See [Dress up](#dress-up). |
-| **Edit look** | face, hair, ears, skin pattern, colours, face sliders and physique. **Save look** keeps it. |
-| **View** | what the preview shows, and **Outfit**: pick one and every export wears it |
+| **Edit look** | face, hair, ears, skin pattern, colors, face sliders and physique. **Save look** keeps it. |
+| **View** | what the preview shows, and **Outfit**: pick one and every export wears it. **In combat** shows [armor that moves and glows](character-creation.md#armor-that-moves-and-glows) as in a fight. Also the [back item's hidden parts](#hidden-parts-of-a-back-item), and the sounds of its moves. |
 
-![Edit look](../../assets/v060/look.png)
+![Edit look](../../assets/v064/ripper-look.webp)
 
 ## Dress up
 
@@ -62,11 +62,26 @@ like stars or stone on it. **None** takes it off, **Reset** brings yours back.
   may show another.
 - A saved look keeps its infusion.
 
+### The guild emblem
+
+If your character wears guild gear, it shows the emblem of the guild it stands
+for. Castlemist asks the game's website for it, and only then. It keeps the
+numbers of the emblem, not the guild's name.
+
+- **Guild emblem...** on the **Dress up** page picks another one. **Take off**
+  leaves the gear plain. **Reset** brings the guild's own back.
+- To never ask, untick **Get the guild's emblem when a character wears guild
+  gear** in **Manage keys...**.
+- A saved look and the exports keep the emblem.
+
 ### Save a look
 
 Type a name and click **Save**. Each character has its own looks. Pick one
 from the list to put it on. **Rename** and **Delete** work on the look you
 picked.
+
+**Add to closet** on the **View** page keeps the whole look, with race and face,
+in the [closet](character-creation.md#the-closet) of Character Creation.
 
 Looks are in `dress_looks.json`, with skin, dye and infusion numbers only. The
 [command line](../../cli/characters.md) can put them on with `--dress`.
@@ -78,14 +93,25 @@ This asks the game which skins you have unlocked. Your API key needs the
 [account.arena.net](https://account.arena.net/applications) and tick
 **unlocks**. See [API keys](api-keys.md).
 
+## Hidden parts of a back item
+
+Some back items have parts the game hides while you wear them, like a glider
+in a backpack or a second pair of wings. Castlemist leaves them out too, in
+the preview and in the file. The export's message says which.
+
+To show them, open **View**. Under **Back item: hidden in game**, tick the
+parts you want, or **All**. Your exports then have them. The names are the
+game's own. The list is only there for back items with hidden parts.
+
 ## Export
 
 | Button | Writes |
 | --- | --- |
-| **Export pieces...** | each armor piece, weapon and back item as its own `.glb`. Wings are spread here, as in their file; on a whole character they are folded, as in the game. |
+| **Export pieces...** | each armor piece, weapon and back item as its own `.glb`. A back item is as in its file here: wings are spread, and all its parts are there. On a whole character it is worn as in the game. |
 | **Export character...** | the whole character. Tick **Combine into one file** for one `.glb` with everything on one skeleton. Without it, each piece is its own file. |
 | **Export for VRChat...** | a humanoid avatar `.fbx`, made with [Blender](../../blender/install.md) |
 | **Export to Unity...** | the avatar straight into your Unity project. See [Exporting](../exports.md#export-to-unity-project). |
+| **3D print...** | a figure for a 3D printer, in the pose on show. See [3D printing](print.md). |
 | **Save manifest...** | what was fetched, as JSON, for the [command line](../../cli/characters.md) |
 
 `.glb` files open in Blender: **File > Import > glTF 2.0**. See
@@ -134,14 +160,18 @@ The picture always looks like the game, so it doesn't show covered parts.
   your own game files.
 - The GW2 API does not say which outfit you wear. Pick it on the
   **View** or **Dress up** page.
-- The face, hair and colours you see are the ones every export uses.
+- **Game preview**, **Face** and **Free** over the preview pick the camera. See
+  [The camera](character-creation.md#the-camera).
+- The face, hair and colors you see are the ones every export uses.
 - Drag a slider on **Edit look > Face details** and the face in the preview
   moves with it. The export gets the same face.
 - A slider that does nothing on this face says so.
 - The sliders are the game's own. Each race has its own list. See
   [Face sliders](#face-sliders).
 - Only sylvari glow. For them, **Glow intensity** works after you pick a
-  Glow colour.
+  Glow color. 200% is the strongest the game has.
+- Only the weapon set in use is on the character. If set 1 is empty, you see
+  set 2. A shield on the back hides a back item, but not a cape.
 
 **See also:** [Unity: avatars](../../unity/avatars.md),
 [Fit GW2 gear to your avatar](../../blender/avatar-fit.md),

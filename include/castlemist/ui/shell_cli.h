@@ -18,6 +18,7 @@
 #pragma once
 
 #include "castlemist/core/cli_reference.h"
+#include "castlemist/core/process_run.h"
 #include "castlemist/ui/shell_commands.h"
 
 #include <cstdint>
@@ -64,10 +65,9 @@ std::vector<BarMatch> bar_matches(std::string_view query);
 /// (CommandLineToArgvW): spaces separate, "..." keeps spaces, a backslash is
 /// literal except before a quote.
 std::vector<std::string> split_command_line(std::string_view line);
-/// @p arg as it must be written so those rules give it back unchanged.
-std::string quote_argument(std::string_view arg);
-/// The arguments quoted and joined with spaces.
-std::string join_command_line(const std::vector<std::string>& argv);
+/// castlemist/core/process_run.h.
+using castlemist::core::join_command_line;
+using castlemist::core::quote_argument;
 
 /// A query that is a whole command line ("gw2dat_cli lookup --index 12").
 struct TypedLine {
@@ -188,34 +188,8 @@ private:
 /// is not there.
 std::filesystem::path bundled_program(std::string_view program);
 
-/// Where a run reports to. Both are called from worker threads.
-struct RunSink {
-    std::function<void(bool is_stderr, std::string bytes)> output;
-    /// @p error is set when the run could not be followed to its end.
-    std::function<void(int exit_code, bool cancelled, double seconds, std::string error)> done;
-};
-
-/// One child process: started from an executable path and an argument vector
-/// (no shell, no window), its output streamed, ended on cancel together with
-/// every process it started.
-class ProcessRun {
-public:
-    ProcessRun();
-    ~ProcessRun();  ///< cancels a run still going and waits for it
-    ProcessRun(const ProcessRun&) = delete;
-    ProcessRun& operator=(const ProcessRun&) = delete;
-
-    /// False with @p error when the program could not be started. @p cwd empty:
-    /// the current directory.
-    bool start(const std::filesystem::path& exe, const std::vector<std::string>& args, const std::filesystem::path& cwd,
-               RunSink sink, std::string& error);
-    void cancel();
-    bool running() const;
-    void wait();
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> d;
-};
+/// The runner, castlemist/core/process_run.h.
+using castlemist::core::ProcessRun;
+using castlemist::core::RunSink;
 
 } // namespace castlemist::ui::shell

@@ -118,3 +118,21 @@ CM_TEST(character_state, close_drains_results_posted_before_dispatch) {
     CHECK(PeekMessageW(&m, w, WM_APP + 78, WM_APP + 78, PM_REMOVE) != 0);
     DestroyWindow(w);
 }
+
+// The main window asks the program to end, then its child windows drain while they close: the program still ends.
+CM_TEST(character_state, draining_keeps_the_end_of_the_program) {
+    HWND w = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    CHECK(w != nullptr);
+    if (!w) return;
+    constexpr UINT kMsg = WM_APP + 77;
+    CountedResult::alive = 0;
+    CHECK(PostMessageW(w, kMsg, 0, reinterpret_cast<LPARAM>(new CountedResult)) != 0);
+    PostQuitMessage(7);
+    CHECK_EQ(drain_posted<CountedResult>(w, kMsg), 1);
+    CHECK_EQ(drain_posted<CountedResult>(w, kMsg), 0);
+    CHECK_EQ(CountedResult::alive, 0);
+    MSG m{};
+    CHECK(PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE) != 0 && m.message == WM_QUIT);
+    CHECK_EQ(m.wParam, WPARAM(7));
+    DestroyWindow(w);
+}

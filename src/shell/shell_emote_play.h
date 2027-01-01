@@ -24,6 +24,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include "shell.h"  // generated from ui/shell.slint (AnimDocsView)
+#include "shell_ticker.h"
 
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_emote_play.h"
@@ -89,7 +90,7 @@ private:
     std::unique_ptr<castlemist::ui::shell::EmotePlaySession> session_;
     std::unique_ptr<castlemist::ui::ModelSurface> surface_;  ///< made by the first body
     castlemist::ui::shell::EmoteClock clock_;
-    slint::Timer clock_timer_;
+    ShellTicker clock_timer_{[this] { tick(); }};
     Clock::time_point last_tick_{};
     int row_ = -1;             ///< the row that plays or loads
     float bar_ = 1;

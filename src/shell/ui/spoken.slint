@@ -1,0 +1,442 @@
+// Tools > Spoken lines: find a line by its words, see who says it, play it
+// (castlemist/ui/shell_spoken.h).
+//
+// The list asks C++ (src/shell/spoken_window.cpp) for a row when it comes into view, so
+// 290,000 lines cost what the rows on show cost.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, ExportJobRow, ExportStrip } from "widgets.slint";
+import { PButton, PCheck, PCombo, PFooter, PScroll } from "popup_widgets.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, ExportJobRow, Star }
+
+export struct SpRow {
+    line: string,      // the text, or why there is none
+    open: bool,        // `line` is the text
+    who: string,
+    known: bool,
+    voice: string,     // "Human female"
+    length: string,    // "0:04", "Encrypted", "No sound"; "" while not checked
+    sound: int,        // 0 not checked, 1 plays, 2 encrypted, 3 none
+    playing: bool,
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Heading inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component LineTable inherits Rectangle {
+    in property <[SpRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    callback picked(int);
+    callback played(int);
+    callback copied();
+    property <length> gap: 12px;
+    property <length> icon-w: 34px;
+    property <length> who-w: clamp(root.width * 0.24, 130px, 300px);
+    property <length> voice-w: 104px;
+    property <length> length-w: 62px;
+    property <length> line-w: max(80px, root.width - root.icon-w - root.who-w - root.voice-w - root.length-w - 3 * root.gap - 14px);
+    property <length> who-x: root.icon-w + root.line-w + root.gap;
+    property <length> voice-x: root.who-x + root.who-w + root.gap;
+    property <length> length-x: root.voice-x + root.voice-w + root.gap;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; }
+    public function focus-list() { keys.focus(); }
+    // For the picture tour: @part of the whole way down.
+    public function scroll-to(part: float) { list.content-y = -max(0px, list.content-height - list.visible-height) * part; }
+    public function reveal(row: int) {
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    public function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            Heading { x: root.icon-w; height: parent.height; width: root.line-w; text: "Line"; }
+            Heading { x: root.who-x; height: parent.height; width: root.who-w; text: "Who says it"; }
+            Heading { x: root.voice-x; height: parent.height; width: root.voice-w; text: "Voice"; }
+            Heading { x: root.length-x; height: parent.height; width: root.length-w; text: "Length"; horizontal-alignment: right; }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    if (e.text == Key.Return || e.text == " ") && !e.repeat {
+                        if root.current >= 0 { root.played(root.current); }
+                        return accept;
+                    }
+                    if e.modifiers.control && e.text == "c" { root.copied(); return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Lines";
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.line + ", " + row.who + ", " + row.voice + ", " + (row.playing ? "playing" : row.length);
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea { clicked => { keys.focus(); root.played(i); } }
+                        Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                        Text {
+                            x: 10px;
+                            width: 16px;
+                            height: parent.height;
+                            text: row.playing ? "\u{E71A}" : row.sound == 1 ? "\u{E768}" : row.sound == 2 ? "\u{E72E}" : "";
+                            color: row.playing || (row.sound == 1 && touch.has-hover) ? Theme.accent : Theme.muted;
+                            opacity: row.sound == 1 || row.playing ? 1 : 0.55;
+                            font-family: Theme.icons;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            x: root.icon-w;
+                            width: root.line-w;
+                            height: parent.height;
+                            text: row.line;
+                            color: row.playing ? Theme.accent : row.open ? Theme.text : Theme.muted;
+                            font-size: Theme.body;
+                            font-italic: !row.open;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Cell { x: root.who-x; width: root.who-w; height: parent.height; text: row.who; color: row.known ? Theme.text : Theme.muted; }
+                        Cell { x: root.voice-x; width: root.voice-w; height: parent.height; text: row.voice; }
+                        Cell { x: root.length-x; width: root.length-w; height: parent.height; text: row.length; horizontal-alignment: right; font-size: row.sound > 1 ? 11px : Theme.small; }
+                    }
+                }
+            }
+            if root.rows.length == 0 : EmptyText { text: root.empty-text; }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+export component SpokenWindow inherits Window {
+    title: "Spoken lines";
+    preferred-width: 1240px;
+    preferred-height: 760px;
+    min-width: 960px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[SpRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in property <string> only-of;            // what all lines on show belong to; "": it shows any
+    in-out property <string> words;
+    in-out property <string> who;
+    in-out property <int> race;              // 0 any, 1-5 the playable races, 6 not told
+    in-out property <int> sex;               // 0 any, 1 male, 2 female
+    in-out property <bool> plays-only;
+    in-out property <bool> text-only;
+    in property <[string]> languages;
+    in property <int> language;
+
+    in property <bool> picked;
+    in property <string> picked-line;
+    in property <bool> picked-open;
+    in property <string> picked-who;
+    in property <string> picked-voice;
+    in property <string> picked-note;
+    in property <string> picked-sound;
+    in property <string> picked-ids;
+    in property <bool> picked-plays;
+    in property <bool> picked-playing;
+    in property <bool> can-save;
+    in property <bool> has-file;
+    in property <bool> has-npc;
+
+    in property <bool> playing-all;
+    in property <string> play-all-text;
+    in property <string> save-all-text;      // "Save all 312..."
+    in property <bool> can-save-all;
+    in property <string> counts;
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <[ExportJobRow]> export-jobs;
+
+    callback filters-edited();               // a box: a moment after the last key
+    callback filters-changed();              // a choice: at once
+    callback show-any();                     // no longer only those of `only-of`
+    callback language-picked(int);
+    callback row-picked(int);
+    callback row-played(int);                // plays it, or stops it
+    callback play-all();
+    callback copy-text();
+    callback copy-ids();
+    callback open-file();
+    callback open-npc();
+    callback save-one();
+    callback save-all();
+    callback export-cancel(int);
+    callback close-window();
+    public function to-top() { table.to-top(); }
+    public function reveal(row: int) { table.reveal(row); }
+    public function scroll-to(part: float) { table.scroll-to(part); }
+
+    init => { words-box.focus-input(); }
+
+    VerticalLayout {
+        Rectangle {
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    words-box := SearchBox {
+                        horizontal-stretch: 1;
+                        text <=> root.words;
+                        placeholder: "Words of the line, or \"an exact phrase\"";
+                        name: "Words of the line";
+                        edited => { root.filters-edited(); }
+                        key(e) => {
+                            if e.text == Key.DownArrow { table.focus-list(); table.move-to(max(0, root.current)); return accept; }
+                            if e.text == Key.Return {
+                                if root.rows.length > 0 && !e.repeat { root.row-played(max(0, root.current)); }
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                    SearchBox {
+                        width: 250px;
+                        text <=> root.who;
+                        placeholder: "Who says it";
+                        name: "Who says it";
+                        edited => { root.filters-edited(); }
+                        key(e) => {
+                            if e.text == Key.DownArrow { table.focus-list(); table.move-to(max(0, root.current)); return accept; }
+                            reject
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    PCombo {
+                        width: 128px;
+                        label: "Race of the voice";
+                        items: ["Any race", "Asura", "Charr", "Human", "Norn", "Sylvari", "Not told"];
+                        current: root.race;
+                        selected(i) => { root.race = i; root.filters-changed(); }
+                    }
+                    PCombo {
+                        width: 136px;
+                        label: "Male or female voice";
+                        items: ["Male or female", "Male", "Female"];
+                        current: root.sex;
+                        selected(i) => { root.sex = i; root.filters-changed(); }
+                    }
+                    if root.languages.length > 1 : PCombo {
+                        width: 128px;
+                        label: "Language of the text";
+                        items: root.languages;
+                        current: root.language;
+                        selected(i) => { root.language-picked(i); }
+                    }
+                    Rectangle { width: 4px; }
+                    PCheck {
+                        text: "Only lines that play";
+                        checked: root.plays-only;
+                        toggled => { root.plays-only = !root.plays-only; root.filters-changed(); }
+                    }
+                    Rectangle { width: 4px; }
+                    PCheck {
+                        text: "Only lines with text";
+                        checked: root.text-only;
+                        toggled => { root.text-only = !root.text-only; root.filters-changed(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    PButton {
+                        text: root.playing-all ? "Stop" : root.play-all-text;
+                        glyph: root.playing-all ? "\u{E71A}" : "\u{E768}";
+                        active: root.playing-all;
+                        enabled: root.playing-all || root.can-save-all;
+                        clicked => { root.play-all(); }
+                    }
+                }
+            }
+        }
+        Line { height: 1px; }
+        if root.only-of != "" : Rectangle {
+            background: Theme.panel;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Only the lines of " + root.only-of;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                PButton { text: "Show all lines"; clicked => { root.show-any(); } }
+            }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            table := LineTable {
+                horizontal-stretch: 1;
+                rows: root.rows;
+                current: root.current;
+                empty-text: root.empty-text;
+                picked(i) => { root.row-picked(i); }
+                played(i) => { root.row-played(i); }
+                copied => { root.copy-text(); }
+            }
+            Line { width: 1px; }
+            // The picked line.
+            Rectangle {
+                width: 290px;
+                background: Theme.panel;
+                if !root.picked : EmptyText { text: "Click a line to hear it. It shows here in full."; }
+                if root.picked : PScroll {
+                    content-height: side.preferred-height;
+                    side := VerticalLayout {
+                        width: parent.width;
+                        padding: 14px;
+                        spacing: 10px;
+                        alignment: start;
+                        Text {
+                            text: root.picked-line;
+                            color: root.picked-open ? Theme.text : Theme.muted;
+                            font-size: Theme.title;
+                            font-italic: !root.picked-open;
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                TitleStar { }
+                                Text { horizontal-stretch: 1; text: root.picked-who; color: Theme.text; font-size: Theme.body; font-weight: 600; wrap: word-wrap; }
+                            }
+                            if root.picked-voice != "" : Text { text: root.picked-voice; color: Theme.text; font-size: Theme.small; }
+                            if root.picked-note != "" : Text { text: root.picked-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        }
+                        Text { text: root.picked-sound; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            PButton {
+                                text: root.picked-playing ? "Stop" : "Play";
+                                glyph: root.picked-playing ? "\u{E71A}" : "\u{E768}";
+                                primary: true;
+                                enabled: root.picked-plays;
+                                clicked => { root.row-played(root.current); }
+                            }
+                            PButton { text: "Save..."; enabled: root.can-save; clicked => { root.save-one(); } }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            PButton { text: "Copy text"; enabled: root.picked-open; clicked => { root.copy-text(); } }
+                            PButton { text: "Copy IDs"; clicked => { root.copy-ids(); } }
+                        }
+                        if root.has-npc : HorizontalLayout {
+                            alignment: start;
+                            PButton { text: "Show in NPC catalogue"; clicked => { root.open-npc(); } }
+                        }
+                        if root.has-file : HorizontalLayout {
+                            alignment: start;
+                            PButton { text: "Open voice file"; clicked => { root.open-file(); } }
+                        }
+                        Text { text: root.picked-ids; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: root.progress; }
+        }
+        if root.status != "" : Rectangle {
+            height: 26px;
+            background: Theme.panel;
+            Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: root.status;
+                color: Theme.text;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+        PFooter {
+            status: root.counts;
+            PButton { text: root.save-all-text; enabled: root.can-save-all; clicked => { root.save-all(); } }
+            PButton { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+}

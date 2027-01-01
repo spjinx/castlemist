@@ -16,6 +16,7 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/content_text_names.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 namespace {
@@ -240,7 +241,8 @@ void on_content_map_renewed(HWND hwnd) {
     }
     SetWindowTextW(g_app->hwnd_status_label, content_map_current()
                                                  ? L"The content map is ready. Names show now."
-                                                 : L"The content map could not be built. Try again in Tools > Data status.");
+                                                 : (L"The content map could not be built. Try again in " +
+                                                    castlemist::ui::shell::menu_place_w("tools.data-status") + L".").c_str());
 }
 
 bool content_map_building() { return g_cmap_building; }

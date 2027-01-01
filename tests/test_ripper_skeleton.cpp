@@ -5,13 +5,16 @@
 #include "test_framework.h"
 
 #include "castlemist/extract/back_item.h"
+#include "castlemist/native/gw2model.hpp"
 #include "castlemist/ripper/skeleton_merge.h"
 #include "castlemist/ripper/vrchat.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "internal.h"
 
 #include <array>
+#include <cmath>
 #include <string>
+#include <vector>
 
 using namespace castlemist::ripper;
 
@@ -112,6 +115,26 @@ CM_TEST(skeleton, merge_shifts_every_texture_index_of_the_appended_materials) {
     CHECK_EQ(int(lit.rgba[0]), 10);
     CHECK_EQ(int(lit.rgba[1]), 220);
     CHECK_EQ(int(lit.rgba[2]), 30);
+}
+
+CM_TEST(skeleton, merge_keeps_each_game_shader_at_its_material) {
+    // The body's material is the painted atlas, which has no game shader. The weapon's must still be its own.
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    ModelPreview sword = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 1, 0)});
+    GameMaterial g;
+    g.ok = true;
+    g.amatFile = 13822;
+    sword.gameMaterials.push_back(g);
+    merge_into(body, sword);
+    CHECK_EQ(body.materials.size(), size_t{2});
+    CHECK_EQ(body.gameMaterials.size(), size_t{2});
+    CHECK(!body.gameMaterials[0].ok);
+    CHECK_EQ(body.gameMaterials[1].amatFile, 13822u);
+    CHECK_EQ(body.gameMaterials[1].index, 1u);
+    // Files keep no game shaders: none are made up.
+    ModelPreview plain = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    merge_into(plain, model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 1, 0)}));
+    CHECK(plain.gameMaterials.empty());
 }
 
 CM_TEST(skeleton, merge_appends_missing_joints_under_their_named_parent) {
@@ -310,6 +333,42 @@ CM_TEST(skeleton, attach_rigid_moves_the_weapon_point_onto_the_body_point) {
     CHECK_EQ(body.joints.size(), size_t{2});   // the weapon's own joints are not added
 }
 
+CM_TEST(skeleton, what_is_added_after_a_material_with_no_game_shader_keeps_its_own_game_material) {
+    // The character's atlas is such a material. The views find a mesh's game material by position, so with a gap
+    // the back item and the weapons were drawn with each other's shaders and textures.
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("actionpoint:RHolsterBack", 0, 10, 0, 0)}, {});
+    body.gameMaterials.emplace_back().ok = true;
+    ModelMaterialCPU atlas;
+    atlas.index = 1;
+    body.materials.push_back(atlas);
+    ModelPreview sword = model_with({joint("actionpoint:RStowBack", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    GameMaterial steel;
+    steel.ok = true;
+    steel.renderState = 77;
+    sword.gameMaterials.push_back(steel);
+    CHECK(attach_rigid(body, sword, "actionpoint:RStowBack", "actionpoint:RHolsterBack"));
+    CHECK_EQ(body.gameMaterials.size(), body.materials.size());
+    for (size_t i = 0; i < body.gameMaterials.size(); ++i) CHECK_EQ(size_t(body.gameMaterials[i].index), i);
+    CHECK_FALSE(body.gameMaterials[1].ok);
+    const uint32_t use = body.meshes.back().materialIndex;
+    CHECK(use < body.gameMaterials.size() && body.gameMaterials[use].renderState == 77);
+}
+
+CM_TEST(skeleton, a_mesh_with_no_material_does_not_take_the_next_models) {
+    // An editor's helper mesh names one past the end of its model's materials: no view and no export draws it.
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("point", 0, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    ModelPreview piece = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    piece.meshes[0].materialIndex = 1;
+    const ModelPreview next = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    merge_into(body, piece);
+    CHECK(attach_skinned(body, piece, "", "point", false));
+    CHECK(attach_rigid(body, piece, "bone:root", "point"));
+    merge_into(body, next);
+    CHECK_EQ(body.meshes.size(), size_t{5});
+    for (size_t i = 1; i < 4; ++i) CHECK(body.meshes[i].materialIndex >= body.materials.size());
+    CHECK_EQ(size_t(body.meshes[4].materialIndex), body.materials.size() - 1);
+}
+
 CM_TEST(skeleton, attach_skinned_hangs_a_self_rigged_back_item_on_the_holster) {
     ModelPreview body = model_with({joint("ArenaExport", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 10, 0, 0)}, {});
     // Mawdrey-style: its own bones hang from the shared root, not from body bones.
@@ -349,17 +408,50 @@ CM_TEST(skeleton, a_back_item_goes_on_the_body_only_as_a_cape) {
     CHECK(at({root, {"Wing01", false, true}, stow}) == BackPlace::Stow);             // Mawdrey
     CHECK(at({root, {"polySurface", false, true}}) == BackPlace::Origin);            // the Guild Backpack
     CHECK(at({root, spine}) == BackPlace::Body);                                     // made on the body, no cape
+    // What the skin says counts before that.
+    CHECK(castlemist::back_place({root, spine}, body, false) == BackPlace::Origin);
+    CHECK(castlemist::back_place({root, spine, cog, stow}, body, false) == BackPlace::Stow);
+    CHECK(castlemist::back_place({root, stow}, body, true) == BackPlace::Body);
 }
 
-CM_TEST(skeleton, a_back_item_is_worn_in_its_stowed_loop) {
-    const auto worn = [](const std::vector<std::string>& names) {
-        return castlemist::back_worn_clip(names.size(), [&](size_t i) { return std::string_view(names[i]); });
+CM_TEST(skeleton, an_item_is_carried_in_its_first_loop) {
+    using castlemist::Carry;
+    const auto worn = [](const std::vector<std::string>& names, Carry carry = Carry::PutAway) {
+        return castlemist::carried_clip(std::vector<castlemist::extract::ClipVisTracks>(names.size()),
+                                        [&](size_t i) { return std::string_view(names[i]); }, carry, {});
     };
     CHECK_EQ(worn({"zeropose", "glider08", "stoweda04", "stoweda08"}), 3);  // 04 is the way in, 08 the loop
     CHECK_EQ(worn({"zeropose", "stoweda12", "stoweda08", "drawna08"}), 2);
     CHECK_EQ(worn({"zeropose", "StowedA", "Glider"}), 1);
     CHECK_EQ(worn({"zeropose", "StowingA", "glider08"}), -1);
     CHECK_EQ(worn({}), -1);
+    // In the hand, in large or small letters; of several versions that show the same the first, whatever their order.
+    CHECK_EQ(worn({"zeropose", "StowedA", "DrawingA", "DrawnA"}, Carry::InHand), 3);
+    CHECK_EQ(worn({"drawnb08", "drawna04", "drawna12", "drawna08", "stoweda08"}, Carry::InHand), 3);
+    CHECK_EQ(worn({"DrawnB", "drawnc08", "DrawnA"}, Carry::InHand), 2);
+    CHECK_EQ(worn({"stowedb08", "StowedA"}), 1);
+    CHECK_EQ(worn({"zeropose", "stoweda08"}, Carry::InHand), -1);
+}
+
+CM_TEST(skeleton, a_carried_item_shows_the_parts_of_one_version) {
+    using castlemist::Carry;
+    constexpr uint64_t red = 11, blue = 12;
+    using Vis = castlemist::extract::ClipVisTracks;
+    const auto look = [](const std::vector<std::string>& names, const std::vector<Vis>& clips, Carry carry, const std::vector<uint64_t>& bones) {
+        return castlemist::carried_look_clip(clips, [&](size_t i) { return std::string_view(names[i]); }, carry, bones);
+    };
+    const Vis all, no_red{{red, {0.0f}}}, no_blue{{blue, {0.0f}}}, none{{red, {0.0f}}, {blue, {0.0f}}};
+    const std::vector<uint64_t> two{red, blue};
+    CHECK_EQ(look({"zeropose", "DrawnA", "DrawnB"}, {all, no_blue, no_red}, Carry::InHand, two), 1);
+    CHECK_EQ(look({"zeropose", "DrawnA", "DrawnB"}, {no_red, no_blue, no_red}, Carry::InHand, two), 2);   // the one it shows at rest
+    CHECK_EQ(look({"zeropose", "drawnb04", "drawnb08", "drawna08"}, {no_red, all, no_red, no_blue}, Carry::InHand, two), 2);
+    CHECK_EQ(look({"zeropose", "DrawnA"}, {no_red, no_blue}, Carry::PutAway, two), 0);   // no clip for it: as at rest
+    CHECK_EQ(look({"zeropose", "On"}, {none, all}, Carry::PutAway, two), -1);            // a rest with nothing says nothing
+    CHECK_EQ(look({"zeropose", "On"}, {none, all}, Carry::PutAway, {red, blue, 0}), 0);  // a part on no bone always shows
+    CHECK_EQ(look({"zeropose", "DrawnA"}, {no_red, none}, Carry::InHand, two), 0);       // held it is only an effect
+    CHECK_EQ(look({"zeropose", "StowedA"}, {all, none}, Carry::PutAway, two), 1);        // put away it is gone
+    CHECK_EQ(look({"zeropose", "DrawnA"}, {none, none}, Carry::InHand, two), 1);
+    CHECK_EQ(look({}, {}, Carry::InHand, two), -1);
 }
 
 CM_TEST(skeleton, a_pose_becomes_the_rest_and_the_bones_go_with_it) {
@@ -512,4 +604,98 @@ CM_TEST(skeleton, mirrored_clips_match_the_mirrored_skeleton) {
     CHECK_NEAR(r.pos.controls[0], -1.0, 1e-6);
     CHECK_NEAR(r.ori.controls[1], -0.2, 1e-6);
     CHECK_NEAR(clips[0].tracks[1].pos.controls[0], 5.0, 1e-6);
+}
+
+// Thick armor moves a socket: of two pieces the one that brings it farther out counts, in the axes of the bone it
+// hangs on, and what is under it goes along.
+CM_TEST(skeleton, a_big_body_carries_big_gear) {
+    // A holster of 0.9 with a joint under it; its clip keeps it at 0.9.
+    ModelPreview body = model_with({sized("root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1), sized("holster", 0, {10, 0, 0}, {10, 0, 0}, 0.9f, 0.9f),
+                                    sized("ribbon", 1, {10, 0, 1.8f}, {0, 0, 2}, 0.9f, 1)},
+                                   {vertex(1, 0, 0, 0)});
+    castlemist::granny::Curve still;
+    still.dim = 9;
+    still.controls = {0.9f, 0, 0, 0, 0.9f, 0, 0, 0, 0.9f};
+    castlemist::granny::Anim clip;
+    clip.tracks.resize(1);
+    clip.tracks[0].name = "holster";
+    clip.tracks[0].sca = still;
+    body.animClips.push_back(clip);
+    size_sockets(body, {"holster"}, 1.5f);
+    const ModelJoint &holster = body.joints[1], &ribbon = body.joints[2];
+    CHECK_NEAR(holster.invWorld[0], 1 / 1.35, 1e-5);
+    CHECK_NEAR(holster.localScale[0], 1.35, 1e-5);
+    CHECK_NEAR(holster.localPos[0], 10.0, 1e-5);        // it stays where it is
+    CHECK_NEAR(body.animClips[0].tracks[0].sca.controls[4], 1.35, 1e-5);
+    CHECK_NEAR(ribbon.localPos[2] * holster.localScale[8], 1.8, 1e-5);   // and so does what is under it
+    CHECK_NEAR(ribbon.localScale[0] * holster.localScale[0], 0.9, 1e-5);
+    ModelPreview sword = model_with({sized("root", -1, {0, 0, 0}, {0, 0, 0}, 1, 1)}, {vertex(0, 0, 2, 0)});
+    CHECK(attach_rigid(body, sword, "root", "holster"));
+    CHECK_NEAR(body.meshes.back().vertices[0].px, 10.0, 1e-4);
+    CHECK_NEAR(body.meshes.back().vertices[0].pz, 2.7, 1e-4);   // 2 * 0.9 * 1.5
+}
+
+CM_TEST(skeleton, worn_armor_pushes_the_sockets_out) {
+    namespace md = castlemist::model;
+    const auto push = [](const char* bone, float x, float y, float z) {
+        md::BoneOffset o;
+        o.bone = md::tokenizeBoneName(bone);
+        o.move[0] = x, o.move[1] = y, o.move[2] = z;
+        return o;
+    };
+    const float at[3] = {2, 0, 0};
+    const auto place_of = [&](uint64_t bone) { return bone == md::tokenizeBoneName("actionpoint:CHolsterBack") ? at : nullptr; };
+    std::vector<md::BoneOffset> joined;
+    md::join_bone_offsets(joined, {push("actionpoint:CHolsterBack", 1, 0, 0), push("bone:Neck", 0, 0, 0)}, place_of);
+    md::join_bone_offsets(joined, {push("actionpoint:CHolsterBack", -3, 0, 0)}, place_of);   // longer, but nearer to its parent
+    CHECK_EQ(joined.size(), size_t{1});
+    CHECK_EQ(joined[0].move[0], 1.0f);
+    md::join_bone_offsets(joined, {push("actionpoint:CHolsterBack", 2, 0, 0), push("actionpoint:Nowhere", 9, 0, 0)}, place_of);
+    CHECK_EQ(joined.size(), size_t{1});
+    CHECK_EQ(joined[0].move[0], 2.0f);
+
+    // The spine lies on its side: its x is up. The holster has a turn of its own, which the move does not follow.
+    ModelPreview m;
+    m.joints = {joint("bone:root", -1, 0, 0, 0), joint("bone:Spine03", 0, 0, 0, 10), joint("actionpoint:CHolsterBack", 1, 0, 0, 12),
+                joint("bone:Under", 2, 0, 0, 13)};
+    const float h = std::sqrt(0.5f);
+    ModelJoint &spine = m.joints[1], &holster = m.joints[2], &under = m.joints[3];
+    const auto turned = [&](ModelJoint& j, std::array<float, 9> axes, float z) {   // rows: the joint's axes in the model
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) j.invWorld[c * 4 + r] = axes[static_cast<size_t>(r * 3 + c)];
+        for (int r = 0; r < 3; ++r) j.invWorld[12 + r] = -z * axes[static_cast<size_t>(r * 3 + 2)];
+    };
+    turned(spine, {0, 0, 1, 0, 1, 0, -1, 0, 0}, 10);
+    spine.localQuat[1] = -h, spine.localQuat[3] = h, spine.localPos[2] = 10;
+    turned(holster, {1, 0, 0, 0, 1, 0, 0, 0, 1}, 12);
+    holster.localQuat[1] = h, holster.localQuat[3] = h, holster.localPos[0] = 2;
+    turned(under, {1, 0, 0, 0, 1, 0, 0, 0, 1}, 13);
+    under.localPos[2] = 1;
+    castlemist::granny::Anim clip;
+    clip.tracks.resize(1);
+    clip.tracks[0].name = "actionpoint:CHolsterBack";
+    clip.tracks[0].pos.dim = 3;
+    clip.tracks[0].pos.controls = {2, 0, 0, 3, 0, 0};
+    m.animClips.push_back(clip);
+    CHECK_EQ(move_sockets(m, joined), size_t{1});
+    CHECK(std::fabs(m.joints[2].pos[2] - 14) < 1e-5f && std::fabs(m.joints[2].pos[0]) < 1e-5f);   // up the spine
+    CHECK(std::fabs(m.joints[3].pos[2] - 15) < 1e-5f);
+    CHECK(std::fabs(m.joints[2].invWorld[14] + 14) < 1e-5f);
+    CHECK_EQ(m.joints[2].localPos[0], 4.0f);
+    CHECK_EQ(m.joints[1].pos[2], 10.0f);
+    CHECK((m.animClips[0].tracks[0].pos.controls == std::vector<float>{4, 0, 0, 5, 0, 0}));
+    const std::array<float, 7> local = local_from_bind(m, 2);
+    CHECK(std::fabs(local[0] - 4) < 1e-5f && std::fabs(std::fabs(local[4]) - h) < 1e-5f);
+
+    // A turn is about the bone's own axes: its place stays, what hangs on it goes round.
+    md::BoneOffset turn = push("actionpoint:CHolsterBack", 0, 0, 0);
+    turn.turn[0] = 1, turn.turn[3] = 0;   // upside down; about the spine's x it would stay upright
+    CHECK_EQ(move_sockets(m, {turn}), size_t{1});
+    CHECK(std::fabs(m.joints[2].pos[2] - 14) < 1e-5f);
+    CHECK(std::fabs(m.joints[3].pos[2] - 13) < 1e-5f);
+    const std::array<float, 7> after = local_from_bind(m, 2);
+    const float* q = m.joints[2].localQuat;
+    const float same = after[3] * q[0] + after[4] * q[1] + after[5] * q[2] + after[6] * q[3];
+    CHECK(std::fabs(std::fabs(same) - 1) < 1e-4f);
+    CHECK_EQ(move_sockets(m, {}), size_t{0});
 }

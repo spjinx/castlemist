@@ -40,6 +40,7 @@
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/map_names.h"
+#include "castlemist/format/map_pictures.h"
 #include "castlemist/media/audio_player.h"
 #include "castlemist/media/video_player.h"
 #include "castlemist/render/d3d_renderer.h"
@@ -71,6 +72,12 @@ namespace shell {
 enum class WebDoc : int;
 /// Hands the user's part choices to "Game 1:1", which forgets them when it loads the model.
 void carry_parts_to_game_view();
+/// The Portrait button (shell_model_portrait.cpp). Reset view: back from the portrait, and to the rest if
+/// the button left it.
+void end_portrait();
+/// Game 1:1 has just loaded the model: it shows the portrait too if the other view does.
+void carry_portrait_to_game_view();
+void carry_pose_to_game_view();   ///< castlemist/ui/shell_pose.h
 }
 
 constexpr wchar_t kMainClassName[] = L"Gw2BrowserMain";
@@ -159,12 +166,14 @@ constexpr UINT_PTR ID_TOOLS_DECODE_LINK = 1008;
 constexpr UINT_PTR ID_FILE_OPEN_LOOSE = 1009;  // 1008 is taken; WM_COMMAND ids must be unique
 // View > Theme.
 constexpr UINT_PTR ID_FILE_BUILD_INDEX = 1014;  // build an index DB from a .dat
+constexpr UINT_PTR ID_FILE_UPDATE_INDEX = 1031; // the open index anew, in its own place
 constexpr UINT_PTR ID_VIEW_THEME_DARK   = 1010;
 constexpr UINT_PTR ID_VIEW_THEME_LIGHT  = 1011;
 constexpr UINT_PTR ID_VIEW_THEME_CUSTOM = 1012;
 constexpr UINT_PTR ID_VIEW_THEME_ACCENT = 1013;
 constexpr UINT_PTR ID_TOOLS_CHARACTER = 1019;      // Character Ripper (GW2 API) dialog
 constexpr UINT_PTR ID_TOOLS_DOWNLOAD_NAMES = 1020; // fetch every game name into content_names.tsv
+constexpr LPARAM kNamesAsked = 1;                  // with it: a button of a window asked, no question
 constexpr UINT_PTR ID_TOOLS_DECODE_TOKEN = 1015;   // token/filename-bytes decoder popup
 constexpr UINT_PTR ID_TOOLS_NPC_CATALOGUE = 1023;  // NPC catalogue window
 constexpr UINT_PTR ID_TOOLS_DATA_STATUS = 1021;    // Data status window: is every export input current?
@@ -173,7 +182,34 @@ constexpr UINT_PTR ID_TOOLS_SETUP = 1024;          // Set up castlemist: the gui
 constexpr UINT_PTR ID_TOOLS_ARMOR_SETS = 1026;       // Armor sets window (castlemist/ui/shell_armor.h)
 constexpr UINT_PTR ID_TOOLS_WHATS_NEW = 1027;        // What's new window (castlemist/ui/shell_whats_new.h)
 constexpr UINT_PTR ID_TOOLS_MANIFESTS = 1028;        // Manifests window (castlemist/ui/shell_manifests.h)
+constexpr UINT_PTR ID_TOOLS_UNUSED_FILES = 1041;     // Files nothing uses window (castlemist/ui/shell_unused.h)
+constexpr UINT_PTR ID_TOOLS_PICTURE_SEARCH = 1210;   // Search by picture window (castlemist/ui/shell_picture_search.h)
+constexpr UINT_PTR ID_TOOLS_EXE_SHADERS = 1033;      // Shaders in the game program window (castlemist/ui/shell_exe_shaders.h)
+constexpr UINT_PTR ID_TOOLS_SPOKEN_LINES = 1035;     // Spoken lines window (castlemist/ui/shell_spoken.h)
 constexpr UINT_PTR ID_TOOLS_HOMESTEAD = 1029;        // Open a homestead layout in the Map Window (detail/homestead_open.h)
+constexpr UINT_PTR ID_TOOLS_MUSIC = 1032;            // Music player window (castlemist/ui/shell_music.h)
+constexpr UINT_PTR ID_TOOLS_ACHIEVEMENTS = 1110;     // Achievements window (castlemist/ui/shell_achievements.h)
+constexpr UINT_PTR ID_TOOLS_COLLECTIBLES = 1070;     // Collectibles window (castlemist/ui/shell_collectibles.h)
+constexpr UINT_PTR ID_TOOLS_TRANSFORMATIONS = 1120;  // Transformations window (castlemist/ui/shell_transformations.h)
+constexpr UINT_PTR ID_TOOLS_GEM_STORE = 1130;        // Gem Store window (castlemist/ui/shell_gem_store.h)
+constexpr UINT_PTR ID_TOOLS_COMPARE = 1190;          // Compare window (castlemist/ui/shell_compare.h)
+constexpr UINT_PTR ID_TOOLS_MOUNTS = 1250;           // Mounts and more window (castlemist/ui/shell_mounts.h)
+constexpr UINT_PTR ID_TOOLS_MUSEUM = 1220;           // Museum window (castlemist/ui/shell_museum.h)
+constexpr UINT_PTR ID_TOOLS_EMOTES = 1260;           // Emotes and finishers window (castlemist/ui/shell_emotes.h)
+constexpr UINT_PTR ID_TOOLS_ONE_PAGE = 1270;         // All about it window (castlemist/ui/shell_one_page.h)
+constexpr UINT_PTR ID_TOOLS_BUILDS = 1240;           // Builds window (castlemist/ui/shell_builds.h)
+constexpr UINT_PTR ID_TOOLS_WORLD_MAP = 1230;        // World map window (castlemist/ui/shell_world_map.h)
+constexpr UINT_PTR ID_TOOLS_FIND_PROP = 1280;        // Find a prop window (castlemist/ui/shell_prop_finder.h)
+constexpr UINT_PTR ID_TOOLS_STORIES = 1140;          // Stories window (castlemist/ui/shell_stories.h)
+constexpr UINT_PTR ID_TOOLS_ADDONS = 1180;  // Add-ons window (castlemist/ui/shell_addons.h)
+constexpr UINT_PTR ID_TOOLS_FAVORITES = 1200;        // Favorites window (castlemist/ui/shell_favorites.h)
+constexpr UINT_PTR ID_TOOLS_POSE = 1060;             // Pose maker: bend the model on show (castlemist/ui/shell_pose.h)
+constexpr UINT_PTR ID_TOOLS_BOOKS = 1090;            // Books window (castlemist/ui/shell_books.h)
+constexpr UINT_PTR ID_TOOLS_TALKS = 1150;            // Dialogs window (castlemist/ui/shell_talks.h)
+constexpr UINT_PTR ID_TOOLS_SKILL_PREVIEW = 1050;    // Skill preview window (castlemist/ui/shell_skills.h)
+constexpr UINT_PTR ID_TOOLS_RECIPES = 1100;          // Recipes window (castlemist/ui/shell_recipes.h)
+constexpr UINT_PTR ID_TOOLS_CHAT_LINKS = 1030;       // All chat links window (castlemist/ui/shell_chat_links.h)
+constexpr UINT_PTR ID_TOOLS_GUILD_EMBLEM = 1080;     // Guild emblem window (castlemist/ui/shell_emblem.h)
 constexpr UINT_PTR ID_TOOLS_CHARACTER_EDITOR = 1025; // Character Creation: dress and pose a race on Game 1:1 (ui/char_editor.cpp)
 constexpr UINT_PTR ID_VIEW_TEXTURE_GALLERY = 2240; // Texture Gallery: thumbnails of every image entry (ui/texture_gallery.cpp)
 constexpr UINT_PTR ID_VIEW_PARTICLE_BROWSER = 2241; // Particle Browser: every effect model / object, run by fxsim (ui/particle_browser.cpp)
@@ -183,9 +219,13 @@ constexpr UINT_PTR ID_FILE_EXPORT_GLTF_MODEL_ATLAS = 1018; // Export glTF... (si
 constexpr UINT_PTR ID_FILE_EXPORT_VRCHAT_MODEL = 2185;     // Export for VRChat (Model)... (folder: glb, fbx, blend, Textures, materials.json)
 constexpr UINT_PTR ID_FILE_EXPORT_SKYBOX_MAP = 2186;       // Export Skybox (Map)... (folder: sky.json, <mode>/baked, <mode>/skybox)
 constexpr UINT_PTR ID_FILE_EXPORT_UNITY = 2187;            // Export to Unity project... (model or map, unity_export.h)
+constexpr UINT_PTR ID_FILE_EXPORT_PRINT3D = 2193;          // Export for 3D Printing... (castlemist/ui/shell_print.h)
+constexpr UINT_PTR ID_FILE_EXPORT_SIMPLE_OBJ = 2194;       // Export Simple OBJ (for RefOBJ)... (castlemist/ui/shell_simple_obj.h)
 constexpr UINT_PTR ID_FILE_EXPORT_PNG = 2191;              // Export Picture as PNG... (image_export.cpp)
 constexpr UINT_PTR ID_FILE_UNITY_PROJECT = 2188;           // Choose Unity project...
 constexpr UINT_PTR ID_FILE_EXPORT_STARS_3D = 2192;         // checked item: map exports for Unity get live 3D stars
+constexpr UINT_PTR ID_FILE_EXPORT_MAP_ALL = 2197;           // checked item: map exports hold every festival at once
+constexpr UINT_PTR ID_FILE_EXPORT_FAR_COPIES = 2190;        // checked item: exports of one model keep its far copies
 constexpr UINT_PTR ID_FILE_EXPORT_MAP_SOUNDS = 2189;       // checked item: map exports include prop and weather sounds
 // Chat-link decoder popup controls.
 constexpr int ID_CL_INPUT = 2070;
@@ -293,27 +333,27 @@ struct ContentFilterChoice {
 inline constexpr ContentFilterChoice kContentFilters[] = {
     {L"(any content)",                  "",                  "",     ""},
     // Counts below are from the shipped archive, as a sanity check on the predicate.
-    {L"3D model - has GEOM mesh",       "",                  "GEOM", ""},        // 183166
+    {L"3D models with a mesh",          "",                  "GEOM", ""},        // 183166
     // NOT just "no GEOM" -- that matches every texture and sound too (624989).
     // Anim-only models are the ones that carry ANIM but no mesh.
-    {L"Anim only - ANIM, no mesh",      "",                  "ANIM", "GEOM"},    // 15164
-    {L"Rigged - has SKEL",              "",                  "SKEL", ""},        // 183166
-    {L"Has collision - COLL",           "",                  "COLL", ""},        // 111626
-    {L"Has properties - PRPS",          "",                  "PRPS", ""},
-    {L"Texture - any ArenaNet",         CM_TEXTURE_MAGICS,   "",     ""},        // 425437
-    {L"Texture - ATEX",                 "ATEX",              "",     ""},        // 334887
-    {L"Texture - ATEU",                 "ATEU",              "",     ""},        // 46439
-    {L"Texture - ATEP",                 "ATEP",              "",     ""},        // 44045
-    {L"Texture - ATEC",                 "ATEC",              "",     ""},
-    {L"Texture - ATTX",                 "ATTX",              "",     ""},
-    {L"Texture - ATET",                 "ATET",              "",     ""},
-    {L"Texture - CTEX",                 "CTEX",              "",     ""},        // 66
-    {L"Texture - DDS",                  "DDS ",              "",     ""},        // 17727 (padded magic)
-    {L"Cinematic scene - CSCN",         "",                  "CSCN", ""},        // 1446
-    {L"Material shaders - BGFX",        "",                  "BGFX", ""},        // 2817
-    {L"Map props - prp2",               "",                  "prp2", ""},        // 284
+    {L"Animations without a mesh",      "",                  "ANIM", "GEOM"},    // 15164
+    {L"With a skeleton",                "",                  "SKEL", ""},        // 183166
+    {L"With collision",                 "",                  "COLL", ""},        // 111626
+    {L"With properties (PRPS)",         "",                  "PRPS", ""},
+    {L"Textures in the game's formats", CM_TEXTURE_MAGICS,   "",     ""},        // 425437
+    {L"Textures: ATEX",                 "ATEX",              "",     ""},        // 334887
+    {L"Textures: ATEU",                 "ATEU",              "",     ""},        // 46439
+    {L"Textures: ATEP",                 "ATEP",              "",     ""},        // 44045
+    {L"Textures: ATEC",                 "ATEC",              "",     ""},
+    {L"Textures: ATTX",                 "ATTX",              "",     ""},
+    {L"Textures: ATET",                 "ATET",              "",     ""},
+    {L"Textures: CTEX",                 "CTEX",              "",     ""},        // 66
+    {L"Textures: DDS",                  "DDS ",              "",     ""},        // 17727 (padded magic)
+    {L"Cinematic scenes",               "",                  "CSCN", ""},        // 1446
+    {L"Material shaders",               "",                  "BGFX", ""},        // 2817
+    {L"Maps with props",                "",                  "prp2", ""},        // 284
     // The fourcc really is "trn." with a trailing dot, like "env." and "msn.".
-    {L"Map terrain - trn.",             "",                  "trn.", ""},        // 284
+    {L"Maps with terrain",              "",                  "trn.", ""},        // 284
 };
 constexpr UINT_PTR ID_ZOOM_IN = 2030;
 constexpr UINT_PTR ID_ZOOM_OUT = 2031;
@@ -413,7 +453,6 @@ constexpr UINT_PTR ID_VIDEO_VOLUME = 2099;  // volume trackbar (0..100)
 constexpr UINT_PTR ID_VIDEO_TRACK = 2100;   // audio-track selector (multi-track Binks)
 constexpr UINT_PTR ID_VIDEO_SUBS = 2101;    // subtitle toggle (searches the CINP scripts)
 constexpr UINT_PTR ID_VIDEO_CLIP = 2102;    // which movie of a CINP cinematic to play
-constexpr UINT_PTR TIMER_ANIM = 1;
 constexpr UINT_PTR TIMER_AUDIO = 2;         // ~10 Hz refresh of the audio seek bar / time
 constexpr UINT_PTR TIMER_VIDEO = 3;         // video frame pump (see on_video_tick)
 constexpr int kAnimSeekMax = 1000;          // animation scrub trackbar range (permille of the clip)
@@ -475,8 +514,20 @@ constexpr UINT_PTR ID_MW_SKY_APPROX = 2228;
 constexpr UINT_PTR ID_MW_INGAME = 2229;
 /// The Map window's Fog toggle (WorldMaterialSettings::fog; kept in HKCU as MapWindowFog).
 constexpr UINT_PTR ID_MW_FOG = 2230;
+/// The Map window's Filter toggle (WorldMaterialSettings::colourFilter; kept in HKCU as MapWindowFilter).
+constexpr UINT_PTR ID_MW_FILTER = 2296;
+/// The Map window's Wind toggle (WorldView::set_wind; kept in HKCU as MapWindowWind).
+constexpr UINT_PTR ID_MW_WIND = 2248;
+/// The Map window's Picture button (WorldMaterialSettings::picture; kept in HKCU as MapWindowPicture).
+constexpr UINT_PTR ID_MW_PICTURE = 2286;
+/// The Map window's Event weather toggle (WorldView::set_event_weather; kept in HKCU as MapWindowEventWeather).
+constexpr UINT_PTR ID_MW_EVENT = 2297;
 /// The Map window's Sounds toggle (map_window_sounds.h; kept in HKCU as MapWindowSounds).
 constexpr UINT_PTR ID_MW_SOUNDS = 2231;
+/// The Map window's Echo toggle, beside Sounds (kept in HKCU as MapWindowEcho).
+constexpr UINT_PTR ID_MW_ECHO = 2249;
+/// The Map window's Walls toggle, beside Echo (kept in HKCU as MapWindowWalls).
+constexpr UINT_PTR ID_MW_WALLS = 2285;
 /// The Map window's Effects toggle (WorldView::set_effects; kept in HKCU as MapWindowEffects).
 constexpr UINT_PTR ID_MW_EFFECTS = 2232;
 /// The Map window's homestead layout (detail/homestead_open.h): its layer, and open, frame, take
@@ -486,9 +537,21 @@ constexpr UINT_PTR ID_MW_HOMESTEAD_OPEN = 2234;
 constexpr UINT_PTR ID_MW_HOMESTEAD_FRAME = 2235;
 constexpr UINT_PTR ID_MW_HOMESTEAD_OFF = 2236;
 constexpr UINT_PTR ID_MW_HOMESTEAD_TEXT = 2237;
-/// Map window timers (on the map window, not the main one): the 16 ms frame
-/// pump and the ~4 Hz status line.
-constexpr UINT_PTR TIMER_MW_FRAME = 6;
+constexpr UINT_PTR ID_MW_MARKERS = 2238;
+constexpr UINT_PTR ID_MW_MARKER_KINDS = 2239;
+/// The Map window's Shadows toggle (map_window_shadows.h; kept in HKCU as MapWindowShadows).
+constexpr UINT_PTR ID_MW_SHADOWS = 2293;
+constexpr UINT_PTR ID_MW_FOLLOW = 2294;      // the running game's character (map_window_live.h)
+constexpr UINT_PTR ID_MW_FOLLOW_HOW = 2295;
+/// Walking with the game's field of view (kept in HKCU as MapWindowGameView).
+constexpr UINT_PTR ID_MW_GAME_VIEW = 2298;
+/// Walking: on foot or on a mount (map_window_travel.h).
+constexpr UINT_PTR ID_MW_TRAVEL = 2299;
+/// Walking: whose body is on show (map_window_body.h; kept in HKCU as MapWindowBody).
+constexpr UINT_PTR ID_MW_WHO = 2283;
+/// What is on the map: a normal day, a festival, a version of its keeps (world/map_states.h).
+constexpr UINT_PTR ID_MW_STATES = 2284;
+/// The map window's own timer: the ~4 Hz status line.
 constexpr UINT_PTR TIMER_MW_STATUS = 7;
 /// Re-checks the dat on disk now and then, so a patch applied while castlemist
 /// is open shows up without a click.
@@ -558,13 +621,22 @@ constexpr UINT WM_APP_STRUCT_READ = WM_APP + 33;
 constexpr UINT WM_APP_VIDEO_SUBS_DONE = WM_APP + 34;
 /// shell_map_names.cpp: the worker read the maps' names (on_map_names_done takes them).
 constexpr UINT WM_APP_MAP_NAMES_DONE = WM_APP + 35;
+/// shell_map_pictures.cpp: the worker read what the paged pictures are (on_map_pictures_done).
+constexpr UINT WM_APP_MAP_PICTURES_DONE = WM_APP + 49;
 /// Map window worker result, as WM_APP_MAPWIN_WORLD and the rest: the props' particles.
 constexpr UINT WM_APP_MAPWIN_EFFECTS = WM_APP + 36;
+/// Map window worker result: the ground alone, before WM_APP_MAPWIN_WORLD.
+constexpr UINT WM_APP_MAPWIN_GROUND = WM_APP + 39;
 /// preview.cpp's worker -> main window: the see-through surfaces of the model on show are ready.
 /// wparam = the job's id (on_surfaces_done).
 constexpr UINT WM_APP_SURFACES_DONE = WM_APP + 37;
 /// background_open.cpp: a read ended (wparam: its number).
 constexpr UINT WM_APP_BACKGROUND_READ = WM_APP + 38;
+/// decoration_list.cpp: the game's lists of decorations are read (on_decorations_read).
+constexpr UINT WM_APP_DECORATIONS_READ = WM_APP + 40;
+/// file_ops.cpp's index worker: the new index is ready to take the open one's place
+/// (on_index_release). wparam = the job's id.
+constexpr UINT WM_APP_INDEX_RELEASE = WM_APP + 42;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -665,6 +737,9 @@ struct AppState {
     /// Colour id 0 leaves a channel as authored, which is where every channel
     /// starts. Kept across models, apart from the armor picks.
     std::array<castlemist::ripper::DyeChoice, 4> shader_dyes = {{{0, 0}, {0, 0}, {0, 0}, {0, 0}}};
+    /// What a channel without a pick wears on the current model: the dyes the game gives a homestead's door
+    /// (worn_dyes). Colour id 0: as authored, as on every other model.
+    std::array<castlemist::ripper::DyeChoice, 4> own_dyes = {{{0, 0}, {0, 0}, {0, 0}, {0, 0}}};
     /// The current model as extracted, before its atlas stand-in or shader dyes
     /// were applied (null when it has no dye channels): re-dyeing rebuilds from it.
     std::shared_ptr<ModelPreview> armor_pristine;
@@ -748,7 +823,6 @@ struct AppState {
     HWND hwnd_list = nullptr;
     HWND hwnd_tab = nullptr;
     HWND hwnd_preview = nullptr;      // image D3D surface (gw2gfx)
-    bool anim_timer_on = false;       // TIMER_ANIM runs (sync_anim_timer)
     HWND hwnd_model = nullptr;        // model D3D surface (gw2m3d)
     HWND hwnd_text_preview = nullptr; // text read-only edit
     HWND hwnd_strs_list = nullptr;    // strs string table as a sortable report table
@@ -941,6 +1015,8 @@ struct AppState {
     /// Set when the current entry has been handed to the bgfx view, so the
     /// surface is not reloaded on every repaint.
     bool bgfx_model_loaded = false;
+    /// The named set of materials the model on show wears (castlemist/ui/shell_variants.h); 0: its first.
+    uint64_t material_set = 0;
     /// The turn and zoom Game 1:1 had before its device was taken away, for the same model's
     /// next load (sync_bgfx_view). Gone with the next entry.
     std::optional<castlemist::gw2bgfxview::ViewTurn> bgfx_turn_kept;
@@ -1167,9 +1243,11 @@ void follow_model_sounds();           ///< plays what the playhead passed; does 
 bool model_sounds_need_the_clock();   ///< a clip that only makes sounds: it must keep running
 void stop_model_sounds();
 /// @}
-/// Starts or stops the 16 ms repaint timer as view_moves_by_itself() says. Every paint of a 3D
+/// Starts or stops the repaints, one per screen refresh (frame_pacer.h), as view_moves_by_itself() says. Every paint of a 3D
 /// surface asks again, so whatever changes the picture only has to repaint it once.
 void sync_anim_timer();
+void stop_anim_timer();
+bool anim_timer_on();
 /// Puts the animation scrub bar and its readout on the visible surface's playhead (at 0 when
 /// @p reset), enabled only while a clip is selected. Leaves the thumb alone while it is dragged.
 void update_anim_seek_ui(bool reset);
@@ -1347,21 +1425,37 @@ void set_save_picker(SavePicker picker);
 void do_export_world_map(HWND hwnd);
 /// @brief The File menu's "Prop and weather sounds" choice for map exports (on unless turned off; kept per user).
 bool map_export_sounds();
+/// The API key windows' "Get the guild's emblem" (character/fetch.h); kept in HKCU as AskGuildEmblem.
+bool ask_guild_emblem();
+void set_ask_guild_emblem(bool on);
 void set_map_export_sounds(bool on);
 /// @brief The File menu's "3D Stars in Map Exports" choice (off unless turned on; kept per user).
 bool map_export_stars_3d();
 void set_map_export_stars_3d(bool on);
+/// @brief The File menu's "Everything at Once in Map Exports" choice: off, an export holds what the Map Window shows of
+///        that map, or a normal day. Off again in the next session.
+bool map_export_everything();
+void set_map_export_everything(bool on);
+/// @brief The File menu's "Keep Far Copies in Model Exports" choice (off unless turned on; kept per user).
+bool model_export_far_copies();
+void set_model_export_far_copies(bool on);
+/// Takes the far copies out of @p model, an export's own copy, unless that choice keeps them
+/// (exportgltf/far_copies.h). Returns how many.
+size_t leave_out_export_far_copies(ModelPreview& model);
 /// Export to Unity project... on a map (unity_export.h): the world export into the project.
 void do_export_unity_world(HWND hwnd);
+void export_map_piece(HWND hwnd, uint32_t file, const std::array<float, 4>& piece, bool to_middle, bool unity);
 /// What a model glTF export hands back with WM_APP_GLTF_EXPORT_DONE. Each export has its own: two can run at once.
 struct GltfExportMsg {
     castlemist::exportgltf::GltfExportResult result;
     std::string humanoid_note;
     std::string note;   ///< what the bake could not do, or empty
+    size_t far_copies = 0;   ///< how many the file leaves out
 };
 /// Writes @p model to @p glbPath on a thread, which ends @p job and posts a GltfExportMsg to @p hwnd.
+/// @p far_copies: how many were taken out of it, for the message.
 void start_gltf_export(HWND hwnd, std::shared_ptr<const ModelPreview> model, const std::string& glbPath, uint32_t fileId,
-                       const std::string& note, const ExportJob& job);
+                       const std::string& note, const ExportJob& job, size_t far_copies = 0);
 void on_gltf_export_done(HWND hwnd, LPARAM lparam);
 void on_world_export_done(HWND hwnd, LPARAM lparam);
 bool world_export_running();
@@ -1399,10 +1493,17 @@ void apply_filters();
 void do_open_loose_file(HWND hwnd);
 bool open_loose_file_path(HWND hwnd, const wchar_t* path);
 void do_build_index(HWND hwnd);
+/// "Update the index": makes the open index (or the one refused for this archive) anew in its own
+/// place, without a question. Without one, or where it cannot be written, the save window of
+/// do_build_index comes, and says why. Does nothing while a build runs.
+void do_update_index(HWND hwnd);
+/// Closes the open index because its file is about to be replaced; what the lists hold of it stays.
+void set_aside_open_index();
 /// do_build_index without its dialogs: indexes @p dat_path into @p out_path on a worker.
-/// @p open_when_done opens the new index without asking. False when a build already runs.
+/// @p open_when_done opens the new index without asking. @p update: it is the open index, in
+/// its own place. False when a build already runs.
 bool start_index_build(HWND hwnd, const std::wstring& dat_path, const std::wstring& out_path, bool open_when_done,
-                       std::optional<std::string> expected_destination = std::nullopt);
+                       std::optional<std::string> expected_destination = std::nullopt, bool update = false);
 /// Asks the running index build (or its deferred publication) to stop: it keeps what is
 /// done; building again resumes. False when no worker runs to read the request (none,
 /// or its end is being handled). Safe after the main window is gone.
@@ -1522,7 +1623,8 @@ std::vector<bool> content_names_cached(const std::vector<std::pair<uint32_t, uin
 /// what is already in memory only: never loads the map, its cache or the name file,
 /// and never fetches. For paint code.
 bool real_name_peek(const std::vector<uint32_t>& file_ids);
-/// Queue names not cached yet for a background fetch from the public GW2 API;
+/// Queue names not cached yet for a background fetch from the public GW2 API, unless
+/// names_online() (shell_new_version.h) is off;
 /// `notify` gets WM_APP_CONTENT_NAMES_DONE as they arrive.
 void request_content_names(HWND notify, const std::vector<castlemist::cmap::ContentRef>& refs);
 /// The info panel's "Game content" section for entry `mft_index` (or the
@@ -1604,6 +1706,23 @@ bool map_names_worker_running();
 const std::wstring* map_codename_for_row(uint32_t base_id);
 /// The info panel's section on the maps that use this map file, or "".
 std::wstring map_names_text_for(uint32_t mft_index);
+
+// ---- shell_map_pictures.cpp -- what the paged pictures are (castlemist/ui/shell_map_pictures.h)
+/// Another archive is bound: its pictures from map_pictures.tsv, or none.
+void load_map_pictures_cache();
+/// WM_APP_MAP_PICTURES_DONE.
+void on_map_pictures_done();
+/// App exit: asks the worker to stop after the current file.
+void stop_map_pictures();
+bool map_pictures_worker_running();
+/// As map_names_waiter().
+std::function<std::shared_ptr<const castlemist::format::MapPictures>()> map_pictures_waiter(std::function<bool()> quit = {});
+/// Whether @p entry was drawn before it was known to be a world map picture: draw it again.
+bool map_picture_outdated(const ExtractedEntry& entry, const std::vector<uint32_t>& file_ids);
+/// Asks for the pictures when @p entry may be one, or a page of one.
+void ask_map_pictures_for(const ExtractedEntry& entry);
+/// The info panel's section on a paged picture or a page of one, or "".
+std::wstring map_pictures_text_for(uint32_t mft_index);
 
 // ---- name_guesses.cpp -- guessed names for models the API cannot name (session only)
 /// The main list's mft::GuessProvider: the guess for a row the index says is a model.
@@ -1703,7 +1822,7 @@ inline std::wstring navigate_status(NavigateResult r, uint32_t fid, uint32_t bas
 // ---- data_status_ui.cpp -- is every export input current? (badge + window)
 /// What would make a row current again; the window's fix button runs it.
 enum class DataFix {
-    None, OpenDat, BuildIndex, LoadTemplate, BuildContentMap, RebuildContentMap,
+    None, OpenDat, BuildIndex, UpdateIndex, LoadTemplate, BuildContentMap, RebuildContentMap,
     DownloadNames, ManageKeys, CheckKeys, LoadStringKeys
 };
 /// Which file a row is about, for code that reads the rows (the setup window).
@@ -1791,14 +1910,23 @@ void run_material_selftest(const std::string& dir, uint32_t donorModel);
 /// shows it in every view without reloading the model. False when the model
 /// has no dye channels.
 bool rebake_armor_dyes();
+/// Puts @p model, the file on show loaded with its set of materials @p material_set, in place of the one on
+/// show: dyes and material edits go on again, and camera, clip and parts stay. False: no plain model is on show.
+bool show_with_materials(std::shared_ptr<ModelPreview> model, uint64_t material_set);
 /// WM_APP_SURFACES_DONE: puts them into the model on show, unless another one or another dye came since.
 void on_surfaces_done(uint64_t id);
 /// A copy of the model on show for an export, whole: surfaces still being made are finished first.
 std::shared_ptr<ModelPreview> copy_shown_model();
 /// The dye picks the current model uses: shader_dyes or armor_dyes.
 std::array<castlemist::ripper::DyeChoice, 4>& current_dyes();
+/// What the current model shows: those picks, and own_dyes where none was made.
+std::array<castlemist::ripper::DyeChoice, 4> worn_dyes();
+/// Gives the current model, when it is a homestead's door, the game's own dyes for it (own_dyes). True when it has some.
+bool put_on_door_dyes();
 std::wstring utf8_to_wide(const std::string& s);
 std::string wide_to_utf8(const std::wstring& w);
+/// In lower case, in every alphabet.
+std::string lower_text(const std::string& s);
 
 // ---- token_decoder_dialog.cpp -- token / filename-bytes decoder popup
 LRESULT CALLBACK TokenDecoderWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -1825,7 +1953,13 @@ void begin_bake_select(HWND owner, const ModelPreview& model, std::function<void
 /// "ui-candidates" starts on the window-art filter (GW2_GALLERY).
 void open_texture_gallery(HWND owner, const char* preset = nullptr);
 /// Not owned by the main window, so the main window closes it (WM_DESTROY).
-void close_texture_gallery();
+/// @p to_come_back: another archive is being opened. texture_gallery_follow_archive() opens it again
+/// with the same filters.
+void close_texture_gallery(bool to_come_back = false);
+/// Opens the gallery that closed for another archive, once an index of it is in use.
+void texture_gallery_follow_archive();
+/// What the paged pictures are came: world map pages are drawn again.
+void texture_gallery_map_pictures();
 
 // ---- particle_browser.cpp -- View > Particle Browser
 /// Opens (or raises) the browser; needs the dat, its index and the struct template.

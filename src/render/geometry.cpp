@@ -6,6 +6,7 @@
 #include "detail/effect_alpha.h"
 
 #include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/model_looks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,8 @@ void build_twin_indices(const std::vector<GVertex>& verts, std::vector<uint32_t>
 } // namespace
 
 void clear_model() {
+    g_riders.reset();
+    drop_worn_model();
     clear_effects();
     g_vb.Reset();
     g_ib.Reset();
@@ -80,12 +83,22 @@ void clear_model() {
     g_skel_vert_cap = 0;
     g_has_skeleton = false;
     g_joints.clear();
+    forget_hand_pose();
     g_clips.clear();
     g_clip_uvs.clear();
     g_clip_consts.clear();
+    g_aim.set_rig(nullptr, {}, {});
+    g_stand.set_rig({}, nullptr, {});
+    g_billboards = {};
+    g_springs = {};
+    g_spring_state.clear();
+    g_clip_aims.clear();
     g_clip_index = -1;
     g_anim_time = 0.0f;
     g_anim_playing = false;
+    g_clip_run = {};
+    g_mix.end();
+    g_shapes = ShapeView{};
     g_skin_ok = false;
     g_highlight_submesh = -1;
     clear_color_by_model();   // the mode stays; the islands were this model's
@@ -96,6 +109,7 @@ void clear_model() {
     g_lod_saved.clear();
     g_lod_level = 0;
     g_parts = castlemist::extract::PartVisibility{};
+    g_ground_picture = {};
     // NOTE: the map scene is deliberately NOT torn down here. Previewing a model
     // used to destroy a loaded map, so going back to the map meant re-extracting
     // and re-uploading the whole thing. Model and scene are independent now:
@@ -141,6 +155,8 @@ std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview
         const bool own = m.flat == ModelMaterialCPU::Flat::None;
         const bool surface = own && has_surface(m, model.textures);
         if (own) {
+            g.plant = m.plant;
+            std::copy_n(m.plantSway, 4, g.sway);
             const EffectLook look = effect_look(m);
             std::copy_n(look.tint, 4, g.tint);
             g.hidden = look.hidden;
@@ -165,7 +181,7 @@ std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview
             g.uvSet = m.surfaceUv;
         } else if (const int base = material_base_texture(m, model.textures); base >= 0) {
             g.srv = upload(base);
-            g.cutout = base == m.diffuseTex && model.textures[static_cast<size_t>(base)].hasCutout;
+            g.cutout = base == m.diffuseTex && diffuse_has_holes(m, model.textures[static_cast<size_t>(base)]);
         }
         if (!g.isEffect && m.normalTex >= 0 && m.normalTex < static_cast<int>(model.textures.size())) {
             g.srvNormal = upload(m.normalTex);
@@ -174,7 +190,8 @@ std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview
             // Glass the game draws among its solids does not blend there: its surface does here.
             if (m.isEffect || !surface) g.blend = make_blend_state_from_bgfx(m.renderState);
             g.partStraight = ((m.renderState >> 12) & 0xf) == 5;   // bgfx source factor SrcAlpha
-            g.partGain = m.sceneDistortion ? -1.0f : m.colourTimesTwo ? 2.0f : 1.0f;   // -1: sprites not drawn
+            g.partInk = sprite_ink(m);
+            g.partSoft = m.softFade;
         }
         g_mats.push_back(std::move(g));
     }
@@ -184,8 +201,10 @@ std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview
             // Glass on armor takes its colour from the character's atlas: its surface has that, the glass pass has not.
             if (i < model.materials.size() && model.materials[i].atlasDiffuseUv >= 0 && has_surface(model.materials[i], model.textures)) continue;
             g_mats[i].glass = build_glass(model.gameMaterials[i], model);
+            if (!g_mats[i].glass.on) g_mats[i].glass = build_cube_window(model.gameMaterials[i], model);
             if (!g_mats[i].glass.on && i < model.materials.size())
                 g_mats[i].glass = build_gate(model.gameMaterials[i], model.materials[i], model);
+            if (!g_mats[i].glass.on && !g_mats[i].isEffect) g_mats[i].layer = build_layer(model.gameMaterials[i], model);
         }
     if (std::any_of(g_subs.begin(), g_subs.end(), [](const SubMesh& s) { return s.texReduced; })) make_reduced_textures();
     return uploaded;
@@ -193,6 +212,7 @@ std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview
 
 void refresh_model_materials(const ModelPreview& model) {
     if (!g_dev || !g_has_model) return;
+    ++g_edited_materials;
     build_game_materials(model, build_materials(model));
 }
 
@@ -203,6 +223,7 @@ uint64_t model_generation() { return g_model_generation; }
 void set_model(const ModelPreview& model) {
     clear_model();
     ++g_model_generation;
+    g_edited_materials = g_edited_clips = g_edited_vertices = 0;
     // Side by side is about one model's levels: a newly opened model starts with one level
     // shown, whatever the last model was left at (the UI unchecks its button to match).
     g_lod_side_by_side = false;
@@ -233,8 +254,9 @@ void set_model(const ModelPreview& model) {
         uint32_t voff = static_cast<uint32_t>(verts.size());
         SubMesh s;
         s.matIndex = m.materialIndex;
+        s.overlay = m.materialIndex < model.materials.size() && model.materials[m.materialIndex].overlay;
         s.hasSkin = m.hasSkin;
-        s.discarded = m.uvDiscarded;
+        s.discarded = m.uvDiscarded || castlemist::extract::mesh_without_material(model, m);
         s.firstVertex = voff;
         // Submesh centroid (model space), for the game-shader transparent sort.
         double cx = 0, cy = 0, cz = 0;
@@ -344,6 +366,7 @@ void set_model(const ModelPreview& model) {
     build_game_materials(model, std::move(uploaded)); // real bgfx DXBC shaders for the "Shader" mode; no-op with no materials
     build_skeleton(model);       // mesh-independent: bind pose + clips from model.joints/animClips
     update_parts();              // at rest now that the clips are in
+    init_shapes(model);
     capture_effects(model);      // baked particle clouds + effect lights; no-op with none
     // Skinning is possible whenever there's an inline rig (palette is dynamic).
     g_skin_ok = hasMesh && !g_joints.empty() && g_bonePaletteSRV;
@@ -358,6 +381,7 @@ void set_model(const ModelPreview& model) {
         sbd.ByteWidth = static_cast<UINT>(verts.size() * sizeof(GVertex));
         if (FAILED(g_dev->CreateBuffer(&sbd, nullptr, &g_vb_skinned))) g_vb_skinned.Reset();
     }
+    set_worn(model);
     // Fresh model: clear any gizmo edit so the new mesh loads at identity.
     for (int i = 0; i < 3; ++i) { g_obj_pos[i] = 0; g_obj_rot[i] = 0; g_obj_scale[i] = 1; }
     g_gizmo_dragging = false; g_gizmo_axis = -1;
@@ -368,7 +392,15 @@ bool update_vertices(size_t first, const GVertex* vertices, size_t count) {
     // g_cloth_rest is every vertex as uploaded; g_cpu_verts the same, of a rigged model.
     if (!g_dev || !g_ctx || !g_vb || !vertices || first > g_cloth_rest.size() || count > g_cloth_rest.size() - first) return false;
     if (count == 0) return true;
+    ++g_edited_vertices;
     std::copy_n(vertices, count, g_cloth_rest.begin() + static_cast<std::ptrdiff_t>(first));
+    shapes_given_vertices(first, count);
+    return upload_vertices(first, count);
+}
+
+bool upload_vertices(size_t first, size_t count) {
+    if (!g_ctx || !g_vb || first > g_cloth_rest.size() || count > g_cloth_rest.size() - first) return false;
+    const GVertex* vertices = g_cloth_rest.data() + first;
     if (g_cpu_verts.size() == g_cloth_rest.size())
         std::copy_n(vertices, count, g_cpu_verts.begin() + static_cast<std::ptrdiff_t>(first));
     if (g_cloth_file_active && g_cloth_work.size() == g_cloth_rest.size())   // the moving cloth's place is set again each frame
@@ -400,6 +432,7 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
         SubMesh s;
         s.indexStart = static_cast<UINT>(indices.size());
         s.matIndex = m.materialIndex;
+        s.overlay = m.materialIndex < model.materials.size() && model.materials[m.materialIndex].overlay;
         s.hasSkin = false; // props render static (no per-scene skinning)
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
         for (uint32_t i : m.indices) indices.push_back(voff + i);
@@ -441,7 +474,7 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
         if (m.diffuseTex >= 0 && m.diffuseTex < static_cast<int>(model.textures.size())) {
             const auto& t = model.textures[m.diffuseTex];
             g.srv = make_srv(t.rgba, t.width, t.height);
-            g.cutout = t.hasCutout;
+            g.cutout = diffuse_has_holes(m, t);
         }
         if (!m.isEffect && m.normalTex >= 0 && m.normalTex < static_cast<int>(model.textures.size())) {
             const auto& t = model.textures[m.normalTex];
@@ -450,7 +483,8 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
         if (m.hasRenderState) {
             g.blend = make_blend_state_from_bgfx(m.renderState);
             g.partStraight = ((m.renderState >> 12) & 0xf) == 5;   // bgfx source factor SrcAlpha
-            g.partGain = m.sceneDistortion ? -1.0f : m.colourTimesTwo ? 2.0f : 1.0f;   // -1: sprites not drawn
+            g.partInk = sprite_ink(m);
+            g.partSoft = m.softFade;
         }
         out.mats.push_back(std::move(g));
     }
@@ -586,6 +620,7 @@ void set_layer_visible(int layer, bool visible) { if (layer >= 0 && layer < LAYE
 bool layer_visible(int layer) { return (layer >= 0 && layer < LAYER_COUNT) ? g_layer_visible[layer] : false; }
 
 void set_mode(RenderMode mode) { g_mode = mode; }
+bool overlays_shown() { return g_mode == RenderMode::Full; }
 
 // --- per-submesh LOD + texture-size selection (single-model path) -----------
 int submesh_count() { return static_cast<int>(g_subs.size()); }

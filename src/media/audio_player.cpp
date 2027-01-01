@@ -170,7 +170,7 @@ static bool start_at(size_t frameOffset) {
     wf.nBlockAlign = (WORD)(wf.nChannels * wf.wBitsPerSample / 8);
     wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
 
-    if (waveOutOpen(&g_hwo, WAVE_MAPPER, &wf, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+    if (silent() || waveOutOpen(&g_hwo, WAVE_MAPPER, &wf, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
         g_hwo = nullptr;
         return false;
     }
@@ -185,6 +185,7 @@ static bool start_at(size_t frameOffset) {
     if (waveOutPrepareHeader(g_hwo, &g_hdr, sizeof(g_hdr)) != MMSYSERR_NOERROR) { close_device(); return false; }
     g_done.store(false);
     if (waveOutWrite(g_hwo, &g_hdr, sizeof(g_hdr)) != MMSYSERR_NOERROR) { g_done.store(true); close_device(); return false; }
+    clip_starts();
     return true;
 }
 
@@ -275,6 +276,12 @@ uint64_t playback_generation() { return g_playbackGen.load(); }
 
 void next_playback_generation() { ++g_playbackGen; }
 
+namespace { std::function<void()> g_on_clip_start; }
+void on_clip_start(std::function<void()> heard) { g_on_clip_start = std::move(heard); }
+void clip_starts() {
+    if (g_on_clip_start) g_on_clip_start();
+}
+
 bool is_playing() {
     return g_hwo != nullptr && !g_done.load();
 }
@@ -323,7 +330,7 @@ bool play_voice(Pcm&& pcm) {
     wf.wBitsPerSample = 16;
     wf.nBlockAlign = static_cast<WORD>(wf.nChannels * 2);
     wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
-    if (waveOutOpen(&v->out, WAVE_MAPPER, &wf, reinterpret_cast<DWORD_PTR>(voice_cb), reinterpret_cast<DWORD_PTR>(v.get()),
+    if (silent() || waveOutOpen(&v->out, WAVE_MAPPER, &wf, reinterpret_cast<DWORD_PTR>(voice_cb), reinterpret_cast<DWORD_PTR>(v.get()),
                     CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
         v->out = nullptr;
         return false;
@@ -347,6 +354,14 @@ void stop_voices() { g_voices.clear(); }
 void shutdown() {
     stop();
     stop_voices();
+}
+
+bool silent() {
+    static const bool on = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CASTLEMIST_SILENT", v, 8) == 1 && v[0] == L'1';
+    }();
+    return on;
 }
 
 } // namespace castlemist::snd

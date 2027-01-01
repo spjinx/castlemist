@@ -707,6 +707,10 @@ void unity_add_texture_issues(UnityExportSummary& s, const std::vector<TextureIs
     }
 }
 
+void unity_add_note(UnityExportSummary& s, const std::string& line) {
+    if (!line.empty()) s.note += (s.note.empty() ? "" : "\n") + line;
+}
+
 void unity_apply_commit(UnityExportSummary& s, const UnityCommit& c) {
     s.written = c.written;
     s.kept = c.kept;

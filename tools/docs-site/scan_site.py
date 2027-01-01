@@ -13,9 +13,10 @@ import sys
 
 TEXT_EXT = {".html", ".htm", ".js", ".json", ".xml", ".txt", ".css", ".map", ".svg", ".md"}
 
-# Backslashes may be doubled when escaped inside JSON (the search index).
+# Backslashes may be doubled when escaped inside JSON (the search index). The example
+# folder C:\Users\you is nobody's.
 PATTERNS = [
-    ("local path", re.compile(r"[A-Za-z]:(?:\\+|/)(?:Users|UnityProjects)\b", re.I)),
+    ("local path", re.compile(r"[A-Za-z]:(?:\\+|/)(?:Users(?!(?:\\+|/)you\b)|UnityProjects)\b", re.I)),
     ("AI mention", re.compile(r"\b(?:Claude|Codex|GPT|Anthropic|OpenAI|Co-Authored-By|AI agents?)\b", re.I)),
 ]
 

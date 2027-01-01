@@ -1,0 +1,546 @@
+// Tools > Emotes and finishers: all of them, and the one picked played on a body (castlemist/ui/shell_emotes.h).
+//
+// Left the two lists, in the middle the 3D picture with the time bar, on the right what it is made of. The list asks
+// C++ (src/shell/emotes_window.cpp) for a row when it comes into view.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, TabStop, ExportStrip, ExportJobRow } from "widgets.slint";
+import { PButton, PCheck, PCombo, PScroll, PLabel, Volume } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, Wiki, Star, ExportJobRow }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> row: 32px;
+}
+
+export struct EmRow {
+    name: string,
+    about: string,     // "/drink, All ten bodies"
+    tag: string,       // "Effects"
+    finisher: bool,
+    icon: image,
+    has-icon: bool,
+}
+
+export struct EmMark {
+    at: float,         // 0..1 of the bar
+    kind: int,         // 3 an effect, 4 a sound, 5 the next part of the move
+}
+
+export struct EmPart {
+    time: string,
+    what: string,
+    can-open: bool,
+    shown: bool,
+    plays: bool,
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component EmoteTable inherits Rectangle {
+    in property <[EmRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    callback picked(int);
+    property <length> row-h: 42px;
+    property <length> tag-w: 52px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    // Down in the search box.
+    public function from-box() { keys.focus(); root.move-to(root.current + 1); }
+    clip: true;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Emotes and finishers";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.about;
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { keys.focus(); root.picked(i); } }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                if row.has-icon : Image { x: 10px; y: 5px; width: Drawn.row; height: Drawn.row; source: row.icon; image-fit: contain; }
+                if !row.has-icon && row.finisher : Rectangle { x: 10px; y: 5px; width: Drawn.row; height: Drawn.row; border-radius: 4px; background: Theme.raised; }
+                Text {
+                    x: row.finisher ? 52px : 14px;
+                    y: row.about == "" ? 12px : 4px;
+                    width: parent.width - (row.finisher ? 64px : 26px) - (row.tag == "" ? 0px : root.tag-w);
+                    text: row.name;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    overflow: elide;
+                }
+                if row.tag != "" : Text {
+                    x: parent.width - self.width - 14px;
+                    width: root.tag-w - 6px;
+                    y: 5px;
+                    text: row.tag;
+                    color: Theme.accent;
+                    font-size: Theme.small;
+                    horizontal-alignment: right;
+                }
+                if row.about != "" : Text {
+                    x: row.finisher ? 52px : 14px;
+                    y: 22px;
+                    width: parent.width - (row.finisher ? 64px : 26px) - (row.tag == "" ? 0px : root.tag-w);
+                    text: row.about;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+    if root.empty-text != "" : EmptyText { text: root.empty-text; }
+}
+
+component TimeBar inherits Rectangle {
+    in property <float> value;
+    in property <[EmMark]> marks;
+    in property <string> time-text;
+    in property <bool> enabled;
+    callback sought(float);
+    height: 34px;
+    property <length> pad: 8px;
+    property <length> wide: max(1px, root.width - 2 * root.pad);
+    accessible-role: slider;
+    accessible-label: "Time";
+    accessible-value: root.time-text;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1;
+    Rectangle {
+        x: root.pad;
+        y: 20px;
+        width: root.wide;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.edge(22%);
+        Rectangle { x: 0; width: parent.width * clamp(root.value, 0, 1); border-radius: 2px; background: Theme.accent; }
+    }
+    for m in root.marks : Rectangle {
+        property <length> size: m.kind == 5 ? 1px : m.kind == 3 || m.kind == 4 ? 5px : 9px;
+        x: root.pad + root.wide * clamp(m.at, 0, 1) - self.size / 2;
+        y: m.kind == 5 ? 6px : m.kind == 4 ? 28px : m.kind == 3 ? 12px : 4px;
+        width: self.size;
+        height: m.kind == 5 ? 24px : self.size;
+        border-radius: self.size / 2;
+        background: m.kind == 0 ? Theme.accent : m.kind == 1 || m.kind == 2 ? Theme.warning : m.kind == 5 ? Theme.muted : m.kind == 4 ? Theme.cat-color(7) : Theme.cat-color(4);
+    }
+    Rectangle {
+        x: root.pad + root.wide * clamp(root.value, 0, 1) - 6px;
+        y: 16px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: touch.pressed || touch.has-hover ? Theme.text : Theme.muted.brighter(20%);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.sought(clamp((self.mouse-x - root.pad) / root.wide, 0, 1));
+            }
+        }
+        moved => { root.sought(clamp((self.mouse-x - root.pad) / root.wide, 0, 1)); }
+    }
+}
+
+component Heading inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+export component EmotesWindow inherits Window {
+    title: "Emotes and finishers";
+    preferred-width: 1240px;
+    preferred-height: 760px;
+    min-width: 1150px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    // The row under the picture needs 670px with Stop: the two sides share what is left.
+    property <length> sides: root.width - 675px;
+
+    in property <[EmRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <bool> finishers;
+    in property <string> emotes-word: "Emotes";
+    in property <string> finishers-word: "Finishers";
+    in property <[string]> filter-items;
+    in property <int> filter;
+    in property <string> count-text;
+
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <bool> ready;
+    in property <bool> busy;
+    in property <string> status;
+    in property <string> error;
+    in property <float> at;
+    in property <string> time-text;
+    in property <[EmMark]> marks;
+    in property <bool> playing;
+    in property <bool> goes-on;             // it goes round until Stop
+    in property <bool> can-stop;
+    in property <int> speed: 3;
+    in property <[string]> speed-items;
+    in property <int> look: 3;
+    in property <bool> sound: true;
+    in property <float> volume: 0.5;
+
+    in property <bool> picked;
+    in property <bool> picked-finisher;
+    in property <string> name;
+    in property <string> about;
+    in property <string> bodies;
+    in property <string> numbers;
+    in property <[string]> notes;
+    in property <[EmPart]> parts;
+    in property <[string]> people;
+    in property <int> person;
+    in property <bool> can-save;
+    in property <[ExportJobRow]> export-jobs;
+
+    callback export-cancel(int);
+    callback kind-picked(bool);
+    callback search-edited(string);
+    callback filter-picked(int);
+    callback row-picked(int);
+    callback resized(length, length);
+    callback turned(float, float);
+    callback zoomed(float);
+    callback camera-reset();
+    callback play-pressed();
+    callback again-pressed();
+    callback stop-pressed();
+    callback sought(float);
+    callback speed-picked(int);
+    callback look-picked(int);
+    callback sound-toggled();
+    callback volume-changed(float);
+    callback person-picked(int);
+    callback part-opened(int);
+    callback open-model();
+    callback save-glb();
+    callback save-fbx();
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    public function to-top() { table.to-top(); }
+    public function reveal(row: int) { table.reveal(row); }
+
+    VerticalLayout {
+        x: 0;
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // ---- the lists
+            Rectangle {
+                width: clamp(min(root.width * 0.25, root.sides * 0.51), 240px, 340px);
+                background: Theme.panel;
+                VerticalLayout {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PButton { horizontal-stretch: 1; text: root.emotes-word; active: !root.finishers; clicked => { root.kind-picked(false); } }
+                            PButton { horizontal-stretch: 1; text: root.finishers-word; active: root.finishers; clicked => { root.kind-picked(true); } }
+                        }
+                        search-box := SearchBox {
+                            text <=> root.search-text;
+                            placeholder: root.finishers ? "Name or number" : "Name, /command or number";
+                            name: "Search emotes and finishers";
+                            key(e) => {
+                                if e.text == Key.DownArrow { table.from-box(); return accept; }
+                                reject
+                            }
+                            edited(t) => { root.search-edited(t); }
+                        }
+                        if !root.finishers : PCombo {
+                            items: root.filter-items;
+                            current: root.filter;
+                            label: "Which emotes";
+                            selected(i) => { root.filter-picked(i); }
+                        }
+                        Text { text: root.count-text; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                    }
+                    Line { height: 1px; }
+                    table := EmoteTable {
+                        vertical-stretch: 1;
+                        rows: root.rows;
+                        current: root.current;
+                        empty-text: root.empty-text;
+                        picked(i) => { root.row-picked(i); }
+                    }
+                }
+            }
+            Line { width: 1px; }
+
+            // ---- the picture
+            keys := FocusScope {
+                horizontal-stretch: 1;
+                key-pressed(e) => {
+                    if e.modifiers.control || e.modifiers.alt { return reject; }
+                    if e.text == " " { root.play-pressed(); return accept; }
+                    if e.text == Key.Home { root.again-pressed(); return accept; }
+                    if e.text == "s" || e.text == "S" { root.stop-pressed(); return accept; }
+                    if e.text == "m" || e.text == "M" { root.sound-toggled(); return accept; }
+                    reject
+                }
+                VerticalLayout {
+                    screen := Rectangle {
+                        vertical-stretch: 1;
+                        background: #101214;
+                        clip: true;
+                        init => { root.resized(self.width, self.height); }
+                        changed width => { root.resized(self.width, self.height); }
+                        changed height => { root.resized(self.width, self.height); }
+                        if root.has-picture : Image { width: parent.width; height: parent.height; source: root.picture; image-fit: contain; }
+                        TouchArea {
+                            property <length> last-x;
+                            property <length> last-y;
+                            enabled: root.ready;
+                            accessible-role: image;
+                            accessible-label: "The move in 3D";
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    keys.focus();
+                                    self.last-x = self.mouse-x;
+                                    self.last-y = self.mouse-y;
+                                }
+                            }
+                            moved => {
+                                root.turned((self.mouse-x - self.last-x) / 1px, (self.mouse-y - self.last-y) / 1px);
+                                self.last-x = self.mouse-x;
+                                self.last-y = self.mouse-y;
+                            }
+                            double-clicked => { root.camera-reset(); }
+                            scroll-event(e) => { root.zoomed(e.delta-y / 1px); accept }
+                        }
+                        if !root.has-picture && !root.busy && root.error == "" : Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: !root.picked ? "Pick an emote or a finisher on the left" : root.status == "" ? "There is nobody to show it" : "";
+                            color: #9aa4ad;
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if root.error != "" : Text {
+                            x: 40px;
+                            width: parent.width - 80px;
+                            height: parent.height;
+                            text: root.error;
+                            color: #d8c08a;
+                            font-size: Theme.body;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if root.status != "" : Rectangle {
+                            x: 12px;
+                            y: parent.height - self.height - 12px;
+                            width: min(parent.width - 24px, says.preferred-width + 24px);
+                            height: 28px;
+                            border-radius: 14px;
+                            background: #000000a0;
+                            says := Text { x: 12px; width: parent.width - 24px; height: parent.height; text: root.status; color: #dfe5ea; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        }
+                    }
+                    Rectangle {
+                        height: 2px;
+                        ProgressBar { visible: root.busy; width: parent.width; height: parent.height; progress: -1; }
+                    }
+                    Rectangle {
+                        background: Theme.panel;
+                        height: bar.preferred-height;
+                        bar := VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            TimeBar {
+                                value: root.at;
+                                marks: root.marks;
+                                time-text: root.time-text;
+                                enabled: root.ready;
+                                sought(v) => { root.sought(v); }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PButton {
+                                    text: root.playing ? "Pause" : "Play";
+                                    glyph: root.playing ? "\u{E769}" : "\u{E768}";
+                                    primary: true;
+                                    enabled: root.ready;
+                                    clicked => { root.play-pressed(); keys.focus(); }
+                                }
+                                PButton { text: "Again"; glyph: "\u{E72C}"; enabled: root.ready; clicked => { root.again-pressed(); } }
+                                if root.goes-on : PButton { text: "Stop"; glyph: "\u{E71A}"; enabled: root.can-stop; clicked => { root.stop-pressed(); } }
+                                Rectangle {
+                                    width: 84px;
+                                    PCombo { width: 100%; items: root.speed-items; current: root.speed; label: "Speed"; selected(i) => { root.speed-picked(i); } }
+                                }
+                                Text { text: root.time-text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; min-width: 76px; }
+                                Rectangle { horizontal-stretch: 1; }
+                                PButton { glyph: root.sound ? "\u{E767}" : "\u{E74F}"; active: root.sound; clicked => { root.sound-toggled(); } }
+                                Volume { value: root.volume; enabled: root.sound; changed-to(v) => { root.volume-changed(v); } }
+                                Rectangle {
+                                    width: 106px;
+                                    PCombo { width: 100%; items: ["Geometry", "Materials", "Shader", "In-game"]; current: root.look; label: "Look"; selected(i) => { root.look-picked(i); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+
+            // ---- what it is made of
+            side := PScroll {
+                width: clamp(min(root.width * 0.24, root.sides * 0.49), 230px, 320px);
+                content-height: facts.preferred-height;
+                background: Theme.panel;
+                facts := VerticalLayout {
+                    width: side.width;
+                    padding: 14px;
+                    spacing: 10px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        TitleStar { }
+                        Text { horizontal-stretch: 1; text: root.picked ? root.name : "Nothing picked"; color: Theme.text; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                    }
+                    if root.about != "" : Text { text: root.about; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Heading { text: root.picked-finisher ? "Who lies there" : "Who does it"; }
+                        PCombo {
+                            items: root.people;
+                            current: root.person;
+                            label: "Who does it";
+                            selected(i) => { root.person-picked(i); }
+                        }
+                    }
+                    if root.parts.length > 0 : VerticalLayout {
+                        spacing: 2px;
+                        Heading { text: "Its parts"; }
+                        for p[i] in root.parts : Rectangle {
+                            height: max(26px, what.preferred-height + 8px);
+                            Text { x: 0; y: 4px; width: 46px; text: p.time; color: Theme.muted; font-size: Theme.small; }
+                            what := Text {
+                                x: 48px;
+                                y: 4px;
+                                width: parent.width - 48px - (p.can-open ? 46px : 0px);
+                                text: p.what + (p.shown ? "" : " (not shown)");
+                                color: p.shown && p.plays ? Theme.text : Theme.muted;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                            if p.can-open : Text {
+                                x: parent.width - 42px;
+                                y: 4px;
+                                width: 42px;
+                                text: "Open";
+                                color: open.has-hover ? Theme.accent.brighter(20%) : Theme.accent;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                accessible-role: button;
+                                accessible-label: "Open this file";
+                                accessible-action-default => { root.part-opened(i); }
+                                TabStop { pressed => { root.part-opened(i); } }
+                                open := TouchArea { mouse-cursor: pointer; clicked => { root.part-opened(i); } }
+                            }
+                        }
+                    }
+                    if root.bodies != "" : VerticalLayout {
+                        spacing: 4px;
+                        Heading { text: "Who has it"; }
+                        Text { text: root.bodies; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                    if root.notes.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        Heading { text: "Good to know"; }
+                        for n in root.notes : Text { text: n; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                    if root.numbers != "" : VerticalLayout {
+                        spacing: 4px;
+                        Heading { text: "Numbers"; }
+                        Text { text: root.numbers; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                    if root.picked : HorizontalLayout {
+                        alignment: start;
+                        PButton { text: "Open model"; enabled: root.can-save; clicked => { root.open-model(); } }
+                    }
+                    if root.picked : HorizontalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        PButton { text: "Export .glb"; enabled: root.can-save; clicked => { root.save-glb(); } }
+                        PButton { text: "Export .fbx"; enabled: root.can-save; clicked => { root.save-fbx(); } }
+                    }
+                    if root.picked : HorizontalLayout {
+                        alignment: start;
+                        WikiButton { }
+                    }
+                }
+            }
+        }
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+}

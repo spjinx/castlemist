@@ -10,8 +10,8 @@ status: active
 # WP07 results: exporter world data I (2026-11-19)
 
 Branch `exhaustive-import`. Re-exports (full world-export, `--texels-per-chunk 1024`, FBX on) in side folders
-`E:/cm_stage/map_3414888_LowlandShore_wp07` and `E:/cm_stage/map_3415804_JanthirSyntri_wp07`, diffed against
-`E:/cm_stage/map_3414888_LowlandShore` and `E:/cm_stage/map_3415804_JanthirSyntri` (left untouched).
+`STAGE/map_3414888_LowlandShore_wp07` and `STAGE/map_3415804_JanthirSyntri_wp07`, diffed against
+`STAGE/map_3414888_LowlandShore` and `STAGE/map_3415804_JanthirSyntri` (left untouched).
 
 ## What changed, per scope item
 

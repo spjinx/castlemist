@@ -9,8 +9,13 @@
 /// Two workers: `worker` composes previews and exports, `reader` owns the texts and
 /// the voices (Book). So a line can play while a body is still being dressed.
 
+#include "castlemist/ui/char_npc_look.h"
+#include "castlemist/ui/char_wardrobe.h"
+#include "castlemist/ui/creature_page.h"
 #include "castlemist/ui/export_jobs.h"
 #include "castlemist/ui/shell_npc.h"
+#include "castlemist/ui/shell_tools.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include "detail/app_state.h"
 #include "detail/tool_worker.h"
@@ -18,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -40,11 +46,11 @@ namespace {
 namespace npc = castlemist::npc;
 
 constexpr uint32_t kCreature = 67, kSkill = 64;
-constexpr int kPreviewJob = 1;       // ToolWorker key: the newest preview replaces a queued one
+constexpr int kPreviewJob = 1, kIconsJob = 2;   // ToolWorker keys: the newest preview replaces a queued one
 constexpr int kWordsJob = 1, kLinesJob = 2, kSoundJob = 3;   // the reader's keys
 constexpr UINT_PTR kRestTimer = 1, kSoundTimer = 2;
 constexpr UINT kSoundTickMs = 150;
-constexpr size_t kVoicesAtOnce = 8;
+constexpr size_t kVoicesAtOnce = 8, kIconsAtOnce = 12, kIconsKept = 1024;
 constexpr const char* kStillDressing = "The race body is still being dressed. Click Open model again once it is there.";
 const std::string kDot = " \xC2\xB7 ";
 
@@ -53,6 +59,10 @@ std::filesystem::path cache_file() {
 }
 std::filesystem::path facts_file() {
     return std::filesystem::path(cmap_cache_path()).replace_filename(L"npc_facts.bin");
+}
+
+std::filesystem::path book_file() {
+    return std::filesystem::path(cmap_cache_path()).replace_filename(L"npc_book.bin");
 }
 
 // A creature's key for the list anchor: its model's fileId, or its race's hash with the
@@ -94,7 +104,7 @@ std::string file_kind(uint32_t file) {
     const castlemist::db::EntryInfo e = castlemist::db::lookup(base);
     if (e.container == "MODL") return "Model";
     if (e.container == "AMSP") return "Sound script";
-    if (e.container == "AMAT") return "Material";
+    if (e.container == "AMAT") return "Shader";
     if (e.container == "CINP") return "Scene";
     if (!e.container.empty()) return "File (" + e.container + ")";
     return e.type.empty() ? "File" : e.type == "texture" ? "Texture" : "File (" + e.type + ")";
@@ -104,6 +114,32 @@ std::string one_line(std::string s) {
     for (char& c : s)
         if (c == '\n' || c == '\r') c = ' ';
     return s;
+}
+
+// "Fireball . skill 12", or the number alone.
+std::string object_named(uint32_t type, const char* word, uint32_t id) {
+    const std::string* name = cached_content_name(type, id);
+    return (name && !name->empty() ? *name + kDot : std::string()) + word + " " + std::to_string(id);
+}
+
+// "Human male" for "humanmale", the game's name of a player's body; "" for any other body.
+std::string race_words(const std::string& body) {
+    for (const char* race : {"Asura", "Charr", "Human", "Norn", "Sylvari"})
+        if (body.starts_with(npc_fold(race))) return std::string(race) + (body.find("fem") != std::string::npos ? " female" : " male");
+    return {};
+}
+
+// "Human male body", or the game's own word for it.
+std::string body_words(const std::string& body) {
+    const std::string player = race_words(body);
+    return player.empty() ? "body " + body : player + " body";
+}
+
+// "1.25", "350".
+std::string amount(float v) {
+    char b[32];
+    std::snprintf(b, sizeof b, v >= 100 ? "%.0f" : "%.3g", static_cast<double>(v));
+    return b;
 }
 
 // The words of an open text, or its number when it does not read.
@@ -133,6 +169,9 @@ struct NpcTool::Impl {
     };
     std::shared_ptr<const npc::Catalogue> cat = std::make_shared<npc::Catalogue>();
     std::shared_ptr<const NpcFacts> facts;
+    std::shared_ptr<const npc::CreatureBook> creatures;
+    char_editor::RecentCache<char_editor::WardrobeIcon> icons{kIconsKept};   ///< by skill
+    int icon_side = char_editor::CharWardrobe::kIconSide;
     std::shared_ptr<const NpcVoices> voices;
     std::shared_ptr<const NpcWords> words;
     std::shared_ptr<const std::unordered_map<uint32_t, std::string>> looks;   ///< a model's words, by file id
@@ -142,7 +181,7 @@ struct NpcTool::Impl {
     std::shared_ptr<Book> book;
     std::string book_dat, book_revision;   ///< the archive `book` reads
     std::shared_ptr<const ModelPreview> model;   // what the preview shows
-    unsigned preview_gen = 0, words_gen = 0, sound_gen = 0;
+    unsigned preview_gen = 0, words_gen = 0, sound_gen = 0, icons_gen = 0;
     bool sounding = false;            ///< the player plays our line
     ToolWorker reader;
     ToolWorker worker;                // last: its results use everything above
@@ -154,6 +193,7 @@ struct NpcTool::Impl {
         s.catalogue = cat;
         s.facts = facts;
         s.words = words;
+        s.book = creatures;
         s.skill_name = [](uint32_t id) { return content_name_copy(kSkill, id).value_or(std::string()); };
         s.game_name = [names = cmap::text_names()](uint32_t id) { return names->name(kCreature, id); };
         if (looks)
@@ -179,6 +219,10 @@ NpcTool::NpcTool(HWND top) : impl_(std::make_unique<Impl>()) {
     impl_->worker.on_content_map = [this] {
         if (content_map_current()) begin_build(true);
         else set_status("The content map build failed - see the chat-link decoder.");
+    };
+    impl_->worker.on_archive = [this](bool another) {
+        if (another) archive_changed();
+        else if (impl_->cat->npcs.empty() && !busy_) start();   // it waited for the index
     };
 }
 
@@ -207,6 +251,16 @@ const npc::NpcRecord* NpcTool::current() const {
     return r ? r->npc : nullptr;
 }
 
+const npc::Creature* NpcTool::current_creature() const {
+    const NpcFinder::Row* r = current_row();
+    return r ? r->creature : nullptr;
+}
+
+WikiThing NpcTool::wiki() const {
+    const NpcFinder::Row* r = current_row();
+    return r && r->has_name() ? WikiThing{WikiKind::Creature, r->npc->id, r->name} : WikiThing{};
+}
+
 size_t NpcTool::npc_count() const {
     const auto& b = impl_->bodies;
     return group_ >= 0 && group_ < static_cast<int>(b.size()) ? b[group_].rows.size() : 0;
@@ -221,7 +275,9 @@ NpcTool::NpcRow NpcTool::npc_row(int row) const {
     out.codename = r.npc->codename;
     out.race = r.npc->race;
     out.weapons = static_cast<int>(r.npc->weapons.size());
-    out.skills = static_cast<int>(r.npc->skills.size());
+    out.skills = static_cast<int>(r.skills());
+    out.rank = r.creature ? npc::rank_name(r.creature->rank) : "";
+    out.family = r.family;
     out.lines = r.fact ? static_cast<int>(r.fact->lines.size()) : 0;
     out.named = r.has_name();
     return out;
@@ -231,15 +287,41 @@ NpcTool::NpcRow NpcTool::npc_row(int row) const {
 
 void NpcTool::start() {
     if (!have_dat() || !g_app->index_loaded) {
-        set_status("Load a dat and its index first");
+        set_status(have_dat() ? needs_index() : needs_dat());
         return;
     }
     switch (ensure_content_map(impl_->worker.window())) {
     case CmapEnsure::Ready: begin_build(true); return;
     case CmapEnsure::Building:
     case CmapEnsure::Started: set_status("Building the content map... (one-time)"); return;
-    default: set_status("Load a dat and its index first"); return;
+    default: set_status(needs_index()); return;
     }
+}
+
+// The creatures are the old archive's. The search, the filters and the language stay, and so does the
+// picked creature when the open archive has it.
+void NpcTool::archive_changed() {
+    Impl& im = *impl_;
+    if (const npc::NpcRecord* n = current()) kept_ = {groups_[static_cast<size_t>(group_)].key, n->id};
+    stop_line();
+    if (im.book) im.book->stop = true;
+    im.book.reset();
+    im.book_dat.clear();
+    im.book_revision.clear();
+    ++im.words_gen;
+    ++im.icons_gen;
+    im.cat = std::make_shared<const npc::Catalogue>();
+    im.facts.reset();
+    im.creatures.reset();
+    im.voices.reset();
+    im.words.reset();
+    im.looks.reset();
+    im.icons = decltype(im.icons)(kIconsKept);
+    reading_ = false;
+    rebuild_finder();
+    im.worker.kill_timer(kRestTimer);
+    load_preview();
+    start();
 }
 
 // Loads the JSON cache, or (use_cache false) builds the catalogue from the cntc packs. Everything
@@ -249,10 +331,11 @@ void NpcTool::begin_build(bool use_cache) {
     if (use_cache && std::filesystem::exists(cache)) {
         ++busy_;
         set_status("Loading the NPC catalogue cache...");
-        impl_->worker.run([this, cache, rev = castlemist::db::bound_archive()]() -> ToolWorker::Done {
+        impl_->worker.run([this, cache, rev = castlemist::db::bound_archive(), archive = archive_generation()]() -> ToolWorker::Done {
             std::optional<npc::Catalogue> cat = npc::load(cache, rev);
-            return [this, cat = std::move(cat)]() mutable {
+            return [this, archive, cat = std::move(cat)]() mutable {
                 --busy_;
+                if (archive != archive_generation()) return emit(Status);   // that one is being read now
                 if (!cat) return begin_build(false);   // unreadable, or from before a game update: rebuild
                 set_catalogue(std::move(*cat));
             };
@@ -282,7 +365,7 @@ void NpcTool::begin_build(bool use_cache) {
     set_status("Building the NPC catalogue from the dat... (one-time)");
     // Hold the shared map for the whole build so a rebuild can't clear it under the task.
     auto reader = std::make_shared<MapReader>();
-    impl_->worker.run([this, cache, dat_path, entries, file_ids, container_of, reader]() mutable -> ToolWorker::Done {
+    impl_->worker.run([this, cache, dat_path, entries, file_ids, container_of, reader, archive = archive_generation()]() mutable -> ToolWorker::Done {
         npc::Catalogue cat;
         try {
             cat = npc::build_catalogue(dat_path, entries, file_ids, container_of, nullptr);
@@ -296,8 +379,9 @@ void NpcTool::begin_build(bool use_cache) {
             cat.warnings.push_back("build failed");
         }
         reader.reset();
-        return [this, cat = std::move(cat)]() mutable {
+        return [this, archive, cat = std::move(cat)]() mutable {
             --busy_;
+            if (archive != archive_generation()) return emit(Status);
             set_catalogue(std::move(cat));
         };
     });
@@ -319,6 +403,7 @@ void NpcTool::set_catalogue(npc::Catalogue catalogue) {
     rebuild_finder();
     if (im.cat->npcs.empty() && !im.cat->warnings.empty()) return set_status(im.cat->warnings.front());
     show_counts();
+    show_waiting();
     begin_facts();
 }
 
@@ -341,9 +426,7 @@ void NpcTool::show_counts() {
     if (found != all) {
         s = grouped(found) + " of " + grouped(all) + " NPCs found";
     } else {
-        s = grouped(all) + " NPCs" + kDot + grouped(im.cat->coverage().with_model) + " with a body model" + kDot +
-            grouped(im.finder->named()) + " named";
-        if (im.finder->locked()) s += kDot + grouped(im.finder->locked()) + " with a locked name";
+        s = grouped(all) + " NPCs" + kDot + grouped(im.finder->named()) + " with a name";
         if (im.facts)
             s += kDot + grouped(static_cast<size_t>(std::count_if(im.facts->npcs.begin(), im.facts->npcs.end(), [](const NpcFact& f) { return !f.lines.empty(); }))) +
                  " with voice lines";
@@ -369,6 +452,8 @@ void NpcTool::begin_facts() {
     im.book_dat = dat;
     im.book_revision = revision;
     im.facts.reset();
+    im.creatures.reset();
+    im.icons = decltype(im.icons)(kIconsKept);
     im.words.reset();
     // The scene files are listed here: the index belongs to this thread.
     std::vector<uint32_t> scenes;
@@ -378,27 +463,38 @@ void NpcTool::begin_facts() {
     }
     reading_ = true;
     show_counts();
-    im.reader.post(0, {}, [this, book = im.book, dat, revision, scenes = std::move(scenes), file = facts_file()](Gw2Dat*) -> ToolWorker::Done {
+    im.reader.post(0, {}, [this, book = im.book, dat, revision, scenes = std::move(scenes), file = facts_file(), pages = book_file()](Gw2Dat*) -> ToolWorker::Done {
         const auto stop = [&] { return book->stop.load(); };
         std::shared_ptr<NpcFacts> facts;
+        std::shared_ptr<npc::CreatureBook> creatures;
         auto voices = std::make_shared<NpcVoices>();
         try {
             book->pack.open_voice_table(dat, stop);
             std::optional<NpcFacts> got = load_npc_facts(file, revision);
-            if (!got && !stop()) {
-                got = scan_npc_facts([&](uint32_t f) { return book->pack.read_file(f); }, scenes, stop);
-                if (got) {
-                    got->revision = revision;
-                    // One with holes (the game had its file locked, perhaps) is read again next time.
-                    if (!got->unread) save_npc_facts(*got, file);
+            std::optional<npc::CreatureBook> creature_book = npc::load_creature_book(pages, revision);
+            if ((!got || !creature_book) && !stop()) {
+                // Both come from one reading of the packs. The scenes are for the facts alone.
+                npc::CreatureBookScan scan;
+                auto fresh = scan_npc_facts([&](uint32_t f) { return book->pack.read_file(f); }, got ? std::vector<uint32_t>() : scenes, stop, {}, &scan);
+                // One with holes (the game had its file locked, perhaps) is read again next time.
+                if (fresh) {
+                    creature_book = scan.finish();
+                    creature_book->revision = revision;
+                    if (!creature_book->unread) npc::save_creature_book(*creature_book, pages);
+                    if (!got) {
+                        got = std::move(fresh);
+                        got->revision = revision;
+                        if (!got->unread) save_npc_facts(*got, file);
+                    }
                 }
             }
+            if (creature_book) creatures = std::make_shared<npc::CreatureBook>(std::move(*creature_book));
             if (got) facts = std::make_shared<NpcFacts>(std::move(*got));
             *voices = NpcVoices(book->pack.read_file(kVoiceTableFile), book->pack.read_file(kVoiceVariantsFile));
         } catch (const std::exception& e) {
             book->error = e.what();
         }
-        return [this, book, voices, facts] {
+        return [this, book, voices, facts, creatures] {
             if (book != impl_->book) return;   // another archive since
             if (!facts) {
                 reading_ = false;
@@ -406,6 +502,7 @@ void NpcTool::begin_facts() {
                 return set_status("The names and voice lines could not be read. " + book->error);
             }
             impl_->facts = facts;
+            impl_->creatures = creatures;
             impl_->voices = voices;
             languages_.clear();
             for (const std::wstring& l : book->pack.languages()) languages_.push_back(npc_utf8(l));
@@ -425,7 +522,8 @@ void NpcTool::read_words() {
     im.reader.post(kWordsJob, {}, [this, gen, book = im.book, voices = im.voices, language = language_, cat = im.cat, source = im.source()](Gw2Dat*) mutable -> ToolWorker::Done {
         const auto stop = [&] { return book->stop.load(); };
         book->pack.set_language(language);
-        const auto words = std::make_shared<NpcWords>(read_npc_words(book->pack, *source.facts, *voices, stop));
+        const auto words = std::make_shared<NpcWords>(read_npc_words(book->pack, *source.facts, *voices, stop,
+                                                                      source.book ? source.book->texts() : std::vector<uint32_t>()));
         source.words = words;
         const auto finder = stop() ? nullptr : std::make_shared<const NpcFinder>(source);
         source = {};   // the content map is let go here, not on the way back
@@ -449,6 +547,12 @@ void NpcTool::set_facts(NpcFacts facts, NpcVoices voices, NpcWords words, std::v
     show_counts();
 }
 
+void NpcTool::set_book(npc::CreatureBook book) {
+    impl_->creatures = std::make_shared<const npc::CreatureBook>(std::move(book));
+    rebuild_finder();
+    show_counts();
+}
+
 void NpcTool::set_language(int pick) {
     if (pick < 0 || pick >= static_cast<int>(languages_.size()) || pick == language_) return;
     language_ = pick;
@@ -459,16 +563,27 @@ void NpcTool::set_language(int pick) {
 // ---- the lists -------------------------------------------------------------------------
 
 void NpcTool::set_filter(const std::string& text) {
-    if (text == filter_) return;
-    filter_ = text;
-    if (impl_->cat->npcs.empty()) return;
-    refill();
-    show_counts();
+    if (text != asked_.text) asked_.text = text, ask_again();
 }
-
 void NpcTool::set_named_only(bool on) {
-    if (on == named_only_) return;
-    named_only_ = on;
+    if (on != asked_.named_only) asked_.named_only = on, ask_again();
+}
+void NpcTool::set_has_skills(bool on) {
+    if (on != asked_.has_skills) asked_.has_skills = on, ask_again();
+}
+void NpcTool::set_has_model(bool on) {
+    if (on != asked_.has_model) asked_.has_model = on, ask_again();
+}
+void NpcTool::set_rank(int rank) {
+    if (rank >= npc::kRanks || rank < -1) return;
+    if (rank != asked_.rank) asked_.rank = rank, ask_again();
+}
+void NpcTool::set_by_family(bool on) {
+    if (on != by_family_) by_family_ = on, ask_again();
+}
+bool NpcTool::families_shown() const { return by_family_ && impl_->creatures; }
+
+void NpcTool::ask_again() {
     if (impl_->cat->npcs.empty()) return emit(Status);
     refill();
     show_counts();
@@ -480,22 +595,25 @@ void NpcTool::refill() {
     Impl& im = *impl_;
     std::vector<uint32_t> before, after;
     for (const GroupRow& g : groups_) before.push_back(g.key);
-    const uint32_t sel = group_ >= 0 && group_ < static_cast<int>(groups_.size()) ? groups_[group_].key : anchor::kNoKey;
+    const bool back = kept_.id != 0;   // of the archive before, until it is found or another is picked
+    const uint32_t sel = back ? kept_.group : group_ >= 0 && group_ < static_cast<int>(groups_.size()) ? groups_[group_].key : anchor::kNoKey;
     const anchor::View view = view_of ? view_of(Creatures) : anchor::View{0, 26, 0};
-    const uint32_t npc_before = npc_ >= 0 && npc_ < static_cast<int>(im.ids.size()) ? im.ids[npc_] : 0;
+    const uint32_t npc_before = back ? kept_.id : npc_ >= 0 && npc_ < static_cast<int>(im.ids.size()) ? im.ids[npc_] : 0;
 
     const std::vector<NpcFinder::Row>& rows = im.finder->rows();
-    std::vector<uint32_t> found = im.finder->find(filter_, named_only_);
+    std::vector<uint32_t> found = im.finder->find(asked_);
+    const bool families = families_shown();
     im.bodies.clear();
     if (!found.empty()) {
         std::unordered_map<uint32_t, size_t> at;
         for (uint32_t i : found) {
             const npc::NpcRecord& n = *rows[i].npc;
-            const auto [it, fresh] = at.try_emplace(group_key(n.model, n.race), im.bodies.size());
-            if (fresh) im.bodies.push_back({n.model, n.model ? std::string() : n.race, {}});
+            const auto [it, fresh] = at.try_emplace(families ? group_key(0, rows[i].family) : group_key(n.model, n.race), im.bodies.size());
+            if (fresh) im.bodies.push_back({families ? 0 : n.model, families ? rows[i].family : n.model ? std::string() : n.race, {}});
             im.bodies[it->second].rows.push_back(i);
         }
-        std::sort(im.bodies.begin(), im.bodies.end(), [](const Impl::Body& a, const Impl::Body& b) {
+        std::sort(im.bodies.begin(), im.bodies.end(), [families](const Impl::Body& a, const Impl::Body& b) {
+            if (families) return a.race.empty() != b.race.empty() ? b.race.empty() : a.race < b.race;   // A to Z, "not known" last
             if (a.rows.size() != b.rows.size()) return a.rows.size() > b.rows.size();
             if (a.model != b.model) return a.model < b.model;
             return a.race < b.race;
@@ -505,10 +623,14 @@ void NpcTool::refill() {
     groups_.clear();
     for (size_t b = 0; b < im.bodies.size(); ++b) {
         const Impl::Body& body = im.bodies[b];
-        GroupRow g{kAllKey, "All bodies", static_cast<int>(body.rows.size())};
-        if (b) {
+        GroupRow g{kAllKey, families ? "All creatures" : "All bodies", static_cast<int>(body.rows.size())};
+        if (b && families) {
+            g.key = group_key(0, body.race);
+            g.label = body.race.empty() ? "Family not known" : body.race;
+        } else if (b) {
             g.key = group_key(body.model, body.race);
             g.label = npc::group_label(npc::Group{body.model, body.race, {}});
+            if (const std::string player = race_words(body.race); !player.empty()) g.label = player;
             if (body.model) {
                 // The name most of the named ones have (one name's rows stand together), else the artist's words.
                 const std::string* best = nullptr;
@@ -541,7 +663,7 @@ void NpcTool::refill() {
     if (group_ >= 0)
         for (uint32_t i : im.bodies[group_].rows) im.ids.push_back(rows[i].npc->id);
     // A number that is an NPC's own picks that NPC: it stands first.
-    const bool asked_for = !im.ids.empty() && filter_ == std::to_string(im.ids[0]);
+    const bool asked_for = !im.ids.empty() && asked_.text == std::to_string(im.ids[0]);
     const bool same = same_group && !asked_for;
     const anchor::Result b = anchor::reanchor(ids_before, im.ids, same && npc_before ? npc_before : anchor::kNoKey, nview);
     npc_ = same ? b.selected_row : -1;
@@ -550,9 +672,14 @@ void NpcTool::refill() {
         npc_ = im.ids.empty() ? -1 : 0;
         scroll_[Npcs_] = 0;
     }
+    const bool found_again = back && npc_ >= 0 && im.ids[static_cast<size_t>(npc_)] == kept_.id;
+    if (found_again) kept_ = {};
     emit(Groups | Npcs);
+    if (found_again && on_shown) on_shown(npc_);
     const npc::NpcRecord* n = current();
     if (n && n->id == preview_id_) {   // the same NPC, with other words
+        fill_about();
+        fill_skills();
         fill_uses();
         fill_lines();
     }
@@ -561,6 +688,7 @@ void NpcTool::refill() {
 
 void NpcTool::select_group(int row) {
     if (row < 0 || row >= static_cast<int>(groups_.size()) || row == group_) return;
+    kept_ = {};
     group_ = row;
     impl_->ids.clear();
     for (uint32_t i : impl_->bodies[group_].rows) impl_->ids.push_back(impl_->finder->rows()[i].npc->id);
@@ -572,8 +700,209 @@ void NpcTool::select_group(int row) {
 
 void NpcTool::select_npc(int row, bool at_once) {
     if (row < 0 || static_cast<size_t>(row) >= npc_count()) return;
+    kept_ = {};
     npc_ = row;
     request_preview(at_once);
+}
+
+std::optional<character::FavoriteThing> NpcTool::picked_thing() const {
+    const NpcFinder::Row* r = current_row();
+    if (!r) return std::nullopt;
+    return favorite_thing(favorite::kNpc, favorite_id(r->npc->id), r->has_name() ? r->name : std::string(), r->npc->model);
+}
+
+void NpcTool::show_favorite(const std::string& kind, int64_t id) {
+    wait_.ask(kind, id);
+    if (!impl_->cat->npcs.empty()) show_waiting();
+}
+
+void NpcTool::show_waiting() {
+    const auto want = wait_.take();
+    if (!want) return;
+    const uint32_t id = favorite_number(want->second);
+    if (std::ranges::none_of(impl_->cat->npcs, [&](const npc::NpcRecord& n) { return n.id == id; })) {
+        wait_.missing(*want);
+        return set_status(wait_.gone());
+    }
+    const auto row = [&] {
+        const auto it = std::ranges::find(impl_->ids, id);
+        return it == impl_->ids.end() ? -1 : static_cast<int>(it - impl_->ids.begin());
+    };
+    if (row() < 0) select_group(0);
+    if (row() < 0) {
+        asked_ = {};
+        ask_again();
+        select_group(0);
+    }
+    const int at = row();
+    select_npc(at, true);
+    emit(Groups | Npcs);
+    if (on_shown) on_shown(at);
+}
+
+// ---- its page and its skills -------------------------------------------------------------
+
+// about() of the selected creature. Only what the archive says; what is not proven says so.
+// docs/research/gw2-creature-book.md has where each comes from.
+void NpcTool::fill_about() {
+    const Impl& im = *impl_;
+    about_.clear();
+    const NpcFinder::Row* r = current_row();
+    if (!r) return emit(About);
+    const npc::NpcRecord& n = *r->npc;
+    const npc::Creature* c = r->creature;
+    const auto row = [&](const char* what, std::string value, bool unsure = false) {
+        if (!value.empty()) about_.push_back({what, std::move(value), unsure});
+    };
+    row("Name", r->name.empty() ? "No name" : r->name);
+    row("Number", std::to_string(n.id));
+    if (c) row("Rank", npc::rank_name(c->rank));
+    row("Family", r->family);
+    row("Race", race_words(n.race));
+    if (r->fact && r->fact->about_text && im.words) {
+        bool open = false;
+        std::string s = text_shown(im.words.get(), r->fact->about_text, open);
+        if (open) row("Description", std::move(s));
+    }
+    if (n.model) row("Model", "model " + std::to_string(n.model));
+    else row("Model", n.looks.empty() ? "None" : body_words(n.race) + " in " + (n.looks.size() == 1 ? "1 look" : std::to_string(n.looks.size()) + " looks"));
+    if (!r->looks.empty()) row("Looks like", r->looks + " (a guess from the model)", true);
+    if (c && c->size > 0 && r->has_model()) row("Size", c->size == 1 ? "As its model" : amount(c->size) + " times its model");
+    if (c) {
+        const uint32_t skills = c->skills - c->buffs;
+        std::string s = !skills ? std::string() : skills == 1 ? "1 skill" : std::to_string(skills) + " skills";
+        if (c->buffs) s += (s.empty() ? "" : ", ") + (c->buffs == 1 ? std::string("1 effect") : std::to_string(c->buffs) + " effects") + " always on it";
+        row("Skills", s.empty() ? "None in the game file" : std::move(s));
+        if (c->break_bar) row("Break bar", "Yes");
+    }
+    std::string weapons;
+    for (const npc::Weapon& w : n.weapons) weapons += (weapons.empty() ? "" : ", ") + object_named(cmap::CONTENT_TYPE_ITEM, "item", w.item);
+    row("Weapons", std::move(weapons));
+    if (r->fact && !r->fact->lines.empty()) row("Voice lines", std::to_string(r->fact->lines.size()));
+    if (r->fact && !r->fact->scenes.empty()) row("Scenes", "It is in " + (r->fact->scenes.size() == 1 ? std::string("1 scene") : std::to_string(r->fact->scenes.size()) + " scenes"));
+    if (n.sound_script) row("Sounds", "sound script " + std::to_string(n.sound_script));
+    if (c) {
+        std::vector<std::string> uses;
+        for (const auto& [bit, word] : {std::pair(npc::kUsedAsMini, "a minipet"), std::pair(npc::kUsedAsPet, "a ranger pet"), std::pair(npc::kUsedAsMount, "a mount"),
+                                        std::pair(npc::kUsedAsSummon, "a summoned creature"), std::pair(npc::kUsedAsForm, "a form a player turns into")})
+            if (c->uses & bit) uses.push_back(word);
+        std::string s;
+        for (const std::string& u : uses) s += (s.empty() ? "" : ", ") + u;
+        row("Also used as", std::move(s));
+        if (c->walk > 0) row("Walks", amount(c->walk) + " units a second");
+        if (c->run > 0) row("Runs", amount(c->run) + " units a second (likely)", true);
+        if (c->folder >= 0 && im.creatures) row("Kept under", npc::folder_words(im.creatures->folders[static_cast<size_t>(c->folder)]));
+        row("Not in the file", "Its level and the maps it stands on. The game server sends those.");
+    }
+    row("Code name", n.codename);
+    emit(About);
+}
+
+// skills() of the selected creature: the book's, or before it is read the catalogue's.
+void NpcTool::fill_skills() {
+    Impl& im = *impl_;
+    skills_.clear();
+    ++im.icons_gen;
+    const NpcFinder::Row* r = current_row();
+    if (!r) return emit(Skills);
+    const NpcWords* words = im.words.get();
+    // The game's word; else the name the web API gave; else what is known.
+    const auto name_of = [&](uint32_t id, bool& named) {
+        std::string name = im.creatures ? npc_skill_name(*im.creatures, id, words, named) : std::string();
+        if (!named)
+            if (const std::string* cached = cached_content_name(kSkill, id); cached && !cached->empty()) name = *cached, named = true;
+        return name.empty() ? "Skill " + std::to_string(id) : name;
+    };
+    if (!r->creature) {
+        for (uint32_t id : r->npc->skills) {
+            SkillRow s;
+            s.skill = id;
+            s.name = name_of(id, s.named);
+            s.detail = "skill " + std::to_string(id);
+            skills_.push_back(std::move(s));
+        }
+    } else {
+        for (const npc::CreatureSkill& k : im.creatures->skills_of(*r->creature)) {
+            SkillRow s;
+            s.skill = k.skill;
+            s.name = name_of(k.skill, s.named);
+            s.buff = k.from == npc::SkillFrom::Buff;
+            s.detail = s.buff ? "always on it"
+                     : k.from == npc::SkillFrom::Weapon ? "from its weapon"
+                     : k.from == npc::SkillFrom::Own ? "its own, likely used when it dies" : "from its skill list";
+            if (const npc::SkillFacts* f = im.creatures->skill(k.skill)) {
+                if (f->range > 0) s.detail += kDot + "range " + (f->shortest > 0 ? amount(f->shortest) + " to " : "") + amount(f->range);
+                if (f->recharge) s.detail += kDot + "recharge " + amount(static_cast<float>(f->recharge) / 1000) + " s";
+            }
+            if (k.buff) {
+                bool named = false;
+                s.detail += kDot + (k.needs ? "likely only with " : "likely not with ") + name_of(k.buff, named);
+            }
+            if (k.not_at_rank) s.detail += kDot + "likely not at this rank";
+            s.detail += kDot + "skill " + std::to_string(k.skill);
+            skills_.push_back(std::move(s));
+        }
+    }
+    emit(Skills);
+    read_icons();
+}
+
+// The icons of the skills on show, a few at a time from the top, so a preview asked for
+// meanwhile is not kept waiting for all of them.
+void NpcTool::read_icons() {
+    Impl& im = *impl_;
+    if (!have_dat() || !have_map()) return;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> now;
+    for (const SkillRow& s : skills_) {
+        if (now.size() >= kIconsAtOnce) break;
+        if (im.icons.find(s.skill)) continue;
+        std::vector<uint32_t> files = cmap::resolve_all(kSkill, s.skill);
+        if (files.empty()) im.icons.put(s.skill, {});
+        else now.emplace_back(s.skill, std::move(files));
+    }
+    if (now.empty()) return;
+    im.worker.post(kIconsJob, g_app->data_gw2.file_info.file_path, [this, gen = im.icons_gen, side = im.icon_side, now = std::move(now)](Gw2Dat* dat) -> ToolWorker::Done {
+        auto icons = std::make_shared<std::vector<std::pair<uint32_t, char_editor::WardrobeIcon>>>();
+        for (const auto& [skill, files] : now) icons->emplace_back(skill, dat ? char_editor::read_icon(*dat, files, side) : char_editor::WardrobeIcon{});
+        return [this, gen, side, icons] {
+            if (side != impl_->icon_side) return;
+            for (auto& [skill, icon] : *icons) {
+                impl_->icons.put(skill, std::move(icon));
+                if (gen != impl_->icons_gen) continue;   // another creature since
+                for (size_t i = 0; i < skills_.size(); ++i)
+                    if (skills_[i].skill == skill && on_skill_icon) on_skill_icon(static_cast<int>(i));
+            }
+            if (gen == impl_->icons_gen) read_icons();
+        };
+    });
+}
+
+void NpcTool::set_icon_side(int side) {
+    if (std::exchange(impl_->icon_side, side) == side) return;
+    impl_->icons = decltype(impl_->icons)(kIconsKept);
+    read_icons();
+}
+
+const char_editor::WardrobeIcon* NpcTool::skill_icon(int row) const {
+    return row >= 0 && row < static_cast<int>(skills_.size()) ? impl_->icons.find(skills_[static_cast<size_t>(row)].skill) : nullptr;
+}
+
+std::string NpcTool::skills_note() const {
+    if (!current()) return "Pick an NPC to see its skills";
+    if (reading_ && !impl_->creatures) return "Reading the skills...";
+    return "The game file names no skill for this NPC";
+}
+
+void NpcTool::open_skill(int row) {
+    if (row < 0 || row >= static_cast<int>(skills_.size())) return;
+    const SkillRow& s = skills_[static_cast<size_t>(row)];
+    const NpcFinder::Row* r = current_row();
+    if (!s.buff && r && play_skill) play_skill(r->npc->id, s.skill);
+    else if (show_skill) show_skill(s.skill);
+}
+
+void NpcTool::watch_fight() {
+    if (const NpcFinder::Row* r = current_row(); r && play_skill) play_skill(r->npc->id, kFightShow);
 }
 
 // ---- what it uses and what it says -------------------------------------------------------
@@ -589,19 +918,15 @@ void NpcTool::fill_uses() {
     const auto file = [&](std::string what, std::string note, uint32_t id) {
         if (id && shown.insert(id).second) uses_.push_back({std::move(what), std::move(note), id});
     };
-    const auto named = [](uint32_t type, const char* word, uint32_t id) {
-        const std::string* name = cached_content_name(type, id);
-        return (name && !name->empty() ? *name + kDot : std::string()) + word + " " + std::to_string(id);
-    };
     file("Model", r->looks, n.model);
     file("Sound script", "", n.sound_script);
     if (have_map())
         for (uint32_t f : cmap::resolve_all(kCreature, n.id)) file(file_kind(f), "", f);
     // Two weapons or skills can share a file, so these rows are never left out as seen.
-    for (const npc::Weapon& w : n.weapons) uses_.push_back({"Weapon", named(cmap::CONTENT_TYPE_ITEM, "item", w.item), w.model});
+    for (const npc::Weapon& w : n.weapons) uses_.push_back({"Weapon", object_named(cmap::CONTENT_TYPE_ITEM, "item", w.item), w.model});
     for (uint32_t s : n.skills) {
         const std::vector<uint32_t> icons = have_map() ? cmap::resolve_all(kSkill, s) : std::vector<uint32_t>();
-        uses_.push_back({"Skill", named(kSkill, "skill", s), icons.empty() ? 0 : icons.front()});
+        uses_.push_back({"Skill", object_named(kSkill, "skill", s), icons.empty() ? 0 : icons.front()});
     }
     if (r->fact) {
         for (uint32_t f : r->fact->scenes) file("Scene", "it is in this scene", f);
@@ -620,7 +945,7 @@ void NpcTool::fill_uses() {
     if (im.model && preview_id_ == n.id) {
         for (const ModelTextureCPU& t : im.model->textures)
             file("Texture", "on the body" + kDot + std::to_string(t.width) + " x " + std::to_string(t.height), t.fileId);
-        for (const ModelMaterialCPU& m : im.model->materials) file("Material", "on the body", m.materialFile);
+        for (const ModelMaterialCPU& m : im.model->materials) file("Shader", "on the body", m.materialFile);
     }
     emit(Uses);
 }
@@ -638,7 +963,7 @@ void NpcTool::fill_lines() {
             LineRow l;
             l.text_id = id;
             if (im.words) l.text = text_shown(im.words.get(), id, l.open);
-            l.found = im.finder->says(id, filter_);
+            l.found = im.finder->says(id, asked_.text);
             const std::vector<uint32_t> voices = im.voices ? im.voices->of(id) : std::vector<uint32_t>();
             l.checked = voices.empty();
             lines_.push_back(l);
@@ -664,7 +989,7 @@ void NpcTool::fill_lines() {
                 if (l.open) l.text = one_line(npc_utf8(s.text));
                 else if (s.text_id) l.text = text_shown(im.words.get(), s.text_id, l.open);
                 else l.text = "No text";
-                l.found = npc_has(s.text, filter_);
+                l.found = npc_has(s.text, asked_.text);
                 l.checked = !s.voice;
                 lines_.push_back(std::move(l));
             }
@@ -711,7 +1036,7 @@ std::string NpcTool::lines_note() const {
 bool NpcTool::found_by_line() const {
     const NpcFinder::Row* r = current_row();
     return r && !lines_.empty() && lines_[0].found &&
-           !impl_->finder->named_by(static_cast<uint32_t>(r - impl_->finder->rows().data()), filter_);
+           !impl_->finder->named_by(static_cast<uint32_t>(r - impl_->finder->rows().data()), asked_.text);
 }
 
 void NpcTool::open_use(int row) {
@@ -785,6 +1110,8 @@ void NpcTool::load_preview() {
     preview_busy_ = false;
     preview_id_ = n ? n->id : 0;
     preview_note_.clear();
+    fill_about();
+    fill_skills();
     fill_uses();
     fill_lines();
     const auto nothing = [&](const char* why) {
@@ -800,7 +1127,7 @@ void NpcTool::load_preview() {
     if (!n->model && !map) return nothing("The content map is not available - a race body is dressed from it.");
 
     preview_busy_ = true;
-    preview_note_ = n->model ? "Loading model " + std::to_string(n->model) + "..." : "Dressing the " + n->race + " body...";
+    preview_note_ = n->model ? "Loading model " + std::to_string(n->model) + "..." : "Dressing the " + body_words(n->race) + "...";
     emit(Clips | Preview);
     std::shared_ptr<MapReader> reader = map ? std::make_shared<MapReader>() : nullptr;
     im.worker.post(kPreviewJob, g_app->data_gw2.file_info.file_path,
@@ -820,7 +1147,7 @@ void NpcTool::load_preview() {
                            } else {
                                const ModelSurface::Stats s = surface_ ? surface_->stats() : ModelSurface::Stats{};
                                preview_note_ = (rec.model ? "model " + std::to_string(rec.model)
-                                                          : rec.race + " body, look 1 of " + std::to_string(rec.looks.size())) +
+                                                          : body_words(rec.race) + ", look 1 of " + std::to_string(rec.looks.size())) +
                                                " \xC2\xB7 " + grouped(static_cast<size_t>(s.meshes)) + " meshes \xC2\xB7 " +
                                                grouped(static_cast<size_t>(s.triangles)) + " triangles \xC2\xB7 " +
                                                grouped(static_cast<size_t>(s.joints)) + " joints";
@@ -874,6 +1201,21 @@ void NpcTool::open_model() {
     set_status("Showing " + n->race + " look 1 of " + std::to_string(n->looks.size()) + " in the viewer");
 }
 
+std::string NpcTool::wear_blocker() const {
+    const npc::NpcRecord* n = current();
+    return n ? char_editor::npc_look_blocker(*n) : "Pick an NPC first.";
+}
+
+void NpcTool::wear(bool whole) {
+    if (const std::string why = wear_blocker(); !why.empty()) return set_status(why);
+    if (!have_dat()) return set_status("Open Gw2.dat first - the models come from it.");
+    const npc::NpcRecord of = *current();   // opening a window runs messages
+    const NpcFinder::Row* r = current_row();
+    const std::string name = r && r->has_name() ? r->name : "NPC " + std::to_string(of.id);
+    const ToolOpeners& o = tool_openers();
+    if (o.char_editor && o.char_editor_npc && open_character_editor(core_window())) o.char_editor_npc(of, name, whole);
+}
+
 void NpcTool::set_whole_body(bool on) {
     if (on == whole_body_) return;
     whole_body_ = on;
@@ -896,10 +1238,11 @@ void NpcTool::export_to(const std::wstring& folder) {
     const ExportJob job = begin_export_job(ExportOwner::Npc, "NPC export: " + (n->codename.empty() ? std::to_string(n->id) : n->codename), true);
     job->next("Saving the NPC and its textures");
     impl_->worker.post(0, g_app->data_gw2.file_info.file_path,
-                       [this, rec = *n, folder, reader, job, whole = whole_body_](Gw2Dat* dat) mutable -> ToolWorker::Done {
+                       [this, rec = *n, folder, reader, job, whole = whole_body_, keep_far = model_export_far_copies()](Gw2Dat* dat) mutable -> ToolWorker::Done {
                            npc::ExportResult r;
                            npc::ExportOptions options;
                            options.hide_covered_body = !whole;
+                           options.keep_far_copies = keep_far;
                            options.cancel = job->cancel_flag();
                            if (dat) r = npc::export_npc(*dat, rec, std::filesystem::path(folder), options);
                            else r.notes.push_back("the archive could not be opened");

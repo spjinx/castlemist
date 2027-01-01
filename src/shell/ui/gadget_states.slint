@@ -1,0 +1,127 @@
+// The states of a gadget (a chest: Closed, Open, Looted), above the clips in the Clips tab.
+// Filled by src/shell/shell_gadget_states.cpp; a click plays the state in the 3D view.
+
+import { Theme } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { Slider, ToolButton } from "viewer.slint";
+
+export struct GadgetStateItem {
+    text: string,       // "Closed", or the file's name when no word is known for it
+    name: string,       // the file's name when the words say something else
+    tip: string,        // "Closed, plays once, 0.5 s"
+}
+
+export global GadgetStatesView {
+    in property <string> label;             // "Gadget: container"
+    in property <[GadgetStateItem]> states; // empty: the model is no gadget, or has no states
+    in property <int> current: -1;
+    callback picked(int);
+    in property <bool> ring;                // a capture point: its ring is in the 3D view
+    in property <int> team;                 // 0 none, 1 blue, 2 red, 3 green, 4 yellow
+    in property <int> taken: 100;           // how much of the ring is the team's, 0..100
+    callback ring-set(int, int);            // team, taken
+}
+
+export component GadgetStatesBox inherits VerticalLayout {
+    padding-left: 10px;
+    padding-right: 10px;
+    padding-bottom: 8px;
+    spacing: 4px;
+    property <length> row-h: 28px;
+    property <int> most: 7;   // lines; the rest scrolls
+    property <int> rows: ceil(GadgetStatesView.states.length / 2);
+    vertical-stretch: 0;
+    HorizontalLayout {
+        height: 18px;
+        spacing: 8px;
+        Text { text: "States"; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; }
+        Text {
+            horizontal-stretch: 1;
+            text: GadgetStatesView.label;
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    Rectangle {
+        height: min(root.rows, root.most) * root.row-h;
+        clip: true;
+        list := Flickable {
+            viewport-height: root.rows * root.row-h;
+            property <length> cell-w: (self.width - 4px - (root.rows > root.most ? 12px : 0px)) / 2;
+            for state[i] in GadgetStatesView.states : Rectangle {
+                x: mod(i, 2) * (list.cell-w + 4px);
+                y: floor(i / 2) * root.row-h;
+                width: list.cell-w;
+                height: root.row-h - 4px;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: i == GadgetStatesView.current ? Theme.accent : Theme.hairline;
+                background: i == GadgetStatesView.current ? Theme.selected : touch.has-hover ? Theme.raised : transparent;
+                accessible-role: button;
+                accessible-label: state.tip;
+                accessible-checkable: true;
+                accessible-checked: i == GadgetStatesView.current;
+                accessible-action-default => { GadgetStatesView.picked(i); }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    Text {
+                        text: state.text;
+                        color: i == GadgetStatesView.current ? Theme.accent : Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: state.name;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                touch := TouchArea { clicked => { GadgetStatesView.picked(i); } }
+            }
+        }
+        if root.rows > root.most : ScrollThumb {
+            x: parent.width - self.width;
+            height: parent.height;
+            content-y <=> list.viewport-y;
+            content-height: list.viewport-height;
+            visible-height: list.height;
+        }
+    }
+    if GadgetStatesView.ring : VerticalLayout {
+        spacing: 2px;
+        Text { text: "Capture ring"; height: 22px; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: bottom; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 2px;
+            for name[i] in ["None", "Blue", "Red", "Green", "Yellow"] : ToolButton {
+                text: name;
+                checked: i == GadgetStatesView.team;
+                tip: i == 0 ? "The ring of no team" : "The ring in the color of the " + name + " team";
+                clicked => { GadgetStatesView.ring-set(i, GadgetStatesView.taken); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Captured"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            Slider {
+                horizontal-stretch: 1;
+                enabled: GadgetStatesView.team != 0;
+                value: GadgetStatesView.taken;
+                tip: "How much of the ring the team has";
+                moved(v, done) => { GadgetStatesView.ring-set(GadgetStatesView.team, v); }
+            }
+            Text { width: 36px; text: GadgetStatesView.taken + " %"; color: Theme.muted; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
+        }
+    }
+}

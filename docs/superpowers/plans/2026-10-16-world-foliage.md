@@ -9,6 +9,10 @@ status: active
 
 # World Foliage Implementation Plan
 
+> **Note, 2026-12-31.** This is an old plan, kept as it was written. It compares
+> with T3D (Tyria3D), which showed these formats first. Today's code follows the
+> game's own files and program, and the comparison is gone. The current rules:
+> [gw2-world-frame.md](../../research/gw2-world-frame.md).
 
 **Goal:** Draw, export and import a GW2 map's zone-scatter layer (`zon2`: grass, plants, shrubs and trees) from the `WorldScene`:
 - **phase 1** places every zone tree that has a `havk` collider, exactly, and draws it in the Map Window;

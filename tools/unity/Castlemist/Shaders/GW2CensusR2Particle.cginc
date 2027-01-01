@@ -1,7 +1,7 @@
 // castlemist: AMAT census round r2 (batches 16-20; amat_census/read/batch_16..20.md, ps read 2026-11-07), the particle families
 // 200-299 (GW2Particle.cginc's fragParticle calls CM_CensusR2Particle for them). In GW2's gamma, the colour converted at the end.
-// Constants _CxA.._CxH (named per family / _PtcSub below); the dye mask in _AddTex (the dye itself: shared:Dye forms (owner r4)). Routing: Editor/CastlemistCensusR2.cs. UNPROVEN: a billboard's uv1 / uv2 / uv0' are the particle's
-// random / next-frame UVs, not GW2's; where a spec reads them they are taken at uv0 unless said.
+// Constants _CxA.._CxH (named per family / _PtcSub below); the dye mask in _AddTex (the dye itself: shared:Dye forms (owner r4)). Routing: Editor/CastlemistCensusR2.cs. A billboard's uv1 / uv2 / uv0' are the particle's
+// random / next-frame UVs; in GW2 the emitter's flag decides (gw2-proofs-materials.md). Where a spec reads them they are taken at uv0 unless said.
 //
 //  200 family 3 (the step, 19116 / 217998 / 1938409) variants, _PtcSub 0-10   201 family 2 (20760) variants, _PtcSub 0-1
 //  202 family 10 straight (43014 / 24297) variants, _PtcSub 0-3                203 PF-PSTEP (1862040)   204 PF-STARS (3805092)
@@ -45,7 +45,7 @@ half4 CM_CensusR2Particle(v2fP i, half4 vc, half4 vcG, half soft, float t)
     {
         // 200: family 3 variants. T = CM_PtcTex (frame-blended with _FrameBlend); A = CM_R2PStep3(lum(T), T.a, vc.a) diffade (_AlphaScale)
         // soft; o = (2 a T.rgb vc.rgb, a T.a) unless said; fog of all four to black (the families' CM_PtcFog).
-        //  0 2037983: T at uv0 + (perturb(uv1).rg x 2 - 1) difptrb, unscrolled (uv1 = the particle's random uv: UNPROVEN); _CxA.x difptrb
+        //  0 2037983: T at uv0 + (perturb(uv1).rg x 2 - 1) difptrb, unscrolled (uv1 = the particle's random uv; the emitter's flag decides); _CxA.x difptrb
         //  1 1823023: distance colour: C = lerp(lerp(dpthcol, fog colour, scnefog), vc.rgb, k2) replaces vc.rgb; x smooth01(sat((k1 - 0.2) 5)),
         //    k = max(1 - smooth01(sat((d - 100 dpthval.x) / (100 (dpthval.y - .x)))), 0), d = the camera distance (GW2 units; UNPROVEN);
         //    _CxA dpthval, _CxB (dpthcol rgb gamma, scnefog)

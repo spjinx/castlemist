@@ -155,6 +155,20 @@ struct VectorTrack {
     Curve curve;                    // curve.dim = Dimension
 };
 
+// A vector track that is the weight of a blend shape (ModelAnimationData.morphTrackGroups).
+struct ShapeTrack {
+    uint64_t token = 0;   // the track's name as a token64: the shape's name
+    uint32_t track = 0;   // its place in Anim::vectorTracks
+};
+
+// What a clip does to one number of a spring bone (ModelAnimationData.bcAnim, native/spring_bone.hpp).
+struct SpringTrack {
+    uint64_t bone = 0;     // token64
+    uint8_t value = 0;     // model::SpringValue
+    int track = -1;        // its place in Anim::vectorTracks; -1: `initial` all along
+    float initial = 0;
+};
+
 // What parse() made of a blob. Only Ok sets Anim::valid.
 //   Absent    : no bytes at all (the default; callers that skip empty blobs never see it)
 //   Ok        : decoded completely; every track and vector track is present
@@ -182,6 +196,14 @@ struct Anim {
     float duration = 0, timeStep = 0, oversampling = 1;
     std::vector<Track> tracks;
     std::vector<VectorTrack> vectorTracks;   // every group's, group by group
+    std::vector<ShapeTrack> shapeTracks;     // which of them move a blend shape (decodeClip)
+    std::vector<SpringTrack> springTracks;   // what it does to spring bones (decodeClip)
+    struct Mark {
+        uint64_t token = 0;
+        float at = 0;                        // part of the clip, 0..1
+    };
+    std::vector<Mark> marks;                 // where a foot goes down or up, or a hand splashes (decodeClip)
+    float moveSpeed = 0;                     // of the ground under it, 0: the clip does not say (decodeClip)
     Usage usage;                             // budget charged while decoding (see Limits)
     // Track group 0's InitialPlacement (granny_transform: Flags, Position, Orientation) and AccumulationFlags
     // (2026-11-02, read to explain the COG tracks; Granny 2.9 layout, not yet applied).

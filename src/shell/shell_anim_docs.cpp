@@ -6,6 +6,7 @@
 
 #include "shell_anim.h"
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
@@ -19,16 +20,15 @@ namespace {
 using std::chrono::milliseconds;
 namespace ex = castlemist::extract;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
-
-constexpr size_t kChipsPerLine = 5;
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 const char kSeqNote[] =
-    "Times are the stored values read as milliseconds (inferred: they match the clips' lengths). Trigger kinds, "
-    "step types and flags are shown as stored: what they mean is UNPROVEN.";
+    "A sequence is a skill's animation. Times are milliseconds. While a step runs, the clip plays at the step's "
+    "speed. Flags 16 and 32 start and end the part that repeats. Trigger 0 ends the cast. The other flags and "
+    "trigger kinds are shown as stored: what they mean is UNPROVEN.";
 const char kEmoteNote[] =
     "One row per model with its own timing for this emote. Intro, loop and outro in milliseconds; no loop is a "
-    "one-shot. The start offset is shown as stored (UNPROVEN). Click a bar to play it below.";
+    "one-shot. The start offset is where in the clip it starts. Click a bar to play it below.";
 const char kBoneNote[] =
     "A bone changes by its values times its region's value, within its min and max. Assumed: a size that "
     "stays on one bone does not move the bones after it.";
@@ -329,24 +329,18 @@ void AnimDocsViewer::show_item(int item) {
                 x.flags = ss(r.flags);
                 steps.push_back(x);
             }
-            std::vector<AnimDocChipLine> lines;
-            for (size_t k = 0; k < c.chips.size(); k += kChipsPerLine) {
-                std::vector<AnimDocChip> chips;
-                for (size_t j = k; j < c.chips.size() && j < k + kChipsPerLine; ++j) {
-                    AnimDocChip x{};
-                    x.text = ss(c.chips[j].text);
-                    x.kind = c.chips[j].kind;
-                    x.tip = ss(c.chips[j].tip);
-                    chips.push_back(x);
-                }
-                AnimDocChipLine line{};
-                line.chips = std::make_shared<slint::VectorModel<AnimDocChip>>(std::move(chips));
-                lines.push_back(line);
+            std::vector<AnimDocChip> chips;
+            for (const cm::SeqChip& k : c.chips) {
+                AnimDocChip x{};
+                x.text = ss(k.text);
+                x.kind = k.kind;
+                x.tip = ss(k.tip);
+                chips.push_back(x);
             }
             it.segments = std::make_shared<slint::VectorModel<AnimDocSegment>>(std::move(segs));
             it.markers = std::make_shared<slint::VectorModel<AnimDocMarker>>(std::move(marks));
             it.steps = std::make_shared<slint::VectorModel<AnimDocStep>>(std::move(steps));
-            it.chip_lines = std::make_shared<slint::VectorModel<AnimDocChipLine>>(std::move(lines));
+            it.chips = std::make_shared<slint::VectorModel<AnimDocChip>>(std::move(chips));
             it.playing = false;
             cards.push_back(it);
         }

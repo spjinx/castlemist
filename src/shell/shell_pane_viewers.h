@@ -35,6 +35,8 @@ public:
     /// picked view kind @p kind. Every apply feeds the views again, so two loose
     /// files of one kind in a row each show.
     void entry_applied(uint32_t base, int kind);
+    /// Names came: what a world map picture is.
+    void names_changed();
     /// The theme changed.
     void apply_palette(bool dark);
     /// The loop is ending: stop the workers.
@@ -58,6 +60,7 @@ private:
     std::shared_ptr<TextHub> texts_;
     std::shared_ptr<TextPackPane> packs_;
     bool image_on_ = false;   ///< slot 0 of images holds an entry's pixels
+    std::string image_mips_;  ///< "10 mip levels", for the corner
     uint32_t image_base_ = 0; ///< the entry slot 0 shows, for a saved picture's name
 
     /// "Save picture..." on a large map: a size from a menu, a file, then the PNG

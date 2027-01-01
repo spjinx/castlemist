@@ -4,10 +4,16 @@
 
 #include "test_framework.h"
 
+#include "ripper_real_data.h"
+
+#include "castlemist/db/index_db.h"
 #include "castlemist/ripper/animator.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,6 +62,198 @@ CM_TEST(animator, empty_template_slots_match_any_letter) {
     CHECK(sequence_matches(tok("_gmrun____f"), tok("wgmrun    f ")));
     // the variant nibble (a two-digit suffix) does not take part
     CHECK(sequence_matches(tok("ugmidle"), tok("ugmidle") | (4ull << 60)));
+}
+
+CM_TEST(animator, find_clip_asks_the_games_stand_ins_before_it_guesses) {
+    const std::vector<uint64_t> clips = {tok("ugmrun____f"), tok("wgmrun____f"), tok("cgmidle")};
+    const std::vector<castlemist::model::AnimFallback> falls = {
+        {tok("cgmrun____f"), {tok("zgmrun____f"), tok("wgmrun____f"), tok("ugmrun____f")}},
+        {tok("cgmidle"), {tok("ugmrun____f")}}};
+    uint64_t used = 1;
+    CHECK_EQ(find_clip(tok("_gmrun____f"), clips, 'c', true, falls, &used), 1);  // the first one the model has
+    CHECK_EQ(used, tok("wgmrun____f"));
+    CHECK_EQ(find_clip(tok("_gmrun____f"), clips, 'c'), 0);                      // without the list: a guess
+    CHECK_EQ(find_clip(tok("_gmidle"), clips, 'c', true, falls, &used), 2);      // it has the clip itself
+    CHECK_EQ(used, uint64_t(0));
+    CHECK_EQ(find_clip(tok("_gmrun____f"), clips, 'g', true, falls, &used), 0);  // not in the list: the guess stays
+    CHECK_EQ(used, uint64_t(0));
+    CHECK_EQ(find_clip(tok("_gmwalk"), clips, 'c', true, falls), -1);
+}
+
+CM_TEST(animator, a_clip_with_more_letters_is_another_clip) {
+    // The empty letters of a template count: "jump" is not "jump forward", even when that comes first.
+    const std::vector<uint64_t> clips = {tok("gamjump___f"), tok("gamjump"), tok("gamland____s"), tok("wamland")};
+    const std::vector<castlemist::model::AnimFallback> falls = {{tok("gamland"), {tok("wamland")}}};
+    CHECK_EQ(find_clip(tok("_amjump"), clips, 'g'), 1);
+    ClipMatch m = match_clip(tok("_amland"), clips, 'g', false, falls);
+    CHECK_EQ(m.clip, 3);
+    CHECK(m.from == ClipFrom::Game);
+    CHECK_EQ(m.standIn, tok("wamland"));
+    m = match_clip(tok("_amland"), clips, 'g', false, {});  // no list: the near one, as a guess
+    CHECK_EQ(m.clip, 2);
+    CHECK(m.from == ClipFrom::Guess);
+}
+
+CM_TEST(animator, a_clip_split_in_parts_is_there_under_its_name) {
+    // The bank names an intro, a loop and an outro as one animation without a variant.
+    const uint64_t intro = 4ull << 60, loop = 8ull << 60;
+    const std::vector<uint64_t> clips = {tok("wamfall") | intro, tok("wamfall") | loop, tok("uamfall")};
+    const std::vector<castlemist::model::AnimFallback> falls = {{tok("gamfall"), {tok("wamfall"), tok("uamfall")}},
+                                                                {tok("hamfall"), {tok("wamfall") | loop}},
+                                                                {tok("samfall"), {tok("wamfall") | (12ull << 60), tok("uamfall")}}};
+    CHECK_EQ(match_clip(tok("_amfall"), clips, 'w', true, falls).clip, 1);
+    CHECK(match_clip(tok("_amfall"), clips, 'w', true, falls).from == ClipFrom::Own);
+    CHECK_EQ(match_clip(tok("_amfall"), clips, 'g', true, falls).clip, 1);   // the stand-in's loop
+    CHECK_EQ(match_clip(tok("_amfall"), clips, 'g', false, falls).clip, 0);  // or its intro
+    CHECK_EQ(match_clip(tok("_amfall"), clips, 'h', false, falls).clip, 1);  // the list names the part
+    CHECK_EQ(match_clip(tok("_amfall"), clips, 's', true, falls).clip, 2);   // that part is not there: the next name
+}
+
+namespace {
+
+// A stance 'c' machine: idle (its own clip), run (the game's list), kneel (nothing in the list),
+// swim (no clip at all), and a landing on the way to idle.
+AnimMachine stand_in_machine(uint32_t land_flags) {
+    AnimMachine m;
+    const auto state = [](const char* name, const char* tmpl) {
+        AnimMachineState s;
+        s.name = name;
+        s.actions = {play(tmpl, 0.1f)};
+        return s;
+    };
+    m.states = {state("Ground Idle", "_gmidle"), state("Ground Run Forward", "_gmrun____f"),
+                state("Ground Run Forward Left", "_gmrun____f"), state("Ground Kneel", "_gmkneel"), state("Water Idle", "_wmidle")};
+    AnimMachineTransition land;
+    land.targetStateName = "Ground Idle";
+    land.actions = {play("_amland", 0.0f, 0.1f, land_flags)};
+    m.states[1].transitions = {land};
+    return m;
+}
+const uint64_t kIntro = 4ull << 60, kLoop = 8ull << 60;
+std::vector<uint64_t> stand_in_clips() {
+    return {tok("cgmidle"), tok("ugmrun____f"), tok("wgmrun____f"), tok("ugmkneel"),
+            tok("wamland") | kIntro, tok("wamland") | kLoop, tok("wgmdraw"), tok("cgmalert")};
+}
+std::vector<castlemist::model::AnimFallback> stand_in_list() {
+    return {{tok("cgmrun____f"), {tok("wgmrun____f"), tok("ugmrun____f")}}, {tok("camland"), {tok("wamland"), tok("ugmrun____f")}},
+            {tok("cgmdraw"), {tok("wgmdraw"), tok("cgmalert")}}, {tok("cgmstow"), {tok("cgmalert")}}};
+}
+
+}  // namespace
+
+CM_TEST(animator, the_plan_takes_the_games_stand_ins_and_marks_its_own_guesses) {
+    const std::vector<uint64_t> clips = stand_in_clips();
+    AnimatorPlan p = plan_animator(stand_in_machine(0x10), clips, 'c', {}, stand_in_list());
+    add_stance_extras(p, clips, stand_in_list());
+    CHECK_EQ(p.states[0].clip, 0);
+    CHECK(p.states[0].from == ClipFrom::Own);
+    CHECK_EQ(p.states[1].clip, 2);  // the first name of the list the model has, not the unarmed run
+    CHECK(p.states[1].from == ClipFrom::Game);
+    CHECK_EQ(p.states[3].clip, 3);  // not in the list: still a clip, but ours
+    CHECK(p.states[3].from == ClipFrom::Guess);
+    CHECK_EQ(p.states[4].clip, -1);
+    CHECK(p.states[4].from == ClipFrom::None);
+    CHECK_EQ(p.transitions[0].clip, 4);
+    CHECK(p.transitions[0].clipFrom == ClipFrom::Game);
+    CHECK(p.extras == (std::vector<std::pair<std::string, int>>{{"draw", 6}, {"stow", -1}}));  // a pose is no stow
+    CHECK(p.clips == (std::vector<int>{0, 2, 3, 4, 6}));  // every stand-in is among the clips to export
+    CHECK_EQ(p.standIns.size(), 4u);
+    CHECK(p.standIns[0].states == (std::vector<std::string>{"Ground Run Forward", "Ground Run Forward Left"}));
+
+    std::vector<std::string> names;
+    for (uint64_t t : clips) names.push_back(clip_name_of(t));
+    const nlohmann::json j = animator_json(p, names, {}, {}, true);
+    CHECK_EQ(j["states"][0]["source"].get<std::string>(), std::string("own"));
+    CHECK_EQ(j["states"][1]["source"].get<std::string>(), std::string("game"));
+    CHECK_EQ(j["states"][1]["clip"].get<std::string>(), std::string("wgmrun_f"));
+    CHECK_EQ(j["states"][3]["source"].get<std::string>(), std::string("guess"));
+    CHECK(j["states"][4]["source"].is_null());
+    CHECK_EQ(j["transitions"][0]["source"].get<std::string>(), std::string("game"));
+    CHECK_EQ(j["standIns"].size(), 3u);
+    CHECK_EQ(j["guesses"].size(), 1u);
+    CHECK_EQ(j["guesses"][0]["wanted"].get<std::string>(), std::string("cgmkneel"));
+    CHECK_EQ(j["guesses"][0]["clip"].get<std::string>(), std::string("ugmkneel"));
+    const nlohmann::json r = animator_stance_report({{"stances", {j}}});
+    CHECK_EQ(r[0]["game_stand_ins"].get<int>(), 3);
+    CHECK_EQ(r[0]["guesses"][0]["states"][0].get<std::string>(), std::string("Ground Kneel"));
+}
+
+CM_TEST(animator, without_a_list_every_stand_in_is_a_guess) {
+    const AnimatorPlan p = plan_animator(stand_in_machine(0x10), stand_in_clips(), 'c');
+    CHECK_EQ(p.states[1].clip, 1);  // the unarmed run, as before
+    CHECK(p.states[1].from == ClipFrom::Guess);
+    CHECK_EQ(p.transitions[0].clip, 4);
+    CHECK(p.transitions[0].clipFrom == ClipFrom::Guess);
+    CHECK(p.missing == (std::vector<std::string>{"_wmidle"}));
+}
+
+CM_TEST(animator, the_plan_and_its_uses_name_the_same_clips) {
+    const std::vector<uint64_t> clips = stand_in_clips();
+    for (uint32_t flags : {0u, 0x10u}) {
+        AnimatorPlan p = plan_animator(stand_in_machine(flags), clips, 'c', {}, stand_in_list());
+        add_stance_extras(p, clips, stand_in_list());
+        std::vector<int> exported = p.clips;
+        for (int c : research_extra_clips(p)) exported.push_back(c);
+        CHECK(research_extra_clips(p) == (flags ? std::vector<int>{} : std::vector<int>{5}));  // the stand-in's loop part
+        std::vector<uint64_t> used;
+        for (const AnimatorClipUse& u : animator_clip_uses(p, clips)) {
+            used.push_back(u.token);
+            CHECK_EQ(u.exactStance, u.name == "Ground Idle");
+            CHECK(u.from != ClipFrom::None);
+        }
+        for (int c : exported) CHECK(std::find(used.begin(), used.end(), clips[static_cast<size_t>(c)]) != used.end());
+        for (uint64_t t : used)
+            CHECK(std::any_of(exported.begin(), exported.end(), [&](int c) { return clips[static_cast<size_t>(c)] == t; }));
+    }
+}
+
+// One stance alone: the greatsword of the human female swims with the one-handed clips, as in the
+// game, and the export holds every clip the plan names, also those of other stances.
+CM_TEST(animator, one_real_stance_exports_all_its_stand_ins) {
+    const char* path = castlemist::test_ripper::real_dat();
+    const char* index = std::getenv("GW2_TEST_INDEX_DB");
+    if (!index || !*index) SKIP_NO_DATA("needs GW2_TEST_INDEX_DB");
+    std::string err;
+    if (!castlemist::db::open(std::filesystem::path(index).wstring(), err)) SKIP_NO_DATA(err);
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    const CharacterAnimator an = plan_character_animator(dat, "HumanFemale", "g", true);
+    castlemist::db::close();
+    CHECK_EQ(an.error, std::string());
+    CHECK(an.ok);
+    if (!an.ok) return;
+    CHECK(an.json["standInList"].get<size_t>() > 1000);
+    std::set<std::string> exported;
+    for (const auto& [token, name] : an.clipSelect) exported.insert(name);
+    const nlohmann::json& g = an.json["stances"][0];
+    size_t game = 0, guess = 0;
+    for (const char* list : {"states", "transitions"})
+        for (const nlohmann::json& s : g[list]) {
+            if (s["clip"].is_null()) continue;
+            CHECK(exported.count(s["clip"].get<std::string>()));
+            game += s["source"] == "game";
+            guess += s["source"] == "guess";
+            if (list[0] == 's' && s["name"] == "Water Swim Forward") {
+                CHECK_EQ(s["clip"].get<std::string>(), std::string("wwmswim_f"));
+                CHECK_EQ(s["source"].get<std::string>(), std::string("game"));
+            }
+        }
+    CHECK(game > 50);
+    CHECK(guess > 0);
+    std::set<uint64_t> tokens;
+    for (const auto& [token, name] : an.clipSelect) tokens.insert(token);
+    for (const auto& [token, name] : an.researchClipSelect) tokens.insert(token);
+    for (const AnimatorClipUse& u : an.uses) CHECK(tokens.count(u.token));
+}
+
+CM_TEST(animator, a_picked_clip_the_model_lacks_brings_the_games_stand_in) {
+    const std::vector<uint64_t> clips = stand_in_clips();
+    const auto got = stand_ins_for({"cgmrun", "cgmidle", "cam"}, clips, stand_in_list());
+    CHECK_EQ(got.size(), 2u);  // the idle is there itself
+    CHECK_EQ(got[0].first, tok("cgmrun____f"));
+    CHECK(got[0].second == (std::vector<int>{2}));
+    CHECK(got[1].second == (std::vector<int>{4, 5}));  // all the parts
+    CHECK(stand_ins_for({"cgmrun"}, clips, {}).empty());
 }
 
 CM_TEST(animator, find_clip_prefers_the_stance_then_unarmed_then_variant_zero) {

@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+namespace castlemist::world { struct MapsToNote; }
+
 namespace castlemist::ui::age {
 
 using castlemist::db::ArchiveRevision;
@@ -184,6 +186,8 @@ struct AssetAgesResult {
     std::string error;                                ///< why there are no ages
     std::string history_error;                        ///< why the history could not be opened or recorded
     bool cancelled = false;                           ///< stopped before it finished (error says where)
+    /// For the notes about the maps (map_notes_job.h); null when they are up to date.
+    std::shared_ptr<const castlemist::world::MapsToNote> maps;
 };
 
 /// The job: opens the history beside @p index_db (ArchiveHistory::default_path), records

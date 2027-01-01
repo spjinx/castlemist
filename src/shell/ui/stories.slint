@@ -1,0 +1,554 @@
+// Tools > Stories: the seasons and stories of the game, their quests in order, and all that belongs
+// to a quest (castlemist/ui/shell_stories.h).
+//
+// Left the stories, in the middle the quests, on the right the one picked. Only the rows on show
+// exist: C++ (src/shell/stories_window.cpp) fills them in whenever `first`, `shown` or the list
+// changes. The details are blocks, one under the other.
+
+import { Theme, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, SideStop, TabStop } from "widgets.slint";
+import { PButton, PCombo, PScroll } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+import { SwitchTip, SwitchTipBox } from "switch_tip.slint";
+
+export { Theme, Wiki, Star }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> row-w: 75px;
+    out property <length> row-h: 42px;
+    out property <length> picked-w: 128px;
+    out property <length> picked-h: 72px;
+    out property <length> line-w: 64px;
+    out property <length> line-h: 36px;
+    out property <length> tile-h: 90px;
+}
+
+export struct StSide {
+    kind: int,
+    at: int,
+    label: string,
+    count: string,
+    current: bool,
+    inner: bool,       // a story
+    opens: bool,       // it has lines of its own
+    open: bool,
+    empty: bool,
+}
+
+export struct StRow {
+    at: int,           // its place in the list
+    head: bool,        // a heading: only its name
+    number: string,    // the quest's place in its story
+    name: string,
+    about: string,
+    faint: bool,       // no open name; a chapter's heading
+    picture: image,
+    state: int,        // 0 loading, 1 there, 2 none
+}
+
+export struct StTile {
+    name: string,
+    sub: string,
+    about: string,
+    faint: bool,
+    can-click: bool,
+    picture: image,
+    state: int,
+}
+
+export struct StBlock {
+    kind: int,         // 0 a heading, 1 text, 2 faint text, 3 maps, 4 a line each
+    text: string,
+    tiles: [StTile],
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Picture inherits Rectangle {
+    in property <image> source;
+    in property <int> state;
+    clip: true;
+    border-radius: 4px;
+    if root.state == 1 : Image { width: 100%; height: 100%; source: root.source; image-fit: cover; }
+    if root.state == 0 : Rectangle {
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        Text { text: "\u{2026}"; color: Theme.muted; font-size: 11px; }
+    }
+}
+
+export component StoriesWindow inherits Window {
+    title: "Stories";
+    preferred-width: 1320px;
+    preferred-height: 820px;
+    min-width: 1120px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[StSide]> side;
+    in property <[StRow]> rows;
+    in property <int> count;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <int> race;              // 0 any, then the five in the game's order
+    in property <int> order;             // 0 any, then Vigil, Whispers, Priory
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-line;
+    in property <image> picked-picture;
+    in property <int> picked-state;
+    in property <[StBlock]> blocks;
+    in property <bool> can-before;
+    in property <bool> can-after;
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    // The rows on show: from which, and how many.
+    out property <int> first: list.top;
+    out property <int> shown: list.shown-rows + 1;
+
+    callback side-picked(int, int);
+    callback search-edited(string);
+    callback players-picked(int, int);
+    callback row-picked(int);
+    callback stepped(int);
+    callback rows-moved();
+    callback tile-clicked(int, int);
+    callback show-object();
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    changed first => { root.rows-moved(); }
+    changed shown => { root.rows-moved(); }
+
+    public function to-top() { list.scroll-to(0); }
+    public function reveal(at: int) { list.reveal(at); }
+    public function details-to-top() { details.content-y = 0; }
+    public function details-to(part: float) { details.content-y = -max(0px, box.preferred-height - details.height) * part; }
+
+    // The list beside it needs 672px with its sides, the row of buttons here 446px.
+    property <length> detail-w: max(446px, min(root.width * 0.42, root.width - 672px));
+    property <length> inner-w: root.detail-w - 40px;
+    property <int> tile-cols: max(1, floor(root.inner-w / 168px));
+    out property <length> tile-w: root.inner-w / root.tile-cols - 12px;   // of a tile's picture
+    changed tile-w => { Theme.rescaled(); }
+
+    VerticalLayout {
+        x: 0;   // else its size and detail-w ask for each other
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // What to list.
+            Rectangle {
+                width: 250px;
+                background: Theme.panel;
+                PScroll {
+                    content-height: side-box.preferred-height;
+                    side-box := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        for s[i] in root.side : Rectangle {
+                            height: s.inner ? 24px : 30px;
+                            background: s.current ? Theme.selected : side-touch.has-hover ? Theme.hover : transparent;
+                            opacity: s.empty && !s.current ? 0.5 : 1;
+                            accessible-role: tab;
+                            accessible-label: s.label + ", " + s.count;
+                            accessible-item-selected: s.current;
+                            accessible-action-default => { root.side-picked(s.kind, s.at); }
+                            side-touch := TouchArea { clicked => { root.side-picked(s.kind, s.at); } }
+                            SideStop { current: s.current; step(d) => { if i + d < 0 || i + d >= root.side.length { return false; } root.side-picked(root.side[i + d].kind, root.side[i + d].at); return true; } }
+                            Rectangle { x: 0; width: 2px; background: s.current ? Theme.accent : transparent; }
+                            Text {
+                                x: s.inner ? 28px : 14px;
+                                width: parent.width - self.x - 66px;
+                                height: parent.height;
+                                text: s.label;
+                                color: !s.inner || s.current ? Theme.text : Theme.muted;
+                                font-size: s.inner ? Theme.small : Theme.body;
+                                font-weight: s.open ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 66px;
+                                width: 52px;
+                                height: parent.height;
+                                text: s.count;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The list.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding: 9px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        search-box := SearchBox {
+                            horizontal-stretch: 1;
+                            text <=> root.search-text;
+                            placeholder: "Name, number or text";
+                            name: "Search the quests";
+                            key(e) => {
+                                if e.text == Key.DownArrow { keys.focus(); root.stepped(1); return accept; }
+                                reject
+                            }
+                            edited(t) => { root.search-edited(t); }
+                        }
+                        PCombo {
+                            width: 116px;
+                            label: "Only what this race can play";
+                            items: ["Any race", "Asura", "Charr", "Human", "Norn", "Sylvari"];
+                            current: root.race;
+                            selected(i) => { root.players-picked(i, root.order); }
+                        }
+                        PCombo {
+                            width: 156px;
+                            label: "Only what this order can play";
+                            items: ["Any order", "Vigil", "Order of Whispers", "Durmand Priory"];
+                            current: root.order;
+                            selected(i) => { root.players-picked(root.race, i); }
+                        }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                list := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    property <length> row-h: 52px;
+                    property <length> scroll-y;      // <= 0; whole rows are shown from `top`
+                    property <length> wheel;
+                    property <int> full-rows: max(1, floor(self.height / self.row-h));
+                    property <int> shown-rows: max(1, ceil(self.height / self.row-h));
+                    property <int> max-top: max(0, root.count - self.full-rows);
+                    property <int> top: clamp(round(-self.scroll-y / self.row-h), 0, self.max-top);
+                    property <int> under: touch.has-hover ? self.top + floor(touch.mouse-y / self.row-h) : -1;
+                    function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.row-h; }
+                    function reveal(at: int) {
+                        if at < 0 { return; }
+                        if at < self.top {
+                            self.scroll-to(at);
+                        } else if at >= self.top + self.full-rows {
+                            self.scroll-to(at - self.full-rows + 1);
+                        }
+                    }
+                    function move-to(at: int) {
+                        if root.count == 0 { return; }
+                        self.reveal(clamp(at, 0, root.count - 1));
+                        root.row-picked(clamp(at, 0, root.count - 1));
+                    }
+
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.UpArrow { root.stepped(-1); return accept; }
+                            if e.text == Key.DownArrow { root.stepped(1); return accept; }
+                            if e.text == Key.PageUp { list.move-to(max(0, root.current - list.full-rows)); return accept; }
+                            if e.text == Key.PageDown { list.move-to(root.current + list.full-rows); return accept; }
+                            if e.text == Key.Home { list.move-to(0); return accept; }
+                            if e.text == Key.End { list.move-to(root.count - 1); return accept; }
+                            return reject;
+                        }
+                    }
+
+                    for r in root.rows : Rectangle {
+                        y: (r.at - list.top) * list.row-h;
+                        height: list.row-h;
+                        width: parent.width - 12px;
+                        x: 0;
+                        background: r.at == root.current ? Theme.selected : r.at == list.under ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: r.name + (r.about == "" ? "" : ", " + r.about);
+                        accessible-item-selected: r.at == root.current;
+                        accessible-item-index: r.at;
+                        accessible-action-default => { root.row-picked(r.at); }
+                        Rectangle { x: 0; width: 2px; background: r.at == root.current ? Theme.accent : transparent; }
+                        if r.head : Text {
+                            x: 14px;
+                            y: 24px;
+                            width: parent.width - 28px;
+                            height: 22px;
+                            text: r.name;
+                            color: r.faint ? Theme.muted : Theme.text;
+                            font-size: r.faint ? Theme.body : 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if !r.head : Text {
+                            x: 8px;
+                            width: 24px;
+                            height: parent.height;
+                            text: r.number;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                        if !r.head : Picture { x: 42px; y: 5px; width: Drawn.row-w; height: Drawn.row-h; source: r.picture; state: r.state; }
+                        if !r.head : Text {
+                            x: 128px;
+                            y: 8px;
+                            width: parent.width - self.x - 12px;
+                            height: 18px;
+                            text: r.name;
+                            color: r.faint ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            overflow: elide;
+                        }
+                        if !r.head : Text {
+                            x: 128px;
+                            y: 28px;
+                            width: parent.width - self.x - 12px;
+                            height: 16px;
+                            text: r.about;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            overflow: elide;
+                        }
+                    }
+
+                    touch := TouchArea {
+                        width: parent.width - 12px;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                keys.focus();
+                                if list.under >= 0 && list.under < root.count { root.row-picked(list.under); }
+                            }
+                        }
+                        scroll-event(e) => {
+                            // Two rows a notch; a touchpad's small steps add up.
+                            list.wheel += e.delta-y;
+                            if abs(list.wheel / 1px) >= 25 {
+                                list.scroll-to(list.top - round(list.wheel / 30px));
+                                list.wheel = 0;
+                            }
+                            return accept;
+                        }
+                    }
+
+                    if root.count == 0 : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> list.scroll-y;
+                        content-height: root.count * list.row-h;
+                        visible-height: list.full-rows * list.row-h;
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The one picked.
+            VerticalLayout {
+                width: root.detail-w;
+                if !root.picked : Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.panel;
+                    Text {
+                        width: parent.width - 48px;
+                        text: root.count > 0 ? "Click a quest to read about it." : "";
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.picked : HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    if root.picked-state != 2 : VerticalLayout {
+                        alignment: start;
+                        Picture { width: Drawn.picked-w; height: Drawn.picked-h; source: root.picked-picture; state: root.picked-state; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            TitleStar { }
+                            Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                        }
+                        Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                }
+                if root.picked : Line { height: 1px; }
+                details := PScroll {
+                    vertical-stretch: root.picked ? 1 : 0;
+                    visible: root.picked;
+                    content-height: box.preferred-height;
+                    box := VerticalLayout {
+                        width: root.detail-w;
+                        alignment: start;
+                        padding: 14px;
+                        padding-right: 26px;
+                        spacing: 8px;
+                        for b[bi] in root.blocks : VerticalLayout {
+                            if b.kind == 0 : Text {
+                                text: b.text;
+                                color: Theme.text;
+                                font-size: Theme.body;
+                                font-weight: 600;
+                                height: 26px;
+                                vertical-alignment: bottom;
+                                overflow: elide;
+                                accessible-role: text;
+                            }
+                            if b.kind == 1 || b.kind == 2 : Text {
+                                text: b.text;
+                                color: b.kind == 1 ? Theme.text : Theme.muted;
+                                font-size: Theme.body;
+                                wrap: word-wrap;
+                            }
+                            if b.kind == 3 : Rectangle {
+                                property <int> cols: root.tile-cols;
+                                property <length> cell-w: root.inner-w / self.cols;
+                                height: ceil(b.tiles.length / self.cols) * 148px;
+                                for t[ti] in b.tiles : Rectangle {
+                                    x: mod(ti, parent.cols) * parent.cell-w;
+                                    y: floor(ti / parent.cols) * 148px;
+                                    width: parent.cell-w - 4px;
+                                    height: 144px;
+                                    border-radius: 6px;
+                                    background: t.can-click && tile-touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-enabled: t.can-click;
+                                    accessible-label: t.name + (t.sub == "" ? "" : ", " + t.sub);
+                                    accessible-action-default => { if t.can-click { root.tile-clicked(bi, ti); } }
+                                    TabStop { enabled: t.can-click; pressed => { root.tile-clicked(bi, ti); } }
+                                    tile-touch := TouchArea {
+                                        enabled: t.can-click;
+                                        mouse-cursor: t.can-click ? pointer : default;
+                                        clicked => { root.tile-clicked(bi, ti); }
+                                    }
+                                    Picture { x: 4px; y: 4px; width: root.tile-w; height: Drawn.tile-h; source: t.picture; state: t.state; }
+                                    Text {
+                                        x: 3px;
+                                        y: 98px;
+                                        width: parent.width - 6px;
+                                        height: 18px;
+                                        text: t.name;
+                                        color: t.faint ? Theme.muted : Theme.text;
+                                        font-size: Theme.small;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        x: 3px;
+                                        y: 118px;
+                                        width: parent.width - 6px;
+                                        height: 15px;
+                                        text: t.sub;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if b.kind == 4 : VerticalLayout {
+                                spacing: 2px;
+                                for t[ti] in b.tiles : Rectangle {
+                                    border-radius: 6px;
+                                    background: t.can-click && line-touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-enabled: t.can-click;
+                                    accessible-label: t.name + (t.sub == "" ? "" : ", " + t.sub);
+                                    accessible-action-default => { if t.can-click { root.tile-clicked(bi, ti); } }
+                                    TabStop { enabled: t.can-click; pressed => { root.tile-clicked(bi, ti); } }
+                                    line-touch := TouchArea {
+                                        enabled: t.can-click;
+                                        mouse-cursor: t.can-click ? pointer : default;
+                                        clicked => { root.tile-clicked(bi, ti); }
+                                    }
+                                    HorizontalLayout {
+                                        padding: 5px;
+                                        spacing: 10px;
+                                        if t.state != 2 : VerticalLayout {
+                                            alignment: start;
+                                            Picture { width: Drawn.line-w; height: Drawn.line-h; source: t.picture; state: t.state; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text { text: t.name; color: t.faint ? Theme.muted : Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                                            if t.sub != "" : Text { text: t.sub; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                                            if t.about != "" : Text { text: t.about; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.picked : Line { height: 1px; }
+                if root.picked : VerticalLayout {
+                    padding: 10px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        PButton { text: "Quest above"; enabled: root.can-before; clicked => { root.stepped(-1); } }
+                        PButton { text: "Quest below"; enabled: root.can-after; clicked => { root.stepped(1); } }
+                        PButton { text: "Show in object tree"; clicked => { root.show-object(); } }
+                        WikiButton { }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ProgressBar { visible: root.busy; progress: root.progress; }
+                }
+            }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+    if SwitchTip.text != "" : SwitchTipBox { room: root.width; }
+}

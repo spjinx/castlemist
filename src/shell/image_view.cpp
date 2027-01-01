@@ -2,6 +2,7 @@
 /// @brief The shell's image viewer, C++ half (image_view.h).
 
 #include "image_view.h"
+#include "shown_text.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,7 +13,7 @@
 namespace castlemist::shell {
 namespace {
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(s); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 // "40,960"
 std::string grouped(int64_t v) {
@@ -64,6 +65,10 @@ void ImageHub::bind(Binding b) {
         if (auto hub = weak.lock())
             if (hub->save_ && hub->paged_map(slot)) hub->save_(slot, x, y);
     });
+    if (binding_.on_map_water)
+        binding_.on_map_water([weak](bool on) {
+            if (auto hub = weak.lock()) hub->set_game_water(on);
+        });
     slots_[0].frame.tiles = no_tiles_;
     frames_->set_row_data(0, slots_[0].frame);
     binding_.on_zoom_step([](float zoom, int direction) { return cm::image_zoom_step(zoom, direction); });
@@ -111,7 +116,7 @@ void ImageHub::set_pixels(int slot, cm::ImagePixels pixels) {
     Slot& s = slots_[slot];
     drop_paged(s);
     s.pixels = pixels;
-    s.opaque = !cm::image_has_alpha(pixels);
+    s.opaque = !pixels.water && !cm::image_has_alpha(pixels);
     Job job;
     job.slot = slot;
     job.pixels = std::move(pixels);
@@ -147,6 +152,13 @@ void ImageHub::set_note(int slot, const std::string& note) {
     if (slot < 0 || slot >= static_cast<int>(slots_.size()) || slots_[slot].note == note) return;
     slots_[slot].note = note;
     push(slot);
+}
+
+void ImageHub::set_game_water(bool on) {
+    if (down_ || on == cm::map_game_water()) return;
+    cm::set_map_game_water(on);
+    for (int slot = 0; slot < static_cast<int>(slots_.size()); ++slot)
+        if (slots_[slot].water()) render(slot, slots_[slot].channels, slots_[slot].turns);
 }
 
 void ImageHub::set_dark(bool dark) {
@@ -266,7 +278,7 @@ ImageHub::Result ImageHub::work(Job& job) {
     if (job.decode) {
         if (!cm::image_decode(job.raw, px, r.why)) return r;
         r.decoded = true;
-        r.opaque = !cm::image_has_alpha(px);
+        r.opaque = !px.water && !cm::image_has_alpha(px);
         r.pixels = px;
     }
     if (!px.valid()) {
@@ -277,7 +289,8 @@ ImageHub::Result ImageHub::work(Job& job) {
     const int h = cm::image_turned_height(px, job.turns);
     r.drawn = slint::SharedPixelBuffer<slint::Rgba8Pixel>(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
     static_assert(sizeof(slint::Rgba8Pixel) == 4, "RGBA8 pixels are four bytes");
-    cm::image_compose(px, job.channels, job.turns, reinterpret_cast<uint8_t*>(r.drawn.begin()));
+    r.water_bits = cm::image_water_bits(px.water);
+    cm::image_compose(px, job.channels | r.water_bits, job.turns, reinterpret_cast<uint8_t*>(r.drawn.begin()));
     r.ok = true;
     return r;
 }
@@ -309,7 +322,7 @@ void ImageHub::land(Result r) {
     if (r.new_image) s.frame.serial = ++serial_;
     push(r.slot);
     // The buttons moved while the image was being decoded: draw it as they say now.
-    if (r.channels != s.channels || r.turns != s.turns) render(r.slot, s.channels, s.turns);
+    if (r.channels != s.channels || r.turns != s.turns || r.water_bits != cm::image_water_bits(s.water())) render(r.slot, s.channels, s.turns);
 }
 
 void ImageHub::push(int slot) {
@@ -331,6 +344,7 @@ void ImageHub::push(int slot) {
         if (p.pages_missing > 0)
             label += dot + grouped(static_cast<int64_t>(p.pages_missing)) + (p.pages_missing == 1 ? " page" : " pages") +
                      " could not be read";
+        if (!s.note.empty()) label += dot + s.note;
         if (!save_status_.empty()) label += dot + save_status_;
         s.busy = !p.idle();
     }
@@ -340,6 +354,8 @@ void ImageHub::push(int slot) {
     s.frame.opaque = s.opaque;
     s.frame.channels = static_cast<int>(s.channels);
     s.frame.turns = s.turns;
+    s.frame.water = s.water();
+    s.frame.game_water = cm::map_game_water();
     frames_->set_row_data(static_cast<size_t>(slot), s.frame);
 }
 
@@ -366,7 +382,8 @@ void ImageHub::set_paged(int slot, std::shared_ptr<const cm::ex::PagedImage> map
         pg->map = std::move(map);
         pg->dat_path = std::move(dat_path);
         pg->token = ++paged_token_;
-        pg->shot->channels.store(s.channels);
+        pg->drawn_channels = s.channels | cm::image_water_bits(pg->map->water);
+        pg->shot->channels.store(pg->drawn_channels);
         // Workers call these. The overview is copied and drawn for the channel buttons
         // on the worker; the loop only swaps the finished picture in, once per burst.
         std::weak_ptr<ImageHub> weak = weak_from_this();
@@ -434,7 +451,7 @@ void ImageHub::paged_refresh(int slot, bool channels_changed) {
     Slot& s = slots_[slot];
     Paged& pg = *s.paged;
     const cm::ex::PagedImage& map = *pg.map;
-    const unsigned channels = s.channels;
+    const unsigned channels = s.drawing();
 
     // The small picture of the whole map: made on a worker, only taken here.
     if (channels_changed) {

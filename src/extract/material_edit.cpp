@@ -3,6 +3,7 @@
 
 #include "internal.h"
 #include "castlemist/extract/material_edit.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -141,11 +142,11 @@ GameMaterial rebuild_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     castlemist::model::Material m = *source;
     m.index = current.index;
     if (edit.amatFile) m.materialFile = edit.amatFile;
-    if (m.materialFile == 0) return fail("the material names no AMAT");
+    if (m.materialFile == 0) return fail("the material names no shader");
     if (get_by_base_id(dat, m.materialFile) == 0)
-        return fail("AMAT " + std::to_string(m.materialFile) + " is not in the archive");
+        return fail("shader " + std::to_string(m.materialFile) + " is not in the archive");
     GameMaterial g = extract_game_material(dat, tpl, m, textures, false, edit.blended);
-    if (!g.ok) return fail("AMAT " + std::to_string(m.materialFile) + " has no usable colour shaders");
+    if (!g.ok) return fail("shader " + std::to_string(m.materialFile) + " has no usable colour programs");
     // An atlas slot (fileId 0) has no texture of its own: keep the composited
     // atlas the current material binds for the same role.
     for (auto& s : g.samplers) {

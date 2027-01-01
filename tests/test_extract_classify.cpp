@@ -26,7 +26,7 @@ CM_TEST(content_type, names_the_targets_of_cntc_parameter_references) {
 }
 
 CM_TEST(content_type, names_the_types_whose_objects_have_a_name) {
-    CHECK_EQ(std::string(content_type_name(63)), std::string("Map area"));
+    CHECK_EQ(std::string(content_type_name(63)), std::string("Map Area"));
     CHECK_EQ(std::string(content_type_name(73)), std::string("Title"));
     CHECK_EQ(std::string(content_type_name(77)), std::string("Trait"));
     CHECK_EQ(std::string(content_type_name(55)), std::string("Finisher"));
@@ -34,7 +34,7 @@ CM_TEST(content_type, names_the_types_whose_objects_have_a_name) {
 
 CM_TEST(content_type, unknown_types_return_null_for_the_caller_to_format) {
     CHECK(content_type_name(9999) == nullptr);
-    CHECK(content_type_name(2) == nullptr);
+    CHECK(content_type_name(4) == nullptr);
 }
 
 // The slug is an ArenaNet internal identifier: two short base64-ish groups

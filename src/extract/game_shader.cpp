@@ -6,14 +6,18 @@
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/native/amat_texture_role.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <set>
 #include <span>
+#include <string_view>
 
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include "castlemist/core/packfile.h"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::extract {
 
@@ -71,14 +75,14 @@ constexpr int kEnvCubeSlot = 13;
 // 13), 34=light buffer (slot 14), 35=scene depth (slot 12), 37=shadow map (slot
 // 15). Below this the value is a direct index into the material's textures.
 constexpr uint32_t kGlobalRoleBase = castlemist::model::kAmatGlobalRoleBase;
-// Role 35, read off the 2271 pixel shaders that sample it in a 1500-model census:
-// most linearise it as SCENE DEPTH (`d * ScreenDims.w - ScreenDims.z`, then minus
-// the pixel's own depth -- the soft-particle fade of every blended effect), the
-// rest use it as a STIPPLE dither compared against `|fxclr.x - fxclr.w|`. Offline
-// nothing sits behind the model, so the honest stand-in is "very far": the soft
-// fade reads fully visible, and with fxclr = 1 the stipple test gives the same
-// answer for any non-negative texel. The old grey made `d*h - w` negative, which
-// faded Holographic Dawn's whole blade (AMAT 543769 ps 58) to alpha 0.
+// Role 35: most of the pixel shaders that sample it take it for the SCENE'S DEPTH
+// (`d * ScreenDims.w - ScreenDims.z`, near and far, then minus the pixel's own depth: the soft
+// edge of every blended effect), the rest for a STIPPLE's noise, compared with
+// `|fxclr.x - fxclr.w|` (shader_recipe.h reads_scene_depth tells them apart). The model views bind
+// the depth of what they drew; where nothing solid is drawn the stand-in is "very far": the
+// edge is fully visible, and with fxclr = 1 the stipple test gives the same answer for any texel
+// of 0 or more. The old grey made the depth negative, which faded Holographic Dawn's whole
+// blade (AMAT 543769 ps 58) to alpha 0.
 constexpr uint32_t kRoleSceneDepth = 35;
 
 // Traces a material's AMAT shader package (at baseId-1 of its filename texture),
@@ -124,6 +128,26 @@ static std::string decode_token(uint32_t token) {
     return out;
 }
 
+static bool tree_formula(const std::vector<uint8_t>& code) {
+    constexpr uint8_t kPace[4] = {0xCD, 0xCC, 0xFC, 0x3F};   // 1.975, the first of the four paces of its flutter
+    return std::search(code.begin(), code.end(), std::begin(kPace), std::end(kPace)) != code.end();
+}
+
+uint8_t plant_kind(const std::vector<uint8_t>& shader) {
+    static constexpr std::string_view kName = "VegPara";
+    if (std::search(shader.begin(), shader.end(), kName.begin(), kName.end()) == shader.end()) return 0;
+    return tree_formula(shader) ? 2 : 1;
+}
+
+uint8_t plant_kind(const std::vector<uint8_t>& code, const std::vector<GameShaderUniform>& uniforms) {
+    if (std::none_of(uniforms.begin(), uniforms.end(), [](const GameShaderUniform& u) { return u.name == "VegPara"; })) return 0;
+    return tree_formula(code) ? 2 : 1;
+}
+
+std::string constant_of_uniform(const std::string& uniform) {
+    return uniform == "VegPara" ? "grvegp" : castlemist::model::canonicalTokenName23(uniform);
+}
+
 // Bind MODL MatConstants -> shader cbuffer offsets BY NAME. Each MatConstant's
 // name (token32) is a base-23 GW2 Token that decodes to the bgfx uniform name;
 // match it to the shader's live uniform of that name and write the float4 at
@@ -133,7 +157,7 @@ static std::string decode_token(uint32_t token) {
 // simply skipped). Verified against the client Token::Decode (sub_140E3B360)
 // and the dat: MODL 143917 gloover/gloptrb/glofade/envcp/blint (and the sci-fi
 // material's slscale/holoclr/opacity/...) all resolve to real shader uniforms.
-// Compared through canonicalTokenName23: a `q`, `j` or `z` in a uniform name is
+// Compared through constant_of_uniform: a `q`, `j` or `z` in a uniform name is
 // the `v`, `k` or `x` its token decodes to (AMAT 543769's `stafreq` <- MODL
 // `stafrev`, AMAT 69856's `prjfall` <- MODL `prkfall`).
 void bind_material_constants(const std::vector<castlemist::model::MatConstant>& constants,
@@ -144,7 +168,7 @@ void bind_material_constants(const std::vector<castlemist::model::MatConstant>& 
         if (nm.empty()) continue;
         for (const auto& u : uniforms) {
             if (u.type == 0 || kEngineGlobalUniforms.count(u.name)) continue; // engine-filled
-            if (castlemist::model::canonicalTokenName23(u.name) != nm) continue;
+            if (constant_of_uniform(u.name) != nm) continue;
             GameConstOverride ov; ov.byteOff = u.byteOff;
             for (int k = 0; k < 4; ++k) ov.value[k] = c.value[k];
             out.push_back(ov);
@@ -180,6 +204,62 @@ void bind_constants_by_shader_tokens(const std::vector<castlemist::model::MatCon
         }
     }
 }
+
+namespace {
+/// One effect of @p set for @p m: its shaders, their constants and samplers into @p out. False when they do not parse.
+bool fill_shaders(const castlemist::model::AmatSet& set, const castlemist::model::Material& m, const std::function<int(uint32_t)>& get_tex,
+                  int vsIdx, int psIdx, int skinIdx, GameMaterial& out) {
+    if (vsIdx < 0 || psIdx < 0 || vsIdx >= (int)set.shaders.size() || psIdx >= (int)set.shaders.size()) return false;
+    parse_bgfx(set.shaders[vsIdx].dxbc, out.vsDXBC, out.vsUniforms, out.vsConstBuf);
+    parse_bgfx(set.shaders[psIdx].dxbc, out.psDXBC, out.psUniforms, out.psConstBuf);
+    if (out.vsDXBC.empty() || out.psDXBC.empty()) return false;
+
+    bind_material_constants(m.constants, out.vsUniforms, m.index, out.vsConsts);
+    bind_material_constants(m.constants, out.psUniforms, m.index, out.psConsts);
+    // The skinned feed's VS (variant 1), when the effect has one: optional, so a
+    // blob that does not parse only leaves it empty.
+    if (skinIdx >= 0 && skinIdx < (int)set.shaders.size()) {
+        parse_bgfx(set.shaders[skinIdx].dxbc, out.vsSkinDXBC, out.vsSkinUniforms, out.vsSkinConstBuf);
+        if (out.vsSkinDXBC.empty()) out.vsSkinUniforms.clear();
+        else bind_material_constants(m.constants, out.vsSkinUniforms, m.index, out.vsSkinConsts);
+    }
+
+    for (const auto& b : set.shaders[psIdx].samplers) {
+        if (std::getenv("GW2_MATDBG"))
+            std::fprintf(stderr, "    sampler slot=%u textureIndex=%u (material has %zu textures)\n",
+                         (unsigned)b.textureSlot, (unsigned)b.textureIndex, m.textures.size());
+        if (b.textureSlot >= 16) continue;
+        GameSamplerCPU s;
+        s.slot = static_cast<int>(b.textureSlot);
+        if (b.stateIndex < set.samplerStates.size()) s.wrap = static_cast<uint8_t>(set.samplerStates[b.stateIndex] & 0xF);
+        if (b.textureIndex >= kGlobalRoleBase) {
+            // Engine-global role we don't have offline. Match the known roles so
+            // each gets a sane stand-in (env cube grey / shadow map WHITE = fully
+            // lit / other globals mid-grey) instead of a flat-white blob.
+            s.engineRole = static_cast<int>(b.textureIndex);
+            if (castlemist::model::amatGlobalRole(b.textureIndex) == castlemist::model::AmatGlobalRole::EnvCube || b.textureSlot == kEnvCubeSlot) s.global = 2;      // env cubemap
+            else if (castlemist::model::amatGlobalRole(b.textureIndex) == castlemist::model::AmatGlobalRole::Shadow || b.textureSlot == 15) s.global = 3;           // shadow map -> white
+            else if (b.textureIndex == kRoleSceneDepth) s.global = 4;                    // scene depth -> far
+            else s.global = 1;                                                            // light buffer / other -> grey
+        } else if (b.textureIndex < m.textures.size()) {
+            uint32_t fid = m.textures[b.textureIndex].fileId;
+            const std::string role = castlemist::model::detokenizeName64(m.textures[b.textureIndex].token);
+            s.role = role.substr(0, role.find('_'));
+            if (fid == 0) s.atlas = role == "diffuse" ? 1 : role == "normal" ? 2 : 0;
+            s.glowMask = castlemist::model::is_empty_glow_mask(m.textures[b.textureIndex]);
+            s.fileId = fid;
+            s.gameTex = fid ? get_tex(fid) : -1;
+            if (s.gameTex < 0) s.global = 1; // texture failed to decode -> grey, not white
+        } else {
+            // A material-texture index that's out of range (material has fewer
+            // textures than the shader samples): grey stand-in, never white.
+            s.global = 1;
+        }
+        out.samplers.push_back(s);
+    }
+    return true;
+}
+} // namespace
 
 GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const castlemist::model::Material& m,
                                    const std::function<int(uint32_t)>& get_tex, bool effectHint, bool blended) {
@@ -217,6 +297,7 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     int vsIdx = set.vsIndex;
     int psIdx = set.psIndex;
     int skinIdx = set.skinVsIndex;
+    out.paintsNothing = set.paintsNothing;
     out.hasBlendedEffect = set.hasTrans;
     // The material editor's "blended effect": the AMAT's best blended colour
     // effect in place of its default, with that effect's own state.
@@ -247,50 +328,16 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     }
     if (vsIdx < 0 || psIdx < 0 || vsIdx >= (int)set.shaders.size() || psIdx >= (int)set.shaders.size()) return out;
 
-    parse_bgfx(set.shaders[vsIdx].dxbc, out.vsDXBC, out.vsUniforms, out.vsConstBuf);
-    parse_bgfx(set.shaders[psIdx].dxbc, out.psDXBC, out.psUniforms, out.psConstBuf);
-    if (out.vsDXBC.empty() || out.psDXBC.empty()) return out;
-
-    bind_material_constants(m.constants, out.vsUniforms, m.index, out.vsConsts);
-    bind_material_constants(m.constants, out.psUniforms, m.index, out.psConsts);
-    // The skinned feed's VS (variant 1), when the effect has one: optional, so a
-    // blob that does not parse only leaves it empty.
-    if (skinIdx >= 0 && skinIdx < (int)set.shaders.size()) {
-        parse_bgfx(set.shaders[skinIdx].dxbc, out.vsSkinDXBC, out.vsSkinUniforms, out.vsSkinConstBuf);
-        if (out.vsSkinDXBC.empty()) out.vsSkinUniforms.clear();
-        else bind_material_constants(m.constants, out.vsSkinUniforms, m.index, out.vsSkinConsts);
-    }
-
-    for (const auto& b : set.shaders[psIdx].samplers) {
-        if (std::getenv("GW2_MATDBG"))
-            std::fprintf(stderr, "    sampler slot=%u textureIndex=%u (material has %zu textures)\n",
-                         (unsigned)b.textureSlot, (unsigned)b.textureIndex, m.textures.size());
-        if (b.textureSlot >= 16) continue;
-        GameSamplerCPU s;
-        s.slot = static_cast<int>(b.textureSlot);
-        if (b.textureIndex >= kGlobalRoleBase) {
-            // Engine-global role we don't have offline. Match the known roles so
-            // each gets a sane stand-in (env cube grey / shadow map WHITE = fully
-            // lit / other globals mid-grey) instead of a flat-white blob.
-            s.engineRole = static_cast<int>(b.textureIndex);
-            if (castlemist::model::amatGlobalRole(b.textureIndex) == castlemist::model::AmatGlobalRole::EnvCube || b.textureSlot == kEnvCubeSlot) s.global = 2;      // env cubemap
-            else if (castlemist::model::amatGlobalRole(b.textureIndex) == castlemist::model::AmatGlobalRole::Shadow || b.textureSlot == 15) s.global = 3;           // shadow map -> white
-            else if (b.textureIndex == kRoleSceneDepth) s.global = 4;                    // scene depth -> far
-            else s.global = 1;                                                            // light buffer / other -> grey
-        } else if (b.textureIndex < m.textures.size()) {
-            uint32_t fid = m.textures[b.textureIndex].fileId;
-            const std::string role = castlemist::model::detokenizeName64(m.textures[b.textureIndex].token);
-            s.role = role.substr(0, role.find('_'));
-            if (fid == 0) s.atlas = role == "diffuse" ? 1 : role == "normal" ? 2 : 0;
-            s.fileId = fid;
-            s.gameTex = fid ? get_tex(fid) : -1;
-            if (s.gameTex < 0) s.global = 1; // texture failed to decode -> grey, not white
-        } else {
-            // A material-texture index that's out of range (material has fewer
-            // textures than the shader samples): grey stand-in, never white.
-            s.global = 1;
+    if (!fill_shaders(set, m, get_tex, vsIdx, psIdx, skinIdx, out)) return out;
+    if (set.normalPsIndex >= 0 && set.normalVsIndex >= 0) {
+        auto normal = std::make_shared<GameMaterial>();
+        normal->index = out.index;
+        normal->amatFile = out.amatFile;
+        normal->shaderPassFlags = set.normalPassFlags;
+        if (fill_shaders(set, m, get_tex, set.normalVsIndex, set.normalPsIndex, set.normalSkinVsIndex, *normal)) {
+            normal->ok = true;
+            out.normalPass = std::move(normal);
         }
-        out.samplers.push_back(s);
     }
     // The effect's own bgfx word IS the blend state -- no second-guessing, no gate.
     //
@@ -318,6 +365,9 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
                         set.shaders[size_t(set.psIndex)].hasTextureDiscard;
     out.colourTimesTwo = set.psIndex >= 0 && size_t(set.psIndex) < set.shaders.size() &&
                          castlemist::extract::shader_doubles_texture_times_colour(set.shaders[size_t(set.psIndex)].dxbc);
+    if (reads_scene_depth(out.psUniforms) &&
+        std::any_of(out.samplers.begin(), out.samplers.end(), [](const GameSamplerCPU& s) { return s.engineRole == int(kRoleSceneDepth); }))
+        out.softFade = shader_depth_fade(set.shaders[size_t(psIdx)].dxbc, out.psConsts);
     out.modelColorAll = castlemist::extract::placement_colours_all(set, set.vsIndex, set.psIndex);
     // Facts from the drawn shaders (shader_recipe.h). Additive: nothing above reads it,
     // and it can never fail the material (build_shader_recipe does not throw).
@@ -348,6 +398,14 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     } catch (...) {
         out.recipe.reset();
     }
+    if (out.recipe)
+        for (const RecipeSampler& r : out.recipe->samplers)
+            if (r.dim == "cube")
+                for (GameSamplerCPU& s : out.samplers)
+                    if (s.slot == r.slot) {
+                        s.isCube = true;
+                        s.cube = s.fileId ? read_material_cube(dat, s.fileId) : nullptr;
+                    }
     out.ok = true;
     return out;
 }
@@ -361,12 +419,8 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
 // pure read-only lookups: safe to call concurrently from many worker threads
 // against the *same* Gw2Dat, same as read_entry_bytes/decode_texture_by_fileid
 // already assume). Callers that loop over many unique models (map props, zone
-// models) MUST load the Gw2Dat once and pass it in here -- re-parsing the
-// whole MFT table (header + up to ~1M entries, each sorted twice) per model
-// was previously the actual cost of "loading peta 3d lambat": for a map with
-// 600 unique prop models, that meant re-doing a multi-hundred-thousand-entry
-// parse + two full sorts 600 times over, on top of running that redundant
-// work across several threads at once (see the string-path overload below,
+// models) load the Gw2Dat once and pass it in here: load_dat_file() looks at the file each
+// time, and reads its tables again when nobody else has them open (see the string-path overload,
 // kept only for the single-model preview path which has no shared Gw2Dat).
 
 } // namespace castlemist::extract

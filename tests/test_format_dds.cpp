@@ -356,3 +356,31 @@ CM_TEST(dds, texture_2d_rejects_a_cube_map) {
     put_at(b, 112, 0x0000FE00u);  // caps2: CUBEMAP | all faces
     CHECK_FALSE(castlemist::dds::parse_texture_2d(b.data(), b.size()).has_value());
 }
+
+// A cubemap as Direct3D takes it: each face with its whole chain, then the next face.
+CM_TEST(dds, cube_reads_six_faces_of_mips) {
+    const auto cube = [](size_t payload) {
+        auto b = make_dds("DXT1", 8, 8, 0, payload);
+        put_at(b, 28, 3u);            // 8, 4 and 2 texels: 32, 8 and 8 bytes
+        put_at(b, 112, 0x0000FE00u);  // caps2: CUBEMAP | all faces
+        return b;
+    };
+    auto b = cube(6 * 48);
+    const auto c = castlemist::dds::parse_cube(b.data(), b.size());
+    CHECK(c.has_value());
+    if (!c) return;
+    CHECK_EQ(c->dxgi_format, uint32_t(DXGI_FORMAT_BC1_UNORM));
+    CHECK(c->size == 8 && c->mip_count == 3 && c->levels.size() == 18);
+    CHECK(c->levels[0].offset == 128 && c->levels[0].row_pitch == 16);
+    CHECK(c->levels[2].offset == 128 + 40 && c->levels[2].width == 2 && c->levels[2].row_pitch == 8);
+    CHECK_EQ(c->levels[3].offset, size_t(128 + 48));
+    const auto refused = [](const std::vector<uint8_t>& d) { return !castlemist::dds::parse_cube(d.data(), d.size()); };
+    CHECK(refused(cube(6 * 48 - 1)));    // too short for its last level
+    put_at(b, 112, 0x00000600u);         // one face only
+    CHECK(refused(b));
+    put_at(b, 112, 0u);                  // flat
+    CHECK(refused(b));
+    b = cube(6 * 48);
+    put_at(b, 28, 5u);                   // more levels than 8 texels have
+    CHECK(refused(b));
+}

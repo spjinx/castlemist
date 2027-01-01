@@ -647,3 +647,32 @@ CM_TEST(gw2bgfx_bake, ingame_real_cloth_is_baked) {
     std::printf("    mean colour %.0f %.0f %.0f\n", c[0], c[1], c[2]);
     CHECK(c[0] + c[1] + c[2] > 30);
 }
+
+// Cloth is lit by its own normals: the model turned half round is lit as one that stays put whose
+// normals are turned. The skinned shaders unpack bytes, 2 * n - 1, so plain floats lean every one the same way.
+CM_TEST(gw2bgfx_bake, ingame_real_cloth_is_lit_by_its_normals) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    const ModelPreview m = load(dat, 3122017);
+    CHECK(!m.meshes.empty() && castlemist::extract::is_cloth_mesh(m.meshes.back()));
+    const uint32_t cloth = m.materials[m.meshes.back().materialIndex].index;
+    const auto lit = [&](const ModelPreview& of) {
+        ModelPreview copy = of;
+        const std::set<uint32_t> only{cloth};
+        CHECK(bv::bake_model_atlas(copy, kSize, &only, bv::BakeLight::Game));
+        return *baked(copy, cloth);
+    };
+    const ModelTextureCPU still = lit(m);
+    ModelPreview half = m;
+    for (GVertex& v : half.meshes.back().vertices)
+        for (float* n : {&v.nx, &v.ny, &v.tx, &v.ty, &v.bx, &v.by}) *n = -*n;   // up is the model's z
+    const ModelTextureCPU normals = lit(half);
+    bv::set_rig_turn(180, 0);
+    const ModelTextureCPU turned = lit(m);
+    bv::set_rig_turn(0, 0);
+    const double off = mean_difference(turned, normals), moved = mean_difference(turned, still);
+    std::printf("    turned model against turned normals %.2f, against the still one %.2f\n", off, moved);
+    CHECK(moved > 2.0);
+    CHECK(off < 0.25 * moved);
+}

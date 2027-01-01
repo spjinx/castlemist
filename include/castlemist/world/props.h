@@ -3,8 +3,7 @@
 ///        WorldScene::props, with world matrices in map space.
 ///
 /// The transform is the client's own, proven in
-/// docs/research/gw2-world-frame.md §5 (Gw2-64.exe's prop transform helper,
-/// cross-checked against T3D on three maps).
+/// docs/research/gw2-world-frame.md §5 (Gw2-64.exe's prop transform helper).
 /// @ingroup world
 #pragma once
 

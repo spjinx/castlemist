@@ -1,6 +1,7 @@
 #include <chrono>
 #include <thread>
 #include "castlemist/character/gw2_api.h"
+#include "castlemist/character/guild_emblem.h"
 #include "castlemist/character/key_source.h"
 
 #include <algorithm>
@@ -127,7 +128,14 @@ CharacterCore Gw2Api::character_core(const std::string& name) {
     c.gender = str(j, "gender");
     c.profession = str(j, "profession");
     c.level = j.value("level", 0);
+    c.guild_id = str(j, "guild");
     return c;
+}
+
+std::optional<GuildEmblem> Gw2Api::guild_emblem(const std::string& guild_id) {
+    if (!is_guild_id(guild_id)) return std::nullopt;
+    const HttpResponse r = http_.get(std::string(kApiBase) + "/v2/guild/" + guild_id, {});
+    return r.status == 200 ? emblem_from_guild(r.body) : std::nullopt;
 }
 
 std::vector<EquipmentTab> Gw2Api::equipment_tabs(const std::string& name) {

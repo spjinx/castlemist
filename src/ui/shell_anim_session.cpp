@@ -15,7 +15,10 @@
 /// the map is put aside and queued again when it is there (defer_until_map), so the
 /// worker stays free for the next click.
 
+#include "castlemist/extract/character_sound.h"
+#include "castlemist/native/gw2model.hpp"
 #include "castlemist/ui/shell_anim.h"
+#include "castlemist/ui/shell_anim_skill.h"
 
 #include <algorithm>
 #include <atomic>
@@ -459,11 +462,13 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
     }
 
     void finish_clip(uint64_t g, uint64_t p, ex::AnimClipLoad load, int index, std::string name,
-                     std::vector<ex::AnimEvent> extra) {
+                     std::vector<ex::AnimEvent> extra, std::shared_ptr<AnimSkill> skill = nullptr) {
         auto carrier = std::make_shared<ModelPreview>();
         if (host) carrier->joints = host->joints;  // the effect tracks bind to the host's joints
-        ex::set_preview_clips(*carrier, {load.clip});
-        if (carrier->animClips.empty()) {
+        std::vector<cm::AnimClip> clips = {load.clip};
+        for (const ex::AnimClipLoad& next : load.next) clips.push_back(next.clip);
+        ex::set_preview_clips(*carrier, clips);
+        if (carrier->animClips.size() != clips.size()) {
             std::string why = "The clip did not decode";
             if (!carrier->animClipErrors.empty()) why += ": " + carrier->animClipErrors.front().message;
             post(g, [p, self = this, why](AnimState& s) {
@@ -479,17 +484,48 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         if (host)
             for (const auto& j : host->joints) joints.push_back(j.name);
         const ex::AnimFit fit = ex::clip_fit(bones, joints);
-        std::vector<ex::AnimEvent> events = std::move(load.events);
-        if (host && load.clip.token)
-            if (const auto script = sound_script(host->soundScript)) {
-                std::vector<ex::AnimEvent> snd = ex::sound_events(*script, load.clip.token);
-                events.insert(events.end(), snd.begin(), snd.end());
+        // A race names no script itself: what it plays on, else the race's own file, else by the bones.
+        const ex::CharacterBody* body = ex::character_body(hostFile);
+        for (const uint32_t f : cur.fileIds)
+            if (!body) body = ex::character_body(f);
+        if (!body) body = ex::character_body_of_bones(joints);
+        const auto script = host ? sound_script(host->soundScript ? host->soundScript : body ? body->script : 0) : nullptr;
+        std::vector<ex::AnimEvent> events;
+        std::vector<float> parts;
+        float length = 0;
+        ex::SkillClip in_parts;
+        const auto add = [&](const std::vector<ex::AnimEvent>& more) {
+            for (ex::AnimEvent e : more) {
+                e.time += length;
+                events.push_back(std::move(e));
             }
+        };
+        for (size_t i = 0; i < clips.size(); ++i) {
+            const ex::AnimClipLoad& part = i ? load.next[i - 1] : load;
+            add(part.events);
+            if (script && part.clip.token) add(ex::sound_events(*script, part.clip.token));
+            const float seconds = carrier->animClips[i].duration;
+            (part.part == 0 ? in_parts.start : part.part == 1 ? in_parts.loop : in_parts.end) = seconds;
+            parts.push_back(seconds);
+            length += seconds;
+        }
+        if (script && load.part >= 0) {  // keyed on the whole name
+            length = 0;
+            add(ex::sound_events(*script, load.clip.token & 0x0FFFFFFFFFFFFFFFull));
+            for (float seconds : parts) length += seconds;
+        }
+        in_parts.length = length;
+        if (load.part < 0) in_parts.start = in_parts.loop = in_parts.end = 0;
+        if (clips.size() < 2) parts.clear();
+        if (skill) {
+            skill->clip_events = events;
+            skill->clip = in_parts;
+        }
         events.insert(events.end(), extra.begin(), extra.end());
         std::stable_sort(events.begin(), events.end(), [](const ex::AnimEvent& x, const ex::AnimEvent& y) { return x.time < y.time; });
         if (name.empty()) name = a.name;
-        post(g, [p, self = this, carrier, index, token = load.clip.token, file = load.clip.lodFileId, name, duration = a.duration,
-                 fit, events = std::move(events)](AnimState& s) {
+        post(g, [p, self = this, carrier, index, token = load.clip.token, file = load.clip.lodFileId, name, duration = length, parts = std::move(parts),
+                 fit, events = std::move(events), skill = std::move(skill)](AnimState& s) {
             if (self->play.load() != p) return;
             s.clip = carrier;
             s.clip_index = index;
@@ -497,8 +533,10 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             s.clip_file = file;
             s.clip_name = name;
             s.duration = duration;
+            s.parts = parts;
             s.fit = fit;
             s.events = events;
+            s.skill = skill;
             s.busy = false;
             s.error.clear();
             if (!s.blend_busy) done_looking(s);
@@ -513,6 +551,30 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             s.error = why;
             if (!s.blend_busy) done_looking(s);
         });
+    }
+
+    /// As fail_clip(), for a skill: its times still run, with the model in its rest pose.
+    void fail_skill(uint64_t g, uint64_t p, const SequencePlay& q, std::string why) {
+        const cm::AnimSequenceData* data =
+            q.machine < 0 ? sequence_data({castlemist::ripper::fill_stance(q.sequence, q.stance), q.sequence}, q.variant) : nullptr;
+        if (data && ex::sequence_length(*data) > 0) {
+            auto skill = std::make_shared<AnimSkill>();
+            skill->data = *data;
+            post(g, [p, self = this, skill, name = anim_sequence_label(q.sequence)](AnimState& s) {
+                if (self->play.load() != p) return;
+                s.clip.reset();
+                s.clip_index = -1;
+                s.clip_token = 0;
+                s.clip_file = 0;
+                s.clip_name = name;
+                s.duration = 0.0f;
+                s.parts.clear();
+                s.events.clear();
+                s.skill = skill;
+                ++s.clip_serial;
+            });
+        }
+        fail_clip(g, p, std::move(why));
     }
 
     void job_play_clip(uint64_t g, uint64_t p, int index) {
@@ -533,7 +595,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         if (!cur.file || index < 0 || static_cast<size_t>(index) >= cur.file->clips.size()) return;
         const ex::AnimClipInfo& info = cur.file->clips[static_cast<size_t>(index)];
         std::string err;
-        auto load = ex::fetch_anim_clip(*cur.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId}, &err);
+        auto load = ex::fetch_anim_clip(*cur.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId, true}, &err);
         if (stale(g) || play.load() != p) return;
         if (!load) {
             fail_clip(g, p, "Clip " + (info.name.empty() ? std::to_string(index + 1) : info.name) + ": " + err);
@@ -620,7 +682,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         if (!model && !graph.set.models.empty()) model = graph.set.models.front().modelFileId;
         const std::string what = anim_sequence_label(q.sequence);
         if (!model) {
-            fail_clip(g, p, "No model is bound to this machine. Pick one to play " + what + ".");
+            fail_skill(g, p, q, "No model is bound to this machine. Pick one to play " + what + ".");
             return;
         }
         const Dir* dir = directory(model);
@@ -630,7 +692,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             return;
         }
         Dir d = *dir;  // the cache may move while the clip loads
-        int idx = castlemist::ripper::find_clip(q.sequence, d.tokens, q.stance, q.loops);
+        int idx = castlemist::ripper::find_clip(q.sequence, d.tokens, q.stance, q.loops, graph.extras.fallbacks);
         // A sequence picked from the list (no machine) that the model on hand cannot
         // play, unless the user picked that model: a model bound to a machine that plays
         // it, else one of the file's models whose clips (the host map) include it.
@@ -638,7 +700,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             const auto try_model = [&](uint32_t other) {
                 const Dir* o = directory(other);
                 if (!o) return false;
-                const int at = castlemist::ripper::find_clip(q.sequence, o->tokens, q.stance, q.loops);
+                const int at = castlemist::ripper::find_clip(q.sequence, o->tokens, q.stance, q.loops, graph.extras.fallbacks);
                 if (at < 0) return false;
                 model = other;
                 d = *o;
@@ -669,7 +731,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
                     const uint32_t other = graph.set.models[k].modelFileId;
                     const auto it = hostMap->tokens.find(other);
                     if (other == model || it == hostMap->tokens.end() ||
-                        castlemist::ripper::find_clip(q.sequence, it->second, q.stance, q.loops) < 0)
+                        castlemist::ripper::find_clip(q.sequence, it->second, q.stance, q.loops, graph.extras.fallbacks) < 0)
                         continue;
                     if (++tried > kSequenceModelTries) break;
                     const bool hit = try_model(other);
@@ -682,28 +744,44 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         if (idx < 0) {
             // Still show the model, so the next pick has something to play on.
             show_graph_host(g, model, d, picked != 0, bound, stances);
-            fail_clip(g, p, "Model " + std::to_string(model) + " has no clip for " + what + " (stance " + std::string(1, q.stance) + ").");
+            fail_skill(g, p, q, "Model " + std::to_string(model) + " has no clip for " + what + " (stance " + std::string(1, q.stance) + ").");
             return;
         }
         const ex::AnimClipInfo& info = d.view->clips[static_cast<size_t>(idx)];
         std::string err;
-        auto load = ex::fetch_anim_clip(*d.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId}, &err);
+        ex::AnimClipRequest want{info.token, info.ownIndex, info.bankFileId, true};
+        // One part of a clip in parts that the file holds itself: a skill plays them all.
+        const uint64_t whole = info.token & 0x0FFFFFFFFFFFFFFFull;
+        for (const cm::AnimCompound& k : d.view->compounds)
+            if (whole != info.token && q.machine < 0 && k.token == whole) want = {whole, -1, 0, true};
+        auto load = ex::fetch_anim_clip(*d.bytes, *tpl, reader(), want, &err);
         if (stale(g) || play.load() != p) return;
         show_graph_host(g, model, d, picked != 0, bound, stances);
         if (stale(g) || play.load() != p) return;
         if (!load) {
-            fail_clip(g, p, "Clip " + info.name + ": " + err);
+            fail_skill(g, p, q, "Clip " + info.name + ": " + err);
             return;
         }
         // The sequence chunk's entry for this clip: by the clip's own name, then the
         // template with its stance filled in, then the template as it is.
-        finish_clip(g, p, std::move(*load), -1, info.name,
-                    sequence_extra({info.token & 0x0FFFFFFFFFFFFFFFull, castlemist::ripper::fill_stance(q.sequence, q.stance), q.sequence},
-                                   q.variant));
+        const std::vector<uint64_t> names = {info.token & 0x0FFFFFFFFFFFFFFFull, castlemist::ripper::fill_stance(q.sequence, q.stance),
+                                             q.sequence};
+        std::shared_ptr<AnimSkill> skill;
+        const cm::AnimSequenceData* data = q.machine < 0 ? sequence_data(names, q.variant) : nullptr;
+        if (data && ex::sequence_length(*data) > 0) {
+            skill = std::make_shared<AnimSkill>();
+            skill->data = *data;
+        }
+        finish_clip(g, p, std::move(*load), -1, info.name, sequence_extra(names, q.variant), std::move(skill));
     }
 
     /// What the graph's sequence chunk keys on a clip: the first of @p names it has.
     std::vector<ex::AnimEvent> sequence_extra(const std::vector<uint64_t>& names, int variant) {
+        const cm::AnimSequenceData* data = sequence_data(names, variant);
+        return data ? ex::sequence_events(*data) : std::vector<ex::AnimEvent>();
+    }
+    /// Variant @p variant (-1: the plain one) of the first of @p names the chunk has; null for none.
+    const cm::AnimSequenceData* sequence_data(const std::vector<uint64_t>& names, int variant) const {
         const ex::AnimGraphView& graph = *cur.graph;
         for (uint64_t n : names) {
             const auto it = graph.sequenceIndex.find(n);
@@ -717,9 +795,9 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
                 for (size_t i = 0; i < s.animationData.size(); ++i)
                     if (s.animationData[i].token == 0) { v = i; break; }
             }
-            return ex::sequence_events(s.animationData[v]);
+            return &s.animationData[v];
         }
-        return {};
+        return nullptr;
     }
 
     // ------------------------------------------------- the proposed blend tree --
@@ -867,7 +945,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         show_graph_host(g, model, d, false, {}, anim_stances(d.tokens));
         if (stale(g) || play.load() != p) return;
         std::string err;
-        auto load = ex::fetch_anim_clip(*d.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId}, &err);
+        auto load = ex::fetch_anim_clip(*d.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId, true}, &err);
         if (stale(g) || play.load() != p) return;
         if (!load) {
             fail_clip(g, p, "Clip " + name + ": " + err);
@@ -1100,7 +1178,9 @@ void AnimSession::clear_clip() {
     i.state.clip_file = 0;
     i.state.clip_name.clear();
     i.state.duration = 0.0f;
+    i.state.parts.clear();
     i.state.events.clear();
+    i.state.skill.reset();
     i.state.busy = false;
     ++i.state.clip_serial;
     ++i.state.serial;
@@ -1149,6 +1229,8 @@ void AnimSession::load_all_clips() {
             s.clip_name.clear();
             s.duration = 0.0f;
             s.events.clear();
+            s.parts.clear();
+            s.skill.reset();
             s.busy = false;
             s.status.clear();
             ++s.host_serial;

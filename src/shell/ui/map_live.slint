@@ -1,0 +1,61 @@
+// The row under the Map window's buttons while Follow me is on (castlemist/ui/shell_map_live.h):
+// what the view does with the character of the running game, and where that character is.
+
+import { Theme } from "theme.slint";
+import { ToolButton, ToolSep } from "viewer.slint";
+
+export component MapLiveRow inherits Rectangle {
+    in property <string> words;
+    in property <int> follow;     // 0 only show, 1 move along, 2 the player's camera
+    in property <string> open;    // the name of the map to open, "" for none
+    callback picked(int);
+    callback open-map;
+
+    height: 40px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        Text {
+            text: "Follow me";
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            width: choices.preferred-width;
+            height: 28px;
+            choices := HorizontalLayout {
+                for label[k] in ["Only show me", "Move along", "My camera"] : ToolButton {
+                    text: label;
+                    checked: root.follow == k;
+                    tip: k == 0 ? "Your place is drawn, and the view stays" : k == 1 ? "The view goes where you go" : "The view shows what your camera in the game shows";
+                    clicked => { root.picked(k); }
+                }
+            }
+        }
+        ToolSep { }
+        Text {
+            horizontal-stretch: 1;
+            text: root.words;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.open != "" : ToolButton {
+            text: "Open " + root.open;
+            tip: "Show the map your character is on";
+            clicked => { root.open-map(); }
+        }
+    }
+}

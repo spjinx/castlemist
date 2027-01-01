@@ -3,6 +3,10 @@
 ///        index, a voice bank, one sound and a sound script, each as one view.
 
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/sound_code.h"
+
+#include "castlemist/extract/echo_settings.h"
+#include "castlemist/extract/sound_mixes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -90,7 +94,7 @@ ScriptParam param_of(const cm::SoundParam& p) {
     return out;
 }
 
-/// A value with its name: `proven` values were read off the tool beside this stored number.
+/// A value with its name: `proven` values were read in the game program or off the tool beside this stored number.
 ScriptEnum enum_of(int v, std::initializer_list<std::pair<int, const char*>> proven,
                    std::initializer_list<std::pair<int, const char*>> guessed) {
     ScriptEnum e;
@@ -364,32 +368,29 @@ bool script_token_is_name(uint64_t token) {
     return letters >= 2;
 }
 
-// The names below: docs/research/gw2-sound-scripts.md, "Proven and guessed". Proven = the tool's
-// screenshot shows the label for a sound whose shipped script (84846) stores that value.
-// Every other name is a GUESS and comes back with `guess` set.
-// Loop mode 0 is a guess too: the tool's picture of "sails" says "Looping", its shipped
-// script stores 0 (the same script's "fabric" stores 0 and says "No Looping"). 1 is proven by
-// count: 97% of the sounds named "loop" store it, 23% of all (gw2-proofs.md 2.11).
-ScriptEnum script_loop_mode(int v) { return enum_of(v, {{1, "Looping"}}, {{0, "No looping"}}); }
+// The names below: docs/research/gw2-sound-scripts.md, "Proven and guessed": what each value does was
+// read in the game program (gw2-proofs-sound.md), or ArenaNet's tool shows the label beside it.
+ScriptEnum script_loop_mode(int v) { return enum_of(v, {{0, "No looping"}, {1, "Looping"}}, {}); }
 
 ScriptEnum script_position_mode(int v) {
-    // 1: 8 sounds, all of category "ui". 2: 5,242 sounds, 98% "ambient", with an offset range.
-    return enum_of(v, {{0, "World relative"}}, {{1, "Listener relative"}, {2, "Random spot nearby"}});
+    return enum_of(v, {{0, "World relative"}, {1, "Listener relative"}, {2, "Random spot around the listener"}}, {});
 }
 
 ScriptEnum script_channel_priority(int v) {
-    return enum_of(v, {{2, "Normal priority"}}, {{0, "Lowest priority"}, {1, "Low priority"}, {3, "High priority"}, {4, "Highest priority"}});
+    return enum_of(v, {{0, "Lowest priority"}, {1, "Low priority"}, {2, "Normal priority"}, {3, "High priority"}, {4, "Highest priority"}}, {});
 }
 
 ScriptEnum script_param_type(int v) { return enum_of(v, {{0, "Simple"}, {1, "Randomized"}, {2, "Envelope"}}, {}); }
 
 ScriptEnum script_envelope_input(int v) {
-    // 3 and 4 always come with a named value (3: localplayer, smoothspeed, speed; 4: timeofday,
-    // uwdepth, intensity). 0, 2 and 5 have no name here.
-    return enum_of(v, {{1, "Target distance"}}, {{3, "Named value"}, {4, "Named value (global)"}});
+    // 2: 0 straight ahead of the camera, 90 beside it, 180 behind it. 3 and 4 come with the name of the
+    // value (3: localplayer, smoothspeed, speed; 4: timeofday, uwdepth, intensity). 5 has no name here.
+    return enum_of(v, {{0, "Time since the start"}, {1, "Target distance"}, {2, "Angle to the camera"}, {3, "Named value of the script"}, {4, "Named value of the game"}}, {});
 }
 
-ScriptEnum script_bias(int v) { return enum_of(v, {}, {}); }
+ScriptEnum script_bias(int v) {
+    return enum_of(v, {{0, "Even"}, {1, "Mostly low"}, {2, "Mostly near the middle"}, {3, "Mostly high"}, {4, "Mostly near both ends"}}, {});
+}
 
 SoundScriptView read_sound_script(const std::vector<uint8_t>& bytes, const nlohmann::json& tpl) {
     SoundScriptView out;
@@ -434,6 +435,11 @@ SoundScriptView read_sound_script(const std::vector<uint8_t>& bytes, const nlohm
     out.fields = fields_of(details.fields);
     out.audioSettings = details.audioSettings;
     out.settings = fields_of(details.settings);
+    out.reverbOverride = script.reverbOverride;
+    if (out.audioSettings) {
+        if (auto echo = std::make_shared<EchoSettings>(read_echo_settings(bytes, tpl)); echo->ok) out.echo = std::move(echo);
+        if (auto mixes = std::make_shared<SoundMixes>(read_sound_mixes(bytes, tpl)); !mixes->empty()) out.mixes = std::move(mixes);
+    }
 
     std::unordered_map<uint64_t, int> soundByName, handlerByName;
     for (size_t i = 0; i < script.sounds.size(); ++i) {
@@ -485,40 +491,14 @@ SoundScriptView read_sound_script(const std::vector<uint8_t>& bytes, const nlohm
         out.sounds.push_back(std::move(s));
     }
 
-    // Which handler last listed each sound: one pass over each handler's code.
-    std::vector<size_t> listedBy(script.sounds.size(), SIZE_MAX);
     for (size_t i = 0; i < links.handlerCode.size(); ++i) {
         ScriptHandler h;
         h.name = links.handlerCode[i].first;
         h.label = script_token_label(h.name);
         h.code = links.handlerCode[i].second;
         if (i < details.handlerFlags.size()) h.flags = details.handlerFlags[i];
-        // Token literals: the byte pair 04 02, then the token (see the file comment; UNPROVEN).
-        for (size_t p = 0; p + 10 <= h.code.size(); ++p) {
-            if (h.code[p] != 0x04 || h.code[p + 1] != 0x02) continue;
-            uint64_t tok = 0;
-            std::memcpy(&tok, h.code.data() + p + 2, 8);
-            auto it = soundByName.find(tok);
-            if (it == soundByName.end() || listedBy[static_cast<size_t>(it->second)] == i) continue;
-            listedBy[static_cast<size_t>(it->second)] = i;
-            h.sounds.push_back(it->second);
-        }
-        // Two literals joined: 04 02 A, 04 02 B, 06 names the sound A + B ("l" + "footlgsnd").
-        // 50,845 such pairs name a sound of their own script (scan of 2026-12-22). UNPROVEN.
-        for (size_t p = 0; p + 21 <= h.code.size(); ++p) {
-            if (h.code[p] != 0x04 || h.code[p + 1] != 0x02 || h.code[p + 10] != 0x04 || h.code[p + 11] != 0x02 || h.code[p + 20] != 0x06) continue;
-            uint64_t a = 0, b = 0;
-            std::memcpy(&a, h.code.data() + p + 2, 8);
-            std::memcpy(&b, h.code.data() + p + 12, 8);
-            // Letters only on both sides ("l" is one letter: no script_token_is_name here).
-            const std::string joined = script_token_label(a) + script_token_label(b);
-            if (!a || !b || joined.size() > 12 ||
-                !std::all_of(joined.begin(), joined.end(), [](char ch) { return ch >= 'a' && ch <= 'z'; })) continue;
-            auto it = soundByName.find(cm::tokenizeBoneName(joined));
-            if (it == soundByName.end() || listedBy[static_cast<size_t>(it->second)] == i) continue;
-            listedBy[static_cast<size_t>(it->second)] = i;
-            h.sounds.push_back(it->second);
-        }
+        for (const uint64_t word : sound_code_words(decode_sound_code(h.code)))
+            if (const auto it = soundByName.find(word); it != soundByName.end()) h.sounds.push_back(it->second);
         if (h.name) handlerByName.emplace(h.name, static_cast<int>(i));
         out.handlers.push_back(std::move(h));
     }
@@ -616,10 +596,18 @@ std::vector<ScriptReference> script_shared_refs(const SoundScriptView& script) {
 }
 
 std::vector<SharedSoundScript> read_shared_scripts(const SoundScriptView& own, const std::vector<uint8_t>& ownBytes,
-                                                   const std::function<std::vector<uint8_t>(uint32_t)>& read, const nlohmann::json& tpl) {
+                                                   const std::function<std::vector<uint8_t>(uint32_t)>& read, const nlohmann::json& tpl,
+                                                   bool all) {
     std::vector<SharedSoundScript> out;
-    std::vector<ScriptReference> next = script_shared_refs(own);
+    const auto refs = [&](const SoundScriptView& v) { return all ? v.references : script_shared_refs(v); };
+    std::vector<ScriptReference> next = refs(own);
     for (size_t i = 0; i < next.size(); ++i) {   // grows as it goes; a file is asked for once
+        if (all && (i >= kUsedScriptsMost || !next[i].fileId ||
+                    std::any_of(next.begin(), next.begin() + static_cast<std::ptrdiff_t>(i),
+                                [&](const ScriptReference& o) { return o.fileId == next[i].fileId; }))) {
+            if (i >= kUsedScriptsMost) break;
+            continue;
+        }
         try {
             SharedSoundScript s;
             s.from = next[i];
@@ -630,7 +618,7 @@ std::vector<SharedSoundScript> read_shared_scripts(const SoundScriptView& own, c
                 continue;
             s.view = read_sound_script(s.bytes, tpl);
             if (!s.view.ok) continue;
-            for (ScriptReference& r : script_shared_refs(s.view))
+            for (ScriptReference& r : refs(s.view))
                 if (std::none_of(next.begin(), next.end(), [&](const ScriptReference& o) { return o.fileId == r.fileId; }))
                     next.push_back(std::move(r));
             out.push_back(std::move(s));
@@ -770,36 +758,28 @@ ScriptFootsteps script_footsteps(const std::vector<std::string>& soundNames) {
 }
 
 void script_terrain_lines(const std::vector<uint8_t>& code, std::vector<ScriptTerrain>& out) {
-    // The pattern, as the handlers "hfootlg" / "hfootsm" hold it 367 times over (the
-    // opcodes are inferred, see the research note):
-    //   01 nn  04 02 <terrain>  0b          load local, push word, equals
-    //   [0e ...]                            or, between several such compares
-    //   0f xx xx  04 02 <ground>  02 nn 05  jump if false; push word, store local
-    const uint8_t* c = code.data();
-    const size_t n = code.size();
-    std::vector<uint64_t> pending;
-    size_t p = 0;
-    auto token_at = [&](size_t at) {
-        uint64_t t = 0;
-        std::memcpy(&t, c + at, 8);
-        return t;
+    // As "hfootlg" and "hfootsm" have it: "if the terrain is this word (or that one ...), the
+    // ground is this". What the terrain is compared with waits in `pending` until the word
+    // that is stored in its place.
+    using Op = SoundOp;
+    const std::vector<SoundCodeOp> ops = decode_sound_code(code).ops;
+    auto is = [&](size_t i, std::initializer_list<Op> row) {
+        for (const Op op : row)
+            if (i >= ops.size() || ops[i++].op != op) return false;
+        return true;
     };
-    while (p < n) {
-        // a compare with a word
-        if (p + 13 <= n && c[p] == 0x01 && c[p + 2] == 0x04 && c[p + 3] == 0x02 && c[p + 12] == 0x0b) {
-            if (pending.size() < 16) pending.push_back(token_at(p + 4));
-            p += 13;
-            while (p < n && c[p] == 0x0e) ++p;
+    std::vector<uint64_t> pending;
+    for (size_t i = 0; i < ops.size();) {
+        const bool compared = is(i, {Op::Load, Op::PushWord, Op::Equal});
+        // a compare with a number, inside the same chain, picks nothing itself
+        if (compared || (!pending.empty() && is(i, {Op::Load, Op::PushNumber, Op::Equal}))) {
+            if (compared && pending.size() < 16) pending.push_back(ops[i + 1].word);
+            i += 3;
+            while (is(i, {Op::Or})) ++i;
             continue;
         }
-        // a compare with a number, inside the same chain
-        if (!pending.empty() && p + 9 <= n && c[p] == 0x01 && c[p + 2] == 0x03 && c[p + 3] == 0x01 && c[p + 8] == 0x0b) {
-            p += 9;
-            while (p < n && c[p] == 0x0e) ++p;
-            continue;
-        }
-        if (!pending.empty() && p + 16 <= n && c[p] == 0x0f && c[p + 3] == 0x04 && c[p + 4] == 0x02 && c[p + 13] == 0x02 && c[p + 15] == 0x05) {
-            const uint64_t g = token_at(p + 5);
+        if (!pending.empty() && is(i, {Op::JumpIfNot, Op::PushWord, Op::Store, Op::Pop})) {
+            const uint64_t g = ops[i + 1].word;
             const std::string ground = script_token_label(g);
             if (script_token_is_name(g) && is_ground(ground)) {
                 for (uint64_t t : pending) {
@@ -809,12 +789,10 @@ void script_terrain_lines(const std::vector<uint8_t>& code, std::vector<ScriptTe
                     if (!have && out.size() < 64) out.push_back({terrain, ground});
                 }
             }
-            pending.clear();
-            p += 16;
-            continue;
+            i += 3;
         }
         pending.clear();
-        ++p;
+        ++i;
     }
 }
 

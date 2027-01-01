@@ -1,11 +1,13 @@
 /// @file
-/// @brief The shell's material viewer (shell_material.h): the AmatView global's data
+/// @brief The shell's shader viewer (shell_material.h): the AmatView global's data
 ///        and callbacks, and the disassembly slot of the text viewer.
 
 #include "shell_material.h"
 
 #include "shell_app.h"
+#include "shell_material_list.h"
 #include "shell_pane_viewers.h"
+#include "shown_text.h"
 #include "text_view.h"
 
 #include "castlemist/format/struct_template.h"
@@ -24,7 +26,7 @@ namespace {
 using std::chrono::milliseconds;
 namespace ex = castlemist::extract;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::wstring wide(const std::string& s) {
@@ -42,7 +44,7 @@ std::string count_label(size_t shown, size_t all) {
         for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(static_cast<size_t>(i), ",");
         return s;
     };
-    const char* word = all == 1 ? " SHADER" : " SHADERS";
+    const char* word = all == 1 ? " PROGRAM" : " PROGRAMS";
     return shown == all ? th(all) + word : th(shown) + " OF " + th(all) + word;
 }
 
@@ -130,6 +132,16 @@ void MaterialViewer::wire() {
         if (!s || !s->models || row < 0 || static_cast<size_t>(row) >= s->models->size()) return;
         app_.open_base((*s->models)[static_cast<size_t>(row)].base_id);
     });
+    v.on_show_materials([this] {
+        slint::invoke_from_event_loop([this, alive = std::weak_ptr<bool>(alive_)] {
+            if (!alive.expired() && state() && app_.material_list) app_.material_list->show_shader(state()->base);
+        });
+    });
+    v.on_open_borrowed([this] {
+        slint::invoke_from_event_loop([this, alive = std::weak_ptr<bool>(alive_)] {
+            if (!alive.expired()) open_borrowed();
+        });
+    });
     v.on_overview([this] { show_overview(); });
     v.on_shader_clicked([this](int row) {
         rest_.stop();
@@ -216,6 +228,13 @@ void MaterialViewer::sync() {
         models_seen_ = s.models;
         v.set_models(std::make_shared<ModelList>(s.models));
     }
+    // The picture is of one material that uses the shader: say whose textures those are.
+    const cm::MaterialModels* on = s.models && s.preview_row >= 0 && static_cast<size_t>(s.preview_row) < s.models->size() ? s.models.get() : nullptr;
+    v.set_has_materials(s.materials && *s.materials);
+    v.set_borrowed(ss(on && s.picture_slot >= 0 && s.picture.pixels.valid() && app_.material_list
+                          ? "Shown in the material on " + app_.material_list->list().model_label((*on)[static_cast<size_t>(s.preview_row)].base_id,
+                                                                                                (*on)[static_cast<size_t>(s.preview_row)].file_id)
+                          : std::string()));
     const auto rejection = s.base && !s.models ? cm::material_index_error() : std::string{};
     v.set_usage(ss(rejection.empty() ? s.usage : rejection));
     // A thumbnail arriving while a shader is open must leave the shader alone.
@@ -312,7 +331,7 @@ void MaterialViewer::show_overview() {
     v.set_shader_facts("");
     v.set_listing_note("");
     note_timer_.stop();
-    if (text_slot_ >= 0 && app_.pane_viewers) app_.pane_viewers->texts().clear(text_slot_, "Pick a shader.");
+    if (text_slot_ >= 0 && app_.pane_viewers) app_.pane_viewers->texts().clear(text_slot_, "Pick a program.");
 }
 
 void MaterialViewer::click_row(int row) {
@@ -349,6 +368,13 @@ void MaterialViewer::set_filter(const std::string& text) {
     rows_ = s && s->doc ? cm::material_shader_filter(*s->doc, filter_) : std::vector<int>{};
     app_.ui->global<AmatView>().set_list_scroll_y(0);
     rebuild_list();
+}
+
+void MaterialViewer::open_borrowed() {
+    const cm::MaterialState* s = state();
+    if (!s || !s->models || s->preview_row < 0 || static_cast<size_t>(s->preview_row) >= s->models->size() || s->picture_slot < 0) return;
+    if (app_.material_list)
+        app_.material_list->open_slot((*s->models)[static_cast<size_t>(s->preview_row)].base_id, static_cast<uint32_t>(s->picture_slot));
 }
 
 void MaterialViewer::set_shape(cm::MaterialShape shape) {

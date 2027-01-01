@@ -164,7 +164,7 @@ std::string layered_source(std::string s) {
         if (at == std::string::npos) { ok = false; return; }
         s.replace(at, find.size(), with);
     };
-    const std::string uv1 = "float2 uv1 : TEXCOORD5;", uv = "float2 uv  : TEXCOORD2;", set = "o.uv   = (",
+    const std::string uv1 = "float2 uv1 : TEXCOORD5;", uv = "float2 uv  : TEXCOORD2;", set = "o.uv   = MoveUv(",
                       ps = "float4 PSMain(", sample = "tDiffuse.Sample(sWrap, i.uv);";
     put(uv1, uv1 + "\n    float4 uv23: TEXCOORD6;");
     put(uv, uv + "\n    float4 luv01 : LAYERUV0;\n    float4 luv23 : LAYERUV1;");

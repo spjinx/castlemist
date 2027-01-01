@@ -26,7 +26,7 @@
 #include "long_path.h"
 
 #include "castlemist/exportgltf/world_lods.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <filesystem>
 #include <fstream>

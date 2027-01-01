@@ -28,6 +28,10 @@ using System.Linq;
 namespace Castlemist
 {
     public enum TerrainMode { Mesh, UnityTerrain }
+    /// Whose shader the map's Unity Terrain tiles use (WorldTools).
+    public enum GroundMode { Castlemist, MicroSplat }
+    /// Whose shader the map's water uses (MochieWater).
+    public enum WaterMode { Castlemist, Mochie }
     public enum FoliageMode { Off, ColliderTrees, Trees, All }
     /// The model materials' shaders: Poiyomi Pro / Toon (PoiyomiMaterials), or castlemist's own
     /// Castlemist/GW2 and Castlemist/GW2 Particle (CastlemistMaterials, tools/unity/Castlemist/Shaders).
@@ -37,6 +41,12 @@ namespace Castlemist
     public sealed class ImportOptions
     {
         public TerrainMode terrain = TerrainMode.Mesh;
+        /// Whose shader a Unity Terrain gets; MicroSplat only counts when the project has it (WorldTools).
+        public GroundMode ground = GroundMode.Castlemist;
+        /// Whose shader the water gets; Mochie only counts when the project has it (MochieWater).
+        public WaterMode water = WaterMode.Castlemist;
+        /// RED_SIM's rain, snow and fog over the map, when the project has them (RedSimWeather).
+        public bool weather;
         public FoliageMode foliage = FoliageMode.All;
         /// Density 0..1 (D9); Distance x0.1..2, multiplying every fadeFar the importer uses
         /// (on top of the manifest's fadeQualityScale, ruling S5).
@@ -178,7 +188,21 @@ namespace Castlemist
         {
             if (s == "mesh") return TerrainMode.Mesh;
             if (s == "terrain") return TerrainMode.UnityTerrain;
-            throw new ArgumentException("terrain must be mesh or terrain, not '" + s + "'");
+            throw new ArgumentException("terrain must be mesh, terrain or microsplat, not '" + s + "'");
+        }
+
+        /// A terrain choice with its ground: mesh, terrain, or microsplat (a Unity Terrain on MicroSplat).
+        public void SetTerrain(string s)
+        {
+            ground = s == "microsplat" ? GroundMode.MicroSplat : GroundMode.Castlemist;
+            terrain = s == "microsplat" ? TerrainMode.UnityTerrain : ParseTerrain(s);
+        }
+
+        public static WaterMode ParseWater(string s)
+        {
+            if (s == "castlemist") return WaterMode.Castlemist;
+            if (s == "mochie") return WaterMode.Mochie;
+            throw new ArgumentException("water must be castlemist or mochie, not '" + s + "'");
         }
 
         public static FoliageMode ParseFoliage(string s)
@@ -200,6 +224,9 @@ namespace Castlemist
                    (shader == ShaderMode.Poiyomi ? "" : " shader=" + Name(shader)) +   // Poiyomi: the line as before
                    (SkipModelIds().Count == 0 ? "" : " skip=" + string.Join(",", SkipModelIds().OrderBy(x => x))) +
                    (EnvNames.All(Env) ? "" : " noEnv=" + string.Join(",", EnvNames.Where(e => !Env(e)))) +   // all on: the line as before
+                   (ground == GroundMode.Castlemist ? "" : " ground=microsplat") +
+                   (water == WaterMode.Castlemist ? "" : " water=mochie") +
+                   (weather ? " weather=redsim" : "") +
                    (propSounds ? "" : " propSounds=off");
         }
     }

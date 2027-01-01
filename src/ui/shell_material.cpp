@@ -81,7 +81,7 @@ std::string texture_label(const ex::AmatView& doc, uint32_t textureIndex) {
 std::string material_summary(const ex::AmatView& doc) {
     std::string s = doc.bgfx_version >= 0 ? "BGFX v" + std::to_string(doc.bgfx_version) : "no BGFX chunk";
     s += kDot + plural(doc.techniques.size(), "technique", "techniques");
-    s += kDot + plural(doc.shaders.size(), "shader", "shaders");
+    s += kDot + plural(doc.shaders.size(), "program", "programs");
     s += kDot + plural(doc.sampler_states.size(), "sampler", "samplers");
     return s;
 }
@@ -99,7 +99,7 @@ std::vector<MaterialFact> material_facts(const ex::AmatView& doc) {
     }
     std::string stages = thousands(doc.vertex_shaders) + " vertex, " + thousands(doc.pixel_shaders) + " pixel";
     if (doc.unknown_shaders) stages += ", " + thousands(doc.unknown_shaders) + " unknown";
-    out.push_back({"Shaders", std::move(stages)});
+    out.push_back({"Programs", std::move(stages)});
     out.push_back({"Effects", thousands(static_cast<uint64_t>(doc.effects))});
     if (!doc.sampler_states.empty()) {
         std::string s;
@@ -236,7 +236,7 @@ std::vector<int> material_shader_filter(const ex::AmatView& doc, const std::stri
 
 std::string material_shader_title(const ex::AmatView& doc, int index) {
     if (!valid(doc, index)) return {};
-    return "Shader #" + std::to_string(index);
+    return "Program #" + std::to_string(index);
 }
 
 std::string material_shader_facts(const ex::AmatView& doc, int index) {
@@ -269,7 +269,7 @@ std::vector<MaterialInfoRow> material_shader_left(const ex::AmatView& doc, int i
         }
     }
     if (!s.constant_names.empty()) {
-        out.push_back({MaterialInfoKind::Heading, "Material constants", thousands(s.constant_names.size()), ""});
+        out.push_back({MaterialInfoKind::Heading, "Settings from the material", thousands(s.constant_names.size()), ""});
         for (size_t i = 0; i < s.constant_names.size(); ++i)
             out.push_back({MaterialInfoKind::Row, s.constant_names[i].empty() ? "(empty token)" : s.constant_names[i],
                            "token", "#" + std::to_string(i)});
@@ -418,7 +418,8 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         bool refresh = false;
         int row = -1;
         bool automatic = false;
-        bool bare = false;   // no model uses the material: its shader alone
+        bool bare = false;   // no model uses it: the shader alone
+        std::shared_ptr<const MaterialModels> known;   // read(): the models, no need to ask
     };
     std::mutex m;
     std::condition_variable cv;
@@ -460,6 +461,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         state.preview_note.clear();
         state.shader.reset();
         state.shading = false;
+        state.picture_slot = -1;
         drawn = {};
     }
 
@@ -485,10 +487,11 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         else if (state.has_models)
             p.note = state.shown == MaterialShape::Model || !state.preview.valid()
                          ? state.preview_note
-                         : "This model has no color texture for this material.";
-        else if (state.shader) p.note = "This material cannot be drawn without a model.";
-        else if (state.models) p.note = "No model uses this material, so there are no textures to preview it with.";
-        else if (state.doc) p.note = "The preview needs a model that uses this material.";
+                         : env.of_material ? "This material has no color texture."
+                                           : "The material on this model has no color texture.";
+        else if (state.shader) p.note = "This shader cannot be drawn without a model.";
+        else if (state.models) p.note = "No model uses this shader, so there are no textures to show it with.";
+        else if (state.doc) p.note = "The picture needs a model that uses this shader.";
         state.picture = std::move(p);
     }
 
@@ -513,6 +516,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         }
         if (!state.doc) return;
         state.models.reset();
+        state.materials.reset();
         state.usage = "Looking up models...";
         state.preview_row = -1;
         state.previewing = false;
@@ -598,6 +602,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                 std::erase_if(model->meshes, [&](const ModelMeshCPU& mesh) {
                     if (mesh.materialIndex >= model->materials.size() ||
                         mesh.indices.size() < 3 || mesh.vertices.empty()) return true;
+                    if (use.slot >= 0) return model->materials[mesh.materialIndex].index != static_cast<uint32_t>(use.slot);
                     const auto id = model->materials[mesh.materialIndex].materialFile;
                     return id != use.material_file_id &&
                            std::ranges::find(use.other_material_ids, id) == use.other_material_ids.end();
@@ -632,7 +637,8 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         }
         if (!env.post || gen != job.gen) return;
         const bool shading = shown && (env.shader || job.source);
-        env.post([self = weak_from_this(), g = job.gen, pixels, sphere, cube, flat, selected, shading] {
+        env.post([self = weak_from_this(), g = job.gen, pixels, sphere, cube, flat, selected, shading,
+                  slot = shown ? static_cast<int>(shown_index) : -1] {
             auto s = self.lock();
             if (!s || s->dead || g != s->gen) return;
             s->state.previewing = false;
@@ -642,7 +648,8 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
             s->state.flat = flat;
             s->state.shading = shading;
             s->state.preview_row = selected;
-            s->state.preview_note = pixels.valid() ? "" : "No visible mesh for this material.";
+            s->state.picture_slot = slot;
+            s->state.preview_note = pixels.valid() ? "" : s->env.of_material ? "No visible part wears this material." : "No visible part uses this shader.";
             s->changed();
         });
         if (shading) load_shader(job, (*job.models)[static_cast<size_t>(selected)].file_id, shown_index, shown.get());
@@ -672,14 +679,15 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
 
     void read(const Job& job) {
         std::shared_ptr<const ex::AmatView> doc;
-        std::shared_ptr<const MaterialModels> models;
+        std::shared_ptr<const MaterialModels> models = job.known;
+        std::optional<size_t> materials;
         std::string why, lookup_error;
         if (!job.refresh && job.gen == gen.load()) {
             try {
                 const std::shared_ptr<const nlohmann::json> tpl = env.tpl ? env.tpl() : nullptr;
                 if (job.gen != gen.load()) {
                     // Superseded or shutting down while the template loaded: skip the read.
-                } else if (!tpl) why = "No struct template is loaded, so the material file cannot be read.";
+                } else if (!tpl) why = "No struct template is loaded, so the shader file cannot be read.";
                 else if (!job.bytes) why = "The entry has no bytes.";
                 else {
                     auto d = std::make_shared<ex::AmatView>(ex::read_material(*job.bytes, *tpl));
@@ -690,8 +698,11 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                 why = e.what();
             }
         }
-        if ((doc || job.refresh) && job.base && gen == job.gen && (env.models || job.source)) {
+        if (!models && (doc || job.refresh) && job.base && gen == job.gen && (env.models || job.source)) {
             try {
+                size_t n = 0;
+                if (env.materials) materials = env.materials(job.base);
+                else if (!env.models && db::count_materials(n, job.base) == db::MaterialsAnswer::Ok) materials = n;
                 auto rows = env.models ? env.models(job.base) : db::material_models(job.base, &lookup_error);
                 if (rows) models = std::make_shared<const MaterialModels>(std::move(*rows));
             } catch (const std::exception& e) {
@@ -701,7 +712,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         const std::weak_ptr<Impl> self = weak_from_this();
         const uint64_t g = job.gen;
         if (env.post) {
-            env.post([self, g, doc, why, models, lookup_error, refresh = job.refresh] {
+            env.post([self, g, doc, why, models, materials, lookup_error, refresh = job.refresh] {
                 auto s = self.lock();
                 if (!s || s->dead || g != s->gen.load()) return;
                 if (!refresh) {
@@ -716,10 +727,12 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                     }
                 }
                 s->state.models = models;
-                if (models) s->state.usage = "Used by " + plural(models->size(), "model", "models");
+                s->state.materials = materials;
+                const std::string on = models ? plural(models->size(), "model", "models") : std::string();
+                if (models) s->state.usage = "Used by " + (materials ? plural(*materials, "material", "materials") + " on " + on : on);
                 else if (!lookup_error.empty()) s->state.usage = lookup_error;
-                else if (s->state.base) s->state.usage = "Build index to see models using this material.";
-                else s->state.usage = "Open this material in Gw2.dat to see its models.";
+                else if (s->state.base) s->state.usage = "To see the materials and models that use this shader, choose File > Update the Index.";
+                else s->state.usage = "Open this shader in Gw2.dat to see the models that use it.";
                 if (models && !models->empty()) s->pick(0, true);
                 else s->pick_bare();
                 s->changed();
@@ -746,7 +759,8 @@ MaterialSession::~MaterialSession() {
 
 const MaterialState& MaterialSession::state() const { return impl_->state; }
 
-void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path) {
+void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path,
+                           std::shared_ptr<const MaterialModels> models) {
     const uint64_t g = ++impl_->gen;
     impl_->reset_state();
     impl_->refresh_pending = false;
@@ -761,7 +775,13 @@ void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint
     impl_->state.serial = g * 2;
     {
         std::lock_guard<std::mutex> lk(impl_->m);
-        impl_->jobs.push_back({g, base, std::move(bytes), impl_->source, {}});
+        Impl::Job job;
+        job.gen = g;
+        job.base = base;
+        job.bytes = std::move(bytes);
+        job.source = impl_->source;
+        job.known = std::move(models);
+        impl_->jobs.push_back(std::move(job));
     }
     impl_->cv.notify_all();
     impl_->changed();

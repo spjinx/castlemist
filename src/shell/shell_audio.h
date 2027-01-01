@@ -21,6 +21,7 @@
 #include "shell.h"  // generated from ui/shell.slint (AudioView and its structs)
 
 #include "castlemist/ui/shell_audio.h"
+#include "castlemist/ui/sound_programs.h"
 
 namespace castlemist::shell {
 
@@ -52,6 +53,12 @@ public:
     /// the Sounds tab then lists that ground's steps, and one of them plays.
     void select_ground(int ground);
     const std::vector<cm::ScriptGroundChoice>& ground_choices() const { return grounds_; }
+    /// The choices of the handler selected (Handlers tab): what it plays by ground, feet or
+    /// who walks. Picking one plays the sound that comes of it.
+    void pick_choice(int choice, int value);
+    void play_handler();
+    int handler() const;                   ///< the handler the selected row belongs to, -1 none
+    const std::vector<castlemist::extract::SoundChoice>& choices() const { return choices_; }
     void set_script_filter(const std::string& text);
     void click_row(int row);
     void toggle_row(int row);
@@ -71,6 +78,12 @@ public:
     void tune_volume(int position, bool final);
     void tune_pitch(int position, bool final);
     void tune_reset(bool volume);
+    /// The Echo switch and its place (cm::echo_choices): on for every sound, until turned off.
+    void toggle_echo();
+    void open_echo_menu(float x, float y);
+    void set_echo_place(uint64_t place);
+    /// The place the echo is of now: what the user picked, else the script's own, else the cave.
+    uint64_t echo_place() const;
     /// The sound the tune bar is for (-1 none) and what it plays with.
     int tune_sound() const;
     cm::AudioTuning tuning_of(int sound) const;
@@ -98,7 +111,9 @@ private:
     void rebuild_rows();
     void push_transport();
     void run_clock(bool on);
-    void play_script_sound(int sound);
+    /// @p volume and @p pitch: what a handler adds to the sound's own.
+    void play_script_sound(int sound, float volume = 1.0f, float pitch = 1.0f);
+    void push_choices();                   ///< the choices and the line of the handler selected
     void push_tune();
     void retune(int sound);
     /// What file @p fileId of sound @p sound plays with: the sliders, the file's and
@@ -122,6 +137,7 @@ private:
     std::shared_ptr<slint::VectorModel<AudioRowItem>> row_items_ = std::make_shared<slint::VectorModel<AudioRowItem>>();
     std::shared_ptr<slint::VectorModel<slint::SharedString>> shared_items_ = std::make_shared<slint::VectorModel<slint::SharedString>>();
     std::shared_ptr<slint::VectorModel<AudioTabItem>> ground_items_ = std::make_shared<slint::VectorModel<AudioTabItem>>();
+    std::shared_ptr<slint::VectorModel<AudioChoiceItem>> choice_items_ = std::make_shared<slint::VectorModel<AudioChoiceItem>>();
 
     // What was last pushed, so a state change only redoes what it touched.
     const void* index_seen_ = nullptr;
@@ -151,6 +167,10 @@ private:
     std::vector<cm::ScriptGroundChoice> grounds_;   ///< "All" first; empty for a script with no steps
     int ground_ = 0;
     void show_grounds();                   ///< the ground choice is on the Sounds tab only
+    std::vector<castlemist::extract::SoundChoice> choices_; ///< of the handler selected
+    std::vector<castlemist::extract::SoundRunSetting> picked_;   ///< what was picked, kept from one handler to the next
+    cm::HandlerRun run_;                   ///< what the handler selected plays with it
+    float playing_volume_ = 1.0f, playing_pitch_ = 1.0f;   ///< what a handler added to the sound playing
     std::set<uint64_t> expanded_;
     std::vector<cm::ScriptRow> rows_;
     int row_ = -1;
@@ -158,6 +178,10 @@ private:
     int playing_sound_ = -1;               ///< the script's sound on show in the transport
     uint64_t playing_owner_ = 0;           ///< its sound or playlist (cm::script_file_owner), 0 none
     std::map<int, cm::AudioTuning> tunes_; ///< sound -> its sliders, once moved
+    const void* echo_seen_ = nullptr;
+    bool echo_on_ = false;                 ///< stays for the next script
+    uint64_t echo_place_ = 0;              ///< the place picked for this script; 0 = not picked
+    uint64_t echo_last_ = 0;               ///< ... for any script
 
     slint::Timer clock_timer_;
     bool scrubbing_ = false;               ///< the playhead is being dragged

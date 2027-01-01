@@ -36,9 +36,10 @@ struct TerrainLayout {
 
 /// @brief Work out the chunk layout from `trn.dims`, `trn.verticesPerChunkSide`
 ///        and the number of stored height samples (§3.2).
-/// @param vertsPerChunkSide the template field, or 0 when the map has none; then
-///        `segments` is the unique s with dims divisible by s and
-///        heightCount == (dimX/s) * (dimY/s) * (s+3)^2.
+///        The rule is the one the game's map loader checks: dims are whole chunks of
+///        `segments` quads, and the samples are exactly (segments + 3)^2 for each chunk.
+/// @param vertsPerChunkSide the field as stored; 0 (or a map without the field) means 32,
+///        as in the game.
 TerrainLayout terrain_layout(uint32_t dimX, uint32_t dimY, uint32_t vertsPerChunkSide, size_t heightCount);
 
 /// @brief Build WorldScene::terrain from a parsed `trn` + `parm.rect` (§3).
@@ -59,6 +60,12 @@ inline bool terrain_tile_is_hole(const TerrainChunk& c, int i, int j) {
     return c.holes[(size_t)j * (size_t)seg + (size_t)i] != 0;
 }
 
+/// @brief True when the ground lies at or above the sea's height @p seaZ on the whole map, the parts cut out of it too:
+///        the game's sea is as clear as the ground below it is near, so it draws nothing there (Mistlock Sanctuary,
+///        whose ground is cut out around the island). False as soon as a chunk is missing, a height is no number, or
+///        @p bounds (x0, y0, x1, y1 in any order; null = the ground's own) reach past the ground.
+bool ground_hides_sea(const Terrain& t, float seaZ, const float* bounds = nullptr);
+
 /// @brief Triangle indices over @p c's samples (vertex j * samples + i), two per tile that is not a hole
 ///        (terrain_tile_is_hole), split NE-SW (the client's ground query), counter-clockwise seen from
 ///        +Z map space as the map window draws them: {a, c, b, b, c, e} for the tile's north-west a,
@@ -71,6 +78,11 @@ std::vector<uint32_t> terrain_grid_indices(const TerrainChunk& c, int n = 0);
 ///        chunk (or the terrain is not present); true otherwise. Points on the
 ///        terrain's outer edge are inside.
 float terrain_height_at(const Terrain& t, float x, float y, bool* inside = nullptr);
+
+/// @brief What the terrain is made of at map-space (x, y): a row of MapExtras::surfaces' attributes, as the
+///        client picks it (tile code -> the chunk's surfaceIndexArray). kNoSurface outside, or when not read.
+///        The spots `surf.terrainArray` paints over it are not read.
+uint16_t terrain_surface_at(const Terrain& t, float x, float y);
 
 /// @brief One block of the terrain as a Unity heightfield (world-foliage spec D7,
 ///        docs/research/gw2-terrain-to-unity.md §5.1-5.2): the block's samples

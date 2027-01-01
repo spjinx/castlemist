@@ -162,7 +162,20 @@ std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFi
         const uint8_t* p = &out.base.rgba[i];
         if (p[3] > 8 && (p[0] > 4 || p[1] > 4 || p[2] > 4)) std::fill_n(&out.painted.px[i], 4, uint8_t{255});
     }
-    bake_dyes(out.base.rgba, out.base.width, out.base.height, mask_px, dyes, rest);
+    // The cut mask: on the character's own skin what keeps its own colour, on armor what it paints on skin in view.
+    // A mask used as a dye's (a Sylvari's iris) is that already.
+    const bool on_skin = !rest && fd.skin_flags != 0;
+    std::vector<uint8_t> cut;
+    if (ModelTextureCPU c; (rest || on_skin) && fd.mask_cut && std::find(fd.mask_dye.begin(), fd.mask_dye.end(), fd.mask_cut) == fd.mask_dye.end() &&
+                           decode(fd.mask_cut, c, nullptr) && c.width > 0)
+        cut = c.width == out.base.width && c.height == out.base.height ? std::move(c.rgba)
+                                                                       : resize_bilinear(to_image(c), out.base.width, out.base.height).px;
+    const std::vector<uint8_t>* cut_px = cut.empty() ? nullptr : &cut;
+    bool dyes_paint = false;
+    for (size_t i = 0; i < 4; ++i) dyes_paint = dyes_paint || (mask_px[i] && dyes[i]);
+    if (on_skin && (cut_px || dyes_paint))
+        out.on_skin = ImageRgba{out.base.width, out.base.height, paint_on_skin(out.base.rgba, mask_px, dyes, cut_px)};
+    bake_dyes(out.base.rgba, out.base.width, out.base.height, mask_px, dyes, rest, rest ? cut_px : nullptr);
     if (fd.texture_normal && !preview) {
         ModelTextureCPU n;
         int normal_exact_w = 0;
@@ -203,6 +216,10 @@ bool own_texture(const ModelPreview& m, const ModelMeshCPU& mesh) {
     return mat.diffuseTex >= 0 && (mat.atlasDiffuseUv < 0 || is_dyedot(mat));
 }
 
+bool strand_map_material(uint32_t amat) {
+    return amat == 16128 || amat == 1653397 || amat == 2564225 || amat == 3703349;
+}
+
 std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes, bool skip_own_textured) {
     std::vector<uint8_t> cov(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     for (const ModelMeshCPU& mesh : m.meshes) {
@@ -237,17 +254,15 @@ std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_
     return cov;
 }
 
-std::vector<character::ManifestDye> undergarment_dyes() {
-    std::vector<character::ManifestDye> dyes;
-    for (int slot = 0; slot < 4; ++slot) {
+std::vector<character::ManifestDye> piece_dyes(const composite::CompositeFileData& fd, std::vector<character::ManifestDye> dyes,
+                                               const std::optional<character::DyeShift>& skin) {
+    if (!(fd.flags & composite::kSkinColorChannel)) return dyes;
+    std::erase_if(dyes, [](const character::ManifestDye& d) { return d.slot == 0; });
+    if (skin) {
         character::ManifestDye d;
-        d.slot = slot;
-        d.color_id = 1;
-        d.color_name = "Dye Remover";
-        d.material = "cloth";
-        d.shift = character::DyeShift{15.0f, 1.25f, 38.0f, 0.28125f, 1.4453125f};  // the API's cloth shift
-        d.known = true;
-        dyes.push_back(d);
+        d.slot = 0;
+        d.shift = skin;
+        dyes.push_back(std::move(d));
     }
     return dyes;
 }

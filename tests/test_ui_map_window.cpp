@@ -5,12 +5,17 @@
 #include "castlemist/extract/model_types.h"
 
 #include "detail/map_window.h"
+#include "detail/map_window_travel.h"
+#include "detail/map_window_shadows.h"
+#include "detail/map_window_shake.h"
 #include "detail/map_window_sounds.h"
 #include "detail/map_window_loader.h"
+#include "castlemist/world/map_walker.h"
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -134,23 +139,99 @@ CM_TEST(map_window, adjust_speed_clamps) {
     CHECK_NEAR(s.speed, 200000, 1e-2);
 }
 
-CM_TEST(map_window, walk_delta_is_horizontal) {
+CM_TEST(map_window, walking_goes_where_the_camera_looks_over_the_ground) {
     FlyState s = make_state();
-    // Looking 45 degrees down: the walk step still has full length on XY.
+    // Looking 45 degrees down: the way still has full length on XY.
     const float r = 1.0f / std::sqrt(2.0f);
-    s.fwd[0] = r; s.fwd[1] = 0; s.fwd[2] = r;
-    s.up[0] = r; s.up[1] = 0; s.up[2] = -r;
+    s.fwd[0] = 0; s.fwd[1] = r; s.fwd[2] = r;
+    s.up[0] = 0; s.up[1] = r; s.up[2] = -r;
+    bool keys[8] = {};
+    keys[MW_FWD] = keys[MW_LEFT] = true;
+    keys[MW_UP] = true;   // ignored in walk
+    const auto in = walk_input(s, keys, 1800);
+    CHECK(in.forward && in.left);
+    CHECK_FALSE(in.back || in.right);
+    CHECK_NEAR(in.look[0], 0, 1e-5);
+    CHECK_NEAR(in.look[1], 1, 1e-5);
+}
+
+CM_TEST(map_window, walking_has_the_games_speed_and_a_fast_one_apart_from_it) {
+    const FlyState s = make_state();
     bool keys[8] = {};
     keys[MW_FWD] = true;
-    keys[MW_UP] = true;   // ignored in walk
-    float hd[2];
-    walk_delta(s, keys, 300, 0.1f, hd);
-    CHECK_NEAR(hd[0], 30, 1e-3);
-    CHECK_NEAR(hd[1], 0, 1e-3);
-    bool none[8] = {};
-    walk_delta(s, none, 300, 0.1f, hd);
-    CHECK_NEAR(hd[0], 0, 1e-6);
-    CHECK_NEAR(hd[1], 0, 1e-6);
+    CHECK_NEAR(walk_input(s, keys, 1800).speed, 294, 1e-3);
+    CHECK_NEAR(walk_input(s, keys, 1800).boost, 1, 1e-6);
+    CHECK(walk_status(keys, 1800) == L"  |  Walk  speed 294 (Shift: 1800)");
+    keys[MW_SLOW] = true;
+    CHECK_NEAR(walk_input(s, keys, 1800).speed, 80, 1e-3);
+    CHECK(walk_status(keys, 1800) == L"  |  Walk  speed 80 (Shift: 1800)");
+    keys[MW_FAST] = true;
+    const auto fast = walk_input(s, keys, 1800);
+    CHECK_NEAR(fast.speed * fast.boost, 1800, 1e-2);
+    CHECK(walk_status(keys, 1800) == L"  |  Walk  fast 1800");
+}
+
+CM_TEST(map_window, each_way_to_travel_has_a_key_of_its_own) {
+    using castlemist::world::Ride;
+    std::set<std::wstring> names;
+    for (int k = 0; k < castlemist::world::kRides; ++k) {
+        const auto ride = static_cast<Ride>(k);
+        const std::wstring key = ride_key_name(ride);
+        CHECK_EQ(key.size(), size_t{1});
+        names.insert(key);
+        const auto back = map_win_ride_key(static_cast<unsigned>(key[0]));
+        CHECK(back && *back == ride);
+        // Its keys line says how to get back on foot, unless it is there.
+        CHECK((travel_keys_line(ride).find(L"X on foot") != std::wstring::npos) == (ride != Ride::Foot));
+    }
+    CHECK_EQ(names.size(), static_cast<size_t>(castlemist::world::kRides));
+    // None of the keys does two things.
+    for (unsigned vk = 0; vk < 256; ++vk) {
+        const int does = (map_win_key(vk) >= 0) + (map_win_move_key(vk) >= 0) + map_win_ride_key(vk).has_value() +
+                         (vk == VK_TAB || vk == VK_ESCAPE || vk == 'F' || vk == 'N' || vk == 'P');
+        CHECK(does <= 1);
+    }
+}
+
+CM_TEST(map_window, travel_asks_for_what_the_keys_and_the_look_say) {
+    FlyState s = make_state();
+    const float r = 1.0f / std::sqrt(2.0f);
+    s.fwd[0] = r; s.fwd[1] = 0; s.fwd[2] = -r;   // 45 degrees up
+    s.up[0] = -r; s.up[1] = 0; s.up[2] = -r;
+    bool keys[8] = {}, moves[MW_MOVE_COUNT] = {};
+    keys[MW_FWD] = keys[MW_SLOW] = true;
+    moves[MW_DIVE] = true;
+    auto in = travel_input(s, keys, moves, 1800);
+    CHECK(in.foot.forward && in.walk && in.down);
+    CHECK_FALSE(in.jump || in.move);
+    CHECK_NEAR(in.pitch, 45, 1e-2);
+    keys[MW_FAST] = true;
+    CHECK_FALSE(travel_input(s, keys, moves, 1800).walk);
+}
+
+CM_TEST(map_window, travel_status_says_what_moves_and_how) {
+    using namespace castlemist::world;
+    const bool keys[8] = {};
+    TravelNow now;
+    now.doing = Doing::Moving;
+    CHECK(travel_status(now, keys, 1800) == walk_status(keys, 1800));
+    now.doing = Doing::Gliding;
+    now.speed = 390;
+    now.up = -110;
+    CHECK(travel_status(now, keys, 1800) == L"  |  gliding  speed 390  down 110");
+    now.ride = Ride::Raptor;
+    now.doing = Doing::Leaping;
+    now.speed = 1560.4f;
+    now.up = 200;
+    now.bar[0] = 0.45f;
+    CHECK(travel_status(now, keys, 1800) == L"  |  Raptor leaping  speed 1560  up 200  energy 45%");
+    now.grounded = true;
+    now.ride = Ride::Skyscale;
+    now.doing = Doing::Standing;
+    now.speed = 0;
+    now.bar[1] = 1;
+    CHECK(travel_status(now, keys, 1800) == L"  |  Skyscale standing  speed 0  energy 45%  height left 100%");
+    CHECK(travel_eye_height(Ride::Raptor) > travel_eye_height(Ride::Foot));
 }
 
 CM_TEST(map_window, input_maps_movement_keys) {
@@ -194,6 +275,10 @@ CM_TEST(map_window, texture_claims_once) {
     CHECK_FALSE(c.claim(5));   // already taken by another worker
     CHECK_FALSE(c.claim(0));   // no texture
     CHECK(c.claim(6));
+    CHECK(c.claim(7, 128));         // small first
+    CHECK_FALSE(c.claim(7, 128));
+    CHECK(c.claim(7));              // then large: decoded again
+    CHECK_FALSE(c.claim(7, 128));
 }
 
 CM_TEST(map_window, shading_text) {
@@ -248,6 +333,44 @@ CM_TEST(map_window, fog_hook_and_preference) {
     CHECK(MapWinHeadless{}.fog < 0);
 }
 
+CM_TEST(map_window, the_wind_blows_until_it_is_switched_off) {
+    CHECK(mapwin_wind_from_pref(std::nullopt));   // never saved: on
+    CHECK(mapwin_wind_from_pref(1u));
+    CHECK(!mapwin_wind_from_pref(0u));
+    CHECK(MapWinHeadless{}.wind < 0);
+}
+
+// The Picture choice: its hook, its saved preference, the button's round and what a slow graphics card gets.
+CM_TEST(map_window, picture_choice) {
+    using namespace castlemist::render;
+    const auto read = [](const char* text) {
+        std::pair<PictureLook, uint32_t> v{PictureLook::High, 0u};
+        mapwin_picture_from_text(text, v.first, v.second);
+        return v;
+    };
+    CHECK(read("") == std::pair(PictureLook::High, 0u));
+    CHECK(read("low") == std::pair(PictureLook::Low, 0u));
+    CHECK(read("Medium") == std::pair(PictureLook::Medium, 0u));
+    CHECK(read("high,-rays,-eyes") == std::pair(PictureLook::High, uint32_t{kStepRays | kStepEye}));
+    CHECK(read("-corners,-lift,-shine,-edges") == std::pair(PictureLook::High, uint32_t{kStepCorners | kStepLift | kStepShine | kStepEdges}));
+    CHECK(read("-live,-touch,-lamps") == std::pair(PictureLook::High, uint32_t{kStepLive | kStepTouch | kStepLamps}));
+    CHECK(read("huge,-what") == std::pair(PictureLook::High, 0u));
+    CHECK(MapWinHeadless{}.picture == PictureLook::High);
+
+    CHECK(!mapwin_picture_from_pref(std::nullopt));
+    CHECK(!mapwin_picture_from_pref(0u));
+    CHECK(!mapwin_picture_from_pref(4u));
+    for (PictureLook p : {PictureLook::Low, PictureLook::Medium, PictureLook::High}) CHECK(mapwin_picture_from_pref(mapwin_picture_pref(p)) == p);
+    CHECK(mapwin_next_picture(PictureLook::High) == PictureLook::Medium);
+    CHECK(mapwin_next_picture(PictureLook::Medium) == PictureLook::Low);
+    CHECK(mapwin_next_picture(PictureLook::Low) == PictureLook::High);
+    CHECK(std::wstring(mapwin_picture_name(PictureLook::Medium)) == L"Medium");
+    CHECK(mapwin_picture_for_speed(PictureLook::High, 1.0f) == PictureLook::High);
+    CHECK(mapwin_picture_for_speed(PictureLook::High, 20.0f) == PictureLook::Medium);
+    CHECK(mapwin_picture_for_speed(PictureLook::Medium, 20.0f) == PictureLook::Low);
+    CHECK(mapwin_picture_for_speed(PictureLook::Low, 20.0f) == PictureLook::Low);
+}
+
 CM_TEST(map_window, ingame_status_text) {
     using castlemist::render::WorldShading;
     castlemist::render::WorldViewStats st;
@@ -275,7 +398,7 @@ CM_TEST(map_window, ingame_status_text) {
     t.shaderFoliageGame = 0;
     t.terrainAmatsFailed = 1;
     CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
-          L"in-game 0 inst, 0 draws, terrain 40/42 chunks (1 terrain AMAT failed), game 12 MB");
+          L"in-game 0 inst, 0 draws, terrain 40/42 chunks (1 terrain shaders failed), game 12 MB");
     // Water: on its game material, waiting for it, or failed (the Materials preset water stands in).
     t.terrainAmatsFailed = 0;
     t.waterGame = 1;
@@ -320,6 +443,31 @@ CM_TEST(map_window, foliage_from_text) {
     CHECK_EQ(mapwin_foliage_from_text("all"), 2);
 }
 
+CM_TEST(map_window, foliage_from_pref) {
+    using castlemist::render::FoliageShow;
+    using castlemist::render::WorldShading;
+    // Never saved: every plant in the looks with the game's shaders, the solid ones in the others.
+    for (const std::optional<DWORD> none : {std::optional<DWORD>{}, std::optional<DWORD>{0u}, std::optional<DWORD>{4u}}) {
+        for (WorldShading s : {WorldShading::InGame, WorldShading::Shader}) {
+            CHECK(mapwin_foliage_from_pref(none, s).on);
+            CHECK(mapwin_foliage_from_pref(none, s).show == FoliageShow::All);
+        }
+        for (WorldShading s : {WorldShading::Materials, WorldShading::Geometry}) {
+            CHECK(mapwin_foliage_from_pref(none, s).on);
+            CHECK(mapwin_foliage_from_pref(none, s).show == FoliageShow::Colliders);
+        }
+    }
+    // Saved: the same in every look.
+    for (WorldShading s : {WorldShading::Geometry, WorldShading::Materials, WorldShading::Shader, WorldShading::InGame}) {
+        CHECK_FALSE(mapwin_foliage_from_pref(mapwin_foliage_pref({false, FoliageShow::All}), s).on);
+        for (FoliageShow show : {FoliageShow::Colliders, FoliageShow::All}) {
+            const auto f = mapwin_foliage_from_pref(mapwin_foliage_pref({true, show}), s);
+            CHECK(f.on);
+            CHECK(f.show == show);
+        }
+    }
+}
+
 CM_TEST(map_window, foliage_status_text) {
     castlemist::render::WorldViewStats st;
     st.foliageVisible = 312;
@@ -329,7 +477,8 @@ CM_TEST(map_window, foliage_status_text) {
 
 CM_TEST(map_window, sky_button_cycles) {
     using castlemist::render::WorldSkyTime;
-    CHECK(mapwin_next_sky(WorldSkyTime::Day) == WorldSkyTime::Night);
+    CHECK(mapwin_next_sky(WorldSkyTime::Day) == WorldSkyTime::Dusk);
+    CHECK(mapwin_next_sky(WorldSkyTime::Dusk) == WorldSkyTime::Night);
     CHECK(mapwin_next_sky(WorldSkyTime::Night) == WorldSkyTime::Off);
     CHECK(mapwin_next_sky(WorldSkyTime::Off) == WorldSkyTime::Day);
 }
@@ -408,19 +557,50 @@ CM_TEST(map_window, walk_mouse_turns_like_fly_and_clamps_pitch) {
     float right[3];
     fly_right(s, right);
     walk_mouse(s, 50, 0);
-    CHECK(dot3(s.fwd, right) > 0.1f);   // drag right turns right
+    CHECK_NEAR(dot3(s.fwd, right), std::sin(6.0f * 0.0174533f), 1e-3);   // drag right turns right, 0.12 degrees a pixel
     CHECK_NEAR(s.fwd[2], 0, 1e-4);
     walk_mouse(s, 0, 40);
     CHECK(s.fwd[2] > 0.05f);            // drag down looks down (+Z is down)
     // Far past vertical either way: pitch stops short of straight down/up, no flip.
     for (int i = 0; i < 400; ++i) walk_mouse(s, 0, 20);
-    CHECK(s.fwd[2] < 0.999f);
-    CHECK(s.fwd[2] > 0.99f);
+    CHECK_NEAR(s.fwd[2], std::sin(72.0f * 0.0174533f), 1e-3);
     CHECK(s.up[2] < 0);
     for (int i = 0; i < 800; ++i) walk_mouse(s, 0, -20);
-    CHECK(s.fwd[2] > -0.999f);
-    CHECK(s.fwd[2] < -0.99f);
+    CHECK_NEAR(s.fwd[2], -std::sin(72.0f * 0.0174533f), 1e-3);
     CHECK(s.up[2] < 0);
+}
+
+CM_TEST(map_window, the_eye_of_the_walker_eases_and_dips_after_a_hard_landing) {
+    CHECK_NEAR(walk_eye_height(castlemist::world::BodySize{}.height), 56.0f, 1e-3);
+    CHECK_NEAR(walk_eye_height(30), 40.0f, 1e-3);
+    const float feet[3] = {100, 0, 0}, step[3] = {100, 0, -16};
+    WalkEye e;
+    e.start(feet, 42);
+    CHECK_NEAR(e.at[0], 100, 1e-4);
+    CHECK_NEAR(e.at[2], -42, 1e-4);
+    // A step up: most of the way after 0.1 s, at any picture rate.
+    for (const int fps : {30, 60, 140}) {
+        e.start(feet, 42);
+        for (int i = 0; i < fps / 10; ++i) e.step(step, 42, 0, 1.0f / static_cast<float>(fps));
+        CHECK_NEAR(e.at[2], -42 - 16 * (1 - std::exp(-2.0f)), 1e-2);
+    }
+    // A jump on the spot lands with 382: no dip. A fall of 403 inches lands with 1024: 72 down, back after 1.2 s.
+    for (const float speed : {382.0f, 1024.0f}) {
+        e.start(feet, 42);
+        float lowest = -42, when = 0;
+        for (int i = 0; i < 120; ++i) {
+            e.step(feet, 42, i == 0 ? speed : 0, 0.01f);
+            if (e.at[2] > lowest) lowest = e.at[2], when = static_cast<float>(i) * 0.01f;
+        }
+        CHECK_NEAR(lowest, speed < 500 ? -42.0f : -42 + 0.07f * 1024, 7.0f);   // the easing cuts the very tip
+        if (speed > 500) CHECK_NEAR(when, 0.24f + 0.06f, 0.04f);   // the view is a little behind the dip
+        for (int i = 0; i < 30; ++i) e.step(feet, 42, 0, 0.01f);
+        CHECK_NEAR(e.at[2], -42, 0.05f);
+    }
+    // Far away it is there at once.
+    const float away[3] = {9000, 0, 0};
+    e.step(away, 42, 0, 0.01f);
+    CHECK_NEAR(e.at[0], 9000, 1e-2);
 }
 
 CM_TEST(map_window, level_roll_keeps_heading_and_pitch) {
@@ -476,6 +656,16 @@ CM_TEST(map_window, look_at_belongs_to_one_open) {
     CHECK_EQ(out.radius, 150.0f);
     CHECK(!a.take(500, 43, out));
 
+    // The prop to show there comes along, and is not left for the next spot.
+    CHECK(a.ask(500, p, 150, 7));
+    a.model = 84658;
+    a.prop = 12;
+    a.opened(500, 7, 43);
+    CHECK(a.take(500, 43, out));
+    CHECK(out.model == 84658u && out.prop == 12u);
+    CHECK(a.ask(500, p, 150, 7));
+    CHECK(a.model == 0u);
+
     // An open of another map, or of the same map in another archive, drops it.
     CHECK(a.ask(500, p, 150, 7));
     a.opened(501, 7, 44);
@@ -528,6 +718,27 @@ CM_TEST(map_window, the_effects_button) {
     CHECK(mapwin_effects_tip(true) != mapwin_effects_tip(false));
 }
 
+// Event weather: off until it was asked for once; its tip says why it is greyed, and that the files do not tell when.
+CM_TEST(map_window, the_event_weather_box) {
+    CHECK_FALSE(mapwin_event_from_pref(std::nullopt));
+    CHECK_FALSE(mapwin_event_from_pref(0));
+    CHECK(mapwin_event_from_pref(1));
+    CHECK(mapwin_event_tip(false, false).empty());   // not known before the map is read
+    CHECK(mapwin_event_tip(true, true).find(L"do not say when") != std::wstring::npos);
+    CHECK(mapwin_event_tip(true, false).find(L"no place on this map") != std::wstring::npos);
+}
+
+// The Shadows button: on until it is turned off; its tip says why it is greyed.
+CM_TEST(map_window, the_shadows_button) {
+    CHECK(mapwin_shadows_from_pref(std::nullopt));
+    CHECK_FALSE(mapwin_shadows_from_pref(0));
+    CHECK(mapwin_shadows_from_pref(1));
+    const std::wstring none = mapwin_shadow_tip(MapWinShadowState::None);
+    CHECK(none == L"This map has no shadow file");
+    CHECK(mapwin_shadow_tip(MapWinShadowState::Failed) != none);
+    CHECK(mapwin_shadow_tip(MapWinShadowState::Unasked) == mapwin_shadow_tip(MapWinShadowState::Ready));
+}
+
 // Workers ready the particles nearest the camera first, and stop when the window goes.
 CM_TEST(map_window, effect_queue_takes_the_nearest) {
     auto s = std::make_shared<castlemist::world::WorldScene>();
@@ -549,7 +760,7 @@ CM_TEST(map_window, effect_queue_takes_the_nearest) {
     uint32_t m = 9;
     std::vector<uint64_t> n;
     const auto go = [] { return false; };
-    CHECK(q.pop(m, n, go) && m == 0 && n == std::vector<uint64_t>({5, 0}));
+    CHECK(q.pop(m, n, go) && m == 0 && n == std::vector<uint64_t>({5, castlemist::world::rest_clip_token()}));
     CHECK(q.pop(m, n, go) && m == 2 && n.size() == 2);
     CHECK_FALSE(q.pop(m, n, [] { return true; }));
     CHECK(q.pop(m, n, go) && m == 1);
@@ -630,4 +841,93 @@ CM_TEST(map_window, the_sounds_button) {
     CHECK(castlemist::ui::mapwin_sound_result(set, false) == MapWinSoundState::Failed);
     set.beds.emplace_back();
     CHECK(castlemist::ui::mapwin_sound_result(set, true) == MapWinSoundState::Ready);
+}
+
+// The Echo switch beside it: what it says, and what the status line says of the place.
+CM_TEST(map_window, the_echo_switch) {
+    using castlemist::ui::mapwin_echo_status;
+    CHECK(castlemist::ui::mapwin_echo_tip(true).find(L"not the same") != std::wstring::npos);
+    CHECK(castlemist::ui::mapwin_echo_tip(false) != castlemist::ui::mapwin_echo_tip(true));
+    castlemist::audio::ReverbNumbers n;
+    n.decayTime = 1.84f;
+    CHECK(mapwin_echo_status("", std::nullopt).empty());
+    CHECK(mapwin_echo_status("", n) == L", echo rings 1.8 s");
+    CHECK(mapwin_echo_status("Cave", n) == L", echo: Cave");
+    n.decayTime = 0.1f;
+    CHECK(mapwin_echo_status("", n) == L", no echo here");
+    castlemist::world::SoundArea area;
+    area.dataId = 1234;
+    CHECK(castlemist::ui::mapwin_area_status(area) == L", area 1234");
+    area.name = "Waterfall Wall 01";
+    CHECK(castlemist::ui::mapwin_area_status(area) == L", area Waterfall Wall 01");
+}
+
+CM_TEST(map_window, a_click_goes_through_a_pieces_states) {
+    MapWinPieceStates s;
+    CHECK_EQ(mapwin_next_state(s), -1);
+    s.labels = {"On"};
+    CHECK_EQ(mapwin_next_state(s), -1);
+    s.labels = {"On", "Off"};
+    CHECK_EQ(mapwin_next_state(s), 0);   // we do not know what it shows: the first
+    CHECK_EQ(mapwin_piece_words(s), std::string("As placed"));
+    s.looks = 0;
+    CHECK_EQ(mapwin_next_state(s), 1);
+    CHECK_EQ(mapwin_piece_words(s), std::string("As placed (on)"));
+    s.state = s.looks = 1;
+    CHECK_EQ(mapwin_next_state(s), 0);
+    CHECK_EQ(mapwin_piece_words(s), std::string("Off"));
+}
+
+CM_TEST(map_window, a_pieces_single_sounds_fade_with_distance) {
+    CHECK_NEAR(mapwin_piece_gain(0), 1, 1e-6);
+    CHECK_NEAR(mapwin_piece_gain(3), 1, 1e-6);
+    CHECK_NEAR(mapwin_piece_gain(14), 0.5, 1e-6);
+    CHECK_NEAR(mapwin_piece_gain(25), 0, 1e-6);
+    CHECK_NEAR(mapwin_piece_gain(1000), 0, 1e-6);
+    CHECK_NEAR(mapwin_piece_gain(std::nanf("")), 0, 1e-6);
+}
+
+// The view shakes for the siege turtle, only with the switch on, and less the farther the walker is from the place.
+CM_TEST(map_window, the_view_shakes_for_the_turtle) {
+    castlemist::world::TravelNow now;
+    now.ride = castlemist::world::Ride::Turtle;
+    const auto most = [&](WalkShake& w, uint32_t shakes) {
+        w.step(now, 0.02);
+        now.shakes = shakes;
+        float top = 0;
+        for (int i = 0; i < 200; ++i) {
+            w.step(now, 0.02);
+            top = std::max(top, std::hypot(w.eye()[0], w.eye()[1]));
+        }
+        CHECK_NEAR(std::hypot(w.eye()[0], w.eye()[1]), 0.f, 1e-3f);   // it is over
+        return top;
+    };
+    WalkShake off;
+    CHECK_EQ(most(off, 1), 0.f);
+    WalkShake w;
+    w.on = true;
+    now.shakes = 0;
+    const float landing = most(w, 1);
+    CHECK(landing > 1 && landing < 40);
+    CHECK_EQ(most(w, 1), 0.f);   // nothing new
+    // Another mount: its count starts again and is no shake.
+    now.ride = castlemist::world::Ride::Raptor, now.shakes = 0;
+    CHECK(!w.step(now, 0.02));
+
+    // An effect near the walker, and one out of its reach.
+    castlemist::skillfx::CameraShake s = turtle_shake();
+    const float near_by[3] = {0, 0, 0}, far_off[3] = {s.reach + 10, 0, 0};
+    w.start(s, far_off);
+    CHECK(!w.step(now, 0.03));
+    w.clear();
+    w.start(s, near_by);
+    CHECK(w.step(now, 0.03));
+    w.clear();
+    CHECK_EQ(w.eye()[0], 0.f);
+}
+
+CM_TEST(map_window, no_loop_fades_longer_than_thirty_metres_take) {
+    CHECK(mapwin_longest_fade(0, 0.02f) > 100.0f);       // standing still: the sound's own time
+    CHECK_NEAR(mapwin_longest_fade(6, 1), 5.0f, 1e-4);      // walking at 6 m a second
+    CHECK_NEAR(mapwin_longest_fade(3, 0.02f), 0.2f, 1e-4);  // flying at 150 m a second
 }

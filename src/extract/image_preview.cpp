@@ -11,6 +11,7 @@
 #include "castlemist/native/gw2_atex.hpp"
 
 #include "castlemist/format/dds.h"
+#include "castlemist/format/map_pictures.h"
 
 namespace castlemist::extract {
 
@@ -153,6 +154,13 @@ bool fill_preview_from_atex(ExtractedEntry& result) {
     return ok;
 }
 
+
+void paint_preview_water(ExtractedEntry& result) {
+    if (result.preview_dxgi_format != DXGI_FORMAT_R8G8B8A8_UNORM) return;
+    result.map_water = true;
+    result.stored_pixels = result.preview_pixels;
+    castlemist::format::paint_map_water(result.preview_pixels.data(), result.preview_pixels.size() / 4);
+}
 
 bool is_normal_format(const std::string& fmt) {
     return fmt.find("3DC") != std::string::npos || fmt.find("BC5") != std::string::npos ||

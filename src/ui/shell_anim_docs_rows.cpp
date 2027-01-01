@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 
+#include "castlemist/extract/anim_view.h"
+
 namespace castlemist::ui::shell {
 namespace {
 
@@ -141,6 +143,7 @@ std::vector<SeqCard> seq_cards(const cm::AnimSequence& sequence) {
             r.speed = num(s.animationSpeed);
             if (s.hasMove) r.velocity = num(s.velocity[0]) + ", " + num(s.velocity[1]);
             if (s.flags) r.flags = std::to_string(s.flags);
+            if (const std::string says = ex::sequence_flags_text(s.flags); !says.empty()) r.flags += " (" + says + ")";
             c.steps.push_back(std::move(r));
         }
         for (const cm::AnimSequenceTrigger& t : d.triggers) {
@@ -155,7 +158,13 @@ std::vector<SeqCard> seq_cards(const cm::AnimSequence& sequence) {
             chip.text = "kind " + std::to_string(t.trigger) + " @ " + secs(t.time);
             chip.tip = "Trigger number " + std::to_string(t.trigger) + " at " + std::to_string(t.time) + " ms" +
                        (t.flags ? ", flags " + std::to_string(t.flags) : std::string()) +
-                       (m.outside ? ", after the last step ends" : std::string()) + ". What the number means is UNPROVEN.";
+                       (m.outside ? ", after the last step ends" : std::string()) + ". ";
+            if (const std::string says = ex::sequence_trigger_text(t.trigger); !says.empty())
+                chip.tip += "Here " + says + ".";
+            else if (t.trigger >= 3 && t.trigger <= 5)
+                chip.tip += "Probably a hit (UNPROVEN).";
+            else
+                chip.tip += "What the number means is UNPROVEN.";
             if (t.flags) chip.text += "  f" + std::to_string(t.flags);
             c.chips.push_back(std::move(chip));
         }

@@ -112,6 +112,7 @@ eg::UnityExportSummary export_unity_avatar(const character::CharacterManifest& m
     s.animator = !r.animator.empty();
     s.animatorWhy = r.animator_error;
     for (const std::string& n : r.vrchat.assembly.infusion_notes) s.note += (s.note.empty() ? "" : " ") + n;
+    if (const std::string& n = r.vrchat.assembly.back_note; !n.empty()) s.note += (s.note.empty() ? "" : " ") + n;
     if (std::string why; s.ok && !unity_avatar_can_commit(t.exists, s.animator, r.animator_error, why)) {
         s.ok = false;
         s.error = why;

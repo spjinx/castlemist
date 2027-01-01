@@ -32,7 +32,6 @@ constexpr UINT kSelectDelayMs = 70;
 
 struct MftListState {
     Gw2Dat* data_gw2 = nullptr;
-    std::unordered_map<uint32_t, size_t> base_id_to_index;
     std::vector<size_t> display_order; // indices into mft_base_id_data_list, in the order shown
     int sort_column = -1;              // -1 == natural (archive) order
     bool sort_ascending = true;
@@ -59,6 +58,18 @@ MftListState* get_state(HWND listview) {
 // The browser shell's second view of the rows (set_redraw_observer, set_filter_observer).
 RedrawObserver g_redraw_observer;
 FilterObserver g_filter_observer;
+
+constexpr size_t kNoRow = static_cast<size_t>(-1);
+
+// Where a base id stands in the archive's list, which is sorted by base id (gw2dat.h) and
+// mostly numbered from 1 without gaps: the first look is nearly always right.
+size_t index_of_base_id(const MftListState& state, uint32_t base_id) {
+    const auto& list = state.data_gw2->mft_base_id_data_list;
+    if (base_id != 0 && base_id <= list.size() && list[base_id - 1].base_id == base_id) return base_id - 1;
+    const auto it = std::lower_bound(list.begin(), list.end(), base_id,
+                                     [](const MftBaseIdData& e, uint32_t key) { return e.base_id < key; });
+    return it != list.end() && it->base_id == base_id ? static_cast<size_t>(it - list.begin()) : kNoRow;
+}
 
 size_t row_count(const MftListState& state) { return state.display_order.size(); }
 
@@ -561,11 +572,8 @@ void set_source(HWND listview, Gw2Dat& data_gw2, bool select_first) {
     state->sort_column = -1;
     state->sort_ascending = true;
 
-    state->base_id_to_index.clear();
-    state->base_id_to_index.reserve(data_gw2.mft_base_id_data_list.size());
     state->display_order.resize(data_gw2.mft_base_id_data_list.size());
     for (size_t i = 0; i < data_gw2.mft_base_id_data_list.size(); i++) {
-        state->base_id_to_index[data_gw2.mft_base_id_data_list[i].base_id] = i;
         state->display_order[i] = i;
     }
 
@@ -605,9 +613,9 @@ int display_row_of(const std::vector<size_t>& display_order, size_t base_index) 
 bool select_base_id(HWND listview, uint32_t base_id) {
     MftListState* state = get_state(listview);
     if (state == nullptr || state->data_gw2 == nullptr) return false;
-    const auto it = state->base_id_to_index.find(base_id);
-    if (it == state->base_id_to_index.end()) return false;
-    const int row = display_row_of(state->display_order, it->second);
+    const size_t index = index_of_base_id(*state, base_id);
+    if (index == kNoRow) return false;
+    const int row = display_row_of(state->display_order, index);
     if (row < 0 || row >= ListView_GetItemCount(listview)) return false;
     // Clear the selection first, so selecting the row is a change and raises LVN_ITEMCHANGED
     // even when it was the selected row (on_entry_selected drops a duplicate still in flight).
@@ -634,9 +642,8 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
         state->display_order.clear();
         state->display_order.reserve(base_ids.size());
         for (uint32_t id : base_ids) {
-            auto it = state->base_id_to_index.find(id);
-            if (it != state->base_id_to_index.end()) {
-                state->display_order.push_back(it->second);
+            if (const size_t index = index_of_base_id(*state, id); index != kNoRow) {
+                state->display_order.push_back(index);
             }
         }
     }
@@ -739,10 +746,9 @@ RowNameTier row_name_of(HWND listview, uint32_t base_id, bool fetch, std::wstrin
     text.clear();
     const MftListState* state = get_state(listview);
     if (state == nullptr || state->data_gw2 == nullptr) return RowNameTier::Blank;
-    const auto it = state->base_id_to_index.find(base_id);
-    const auto& list = state->data_gw2->mft_base_id_data_list;
-    if (it == state->base_id_to_index.end() || it->second >= list.size()) return RowNameTier::Blank;
-    switch (row_name(*state, list[it->second], fetch, text, path)) {
+    const size_t index = index_of_base_id(*state, base_id);
+    if (index == kNoRow) return RowNameTier::Blank;
+    switch (row_name(*state, state->data_gw2->mft_base_id_data_list[index], fetch, text, path)) {
     case NameTier::Api: return RowNameTier::Api;
     case NameTier::AssetPath: return RowNameTier::AssetPath;
     case NameTier::Guess: return RowNameTier::Guess;

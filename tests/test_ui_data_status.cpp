@@ -65,5 +65,5 @@ CM_TEST(data_badge, stale_name_guess_clues_do_not_trigger_export_or_badge_warnin
     index.state = Freshness::Stale;
     CHECK_EQ(data_badge({index, clues}).stale, 1);
     CHECK(data_status_export_warning({index, clues}) ==
-          L"Heads up: Index is stale. Tools > Data status before exporting.");
+          L"Heads up: Index is stale. Help > Data status before exporting.");
 }

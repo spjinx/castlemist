@@ -1,0 +1,51 @@
+// A check box that says in one sentence what it does, while the pointer rests on it. A window has
+// the tip as its last child: if SwitchTip.text != "" : SwitchTipBox { room: root.width; }
+
+import { Theme } from "theme.slint";
+import { SwitchTip } from "widgets.slint";
+import { PCheck } from "popup_widgets.slint";
+
+export { SwitchTip }
+
+export component TipCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <string> tip;
+    callback toggled();
+    property <bool> on-it: check.hovered;
+    width: check.width;
+    height: check.height;
+    changed on-it => {
+        if root.on-it {
+            SwitchTip.at-x = root.absolute-position.x;
+            SwitchTip.at-y = root.absolute-position.y;
+        }
+        SwitchTip.text = root.on-it ? root.tip : "";
+    }
+    check := PCheck {
+        text: root.text;
+        checked: root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+export component SwitchTipBox inherits Rectangle {
+    in property <length> room;          // the window's width
+    width: min(words.preferred-width + 16px, root.room - 16px);
+    height: 26px;
+    x: clamp(SwitchTip.at-x, 8px, max(8px, root.room - self.width - 8px));
+    y: SwitchTip.at-y < 40px ? SwitchTip.at-y + 32px : SwitchTip.at-y - 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.raised;
+    words := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: SwitchTip.text;
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

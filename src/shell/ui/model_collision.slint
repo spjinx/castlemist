@@ -71,7 +71,7 @@ export component ModelCollisionBar inherits Rectangle {
             }
             ToolButton {
                 text: "Model";
-                tip: ModelCollisionView.has-model ? "Show the model that uses this collision (grey)" : ModelCollisionView.model-note;
+                tip: ModelCollisionView.has-model ? "Show the model that uses this collision (gray)" : ModelCollisionView.model-note;
                 enabled: ModelCollisionView.has-model;
                 checked: ModelCollisionView.model-on;
                 clicked => { ModelCollisionView.toggle-model(); }

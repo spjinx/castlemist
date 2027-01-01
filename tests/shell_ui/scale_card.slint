@@ -1,0 +1,13 @@
+// A window that hears when its screen's scale changes, for tests/test_shell_ui_scale.cpp.
+import { ScaleWatch, Theme } from "../../src/shell/ui/theme.slint";
+export { Theme }
+
+// As in the windows with pictures in a list.
+export global Drawn {
+    out property <length> row: 40px;
+}
+
+export component ScaleWindow inherits Window {
+    ScaleWatch { }
+    Rectangle { width: Drawn.row; height: Drawn.row; background: Theme.panel; }
+}

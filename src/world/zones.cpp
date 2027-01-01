@@ -123,6 +123,45 @@ void build_zones(const Ex::MapZon2& z, const Ex::MapHavok& h, const std::vector<
         Z.placementCount = uint32_t(out.placements.size()) - Z.firstPlacement;
         out.zones.push_back(std::move(Z));
     }
+
+    // The painted pages (Gw2-64.exe 0x140cd38d0): each one a zone of 32 x 32 raw cells. A page that is
+    // not whole, or lies so far out that its cells do not fit the grid, is left out.
+    uint32_t badPages = 0;
+    for (uint32_t d = 0; d < z.defs.size(); ++d) {
+        for (const Ex::Zon2Page& s : z.defs[d].pages) {
+            constexpr uint32_t kCells = uint32_t(kZonePageCells);
+            if (s.flags.size() < size_t(kCells) * kCells || s.chunk[0] > 0xFFFFu || s.chunk[1] > 0xFFFFu) {
+                ++badPages;
+                continue;
+            }
+            Zone Z;
+            Z.painted = true;
+            Z.defToken = z.defs[d].token;
+            Z.seed = s.seed;
+            const int32_t c0 = int32_t(s.chunk[0] * kCells), r0 = int32_t(s.chunk[1] * kCells);
+            Z.vertRect[0] = c0; Z.vertRect[1] = r0;
+            Z.vertRect[2] = c0 + kZonePageCells; Z.vertRect[3] = r0 + kZonePageCells;
+            Z.firstPlacement = uint32_t(out.placements.size());
+            for (uint32_t i = 0; i < kCells * kCells; ++i) {
+                const uint8_t f = s.flags[i];
+                if (!f) continue;
+                ZonePlacement p;
+                p.zone = uint32_t(out.zones.size());
+                p.c = c0 + int32_t(i % kCells); p.r = r0 + int32_t(i / kCells); p.flag = f;
+                const uint32_t li = f >> 4;
+                if (li >= 1 && li <= z.defs[d].layers.size()) p.layer = layerBase[d] + li - 1;
+                if (p.layer == UINT32_MAX) ++out.placementsUnresolved;
+                else if (!slot_file(out, p)) ++badSlots;
+                out.placements.push_back(p);
+            }
+            Z.placementCount = uint32_t(out.placements.size()) - Z.firstPlacement;
+            ++out.paintedPages;
+            out.paintedPlacements += Z.placementCount;
+            out.zones.push_back(std::move(Z));
+        }
+    }
+    if (badPages)
+        warn.push_back("zone: " + std::to_string(badPages) + " painted pages are not 32 x 32 cells; left out");
     if (out.placementsUnresolved)
         warn.push_back("zone: " + std::to_string(out.placementsUnresolved) +
                        " placements name a zone def or layer that does not resolve; kept with no layer, not drawn");

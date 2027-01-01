@@ -316,4 +316,12 @@ std::optional<Catalogue> load_from(const std::filesystem::path& path, const std:
 }
 }  // namespace
 
+NpcRecord character_looks(std::span<const uint8_t> object) {
+    NpcRecord r;
+    std::vector<std::pair<std::string, uint64_t>> looks;
+    detail::read_looks(object, r.race, looks);
+    for (auto& [race, token] : looks) r.looks.push_back({std::move(race), token});
+    return r;
+}
+
 }  // namespace castlemist::npc

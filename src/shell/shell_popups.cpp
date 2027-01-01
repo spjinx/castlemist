@@ -5,6 +5,8 @@
 
 #include "shell_popups.h"
 
+#include "castlemist/ui/frame_pacer.h"
+
 #include "shell_popups_util.h"
 
 #include <chrono>
@@ -297,6 +299,7 @@ void Popups::dress(int w) {
     set_window_icon(h);
     cm::apply_titlebar(h);
     make_window_opaque(h);
+    castlemist::ui::pace_paints(h);
     // What the popup opens (a folder or file picker) belongs to this window.
     if (w < cm::kPopupCount) cm::set_popup_window(static_cast<P>(w), h);
     SetForegroundWindow(h);

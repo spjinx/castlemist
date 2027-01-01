@@ -24,12 +24,14 @@
 #include "castlemist/extract/cinematic_view.h"
 #include "castlemist/core/text.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/format/map_pictures.h"
 #include "castlemist/format/sdk_image.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/format/wic_image.h"
 #include "castlemist/media/video_player.h"
+#include "castlemist/native/gw2model.hpp"
 
 namespace castlemist::extract {
 
@@ -362,6 +364,15 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
 
     if (is_atex_family(result.decompressed)) {
         result.is_image = fill_preview_from_atex(result);
+        // A page of the world map: its alpha is the depth of the water.
+        const auto maps = castlemist::format::loaded_map_pictures();
+        result.map_pictures_known = !maps->empty();
+        if (result.is_image && file_ids)
+            for (const uint32_t f : *file_ids)
+                if (const auto* picture = maps->of_page(f); picture && picture->water()) {
+                    paint_preview_water(result);
+                    break;
+                }
     } else if (starts_with_magic(result.decompressed, "DDS ")) {
         result.is_image = fill_preview_from_dds(result);
     } else if (castlemist::img::is_image(result.decompressed.data(), result.decompressed.size())) {
@@ -484,7 +495,12 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         if (parse_pimg(result.decompressed, atlas) && !dat_path.empty()) {
             Gw2Dat dat;
             try { load_dat_file(dat, dat_path); } catch (const std::exception&) {}
-            composite_pimg(atlas, dat, result, pimg_full_atlas());
+            const auto maps = castlemist::format::loaded_map_pictures();
+            result.map_pictures_known = !maps->empty();
+            bool water = false;
+            for (const uint32_t f : file_ids ? *file_ids : base_id ? get_by_file_id(dat, base_id) : std::vector<uint32_t>())
+                if (const auto* picture = maps->find(f)) water |= picture->water();
+            composite_pimg(atlas, dat, result, pimg_full_atlas(), water);
             result.kind = PreviewKind::Image;
             result.is_image = true;
             return result;

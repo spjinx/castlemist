@@ -8,6 +8,7 @@
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_tools.h"
 #include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/world_scene.h"
 
@@ -78,7 +79,7 @@ std::vector<MapPropModel> map_prop_models(const castlemist::world::WorldScene& s
         if (scene.props[i].model < all.size()) all[scene.props[i].model].props.push_back(i);
     std::vector<MapPropModel> out;
     for (uint32_t m = 0; m < all.size(); ++m) {
-        if (all[m].props.empty()) continue;   // foliage only
+        if (all[m].props.empty() || scene.models[m].stand >= 0) continue;   // foliage only, or part of its stand
         all[m].model = m;
         all[m].file_id = scene.models[m].fileId;
         if (path_of) all[m].path = path_of(all[m].file_id);
@@ -581,6 +582,31 @@ std::optional<uint32_t> map_prop_model_of(uint32_t prop) {
 }
 
 bool map_prop_show(uint32_t model, uint32_t prop) { return mapwin_show_prop(model, prop); }
+std::string map_prop_holds(uint32_t prop, std::shared_ptr<const castlemist::armor::StandLook>* figure) {
+    return mapwin_prop_holds(prop, figure);
+}
+void map_prop_open_figure(uint32_t prop) {
+    std::shared_ptr<const castlemist::armor::StandLook> figure;
+    mapwin_prop_holds(prop, &figure);
+    const ToolOpeners& o = tool_openers();
+    if (!figure || !o.char_editor || !o.char_editor_build || !g_app) return;
+    if (!open_character_editor(g_app->hwnd_main)) return;   // says why
+    castlemist::ripper::AssemblyOptions look = figure->options;
+    look.animations = false;   // the stand's pose is the stand's
+    look.only_clips.clear();
+    look.weapons = castlemist::ripper::WeaponPlacement::Stowed;
+    o.char_editor_build(figure->manifest, look, {}, &figure->payload.look);
+}
+MapPropStates map_prop_states(uint32_t prop) {
+    const MapWinPieceStates s = mapwin_piece_states(prop);
+    if (s.labels.size() < 2) return {};
+    return {s.labels, s.state, mapwin_piece_words(s)};
+}
+bool map_prop_switch(uint32_t prop, int state) { return mapwin_switch_piece(prop, state); }
+bool map_prop_switch_next(uint32_t prop) {
+    const int next = mapwin_next_state(mapwin_piece_states(prop));
+    return next >= 0 && mapwin_switch_piece(prop, next);
+}
 void map_prop_clear() { mapwin_clear_prop(); }
 void map_prop_open(uint32_t file_id) { navigate_to_file_id(file_id); }
 

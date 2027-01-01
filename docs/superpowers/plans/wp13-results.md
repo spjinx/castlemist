@@ -10,8 +10,8 @@ status: active
 # WP13 results: exporter world data II (2026-11-19)
 
 Branch `exhaustive-import`. Full re-exports (world-export, `--texels-per-chunk 1024`, `--cmap
-build/debug/bin/content_map.bin`, FBX on) into the side folders `E:/cm_stage/map_3414888_LowlandShore_wp13`
-and `E:/cm_stage/map_3415804_JanthirSyntri_wp13`, diffed against the `_wp07` folders, which were left
+build/debug/bin/content_map.bin`, FBX on) into the side folders `STAGE/map_3414888_LowlandShore_wp13`
+and `STAGE/map_3415804_JanthirSyntri_wp13`, diffed against the `_wp07` folders, which were left
 untouched. Field meanings and measurements are in `docs/research/gw2-map-audio.md`.
 
 ## Where the plan and the code disagree

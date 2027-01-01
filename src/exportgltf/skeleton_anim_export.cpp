@@ -201,7 +201,9 @@ std::vector<GltfEmittedAnimation> write_animations(GltfWriter& w, const ModelPre
         const bool emits = clip_emits_animation(model, clipIdx);
 
         const size_t frameCount = sampled.times.size();
-        int timesAcc = w.add_accessor(sampled.times.data(), frameCount * sizeof(float), kFloat, "SCALAR", frameCount, 0);
+        // glTF asks for the first and the last time of every clip; strict readers refuse a file without them.
+        const nlohmann::json first = {sampled.times.front()}, last = {sampled.times.back()};
+        int timesAcc = w.add_accessor(sampled.times.data(), frameCount * sizeof(float), kFloat, "SCALAR", frameCount, 0, &first, &last);
 
         std::string channels, samplers;   // the items of the two JSON lists
         int samplerCount = 0;

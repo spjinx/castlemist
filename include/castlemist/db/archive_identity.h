@@ -138,7 +138,14 @@ inline constexpr const char* kMetaClueProvenance = "clue_provenance";
 /// 6 (2026-12-19): MODL material file references in permutation zero.
 /// 7 (2026-12-23): the artist's own words for a MODL, behind its parts (EntryClues::kind).
 /// 8 (2026-12-23): the models' fingerprints (model_shapes), for similar models.
-inline constexpr const char* kIndexClueRevision = "8";
+/// 9 (2026-12-29): what each material on a model holds (materials, model_looks).
+/// 10 (2026-12-30): what a model is, in numbers (model_facts), for the list's filters.
+/// After a bump, look at extract::index_clue_kinds() too: what need not be read again.
+inline constexpr const char* kIndexClueRevision = "10";
+/// The first clue revision whose tables include model_facts.
+inline constexpr int kModelFactClueRevision = 10;
+/// The first clue revision whose tables include materials and model_looks.
+inline constexpr int kModelLookClueRevision = 9;
 /// The first clue revision whose tables include model_shapes.
 inline constexpr int kModelShapeClueRevision = 8;
 inline constexpr int kModelMaterialClueRevision = 6;

@@ -208,6 +208,7 @@ CM_TEST(setup_wizard, first_run_with_no_folder_cannot_open_the_dat) {
     const auto v = evaluate(in);
     CHECK(v[0].state == State::Missing);
     CHECK_FALSE(v[0].can_run);
+    CHECK(std::wstring(state_label(v[0])) == L"Missing");
     CHECK(v[0].detail.find(L"Browse") != std::wstring::npos);
     // Nothing checked yet: the later steps wait for Data status.
     CHECK(v[1].state == State::Checking);
@@ -224,6 +225,7 @@ CM_TEST(setup_wizard, a_found_folder_can_be_opened) {
     const auto v = evaluate(in);
     CHECK(v[0].state == State::Missing);
     CHECK(v[0].can_run);
+    CHECK(std::wstring(state_label(v[0])) == L"Not open yet");   // it is there
     CHECK(v[0].action == L"Open Gw2.dat");
     CHECK(v[0].detail.find(L"Gw2-64.exe found") != std::wstring::npos);
     CHECK(v[1].can_run);  // the exe is there
@@ -326,14 +328,14 @@ CM_TEST(setup_wizard, template_states) {
     CHECK(n.step == Step::Template);
 }
 
-CM_TEST(setup_wizard, template_failure_points_to_the_ghidra_route) {
+CM_TEST(setup_wizard, template_failure_points_to_a_file_of_ones_own) {
     Inputs in = all_done();
     in.template_row = Freshness::Missing;
     in.template_error = L"The struct template generator is not built into this version yet.";
     auto v = evaluate(in);
     CHECK(v[1].state == State::Failed);
     CHECK(v[1].detail.find(L"not built into this version") != std::wstring::npos);
-    CHECK(v[1].detail.find(L"docs/struct-template.md") != std::wstring::npos);
+    CHECK(v[1].detail.find(L"docs/") == std::wstring::npos);   // the program comes without these pages
     CHECK(v[1].detail.find(L"Load JSON") != std::wstring::npos);
     // A template loaded by hand afterwards wins over the old failure.
     in.template_row = Freshness::Ok;

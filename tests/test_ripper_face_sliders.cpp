@@ -13,7 +13,7 @@
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <array>

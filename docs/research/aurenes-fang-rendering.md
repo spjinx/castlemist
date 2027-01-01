@@ -144,7 +144,7 @@ Material 2 is absent from the seven mesh assignments. None of these three IDs is
 - [x] Supply `ScreenDims` for materials 6, 8 and 9 using the preview viewport dimensions. Verify after resize. Compare `src/render/model_renderer.cpp` and `src/render/game_material.cpp`. Check `TexelOffset` against the D3D11 capture notes.
 - [ ] Trace global texture indices 35, 33 and 37 to the actual resources for each selected shader. Current bindings include slot 12 white, slot 13 gray cube and slot 15 white. Verify texture dimensions, resource type, mip range, sampler flags and draw timing. Slot 12's exact role remains unconfirmed.
 - [x] Inspect material 7's effective RGB/A write mask and depth state. Compare with the [draw-state notes](gw2-amat-draw-state.md) and [effect selection](gw2-amat-effect-selection.md). The selected pass with flags `0x65` writes neither color nor depth and uploads zero opacity.
-- [x] Compare a diagnostic directional mipmapped cubemap with the constant gray stand-in. The equipped client's actual environment resource is still unknown.
+- [x] Compare a diagnostic directional mipmapped cubemap with the constant gray stand-in. The client's own is the map's nearest `cube` picture (found 2026-12-30, [gw2-engine-map-parts.md](gw2-engine-map-parts.md) §4).
 
 ### 4. Compare with a matching game frame
 

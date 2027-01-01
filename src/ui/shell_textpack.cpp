@@ -17,9 +17,11 @@
 #include "castlemist/native/gw2dat.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <climits>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 #ifndef NOMINMAX
@@ -56,6 +58,58 @@ std::string grouped(size_t n) {
 // The strs blocks kept decoded: enough for a page and its speakers' names; a search
 // walks every block and must not hold them all.
 constexpr size_t kMaxCachedBlocks = 96;
+
+/// The entry of base id @p base, decompressed; empty when it is absent or does not read.
+std::vector<uint8_t> read_base(const Gw2Dat& dat, uint32_t base) {
+    uint32_t row = 0;
+    if (!base || !mft_row_of_base_id(dat, base, row) || row >= dat.mft_data_list.size()) return {};
+    const auto& e = dat.mft_data_list[row];
+    try {
+        return cmp::decode_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag != 0);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+/// Runs @p work on @p threads threads, this one among them, and waits for all.
+template <class Work>
+void side_by_side(unsigned threads, Work&& work) {
+    std::vector<std::jthread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+}
+
+/// Voice @p voice in @p bank: NotInBank when no slot has it.
+PackVoice state_in_bank(const extract::BankView& bank, uint32_t voice, float* seconds = nullptr) {
+    PackVoice state = PackVoice::NotInBank;
+    for (const auto& s : bank.sounds) {
+        if (s.voiceId != voice) continue;
+        if (seconds) *seconds = s.length;
+        if (s.state == extract::BankSoundState::Playable) return PackVoice::Play;
+        state = s.state == extract::BankSoundState::Encrypted ? PackVoice::Locked : PackVoice::Unplayable;
+    }
+    return state;
+}
+
+/// The variant table's lines, added to @p lines. The ten slots of a text (race and sex) mostly
+/// repeat two voices: one line per distinct voice, in the order the file gives them.
+void add_variants(const std::vector<uint8_t>& bytes, std::vector<txtv::TextVoice>& lines) {
+    std::vector<txtvari::VariantRecord> variants;
+    if (!txtvari::read(bytes, variants))
+        throw std::runtime_error("The variant table does not read: its data runs outside the file.");
+    for (const auto& v : variants) {
+        if (v.count > kMaxPackVariants || lines.size() > kMaxPackLines)
+            throw std::runtime_error("The variant table is too large to show.");
+        const size_t first = lines.size();
+        for (uint32_t i = 0; i < v.count; ++i) {
+            const uint32_t voice = txtvari::variant_id(bytes, v, i);
+            if (std::none_of(lines.begin() + static_cast<ptrdiff_t>(first), lines.end(),
+                             [voice](const auto& l) { return l.voice_id == voice; }))
+                lines.push_back({v.text_id, voice});
+        }
+        if (first == lines.size()) lines.push_back({v.text_id, 0});
+    }
+}
 
 } // namespace
 
@@ -132,17 +186,7 @@ struct PackBrowser::Data {
     std::wstring filter;
     std::vector<uint32_t> matches;
 
-    /// The decompressed entry of base id @p base; empty when it is absent or does not read.
-    std::vector<uint8_t> read(uint32_t base) {
-        uint32_t row = 0;
-        if (!base || !mft_row_of_base_id(dat, base, row) || row >= dat.mft_data_list.size()) return {};
-        const auto& e = dat.mft_data_list[row];
-        try {
-            return cmp::decode_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag != 0);
-        } catch (const std::exception&) {
-            return {};
-        }
-    }
+    std::vector<uint8_t> read(uint32_t base) const { return read_base(dat, base); }
     std::vector<uint8_t> read_file(uint32_t file) { return file ? read(get_by_base_id(dat, file)) : std::vector<uint8_t>(); }
 
     uint32_t count() const {
@@ -169,9 +213,10 @@ struct PackBrowser::Data {
 
     /// The bank file of @p voice: the language on show, else English. The index names
     /// files for languages this archive may not hold; those count as missing.
-    uint32_t bank_file(uint32_t voice) {
+    uint32_t bank_file(uint32_t voice) { return bank_file(voice, language); }
+    uint32_t bank_file(uint32_t voice, uint32_t lang) {
         if (!voice || !banks.ok) return 0;
-        const uint32_t file = banks.bank_file(language, voice / 10);
+        const uint32_t file = banks.bank_file(lang, voice / 10);
         return file && get_by_base_id(dat, file) ? file : banks.bank_file(0, voice / 10);
     }
 
@@ -185,13 +230,41 @@ struct PackBrowser::Data {
             last_bank = file;
         }
         if (audio.empty() || !bank.ok) return PackVoice::NoBank;
-        PackVoice state = PackVoice::NotInBank;
-        for (const auto& s : bank.sounds) {
-            if (s.voiceId != voice) continue;
-            if (s.state == extract::BankSoundState::Playable) return PackVoice::Play;
-            state = s.state == extract::BankSoundState::Encrypted ? PackVoice::Locked : PackVoice::Unplayable;
+        return state_in_bank(bank, voice);
+    }
+
+    /// Reads every bank that @p voices are in once and calls fn(places in @p voices, the bank's bytes, the
+    /// bank, how many banks there are), on @p threads threads. Only looks at the archive's lists and the bank
+    /// index, which stay as they are while the file is open. False when cancelled.
+    template <class Fn>
+    bool walk_banks(const std::vector<uint32_t>& voices, uint32_t lang, unsigned threads, const PackCancel& cancel, Fn&& fn) {
+        std::vector<std::pair<uint32_t, uint32_t>> order;   // {bank file, place in voices}
+        order.reserve(voices.size());
+        for (uint32_t i = 0; i < voices.size(); ++i)
+            if (const uint32_t file = bank_file(voices[i], lang)) order.emplace_back(file, i);
+        std::sort(order.begin(), order.end());
+        std::vector<uint32_t> places;
+        std::vector<size_t> starts;   // where each bank's places start
+        places.reserve(order.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (!i || order[i].first != order[i - 1].first) starts.push_back(i);
+            places.push_back(order[i].second);
         }
-        return state;
+        std::atomic<size_t> next{0};
+        std::atomic<bool> stopped{false};
+        const auto work = [&] {
+            for (size_t b = next++; b < starts.size() && !stopped; b = next++) {
+                if (cancel()) {
+                    stopped = true;
+                    return;
+                }
+                const size_t end = b + 1 < starts.size() ? starts[b + 1] : places.size();
+                const std::vector<uint8_t> bytes = read(get_by_base_id(dat, order[starts[b]].first));
+                fn(std::span(places).subspan(starts[b], end - starts[b]), bytes, extract::read_bank(bytes.data(), bytes.size()), starts.size());
+            }
+        };
+        side_by_side(threads, work);
+        return !stopped;
     }
 
     PackName name(uint32_t id) {
@@ -309,25 +382,23 @@ void PackBrowser::open(const std::vector<uint8_t>& bytes, const std::string& dat
         if (!txtv::read(bytes, d.lines)) throw std::runtime_error("The voice table does not read: its data runs outside the file.");
         if (d.lines.size() > kMaxPackLines) throw std::runtime_error("The voice table is too large to show.");
     } else {
-        std::vector<txtvari::VariantRecord> variants;
-        if (!txtvari::read(bytes, variants))
-            throw std::runtime_error("The variant table does not read: its data runs outside the file.");
-        for (const auto& v : variants) {
-            if (v.count > kMaxPackVariants || d.lines.size() > kMaxPackLines)
-                throw std::runtime_error("The variant table is too large to show.");
-            // The ten slots (race and sex) mostly repeat two voices: one row per
-            // distinct voice, in the order the file gives them.
-            const size_t first = d.lines.size();
-            for (uint32_t i = 0; i < v.count; ++i) {
-                const uint32_t voice = txtvari::variant_id(bytes, v, i);
-                if (std::none_of(d.lines.begin() + static_cast<ptrdiff_t>(first), d.lines.end(),
-                                 [voice](const auto& l) { return l.voice_id == voice; }))
-                    d.lines.push_back({v.text_id, voice});
-            }
-            if (first == d.lines.size()) d.lines.push_back({v.text_id, 0});
-        }
+        add_variants(bytes, d.lines);
     }
 }
+
+void PackBrowser::open_all_voices(const std::string& dat_path, const PackCancel& cancel) {
+    open_voice_table(dat_path, cancel);
+    if (cancel()) return;
+    Data& d = *data_;
+    add_variants(d.read_file(kVoiceVariantsFile), d.lines);
+    d.speakers = SpeakerIndex(true);
+}
+
+const std::vector<txtv::TextVoice>& PackBrowser::lines() const { return data_->lines; }
+
+const SpeakerIndex& PackBrowser::speaker_index() const { return data_->speakers; }
+
+uint32_t PackBrowser::packs_failed() const { return data_->packs_failed; }
 
 bool PackBrowser::speakers_ready() const { return data_->speakers_ready; }
 
@@ -411,20 +482,40 @@ bool PackBrowser::set_language(int pick) {
 
 uint32_t PackBrowser::language_number() const { return data_->language; }
 
-std::vector<PackName> PackBrowser::texts(const std::vector<uint32_t>& ids, const PackCancel& cancel) {
+std::vector<PackName> PackBrowser::texts(const std::vector<uint32_t>& ids, const PackCancel& cancel, unsigned threads) {
     Data& d = *data_;
     std::vector<PackName> out(ids.size());
     std::vector<uint32_t> order(ids.size());
     for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return ids[a] < ids[b]; });
+    const auto put = [&](uint32_t i, const strs::Record& r) {
+        PackName& n = out[i];
+        n.found = true;
+        n.locked = r.locked;
+        if (!r.locked) n.text = r.text;
+    };
+    if (threads > 1 && d.blocks.per_file) {
+        // A text file at a time, past the blocks kept for the pages.
+        std::vector<size_t> starts;
+        for (size_t i = 0; i < order.size(); ++i)
+            if (!i || ids[order[i]] / d.blocks.per_file != ids[order[i - 1]] / d.blocks.per_file) starts.push_back(i);
+        std::atomic<size_t> next{0};
+        side_by_side(threads, [&] {
+            for (size_t b = next++; b < starts.size() && !cancel(); b = next++) {
+                const size_t end = b + 1 < starts.size() ? starts[b + 1] : order.size();
+                const uint32_t first = ids[order[starts[b]]], base = first - first % d.blocks.per_file;
+                const uint32_t file = d.blocks.file(d.language, first);
+                const std::vector<uint8_t> bytes = file ? d.read(get_by_base_id(d.dat, file)) : std::vector<uint8_t>();
+                const std::vector<strs::Record> records = skeys::records(bytes.data(), bytes.size(), base);
+                for (size_t i = starts[b]; i < end; ++i)
+                    if (const uint32_t id = ids[order[i]]; id && id - base < records.size()) put(order[i], records[id - base]);
+            }
+        });
+        return out;
+    }
     for (size_t i = 0; i < order.size(); ++i) {
         if (i % 64 == 0 && cancel()) break;
-        const auto* r = ids[order[i]] ? d.record(ids[order[i]]) : nullptr;
-        if (!r) continue;
-        PackName& n = out[order[i]];
-        n.found = true;
-        n.locked = r->locked;
-        if (!r->locked) n.text = r->text;
+        if (const auto* r = ids[order[i]] ? d.record(ids[order[i]]) : nullptr) put(order[i], *r);
     }
     return out;
 }
@@ -442,6 +533,46 @@ bool PackBrowser::decode(uint32_t voice, snd::Pcm& pcm) {
     const auto& b = d.audio;
     return sound && sound->offset <= b.size() && sound->size <= b.size() - sound->offset &&
            snd::decode(b.data() + sound->offset, sound->size, pcm);
+}
+
+uint32_t PackBrowser::sound_language() const {
+    Data& d = *data_;
+    if (!d.language || !d.banks.ok) return 0;
+    for (const uint32_t bank : d.banks.used) {
+        const uint32_t file = d.banks.bank_file(d.language, bank);
+        if (file && file != d.banks.bank_file(0, bank) && get_by_base_id(d.dat, file)) return d.language;
+    }
+    return 0;
+}
+
+std::vector<PackSound> PackBrowser::sounds(const std::vector<uint32_t>& voices, uint32_t language, unsigned threads,
+                                           const PackCancel& cancel, const std::function<void(size_t, size_t)>& progress) const {
+    std::vector<PackSound> out(voices.size());
+    for (size_t i = 0; i < voices.size(); ++i) {
+        out[i].file = data_->bank_file(voices[i], language);
+        out[i].state = voices[i] ? PackVoice::NoBank : PackVoice::None;
+    }
+    std::atomic<size_t> done{0};
+    const bool whole = data_->walk_banks(voices, language, threads, cancel,
+        [&](std::span<const uint32_t> places, const std::vector<uint8_t>&, const extract::BankView& bank, size_t banks) {
+            for (const uint32_t i : places)
+                if (bank.ok) out[i].state = state_in_bank(bank, voices[i], &out[i].seconds);
+            const size_t n = ++done;
+            if (progress && (n % 64 == 0 || n == banks)) progress(n, banks);
+        });
+    return whole ? std::move(out) : std::vector<PackSound>{};
+}
+
+void PackBrowser::each_sound(const std::vector<uint32_t>& voices, uint32_t language, const PackCancel& cancel,
+                             const std::function<void(size_t, std::span<const uint8_t>, const std::string&)>& take) const {
+    data_->walk_banks(voices, language, 1, cancel,
+        [&](std::span<const uint32_t> places, const std::vector<uint8_t>& bytes, const extract::BankView& bank, size_t) {
+            for (const uint32_t i : places) {
+                const extract::BankSound* s = pack_sound(bank, voices[i]);
+                if (s && s->offset <= bytes.size() && s->size <= bytes.size() - s->offset)
+                    take(i, std::span(bytes).subspan(s->offset, s->size), s->codec);
+            }
+        });
 }
 
 PackCounts PackBrowser::count(size_t stride, const PackCancel& cancel) {

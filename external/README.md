@@ -67,6 +67,11 @@ CMake builds them statically and copies their notices into `bin/licenses/`.
 To add just those sources, run the fetch script with `-AvifOnly`. For a separate
 `-Dest`, set `-DCASTLEMIST_AVIF_DIR=<that directory>` at configure time.
 
+Two libraries are not in this folder. [Slint](https://slint.dev), for the windows,
+is downloaded by CMake ([building.md](../docs/building.md)).
+[Brotli](https://github.com/google/brotli) (MIT) comes with the compiler's packages
+(MSYS2). Their notices are in `bin/licenses/` too.
+
 ## Optional Game 1:1 renderer
 
 CMake looks for the trio below in `CASTLEMIST_EXTERNAL_DIR`, which defaults to

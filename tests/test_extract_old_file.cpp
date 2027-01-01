@@ -39,6 +39,6 @@ CM_TEST(old_file, found_only_while_its_place_is_free_and_its_bytes_are_whole) {
     CHECK_FALSE(find_old_file(dat, 100, 200, crc + 1, 0).has_value());   // other bytes by now
     CHECK_FALSE(find_old_file(dat, 0, 0, 0, 0).has_value());             // nothing known
     CHECK_FALSE(find_old_file(dat, 350, 200, crc, 0).has_value());       // past the end, and in use
-    dat.mft_data_list[0].offset = 299;                                   // a new file took its last byte
+    dat.mft_data_list.edit()[0].offset = 299;                                   // a new file took its last byte
     CHECK_FALSE(find_old_file(dat, 100, 200, crc, 0).has_value());
 }

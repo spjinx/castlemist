@@ -22,6 +22,7 @@ void mirror_x(ModelPreview& model) {
         for (auto& lod : mesh.lodIndices) flip(lod);
         for (MorphTargetCPU& t : mesh.morphs)
             for (size_t i = 0; i < t.delta.size(); i += 3) t.delta[i] = -t.delta[i];
+        mesh.fileShapes.reset();   // the clips go too
     }
     for (ModelJoint& j : model.joints) {
         j.pos[0] = -j.pos[0];

@@ -1,0 +1,386 @@
+// Tools > Find a prop (castlemist/ui/shell_prop_finder.h).
+//
+// Left the models, then the maps the picked one stands on, then its places on the picked map. Each
+// list asks C++ (src/shell/prop_finder_window.cpp) for a row, and for its picture, when it comes into view.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar } from "widgets.slint";
+import { PButton, PFooter, PScroll } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, Wiki, Star }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> row: 48px;
+}
+
+// A row of any of the three lists.
+export struct PfRow {
+    name: string,
+    line: string,        // under the name
+    right: string,       // at the right end
+    guess: bool,         // the name is a guess, or the developers' word
+    picture: image,
+    picture-state: int,  // 0 on its way, 1 there, 2 it has none
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Head inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 20px;
+        width: parent.width - 40px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component RowList inherits Rectangle {
+    in property <string> label;
+    in property <[PfRow]> rows;
+    in property <int> current: -1;
+    in property <length> row-h: 40px;
+    in property <bool> pictures;
+    callback picked(int);
+    callback opened(int);
+    callback menu(int, length, length);
+    property <length> picture-w: root.pictures ? root.row-h - 8px : 0px;
+    property <length> name-x: root.pictures ? root.picture-w + 18px : 14px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    clip: true;
+
+    public function to-top() { list.content-y = 0; }
+    // The keys go to the list, to the row it stands on.
+    public function enter() { keys.focus(); root.move-to(max(0, root.current)); }
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            if e.text == Key.Return { if root.current >= 0 { root.opened(root.current); } return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: root.label;
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + ", " + row.line + (row.right == "" ? "" : ", " + row.right);
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { root.picked(i); }
+                touch := TouchArea {
+                    clicked => { keys.focus(); root.picked(i); }
+                    double-clicked => { root.opened(i); }
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                            keys.focus();
+                            root.menu(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                if root.pictures : Rectangle {
+                    x: 10px;
+                    y: 4px;
+                    width: root.picture-w;
+                    height: root.picture-w;
+                    border-radius: 4px;
+                    background: Theme.raised;
+                    clip: true;
+                    if row.picture-state == 1 : Image { width: parent.width; height: parent.height; source: row.picture; image-fit: contain; }
+                    if row.picture-state == 2 : Text { font-family: Theme.icons; width: parent.width; height: parent.height; text: "\u{E7B8}"; color: Theme.muted; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                right := Text {
+                    x: parent.width - self.width - 14px;
+                    height: row.line == "" ? parent.height : parent.height / 2 + 2px;
+                    y: row.line == "" ? 0px : 2px;
+                    text: row.right;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: root.name-x;
+                    y: row.line == "" ? 0px : parent.height / 2 - 18px;
+                    width: parent.width - root.name-x - right.width - 24px;
+                    height: row.line == "" ? parent.height : 18px;
+                    text: row.name;
+                    color: row.guess ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if row.line != "" : Text {
+                    x: root.name-x;
+                    y: parent.height / 2 + 1px;
+                    width: parent.width - root.name-x - 14px;
+                    height: 16px;
+                    text: row.line;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+export component PropFinderWindow inherits Window {
+    title: "Find a prop";
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 960px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <bool> ready;
+    in property <string> message;            // in place of the models
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <string> status;
+    in-out property <string> filter;
+
+    in property <string> models-line;
+    in property <[PfRow]> models;
+    in property <int> model-at: -1;
+
+    in property <bool> picked;               // a model
+    in property <string> picked-name;
+    in property <string> picked-line;
+    in property <[PfRow]> maps;
+    in property <int> map-at: -1;
+    in property <string> maps-head: "Maps";
+    in property <string> maps-text;          // in place of the maps
+    in property <[PfRow]> places;
+    in property <int> place-at: -1;
+    in property <string> places-head: "Places";
+    in property <string> places-text;        // in place of the places
+    in property <bool> can-go;
+    in property <bool> saving;
+
+    callback filter-edited(string);
+    callback model-picked(int);
+    callback model-opened(int);
+    callback model-menu(int, length, length);
+    callback map-picked(int);
+    callback map-menu(int, length, length);
+    callback place-picked(int);
+    callback place-menu(int, length, length);
+    callback open-model();
+    callback fly();
+    callback world-map();
+    callback step(int);
+    callback save();
+    callback stop-saving();
+    callback close-window();
+    ScaleWatch { }
+    public function models-to-top() { model-list.to-top(); }
+    public function focus-search() { find-box.focus-input(); }
+    public function reveal-model(row: int) { model-list.reveal(row); }
+    public function reveal-map(row: int) { map-list.reveal(row); }
+    public function reveal-place(row: int) { place-list.reveal(row); }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The models.
+            Rectangle {
+                // A small window: both lists give way, so the places and their buttons fit.
+                width: clamp(270px + (root.width - 960px) * 0.455, 270px, 370px);
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 12px;
+                        find-box := SearchBox {
+                            text <=> root.filter;
+                            placeholder: "Name or number";
+                            name: "Find a prop";
+                            edited(t) => { root.filter-edited(t); }
+                            key(e) => {
+                                if e.text == Key.DownArrow { model-list.enter(); return accept; }
+                                reject
+                            }
+                        }
+                    }
+                    Head { height: 22px; text: "    " + root.models-line; }
+                    Line { height: 1px; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        model-list := RowList {
+                            label: "Props";
+                            rows: root.models;
+                            current: root.model-at;
+                            row-h: Drawn.row + 8px;
+                            pictures: true;
+                            picked(i) => { root.model-picked(i); }
+                            opened(i) => { root.model-opened(i); }
+                            menu(i, x, y) => { root.model-menu(i, x, y); }
+                        }
+                        if root.message != "" : EmptyText { text: root.message; }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                // The one picked.
+                Rectangle {
+                    height: root.picked ? head.preferred-height : 0px;
+                    visible: root.picked;
+                    background: Theme.panel;
+                    head := HorizontalLayout {
+                        width: parent.width;
+                        padding: 10px;
+                        padding-left: 12px;
+                        spacing: 8px;
+                        TitleStar { }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: root.picked-name; color: Theme.text; font-size: Theme.title; font-weight: 600; overflow: elide; }
+                            Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PButton { text: "Open the model"; clicked => { root.open-model(); } }
+                                if !root.saving : PButton { text: "All places as a table..."; enabled: root.maps.length > 0; clicked => { root.save(); } }
+                                if root.saving : PButton { text: "Stop"; clicked => { root.stop-saving(); } }
+                            }
+                        }
+                    }
+                }
+                if root.picked : Line { height: 1px; }
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    // Its maps.
+                    VerticalLayout {
+                        width: clamp(230px + (root.width - 960px) * 0.41, 230px, 320px);
+                        HorizontalLayout {
+                            height: 34px;
+                            padding-left: 14px;
+                            padding-right: 10px;
+                            Head { horizontal-stretch: 1; text: root.maps-head; }
+                            VerticalLayout { alignment: center; WikiButton { } }
+                        }
+                        Line { height: 1px; }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            map-list := RowList {
+                                label: "Maps";
+                                rows: root.maps;
+                                current: root.map-at;
+                                picked(i) => { root.map-picked(i); }
+                                opened(i) => { root.map-picked(i); root.fly(); }
+                                menu(i, x, y) => { root.map-menu(i, x, y); }
+                            }
+                            if !root.picked && root.ready : EmptyText { text: "Pick a prop to see its maps."; }
+                            if root.maps-text != "" : PScroll {
+                                content-height: maps-words.preferred-height;
+                                maps-words := VerticalLayout {
+                                    width: parent.width;
+                                    padding: 14px;
+                                    Text { text: root.maps-text; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                    }
+                    Line { width: 1px; }
+                    // Its places there.
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            height: 34px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Head { horizontal-stretch: 1; text: root.places-head; }
+                            Head { text: root.places.length == 0 ? "" : "east, north, down"; font-weight: 400; }
+                        }
+                        Line { height: 1px; }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            place-list := RowList {
+                                label: "Places";
+                                rows: root.places;
+                                current: root.place-at;
+                                picked(i) => { root.place-picked(i); }
+                                opened(i) => { root.place-picked(i); root.fly(); }
+                                menu(i, x, y) => { root.place-menu(i, x, y); }
+                            }
+                            if root.places-text != "" : EmptyText { text: root.places-text; }
+                        }
+                        Line { height: 1px; }
+                        HorizontalLayout {
+                            padding: 10px;
+                            padding-left: 12px;
+                            spacing: 8px;
+                            alignment: start;
+                            PButton { text: "Fly there"; primary: true; enabled: root.can-go; clicked => { root.fly(); } }
+                            PButton { text: "Show on the world map"; enabled: root.can-go; clicked => { root.world-map(); } }
+                            PButton { text: "Previous"; enabled: root.places.length > 1; clicked => { root.step(-1); } }
+                            PButton { text: "Next"; enabled: root.places.length > 1; clicked => { root.step(1); } }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: root.progress; }
+        }
+        PFooter {
+            status: root.status;
+            PButton { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+    if Wiki.tip : WikiTip { room: root.width; }
+}

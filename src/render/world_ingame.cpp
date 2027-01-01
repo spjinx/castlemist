@@ -5,10 +5,14 @@
 
 #include "world_camera.h"
 
+#include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_blend.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
+#include <map>
+#include <utility>
 
 namespace castlemist::render {
 
@@ -170,6 +174,34 @@ Mat4 game_rigid_world(const std::vector<float>& pose, int bone, const Mat4& worl
     return mul(mat_at(pose, static_cast<size_t>(bone)), world);
 }
 
+std::vector<std::array<float, 6>> game_water_boxes(const GameWaterMesh& mesh) {
+    constexpr float kSquare = 4096, kRoom = 256;   // map units
+    std::map<std::pair<int, int>, std::array<float, 6>> squares;
+    for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+        const GameWaterVtx& at = mesh.verts[mesh.indices[t]];
+        auto& box = squares.try_emplace({static_cast<int>(std::floor(at.px / kSquare)), static_cast<int>(std::floor(at.py / kSquare))},
+                                        std::array<float, 6>{FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX}).first->second;
+        for (size_t k = 0; k < 3; ++k) {
+            const GameWaterVtx& v = mesh.verts[mesh.indices[t + k]];
+            const float p[3] = {v.px, v.py, v.pz};
+            for (size_t c = 0; c < 3; ++c) box[c] = std::min(box[c], p[c] - kRoom), box[c + 3] = std::max(box[c + 3], p[c] + kRoom);
+        }
+    }
+    std::vector<std::array<float, 6>> out;
+    for (const auto& [at, box] : squares) out.push_back(box);
+    return out;
+}
+
+bool any_box_in_view(const std::vector<std::array<float, 6>>& boxes, const float planes[6][4]) {
+    return std::any_of(boxes.begin(), boxes.end(), [&](const std::array<float, 6>& b) {
+        for (int p = 0; p < 6; ++p) {   // its corner farthest along the plane
+            const float* n = planes[p];
+            if (n[0] * b[n[0] > 0 ? 3 : 0] + n[1] * b[n[1] > 0 ? 4 : 1] + n[2] * b[n[2] > 0 ? 5 : 2] + n[3] < 0) return false;
+        }
+        return true;
+    });
+}
+
 uint8_t game_water_depth_alpha(float depth, float depthAttenuation) {
     if (!(depthAttenuation > 0) || !std::isfinite(depthAttenuation)) return 255;
     const float t = depth / depthAttenuation;
@@ -252,6 +284,29 @@ GameWaterMesh game_water_mesh(const std::vector<float>& z, int w, int h, const f
     return m;
 }
 
+void add_game_water_surfaces(GameWaterMesh& m, const castlemist::world::Water& w, const castlemist::world::Terrain& ground,
+                             float depthAttenuation) {
+    for (const castlemist::world::WaterSurfaceShape& f : w.surfaceShapes) {
+        if (!f.ok()) continue;
+        const uint32_t base = static_cast<uint32_t>(m.verts.size());
+        for (size_t i = 0; i + 1 < f.points.size(); i += 2) {
+            GameWaterVtx v{};
+            v.px = f.points[i];
+            v.py = f.points[i + 1];
+            v.pz = f.z;
+            v.nz = -1;
+            v.rgba[0] = v.rgba[1] = v.rgba[2] = v.rgba[3] = 255;
+            if (f.softEdge) {
+                const float g = castlemist::world::terrain_height_at(ground, v.px, v.py);
+                if (std::isfinite(g)) v.rgba[3] = game_water_depth_alpha(g - f.z, depthAttenuation);
+            }
+            m.verts.push_back(v);
+        }
+        for (uint32_t i : f.indices) m.indices.push_back(base + i);
+        m.cells += static_cast<int>(f.indices.size() / 6);
+    }
+}
+
 void game_water_colour(const uint8_t stored[4], float out[4]) {
     for (int k = 0; k < 3; ++k) out[k] = static_cast<float>(stored[2 - k]) / 255.0f;
     out[3] = static_cast<float>(stored[3]) / 255.0f;
@@ -261,26 +316,30 @@ GameWaterUniforms game_water_uniforms(const castlemist::model::Extractor::MapEnv
                                       float tileUnit, bool angleDegrees) {
     GameWaterUniforms u;
     const double inv = tileUnit > 0 ? 1.0 / static_cast<double>(tileUnit) : 0.0;
-    auto scroll = [&](float speed, float angle, float out[2]) {
+    auto scroll = [&](float speed, float angle, float tile, float out[2]) {
         const double a = angleDegrees ? static_cast<double>(angle) * 3.14159265358979323846 / 180.0 : angle;
-        const double d = static_cast<double>(speed) * (std::isfinite(seconds) ? seconds : 0.0);
+        const double d = static_cast<double>(speed) * kWaterSpeedUnits * static_cast<double>(tile) * inv *
+                         (std::isfinite(seconds) ? seconds : 0.0);
         const double x = d * std::cos(a), y = d * std::sin(a);
         out[0] = static_cast<float>(x - std::floor(x));   // the textures wrap: frac keeps the UVs precise
         out[1] = static_cast<float>(y - std::floor(y));
     };
     u.prmv[0] = static_cast<float>(static_cast<double>(w.bumpTile[0]) * inv);
     u.prmv[1] = static_cast<float>(static_cast<double>(w.bumpTile[1]) * inv);
-    scroll(w.patternSpeed, w.patternAngle, &u.prmv[2]);
-    scroll(w.bumpSpeed[0], w.bumpAngle[0], &u.prmd[0]);
-    scroll(w.bumpSpeed[1], w.bumpAngle[1], &u.prmd[2]);
+    scroll(w.patternSpeed, w.patternAngle, w.patternTile, &u.prmv[2]);
+    scroll(w.bumpSpeed[0], w.bumpAngle[0], w.bumpTile[0], &u.prmd[0]);
+    scroll(w.bumpSpeed[1], w.bumpAngle[1], w.bumpTile[1], &u.prmd[2]);
     u.prme[0] = static_cast<float>(static_cast<double>(w.patternTile) * inv);
     u.prmp[0] = w.bumpScale[0];
     u.prmp[1] = w.bumpScale[1];
-    u.prmp[2] = w.distortAmount;
+    u.prmp[2] = w.bumpAmount / 1024.0f;
     u.prmp[3] = w.surfaceFresnel;
     game_water_colour(w.surfaceShallowColor, u.clrs);
     game_water_colour(w.surfaceDeepColor, u.clrd);
     game_water_colour(w.patternColor, u.clrp);
+    u.clrs[3] = std::clamp(w.patternEdge, 0.0f, 1.0f);   // one zone preset stores a broken number
+    u.clrd[3] = 0.0f;
+    for (int k = 0; k < 3; ++k) u.clrp[k] *= 2.0f;
     return u;
 }
 

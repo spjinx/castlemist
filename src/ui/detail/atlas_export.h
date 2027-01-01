@@ -30,6 +30,7 @@ struct AtlasExportIn {
     std::string dat_path;
     uint32_t row = 0;                      ///< the model's row in that archive
     uint32_t file_id = 0;                  ///< its file id, 0 when not known
+    uint64_t material_set = 0;             ///< the named set of materials on show, 0: the first
     std::set<uint32_t> materials;          ///< ModelMaterialCPU::index of those to bake
     bool game_light = false;
     std::optional<castlemist::gw2bgfxview::ViewTurn> turn;   ///< how the user turned it

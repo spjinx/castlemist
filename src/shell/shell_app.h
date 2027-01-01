@@ -36,6 +36,7 @@
 #include "castlemist/ui/entry_history.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_fact_filter.h"
 #include "castlemist/ui/shell_commands.h"
 #include "castlemist/ui/shell_controls.h"
 #include "castlemist/ui/shell_viewers.h"
@@ -64,6 +65,9 @@ public:
 
     size_t row_count() const override { return view->size(); }
     std::optional<FileRow> row_data(size_t i) const override;
+    /// The list is sorted by what the files are (shell_fact_filter.h): the last column says it.
+    std::shared_ptr<const cm::db::FactTable> facts;
+    std::optional<cm::db::Fact> fact;
     void set_view(std::shared_ptr<const std::vector<uint32_t>> v) {
         view = std::move(v);
         notify_reset();
@@ -84,6 +88,9 @@ struct ListJob {
     std::shared_ptr<const std::vector<uint32_t>> allowed;    ///< the classic filters' result
     std::shared_ptr<const std::vector<uint32_t>> name_hits;  ///< the classic name search's result
     std::shared_ptr<const std::vector<uint32_t>> guess_hits; ///< the rows it finds by a guess
+    std::shared_ptr<const std::vector<uint32_t>> only;       ///< the entries the branch lists itself (Favorites); null: the node's rows
+    cm::FactQuery facts;                      ///< the Filters panel's (shell_fact_filter.h)
+    std::shared_ptr<cm::FactSource> fact_source;  ///< null: nothing asks for a fact
 };
 
 struct ListResult {
@@ -92,6 +99,7 @@ struct ListResult {
     std::shared_ptr<const std::vector<uint32_t>> view;
     double sort_ms = -1;  ///< -1: the cached order was reused
     double filter_ms = 0;
+    cm::FactOutcome facts;
 };
 
 /// Sorts and filters off the UI thread. A newer job replaces one not yet started.
@@ -156,23 +164,37 @@ private:
 class Tour;
 class Dialogs;
 class AnimViewer;
+class SearchLink;
 class ModelFactsPanel;
 class SimilarPanel;
+class ModelMapsPanel;
+class Stars;
 class ModelPartsPanel;
 class ModelShapesPanel;
+class ModelRiderPanel;
 class ModelPlayPanel;
+class GadgetStatesPanel;
+class VariantsPanel;
+class NewVersionPanel;
+class FactFilterPanel;
+std::shared_ptr<void> start_index_tour(App& app);
+class FirstTourPanel;
+class WindowsPanel;
 class PaneViewers;
 class AudioViewer;
 class AnimDocsViewer;
 class PortalViewer;
 class ContentViewer;
 class ContentTreeViewer;
+class MainTooltip;
+template <class Global> class WikiHook;
 class CinematicViewer;
 class CompositeViewer;
 class ModelCollisionViewer;
 class WebViewer;
 class FontViewer;
 class MaterialViewer;
+class MaterialBrowser;
 class TablesViewer;
 class Popups;
 class CliController;
@@ -266,6 +288,7 @@ public:
     uint64_t archive_seen = 0;
     int stale_reloads = 0;       ///< reads of the index again because it moved after a read
     slint::Timer scroll_timer;
+    slint::Timer crash_timer;     ///< takes the word about a crash off the status bar again
     float scroll_target = 0;     ///< the list's scroll offset an update set (list_scroll_y units)
     float scroll_old_bottom = 0; ///< the bottom offset of the rows before (a stale clamp lands there)
     int scroll_ticks = 0;
@@ -290,6 +313,7 @@ public:
 
     // Status
     bool classic_busy = false;
+    cm::IndexBuildState index_build;   ///< as the last IndexBuild event left it
     float classic_progress = -1.0f;
 
     // Events from the classic window, handled on the next turn of the loop
@@ -297,6 +321,7 @@ public:
     bool events_scheduled = false;
 
     std::shared_ptr<Tour> tour;
+    std::shared_ptr<void> frames_bench;
     std::shared_ptr<Dialogs> dialogs;    ///< Set up castlemist, Data status, Decode Chat Link (shell_dialogs.h)
     std::shared_ptr<void> dialog_tour;   ///< CASTLEMIST_SHELL_TOUR_SET (shell_tour_dialogs.cpp)
     /// The animation viewers (ui/anim.slint, shell_anim.h) and their own tour.
@@ -304,14 +329,23 @@ public:
     std::shared_ptr<void> anim_tour;
     /// The Inspect panel's counts, skeleton and shared-skeleton list (shell_model_facts.h).
     std::shared_ptr<ModelFactsPanel> model_facts;
+    /// The star: of the entry on show, of the rows and in their menu (shell_stars.h).
+    std::unique_ptr<Stars> stars;
     /// The Inspect panel's similar models (shell_similar.h).
     std::shared_ptr<SimilarPanel> similar;
+    /// The Inspect panel's maps of the model (shell_model_maps.h).
+    std::shared_ptr<ModelMapsPanel> model_maps;
     /// The Inspect panel's Parts list (shell_model_parts.h).
     std::shared_ptr<ModelPartsPanel> model_parts;
     /// The Inspect panel's Blend shapes list (shell_model_shapes.h).
     std::shared_ptr<ModelShapesPanel> model_shapes;
+    std::shared_ptr<ModelRiderPanel> model_rider;
     /// The animation strip's speed and sounds (shell_model_play.h).
     std::shared_ptr<ModelPlayPanel> model_play;
+    /// The Clips tab's States of a gadget (shell_gadget_states.h).
+    std::shared_ptr<GadgetStatesPanel> gadget_states;
+    /// The Inspect panel's Variants (shell_variants.h).
+    std::shared_ptr<VariantsPanel> variants;
     /// The pane's own image and text viewers (shell_pane_viewers.h) and their tour.
     std::shared_ptr<PaneViewers> pane_viewers;
     std::shared_ptr<void> views_tour;
@@ -328,6 +362,13 @@ public:
     std::shared_ptr<void> portal_tour;
     /// The object tree (ui/content_tree.slint, shell_content_tree.h); portal_tour shows it too.
     std::shared_ptr<ContentTreeViewer> content_tree;
+    /// The "Tooltip" card both have (ui/tooltip_card.slint, tooltip_card.h).
+    std::shared_ptr<MainTooltip> tooltip;
+    /// The Wiki button both have (ui/wiki.slint, wiki_hook.h), and the header of a map.
+    std::shared_ptr<WikiHook<Wiki>> wiki;
+    void show_map_wiki();
+    /// A chat link in the search field (search_link.h).
+    std::shared_ptr<SearchLink> search_link;
     /// The cinematic timeline (ui/cinematic.slint, shell_cinematic.h) and its own tour.
     std::shared_ptr<CinematicViewer> cinematic;
     std::shared_ptr<void> cinematic_tour;
@@ -343,10 +384,24 @@ public:
     std::shared_ptr<TablesViewer> tables;
     /// The font viewers (ui/font.slint, shell_font.h).
     std::shared_ptr<FontViewer> fonts;
+    uint64_t map_pictures_seen = 0;   ///< map_pictures_serial(), likewise
     uint64_t map_names_seen = 0;   ///< map_names_serial() when the views last took the map names
-    /// The material viewer (ui/amat_view.slint, shell_material.h) and its own tour.
+    /// The materials on models: the tree's "Materials" branch and a material's page
+    /// (ui/materials_browser.slint, shell_material_list.h).
+    std::shared_ptr<MaterialBrowser> material_list;
+    /// The shader viewer (ui/amat_view.slint, shell_material.h) and its own tour.
     std::shared_ptr<MaterialViewer> material;
     std::shared_ptr<void> material_tour;
+    /// The new-version line and the Settings card (ui/new_version.slint, shell_new_version.h).
+    std::shared_ptr<NewVersionPanel> new_version;
+    /// The Filters panel over the list (ui/fact_filter.slint, shell_fact_filter.h).
+    std::shared_ptr<FactFilterPanel> fact_filter;
+    std::shared_ptr<void> index_tour;  ///< CASTLEMIST_SHELL_INDEX_TOUR (shell_index_tour.cpp)
+    /// The short tour for new users and its offer (ui/first_tour.slint, shell_first_tour.h).
+    std::shared_ptr<FirstTourPanel> first_tour;
+    /// The hotbar and the start page (ui/windows.slint, windows_panel.h).
+    std::shared_ptr<WindowsPanel> windows;
+    std::shared_ptr<void> menus_tour;  ///< CASTLEMIST_SHELL_MENUS_TOUR, _ARCHIVE_TOUR or _LONG_TOUR (windows_panel.h)
     std::shared_ptr<Popups> popups;     ///< Texture Gallery, Materials, Dyes, ... (shell_popups.h)
     std::shared_ptr<void> catalogue_tour;  ///< CASTLEMIST_SHELL_TOUR_SET=catalogue (shell_tour_catalogue.cpp)
     std::shared_ptr<void> popup_tour;   ///< CASTLEMIST_SHELL_TOUR_SET=popups (shell_tour_popups.cpp)
@@ -368,6 +423,7 @@ public:
     void rebuild_catalog();
     void on_catalog(std::shared_ptr<const cm::Catalog> c);
     void build_tree();
+    void show_branch();   ///< the materials, when the tree is on them
     void refresh_tree_row(int id);
     void select_node(int id);
     void request_list();
@@ -382,6 +438,7 @@ public:
     void refresh_visible_names();
     void update_counts();
     void update_busy();
+    void show_tree_caption();   ///< over the categories: what they wait for
 
     void activate(int pos, bool now);
     void run_debounce();  ///< the key press's open, now (rest_timer's callback; the tour forces it)
@@ -427,5 +484,9 @@ App* app_instance();
 /// Map Window and the Particle Browser, writes a PNG of each into <dir> with a
 /// tour.txt of what happened, and closes the application (shell_tour.cpp).
 std::shared_ptr<Tour> make_tour(App& app, const std::string& dir);
+/// CASTLEMIST_SHELL_BENCH=frames (shell_frames_bench.cpp): asked for; its windows kept out of the way; the run.
+bool frames_bench_asked();
+void keep_windows_away();
+std::shared_ptr<void> make_frames_bench(App& app, const std::string& dir);
 
 } // namespace castlemist::shell

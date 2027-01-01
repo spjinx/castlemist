@@ -6,7 +6,7 @@
 #include "castlemist/extract/clip_visibility.h"
 
 #include "castlemist/native/granny_pose.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,8 +14,6 @@
 
 namespace castlemist::fxsim {
 
-// How much joint x transform scales lengths: the geometric mean of the three axis lengths
-// (columns). A flat matrix gives 0 (no sprite); one that is not finite, 1.
 float joint_scale(const float joint[9], const ParticleEmitterCPU& e) {
     float m[9];
     std::copy_n(joint, 9, m);
@@ -24,11 +22,7 @@ float joint_scale(const float joint[9], const ParticleEmitterCPU& e) {
         const float t3[9] = {t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]};
         granny::detail::poseM3Mul(joint, t3, m);
     }
-    double volume = 1;
-    for (int k = 0; k < 3; ++k)
-        volume *= std::sqrt(static_cast<double>(m[k]) * m[k] + static_cast<double>(m[3 + k]) * m[3 + k] +
-                            static_cast<double>(m[6 + k]) * m[6 + k]);
-    const float scale = static_cast<float>(std::cbrt(volume));
+    const float scale = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     return std::isfinite(scale) ? scale : 1.0f;
 }
 

@@ -29,6 +29,7 @@
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/ripper/vrchat.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 namespace {
@@ -223,15 +224,15 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         const Verdict v = castlemist::db::judge_index(meta, in.fp, in.entries, wide_to_utf8(in.dat_path.wstring()),
                                                       in.revision);
         rows.push_back(row(L"Index (gw2_index.db)", L"Builds the content map; type filters", in.index_path, v,
-                           v.state == Freshness::Ok ? DataFix::None : DataFix::BuildIndex));
+                           v.state == Freshness::Ok ? DataFix::None : DataFix::UpdateIndex));
         rows.back().item = DataItem::Index;
 
         Verdict clues = castlemist::db::judge_index_clues(meta);
         if (clues.state == Freshness::Stale && !in.dat_loaded && clues.detail.rfind("Rebuild ", 0) == 0)
             clues.detail = "Choose Gw2.dat and rebuild " + clues.detail.substr(8);
-        rows.push_back(row(L"Name-guess clues", L"Name guesses, material previews and the category tree",
+        rows.push_back(row(L"Name-guess clues", L"Name guesses, the lists of materials and shaders, and the category tree",
                            in.index_path, clues,
-                           clues.state == Freshness::Stale ? DataFix::BuildIndex : DataFix::None));
+                           clues.state == Freshness::Stale ? DataFix::UpdateIndex : DataFix::None));
         rows.back().item = DataItem::NameGuessClues;
     }
 
@@ -241,8 +242,8 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         const fs::path tpl_path = from_ansi(castlemist::tpl::source_path());
         if (!tpl) {
             rows.push_back(row(L"Struct template (gw2_packfile.json)", L"Model, material and map exports", {},
-                               {Freshness::Missing, "Not found: models cannot be read. Tools > Set up castlemist "
-                                                    "generates it (or see docs/struct-template.md)."},
+                               {Freshness::Missing, "Not found: models cannot be read. " + castlemist::ui::shell::menu_place("tools.setup") +
+                                                    " makes it."},
                                DataFix::LoadTemplate));
             rows.back().item = DataItem::Template;
         } else {
@@ -331,7 +332,7 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                                {Freshness::Stale, "Cannot be read: " + err}, DataFix::ManageKeys));
         } else if (keys.list().empty()) {
             rows.push_back(row(label, L"Character Ripper", keys_file,
-                               {Freshness::Missing, "No key saved; the ripper needs one."}, DataFix::ManageKeys));
+                               {Freshness::Optional, "No key saved. Only the Character Ripper needs one."}, DataFix::ManageKeys));
         } else {
             Verdict v;
             if (in.check_keys) {
@@ -354,16 +355,16 @@ std::vector<DataRow> evaluate(const Inputs& in) {
     {
         const fs::path looks_file = ch::default_look_file();
         if (!file_exists(looks_file)) {
-            rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colours",
+            rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colors",
                                looks_file, {Freshness::Optional, "None saved; exports use the default look."}));
         } else {
             ch::LookStore looks;
             std::string err;
             if (!looks.load(looks_file, &err))
-                rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colours",
+                rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colors",
                                    looks_file, {Freshness::Stale, "Cannot be read: " + err}));
             else
-                rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colours",
+                rows.push_back(row(L"Saved looks (character_looks.json)", L"Character export face, hair, colors",
                                    looks_file,
                                    {Freshness::Ok, std::to_string(looks.all().size()) + " character look" +
                                                        (looks.all().size() == 1 ? "" : "s") + " saved."}));
@@ -429,6 +430,7 @@ const wchar_t* fix_label(DataFix f) {
     switch (f) {
     case DataFix::OpenDat: return L"Open Gw2.dat...";
     case DataFix::BuildIndex: return L"Build index...";
+    case DataFix::UpdateIndex: return L"Update the index";
     case DataFix::LoadTemplate: return L"Load struct JSON...";
     case DataFix::BuildContentMap: return L"Build content map";
     case DataFix::RebuildContentMap: return L"Rebuild content map";
@@ -503,9 +505,10 @@ void run_fix(HWND owner) {
     switch (g_rows[static_cast<size_t>(i)].fix) {
     case DataFix::OpenDat: SendMessageW(main, WM_COMMAND, ID_FILE_OPEN, 0); break;
     case DataFix::BuildIndex: SendMessageW(main, WM_COMMAND, ID_FILE_BUILD_INDEX, 0); break;
+    case DataFix::UpdateIndex: SendMessageW(main, WM_COMMAND, ID_FILE_UPDATE_INDEX, 0); break;
     case DataFix::LoadTemplate: SendMessageW(main, WM_COMMAND, ID_FILE_LOAD_TEMPLATE, 0); break;
     case DataFix::LoadStringKeys: SendMessageW(main, WM_COMMAND, ID_FILE_LOAD_KEYS, 0); break;
-    case DataFix::DownloadNames: SendMessageW(main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, 0); break;
+    case DataFix::DownloadNames: SendMessageW(main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, kNamesAsked); break;
     case DataFix::ManageKeys:
         // Owned by the window on show: this one, or the shell's for it.
         open_character_keys_dialog(dialog_owner(shell::Dialog::DataStatus, owner),
@@ -516,14 +519,14 @@ void run_fix(HWND owner) {
     case DataFix::RebuildContentMap: {
         const bool rebuild = g_rows[static_cast<size_t>(i)].fix == DataFix::RebuildContentMap;
         CmapEnsure r = rebuild ? rebuild_content_map(main) : ensure_content_map(main);
-        const wchar_t* msg = nullptr;
+        std::wstring msg;
         switch (r) {
-        case CmapEnsure::NeedDat: msg = L"Open Gw2.dat first: the content map is built from it."; break;
-        case CmapEnsure::NeedIndex: msg = L"Open or build an index first: it lists the content packs."; break;
+        case CmapEnsure::NeedDat: msg = utf8_to_wide(shell::needs_dat()); break;
+        case CmapEnsure::NeedIndex: msg = utf8_to_wide(shell::needs_index()); break;
         case CmapEnsure::InUse: msg = L"An export is reading the content map. Try again when it finishes."; break;
         default: break;
         }
-        if (msg) dialog_ask(shell::Dialog::DataStatus, owner, msg, L"castlemist", MB_ICONINFORMATION);
+        if (!msg.empty()) dialog_ask(shell::Dialog::DataStatus, owner, msg.c_str(), L"castlemist", MB_ICONINFORMATION);
         request_data_status_refresh();
         break;
     }
@@ -661,7 +664,7 @@ std::wstring data_status_export_warning(const std::vector<DataRow>& rows) {
     }
     if (names.empty()) return {};
     return L"Heads up: " + names + (names.find(L", ") == std::wstring::npos ? L" is" : L" are") +
-           L" stale. Tools > Data status before exporting.";
+           L" stale. " + castlemist::ui::shell::menu_place_w("tools.data-status") + L" before exporting.";
 }
 
 void update_data_badge() {

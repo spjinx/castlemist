@@ -35,6 +35,7 @@
 struct Gw2Dat;         // castlemist/native/gw2dat.h
 struct ModelPreview;   // castlemist/extract/model_types.h
 
+namespace castlemist::armor { struct StandLook; }   // castlemist/armor/stand_figure.h
 namespace castlemist::world {
 struct WorldScene;
 }
@@ -245,6 +246,23 @@ std::vector<uint32_t> map_prop_placements(const MapPropModel& m, std::optional<u
 std::vector<uint32_t> map_prop_textures(uint32_t prop);
 /// The scene model of placement @p prop, or none.
 std::optional<uint32_t> map_prop_model_of(uint32_t prop);
+/// What a homestead decoration says or holds, in lines for a person; "" for any other. @p figure: set
+/// when it is a figure on a stand, for Character Creation.
+std::string map_prop_holds(uint32_t prop, std::shared_ptr<const castlemist::armor::StandLook>* figure = nullptr);
+/// Builds that figure in Character Creation.
+void map_prop_open_figure(uint32_t prop);
+/// What a layout's decoration can be switched to (a lamp: on and off).
+struct MapPropStates {
+    std::vector<std::string> labels;   ///< fewer than two: nothing to switch
+    int state = -1;                    ///< the one it was given; -1: as it was placed
+    std::string words;                 ///< what it shows: "On", "As placed (on)"
+    bool operator==(const MapPropStates&) const = default;
+};
+MapPropStates map_prop_states(uint32_t prop);
+/// Puts it in state @p state, -1: as it was placed.
+bool map_prop_switch(uint32_t prop, int state);
+/// Puts it in the state after the one it shows, as a click on it does.
+bool map_prop_switch_next(uint32_t prop);
 /// Paints the model green and flies to placement @p prop.
 bool map_prop_show(uint32_t model, uint32_t prop);
 /// Takes the green off.

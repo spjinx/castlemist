@@ -58,6 +58,8 @@ struct MapHost {
     std::function<bool(uint32_t prop)> prop_picked;
     /// N (+1), P (-1) and Esc (0: take the choice off) in the view.
     std::function<void(int by)> prop_step;
+    /// Ctrl+G in the view: the search for a place (shell_map_tools.h).
+    std::function<void()> find_place;
 };
 void set_map_host(MapHost host);
 
@@ -66,12 +68,19 @@ void set_map_host(MapHost host);
 void map_open(uint32_t file_id);
 /// Opens the Map window on @p file_id looking at map-space point @p pos (a Game
 /// Content Portal start point): at once when that map is already open and loaded,
-/// else once its world has loaded.
-void map_open_at(uint32_t file_id, const float pos[3], float radius);
+/// else once its world has loaded. @p settle: pos[2] is a guess, the ground nearest to it counts.
+void map_open_at(uint32_t file_id, const float pos[3], float radius, bool settle = false);
+/// The same in front of prop number @p prop of the map file, which stands at @p pos and shows model file
+/// @p model_file; it is painted green, and chosen in the prop list when that is open.
+void map_open_at_prop(uint32_t file_id, uint32_t model_file, uint32_t prop, const float pos[3]);
+/// The open window's map, where its camera is and which way it looks. False without a loaded map.
+bool map_camera(uint32_t& file_id, float pos[3], float ahead[3]);
 /// Creates the classic Map window on @p file_id as a bare child of @p host (the
 /// shell's Map window). Hidden until map_place. False when it could not be made
 /// (no archive, no Direct3D device: the classic code has said why).
 bool map_open_hosted(HWND host, uint32_t file_id);
+/// Starts what the first map needs, on other threads, while the user still types its name.
+void map_prepare();
 /// Destroys the hosted view (the shell's window is closing). MapHost::closed follows.
 void map_close();
 bool map_is_open();
@@ -125,6 +134,30 @@ enum class MapControl : int {
     Warnings, WarningsText, Status, Help,
     // A homestead layout: its layer, open one, look at it, take it away, what was placed
     Homestead, HomesteadOpen, HomesteadFrame, HomesteadOff, HomesteadText,
+    // The world map's markers (their kinds and list: castlemist/ui/shell_map_markers.h)
+    Markers,
+    // The game's colour filter: a look option
+    Filter,
+    // The second kind of weather some zones have: in the sky's menu, with SkyApprox
+    EventWeather,
+    // The map's baked sun shadows
+    Shadows,
+    // The running game's character (what the view does with it: castlemist/ui/shell_map_live.h)
+    Follow,
+    // The echo of the sounds, beside them
+    Echo,
+    // Walking with the game's field of view, beside Walk and Fly
+    GameView,
+    // Walking: on foot or on a mount (its choices: map_travel)
+    Travel,
+    // The map's wind in the plants: a look option, beside Motion
+    Wind,
+    // Walls and water make sounds dull, beside Echo
+    Walls,
+    // How many of the game's last picture steps the In-game look has: beside Filter
+    Picture,
+    // Walking: whose body is on show (its choices: map_who)
+    Who,
     Count,
     None = -1  ///< classic_map_controls(): no shell control of its own
 };
@@ -159,11 +192,31 @@ struct MapControlState {
     bool enabled = false;
     bool checked = false;  ///< toggles; the four looks: the current one
     std::wstring text;     ///< Sky: "Sky: Day"; Foliage: "Foliage: Colliders"; the panes: their text
-    std::wstring tip;      ///< a tooltip that depends on the map (Effects, Sounds); else empty
+    std::wstring tip;      ///< a tooltip that depends on the map (Effects, Sounds, Markers, EventWeather, Shadows, Echo, Walls); else empty
 };
 MapControlState map_control_state(MapControl c);
 /// What one click on the shell control does: the classic click (or clicks) behind it.
 void map_control_click(MapControl c);
+
+/// How the walker gets around: on foot or on a mount.
+struct MapTravelChoice {
+    std::string text;      ///< its name, a tab, its key
+    bool on = false;       ///< the one it uses now
+    bool enabled = true;   ///< false: this archive does not have it
+};
+struct MapTravel {
+    bool walking = false;                   ///< with false there is nothing to choose
+    std::vector<MapTravelChoice> choices;   ///< by castlemist::world::Ride; the last one is the switch for a view that shakes
+    float energy[2] = {-1, -1};             ///< a mount's energy left, 0..1, and the height the skyscale has left; below 0: none
+};
+MapTravel map_travel();
+/// What a mount's key does: gets on it, or for 0 back on foot. The last choice: turns its switch.
+void map_travel_pick(int choice);
+
+/// Who can walk on the map: nobody, a saved look, a plain character of each race. Empty while nobody walks.
+std::vector<MapTravelChoice> map_who();
+/// That one, as map_who() gave them last.
+void map_who_pick(int choice);
 
 /// The classic clicks (ShadeMaterials, ShadeShader, ShadeInGame: one toggle of
 /// that check box each) that take the look from the check boxes' state to

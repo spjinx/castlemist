@@ -1,0 +1,554 @@
+// Tools > Shaders in the game program (castlemist/ui/shell_exe_shaders.h).
+//
+// Left the shaders inside Gw2-64.exe, each once, as a list or a grid with small pictures; right
+// the one picked: how it looks on a stand-in shape, what it takes, the
+// shader files of the archive that have it too, and its disassembly in the shell's text viewer,
+// as the shader viewer shows it. C++ is src/shell/exe_shaders_window.cpp.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, Badge, ProgressBar } from "widgets.slint";
+import { PButton, PFooter } from "popup_widgets.slint";
+import { TextViewer } from "text_view.slint";
+import { AmatInfoItem, InfoList } from "amat_view.slint";
+
+export struct ExeRow {
+    kind: string,
+    tone: int,
+    id: string,
+    use: string,
+    names: string,
+    size: string,
+    times: string,
+    materials: string,
+    shader: bool,              // not a picture of the program
+    small: image,              // how it looks
+    small-state: int,          // 0 not painted yet, 1 there, 2 it could not be drawn
+}
+
+export struct ExeTab {
+    id: int,
+    label: string,
+    count: string,
+}
+
+component Heading inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> ascending;
+    in property <bool> right;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label + (root.current ? (root.ascending ? " \u{2191}" : " \u{2193}") : "");
+        color: tap.has-hover || root.current ? Theme.accent : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Tab inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    callback clicked;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: 12px;
+    background: root.current ? Theme.accent.with-alpha(0.22) : touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: tab;
+    accessible-label: root.label + ", " + root.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        Text { text: root.label; color: root.current ? Theme.accent : Theme.text; font-size: Theme.small; vertical-alignment: center; }
+        if root.count != "" : Text { text: root.count; color: root.current ? Theme.accent : Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A small picture of a shader, or why there is none yet.
+component Small inherits Rectangle {
+    in property <image> source;
+    in property <int> state;
+    background: Theme.raised;
+    border-radius: 3px;
+    clip: true;
+    if root.state == 1 : Image { width: parent.width; height: parent.height; source: root.source; image-fit: fill; }
+    if root.state != 1 : Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.state == 2 ? "None" : "\u{2026}";
+        color: Theme.muted;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Centred inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Said inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+// One shader of the grid: its picture, what it is and its likely use.
+component GridCell inherits Rectangle {
+    in property <ExeRow> item;
+    in property <bool> current;
+    in property <int> at;
+    in property <length> side;         // of its picture
+    callback clicked;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.current ? Theme.accent : transparent;
+    background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: root.item.kind + " " + root.item.id + ", " + root.item.use;
+    accessible-item-selected: root.current;
+    accessible-item-index: root.at;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    Small { x: (parent.width - self.width) / 2; y: 4px; width: root.side; height: root.side; source: root.item.small; state: root.item.small-state; }
+    Cell { x: 5px; y: parent.height - 33px; width: parent.width - 10px; height: 15px; text: root.item.id + "  " + root.item.kind; font-size: 11px; color: Theme.text; }
+    Cell { x: 5px; y: parent.height - 18px; width: parent.width - 10px; height: 15px; text: root.item.use; font-size: 11px; }
+}
+
+component ShaderTable inherits Rectangle {
+    in property <[ExeRow]> rows;
+    in property <int> current: -1;
+    in property <int> column;          // as ExeColumn numbers them
+    in property <bool> ascending;
+    in property <string> empty-text;
+    in property <bool> pictures;
+    in property <bool> grid-asked;
+    callback picked(int);
+    callback sorted(int);
+    callback small-sized();
+    // How large the small pictures are drawn: they are made as large. In the grid on whole pixels.
+    out property <length> small-side: root.grid ? floor((root.cell-w - 14px) / 1phx) * 1phx : 36px;
+    changed small-side => { root.small-sized(); }
+    property <length> gap: 10px;
+    // The pictures of the program have no small ones and stay a list.
+    property <bool> grid: root.grid-asked && !root.pictures;
+    property <length> row-h: root.pictures ? Theme.row-h : 40px;
+    property <int> columns: root.grid ? max(1, floor((root.width - 20px) / 124px)) : 1;
+    property <length> cell-w: (root.width - 20px) / root.columns;
+    property <length> line-h: root.grid ? root.cell-w + 34px : root.row-h;
+    property <int> lines: ceil(root.rows.length / root.columns);
+    property <length> kind-x: root.pictures ? 12px : 58px;
+    property <length> kind-w: 66px;
+    property <length> id-w: 80px;
+    property <length> size-w: 58px;
+    property <length> times-w: 48px;
+    property <length> files-w: 84px;
+    // A narrow list leaves out the values and textures: their first words alone say little, and
+    // the picked shader shows them all.
+    property <bool> tight: root.width < 700px;
+    property <length> free-w: max(120px, root.width - 14px - root.kind-x - root.kind-w - root.id-w - root.size-w - root.times-w - root.files-w - (root.tight ? 5 : 6) * root.gap);
+    property <length> use-w: root.tight ? root.free-w : root.free-w * 0.42;
+    property <length> names-w: root.tight ? 0px : root.free-w - root.use-w;
+    property <length> id-x: root.kind-x + root.kind-w + root.gap;
+    property <length> use-x: root.id-x + root.id-w + root.gap;
+    property <length> names-x: root.use-x + root.use-w + root.gap;
+    property <length> size-x: root.tight ? root.names-x : root.names-x + root.names-w + root.gap;
+    property <length> times-x: root.size-x + root.size-w + root.gap;
+    property <length> files-x: root.times-x + root.times-w + root.gap;
+    property <int> page: max(1, floor(list.visible-height / root.line-h) - 1) * root.columns;
+
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if floor(row / root.columns) * root.line-h < -list.content-y {
+            list.content-y = -floor(row / root.columns) * root.line-h;
+        } else if (floor(row / root.columns) + 1) * root.line-h > -list.content-y + list.visible-height {
+            list.content-y = -((floor(row / root.columns) + 1) * root.line-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            if !root.pictures : Rectangle {
+                Heading { x: root.kind-x; width: root.kind-w; label: "Kind"; current: root.column == 0; ascending: root.ascending; clicked => { root.sorted(0); } }
+                Heading { x: root.id-x; width: root.id-w; label: "Shader"; current: root.column == 1; ascending: root.ascending; clicked => { root.sorted(1); } }
+                Heading { x: root.use-x; width: root.use-w; label: "Likely use"; current: root.column == 2; ascending: root.ascending; clicked => { root.sorted(2); } }
+                if !root.tight : Heading { x: root.names-x; width: root.names-w; label: "Values and textures"; current: root.column == 3; ascending: root.ascending; clicked => { root.sorted(3); } }
+                Heading { x: root.size-x; width: root.size-w; right: true; label: "Size"; current: root.column == 4; ascending: root.ascending; clicked => { root.sorted(4); } }
+                Heading { x: root.times-x; width: root.times-w; right: true; label: "Copies"; current: root.column == 5; ascending: root.ascending; clicked => { root.sorted(5); } }
+                Heading { x: root.files-x; width: root.files-w; right: true; label: "Shader files"; current: root.column == 6; ascending: root.ascending; clicked => { root.sorted(6); } }
+            }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - root.columns); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current < 0 ? 0 : root.current + root.columns); return accept; }
+                    if root.grid && e.text == Key.LeftArrow { root.move-to(root.current - 1); return accept; }
+                    if root.grid && e.text == Key.RightArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Shaders";
+                    for line in root.lines : Rectangle {
+                        height: root.line-h;
+                        if !root.grid && line < root.rows.length : entry := Rectangle {
+                            property <ExeRow> item: root.rows[line];
+                            background: line == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: entry.item.kind + " " + entry.item.id + ", " + entry.item.use + ", " + entry.item.names;
+                            accessible-item-selected: line == root.current;
+                            accessible-item-index: line;
+                            accessible-action-default => { touch.clicked(); }
+                            touch := TouchArea { clicked => { keys.focus(); root.picked(line); } }
+                            Rectangle { x: 0; width: 2px; background: line == root.current ? Theme.accent : transparent; }
+                            if entry.item.shader : Small { x: 12px; y: 2px; width: root.small-side; height: root.small-side; source: entry.item.small; state: entry.item.small-state; }
+                            Badge { x: root.kind-x; y: (parent.height - self.height) / 2; text: entry.item.kind; cat: entry.item.tone; }
+                            Cell { x: root.id-x; width: root.id-w; height: parent.height; text: entry.item.id; font-family: "Consolas"; color: Theme.text; }
+                            Cell { x: root.use-x; width: root.use-w; height: parent.height; text: entry.item.use; color: Theme.text; }
+                            if !root.tight : Cell { x: root.names-x; width: root.names-w; height: parent.height; text: entry.item.names; }
+                            Cell { x: root.size-x; width: root.size-w; height: parent.height; text: entry.item.size; horizontal-alignment: right; }
+                            Cell { x: root.times-x; width: root.times-w; height: parent.height; text: entry.item.times; horizontal-alignment: right; }
+                            Cell { x: root.files-x; width: root.files-w; height: parent.height; text: entry.item.materials; horizontal-alignment: right; }
+                        }
+                        if root.grid : Rectangle {
+                            for c in root.columns : cell := Rectangle {
+                                property <int> at: line * root.columns + c;
+                                x: 8px + c * root.cell-w;
+                                width: root.cell-w;
+                                height: root.line-h;
+                                if cell.at < root.rows.length : GridCell {
+                                    x: 3px;
+                                    y: 3px;
+                                    width: parent.width - 6px;
+                                    height: parent.height - 6px;
+                                    item: root.rows[cell.at];
+                                    current: cell.at == root.current;
+                                    at: cell.at;
+                                    side: root.small-side;
+                                    clicked => { keys.focus(); root.picked(cell.at); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.rows.length == 0 : Centred { text: root.empty-text; }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+export component ExeShadersWindow inherits Window {
+    title: "Shaders in the program";
+    preferred-width: 1440px;
+    preferred-height: 860px;
+    min-width: 1100px;
+    min-height: 660px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[ExeTab]> tabs;
+    in property <int> tab: -1;
+    in property <[ExeRow]> rows;
+    in property <int> row-at: -1;
+    in property <int> column;
+    in property <bool> ascending: true;
+    in property <string> empty-text;
+    in-out property <string> typed;
+    in property <bool> failed;               // the program did not read
+
+    in property <bool> picked;
+    in property <bool> is-picture;
+    in property <string> picked-title;
+    in property <string> picked-facts;
+    in property <string> picked-use;
+    in property <string> picked-why;
+    in property <string> picked-passes;
+    in property <string> picked-places;
+    in property <string> picked-materials;
+    in property <[string]> picked-files;
+    in property <[AmatInfoItem]> left;
+    in property <[AmatInfoItem]> right;
+    in property <image> picture;
+
+    // How the shader looks.
+    in property <bool> has-look;
+    in property <image> look;
+    in property <string> look-wait;          // instead of the picture
+    in property <string> look-note;
+    in property <string> look-partner;
+    in property <bool> look-has-partner;
+    in property <[ExeTab]> look-shapes;      // empty when the shader makes its own
+    in property <int> look-shape;
+    in property <[string]> look-views;
+    in property <string> look-view;
+    in-out property <bool> grid;
+    out property <length> look-side: 236px;  // its picture is made to fit
+    out property <length> small-side: table.small-side;
+    callback small-sized();
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <string> save-all;           // "" with nothing to save
+    in property <bool> saving;
+    callback stop-saving();
+
+    callback tab-picked(int);
+    callback shape-picked(int);
+    callback view-picked(string);
+    callback partner-picked();
+    callback save-look();
+    callback grid-picked(bool);
+    callback row-picked(int);
+    callback sorted(int);
+    callback search-edited(string);
+    callback file-picked(int);
+    callback copy-text();
+    callback save-code();
+    callback save-text();
+    callback save-picture();
+    callback save-all-clicked();
+    callback choose-file();
+    callback read-again();
+    callback close-window();
+    public function to-top() { table.to-top(); }
+    public function reveal(row: int) { table.reveal(row); }
+    ScaleWatch { }
+
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                visible: !root.failed;
+                // The shaders.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+                    VerticalLayout {
+                        HorizontalLayout {
+                            padding: 10px;
+                            padding-left: 12px;
+                            spacing: 12px;
+                            FlexboxLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                for t in root.tabs : Tab {
+                                    label: t.label;
+                                    count: t.count;
+                                    current: root.tab == t.id;
+                                    clicked => { root.tab-picked(t.id); }
+                                }
+                            }
+                            if root.tab != 3 : HorizontalLayout {
+                                spacing: 4px;
+                                Tab { label: "List"; current: !root.grid; clicked => { root.grid = false; root.grid-picked(false); } }
+                                Tab { label: "Grid"; current: root.grid; clicked => { root.grid = true; root.grid-picked(true); } }
+                            }
+                            SearchBox {
+                                width: 230px;
+                                text <=> root.typed;
+                                placeholder: "Water, ssReflect, NORMAL...";
+                                name: "Find a shader";
+                                edited(t) => { root.search-edited(t); }
+                            }
+                        }
+                        table := ShaderTable {
+                            vertical-stretch: 1;
+                            rows: root.rows;
+                            current: root.row-at;
+                            column: root.column;
+                            ascending: root.ascending;
+                            pictures: root.tab == 3;
+                            grid-asked: root.grid;
+                            empty-text: root.empty-text;
+                            picked(i) => { root.row-picked(i); }
+                            small-sized => { root.small-sized(); }
+                            sorted(c) => { root.sorted(c); }
+                        }
+                    }
+                }
+                Line { width: 1px; }
+                // The one picked.
+                Rectangle {
+                    width: max(480px, root.width * 0.42);
+                    min-height: 0px;   // a long text about a shader never pushes the bottom bar out
+                    background: Theme.panel;
+                    clip: true;
+                    if !root.picked : Centred { text: "Pick a shader to see it here."; }
+                    if root.picked : VerticalLayout {
+                        padding: 14px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: Theme.title; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                            if !root.is-picture : PButton { text: "Copy text"; clicked => { root.copy-text(); } }
+                            if !root.is-picture : PButton { text: "Save text..."; clicked => { root.save-text(); } }
+                            if !root.is-picture : PButton { text: "Save .dxbc..."; clicked => { root.save-code(); } }
+                            if root.is-picture : PButton { text: "Save picture..."; clicked => { root.save-picture(); } }
+                        }
+                        if root.has-look : HorizontalLayout {
+                            spacing: 12px;
+                            // The words and buttons beside the picture can be taller than it.
+                            VerticalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: root.look-side;
+                                height: root.look-side;
+                                border-radius: Theme.radius;
+                                background: Theme.raised;
+                                clip: true;
+                                Image { width: parent.width; height: parent.height; source: root.look; image-fit: fill; accessible-role: image; accessible-label: "How the shader looks"; }
+                                if root.look-wait != "" : Centred { text: root.look-wait; }
+                            }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Said { text: "Drawn on a stand-in shape with stand-in textures and values. The game's own look can differ."; }
+                                if root.look-note != "" : Said { text: root.look-note; color: Theme.text; }
+                                if root.look-partner != "" : Said { text: root.look-partner; }
+                                if root.look-shapes.length > 0 : FlexboxLayout {
+                                    spacing: 4px;
+                                    for s in root.look-shapes : Tab { label: s.label; current: s.id == root.look-shape; clicked => { root.shape-picked(s.id); } }
+                                }
+                                if root.look-views.length > 1 : FlexboxLayout {
+                                    spacing: 4px;
+                                    for v in root.look-views : Tab { label: v; current: v == root.look-view; clicked => { root.view-picked(v); } }
+                                }
+                                FlexboxLayout {
+                                    spacing: 8px;
+                                    PButton { text: "Save picture..."; enabled: root.look-wait == ""; clicked => { root.save-look(); } }
+                                    if root.look-has-partner : PButton { text: "Go to its partner"; clicked => { root.partner-picked(); } }
+                                }
+                            }
+                        }
+                        Said { text: root.picked-facts; }
+                        if root.picked-use != "" : Said { text: root.picked-use; color: Theme.text; font-size: Theme.body; }
+                        if root.picked-why != "" : Said { text: root.picked-why; }
+                        if root.picked-passes != "" : Said { text: root.picked-passes; }
+                        if root.picked-places != "" : Said { text: root.picked-places; }
+                        if root.picked-materials != "" : Said { text: root.picked-materials; }
+                        if root.picked-files.length > 0 : FlexboxLayout {
+                            spacing: 6px;
+                            for f[i] in root.picked-files : Tab { label: f; clicked => { root.file-picked(i); } }
+                        }
+                        // A low window has no room for both: the text below names them, too.
+                        if !root.is-picture && root.height >= 720px : HorizontalLayout {
+                            height: clamp(root.height * 0.27 - 100px, 90px, 220px);
+                            spacing: 14px;
+                            InfoList { horizontal-stretch: 1; rows: root.left; label: "Values and textures"; }
+                            InfoList { horizontal-stretch: 1; rows: root.right; label: "Inputs and outputs"; }
+                        }
+                        if !root.is-picture : Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 40px;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            background: Theme.bg;
+                            clip: true;
+                            TextViewer { slot: 0; }
+                        }
+                        if root.is-picture : Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: Theme.radius;
+                            background: Theme.raised;
+                            clip: true;
+                            Image {
+                                x: 4px;
+                                y: 4px;
+                                width: parent.width - 8px;
+                                height: parent.height - 8px;
+                                source: root.picture;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+                }
+            }
+            // No program, or none with shaders: why, and what to do.
+            if root.failed : VerticalLayout {
+                alignment: center;
+                spacing: 14px;
+                padding: 40px;
+                Text { text: root.empty-text; color: Theme.text; font-size: Theme.title; horizontal-alignment: center; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: center;
+                    PButton { text: "Choose Gw2-64.exe..."; primary: true; clicked => { root.choose-file(); } }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: root.progress; }
+        }
+        PFooter {
+            status: root.status;
+            if root.saving : PButton { text: "Stop saving"; clicked => { root.stop-saving(); } }
+            if root.save-all != "" && !root.saving : PButton { text: root.save-all; clicked => { root.save-all-clicked(); } }
+            PButton { text: "Choose Gw2-64.exe..."; clicked => { root.choose-file(); } }
+            PButton { text: "Read again"; clicked => { root.read-again(); } }
+            PButton { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+}

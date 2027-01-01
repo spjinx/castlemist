@@ -86,7 +86,7 @@ a sample of 73 textures / 22 models / 17 audio / 1 AMAT.
   `lParam` is a stable backing index, so selection and sorting stay in step; choosing an entry selects its first
   asset, the only load path. An entry has up to 16 assets (type 18 id 1 has 16). Checked on idx **805147**
   (fileId 3788541): 8227 objects / 34 types (1291 items).
-- *Type names* (from IDA and T3D): 0 Achievement, 1 Achievement Category, 12 Crafting Recipe, 27 Guild Upgrade,
+- *Type names* (how each was checked: [gw2-content-objects.md](gw2-content-objects.md)): 0 Achievement, 1 Achievement Category, 12 Crafting Recipe, 27 Guild Upgrade,
   35 Item, 45 Map, **48 Minipet** (CONTENT_TYPE_MINIPET == 48, WardrobeSlot.cpp:547), 51 Outfit, 64 Skill,
   66 Skin; unknown → "Type N". See [[gw2-chat-links]].
 

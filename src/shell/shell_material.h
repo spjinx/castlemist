@@ -1,6 +1,6 @@
 /// @file
-/// @brief The shell's material viewer (ui/amat_view.slint): an AMAT's facts,
-///        techniques and shaders, with each shader's disassembly in the text viewer.
+/// @brief The shell's shader viewer (ui/amat_view.slint): a shader file's (AMAT's) facts,
+///        techniques and programs, with each program's disassembly in the text viewer.
 ///
 /// One MaterialViewer per App. It owns the loading session (castlemist/ui/shell_material.h,
 /// MaterialSession: one worker thread), turns the file into the rows the AmatView global
@@ -37,7 +37,7 @@ public:
     void index_changed();
     /// The theme changed.
     void apply_palette();
-    /// The classic pane applied an entry: open it here if it is a material file.
+    /// The classic pane applied an entry: open it here if it is a shader file.
     void entry_applied(uint32_t base);
     /// The loop is ending: stop the worker.
     void shutdown();
@@ -50,6 +50,8 @@ public:
     void open_shader(int index);
     void set_filter(const std::string& text);
     void set_shape(cm::MaterialShape shape);
+    /// Opens the page of the material the picture wears.
+    void open_borrowed();
 
     // ---- state, for the tour ----
     const cm::MaterialState* state() const;
@@ -89,8 +91,8 @@ private:
     std::shared_ptr<std::atomic<int>> note_flag_;   ///< 0 not yet, else 1 + ShaderListingStatus
 };
 
-/// CASTLEMIST_SHELL_TOUR_AMAT=<dir>: opens a material, photographs its overview and a
-/// vertex and a pixel shader, writes what the viewer listed into <dir>/tour.txt, and
+/// CASTLEMIST_SHELL_TOUR_AMAT=<dir>: opens a shader file, photographs its overview and a
+/// vertex and a pixel program, the materials on models and one of them, writes what the viewer listed into <dir>/tour.txt, and
 /// closes the application (shell_material_tour.cpp).
 std::shared_ptr<void> make_material_tour(App& app, const std::string& dir);
 

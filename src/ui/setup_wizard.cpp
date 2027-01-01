@@ -55,6 +55,7 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/format/template_generator.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 namespace {
@@ -77,7 +78,8 @@ const wchar_t* const kStepTitles[su::kStepCount] = {
 
 struct StepControls {
     HWND title = nullptr, state = nullptr, detail = nullptr, run = nullptr, progress = nullptr;
-    su::State shown = su::State::Checking;
+    su::State shown = su::State::Checking;   ///< whose colour the word has
+    const wchar_t* label = nullptr;   ///< the word on show, one of state_label()'s
     std::wstring detail_text, run_text;
 };
 
@@ -719,14 +721,14 @@ std::wstring bink_line(const su::Inputs& in) {
     // The configured path: the video player loads (or refuses, or falls back from) it
     // only when a video plays.
     if (!in.bink_in_use.empty())
-        return L"Videos: configured to use " + in.bink_in_use +
-               (g_bink_inherited ? L" (GW2_BINK_DLL, set outside castlemist: it wins at every start)."
-                                 : L" (GW2_BINK_DLL).");
+        return L"Videos: played with " + in.bink_in_use +
+               (g_bink_inherited ? L". GW2_BINK_DLL, set outside castlemist, says so at every start." : L".");
     if (!in.game) return {};
     if (in.game->bink.empty())
-        return L"Videos: no bink2w64.dll in the game folder; cinematics need one (docs/getting-started.md, step 9).";
+        return L"Videos: movies do not play, as your game folder has no bink2w64.dll. All else works. The user "
+               L"guide tells more on its page \"Cinematics\". " + shell::menu_place_w("shell.about") + L" shows where the guide is.";
     return L"Videos: the game folder has " + in.game->bink.wstring() +
-           L". \"Use for videos\" points castlemist at it (nothing is copied).";
+           L". \"Use for videos\" lets castlemist play movies with it. Nothing is copied.";
 }
 
 void auto_step(const std::array<su::StepView, su::kStepCount>& views);
@@ -746,9 +748,11 @@ void refresh_view() {
         // A step that stopped running ends a stretch of work: let Data status catch up.
         if (g_prev[static_cast<size_t>(i)] == su::State::Running && v.state != su::State::Running) mark_settle();
         g_prev[static_cast<size_t>(i)] = v.state;
-        if (c.shown != v.state) {
-            c.shown = v.state;
-            SetWindowTextW(c.state, su::state_label(v.state));
+        const su::State colour = v.not_open ? su::State::Stale : v.state;   // nothing is wrong: not in red
+        if (const wchar_t* label = su::state_label(v); c.shown != colour || c.label != label) {
+            c.shown = colour;
+            c.label = label;
+            SetWindowTextW(c.state, label);
             InvalidateRect(c.state, nullptr, TRUE);
         }
         set_text_if(c.detail, c.detail_text, v.detail);
@@ -801,7 +805,7 @@ void auto_step(const std::array<su::StepView, su::kStepCount>& views) {
     case su::AutoKind::Stopped:
         g_auto = false;
         g_run_jobs = {};
-        set_note(std::wstring(L"Stopped at ") + kStepTitles[i] + L": " + su::state_label(views[i].state) +
+        set_note(std::wstring(L"Stopped at ") + kStepTitles[i] + L": " + su::state_label(views[i]) +
                  L". See its line above; run it again, or fix it by hand and click Do everything again.");
         break;
     }
@@ -1010,7 +1014,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         drain_posted<TplDone>(hwnd, WM_APP_SETUP_TPL_DONE);
         {
             MSG m;  // progress carries no payload
-            while (PeekMessageW(&m, hwnd, WM_APP_SETUP_TPL_PROGRESS, WM_APP_SETUP_TPL_PROGRESS, PM_REMOVE)) {}
+            while (take_posted(m, hwnd, WM_APP_SETUP_TPL_PROGRESS, WM_APP_SETUP_TPL_PROGRESS)) {}
         }
         g_sw_locations = nullptr;
         g_sw_wnd = g_sw_browse = g_sw_load_json = g_sw_bink = g_sw_bink_note = g_sw_all = g_sw_no_startup =
@@ -1087,9 +1091,8 @@ void open_setup_wizard(HWND owner) {
     };
 
     mk(L"STATIC",
-       L"castlemist reads your own game files. This sets up what it needs, step by step: each step says where it "
-       L"stands and runs on its own; Do everything runs the ones still needed, in order. Nothing leaves your PC "
-       L"except step 4's name download.",
+       L"Castlemist reads your own game files. \"Do everything\" runs all the steps that are still needed. You can "
+       L"also run one step at a time. Only step 4 goes online: it gets names from the game's official web service.",
        SS_LEFT, 12, 10, W - 44, 36, ID_SW_INTRO);
 
     const int kBlock = 104, kTop = 54, kButtonX = W - 214, kDetailW = W - 260;

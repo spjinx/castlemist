@@ -1,0 +1,267 @@
+// The pose maker: a small panel beside the 3D view (castlemist/ui/shell_pose.h;
+// src/shell/pose_window.cpp fills it in). The dots and rings are drawn by the view itself.
+//
+// Every control can be reached with Tab and says its name to a screen reader. Esc closes.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { PField, PScroll } from "popup_widgets.slint";
+import { KButton, KSlider, Head } from "panel_widgets.slint";
+
+export { Theme }
+
+export struct SavedPoseRow {
+    label: string,
+    detail: string,    // the model it was made on
+}
+
+// One of the joint's three ways to turn, in the colour of its ring.
+component TurnSlider inherits KSlider {
+    in property <int> degrees;
+    in property <int> low;
+    in property <int> high;
+    value: root.degrees;
+    min: root.low;
+    max: root.high;
+    from: 0;
+    value-text: root.enabled ? root.degrees + "\u{00B0}" : "\u{2013}";
+}
+
+export component PoseWindow inherits Window {
+    title: root.subject == "" ? "Pose" : "Pose: " + root.subject;
+    preferred-width: 320px;
+    preferred-height: 760px;
+    min-width: 320px;
+    min-height: 360px;
+    background: Theme.panel;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> subject;
+    in property <bool> ok;
+    in property <bool> posing;
+    in property <bool> can-bring-back;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <bool> pose-changed;
+    in property <bool> limits: true;
+    in property <bool> feet-stay: true;
+    in property <bool> has-sides;
+    in property <bool> has-fingers;
+    in property <bool> has-more;
+    in property <bool> has-feet;
+    in property <bool> dots-body: true;
+    in property <bool> dots-fingers;
+    in property <bool> dots-more;
+    in property <string> joint;
+    in property <[bool]> axis-on: [false, false, false];
+    in property <[int]> axis-value: [0, 0, 0];
+    in property <[int]> axis-low: [0, 0, 0];
+    in property <[int]> axis-high: [0, 0, 0];
+    in property <[SavedPoseRow]> saved;
+    in property <int> saved-count;
+    in property <string> status;
+    in-out property <string> pose-name <=> name-field.text;
+    in-out property <int> which-hand;       // 0 both, 1 left, 2 right
+    in property <bool> asking;              // "Replace it?"
+
+    callback close-window();
+    callback start();
+    callback bring-back();
+    callback undo();
+    callback redo();
+    callback axis-moved(int, int);
+    callback reset-joint();
+    callback reset-all();
+    callback mirror(int);
+    callback limits-toggled();
+    callback feet-toggled();
+    callback dots-toggled(int);
+    callback hand-picked(int, int);         // which hand, which shape
+    callback load(int);
+    callback save(string);
+    callback replace(bool);
+    callback open-folder();
+
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            if e.modifiers.control && (e.text == "y" || (e.modifiers.shift && (e.text == "Z" || e.text == "z"))) { root.redo(); return accept; }
+            if e.modifiers.control && e.text == "z" { root.undo(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            PScroll {
+                vertical-stretch: 1;
+                content-height: max(self.height, panel.preferred-height);
+                panel := VerticalLayout {
+                    width: parent.width;
+                    height: max(parent.height, self.preferred-height);
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 6px;
+
+                    Text {
+                        text: root.posing ? "Click a dot on the model. Then pull a ring or a slider. Drag a hand or a foot to move the whole arm or leg."
+                            : root.can-bring-back ? "A move took the place of your pose. Your pose is still here."
+                            : root.ok ? "Stop the model at this moment and bend it yourself."
+                            : "There is nothing to bend here. Open a character or a creature.";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                    if !root.posing : HorizontalLayout {
+                        spacing: 6px;
+                        if root.can-bring-back : KButton { horizontal-stretch: 1; text: "Back to my pose"; primary: true; clicked => { root.bring-back(); } }
+                        KButton { horizontal-stretch: 1; text: "Pose this moment"; primary: !root.can-bring-back; enabled: root.ok; clicked => { root.start(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KButton { horizontal-stretch: 1; text: "Undo"; tip: "Undo (Ctrl+Z)"; enabled: root.can-undo; clicked => { root.undo(); } }
+                        KButton { horizontal-stretch: 1; text: "Redo"; tip: "Redo (Ctrl+Y)"; enabled: root.can-redo; clicked => { root.redo(); } }
+                        KButton { horizontal-stretch: 1; text: "Reset all"; tip: "Back to how the pose began"; enabled: root.posing && root.pose-changed; clicked => { root.reset-all(); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: !root.posing ? "Joint" : root.joint == "" ? "Pick a dot" : root.joint;
+                            color: root.joint == "" ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        KButton { text: "Reset this joint"; enabled: root.posing && root.joint != ""; clicked => { root.reset-joint(); } }
+                    }
+                    TurnSlider { label: "Bend"; tint: #f2555c; enabled: root.posing && root.axis-on[0]; degrees: root.axis-value[0]; low: root.axis-low[0]; high: root.axis-high[0]; moved(v) => { root.axis-moved(0, v); } }
+                    TurnSlider { label: "Side"; tint: #6bcc52; enabled: root.posing && root.axis-on[1]; degrees: root.axis-value[1]; low: root.axis-low[1]; high: root.axis-high[1]; moved(v) => { root.axis-moved(1, v); } }
+                    TurnSlider { label: "Turn"; tint: #5c9eff; enabled: root.posing && root.axis-on[2]; degrees: root.axis-value[2]; low: root.axis-low[2]; high: root.axis-high[2]; moved(v) => { root.axis-moved(2, v); } }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KButton { horizontal-stretch: 1; text: "No limits"; tip: "Let joints bend further than a body can"; enabled: root.posing; checked: !root.limits; clicked => { root.limits-toggled(); } }
+                        if root.has-feet : KButton { horizontal-stretch: 1; text: "Feet stay"; tip: "The feet stay where they are when you move the hips"; enabled: root.posing; checked: root.feet-stay; clicked => { root.feet-toggled(); } }
+                    }
+
+                    if root.has-sides : Head { text: "MIRROR"; }
+                    if root.has-sides : HorizontalLayout {
+                        spacing: 6px;
+                        KButton { horizontal-stretch: 1; text: "Left to right"; tip: "The right side does what the left side does"; enabled: root.posing; clicked => { root.mirror(0); } }
+                        KButton { horizontal-stretch: 1; text: "Right to left"; tip: "The left side does what the right side does"; enabled: root.posing; clicked => { root.mirror(1); } }
+                        KButton { horizontal-stretch: 1; text: "Swap"; tip: "The two sides swap, as in a mirror"; enabled: root.posing; clicked => { root.mirror(2); } }
+                    }
+
+                    if root.has-fingers : Head { text: "HANDS"; }
+                    if root.has-fingers : HorizontalLayout {
+                        spacing: 6px;
+                        for name[i] in ["Both", "Left", "Right"] : KButton { horizontal-stretch: 1; text: name; tip: name == "Both" ? "Both hands" : name + " hand"; enabled: root.posing; checked: root.which-hand == i; clicked => { root.which-hand = i; } }
+                    }
+                    if root.has-fingers : HorizontalLayout {
+                        spacing: 4px;
+                        for name[i] in ["Relaxed", "Fist", "Point", "Open", "Hold"] : KButton { horizontal-stretch: 1; text: name; tip: "Hand: " + name; enabled: root.posing; clicked => { root.hand-picked(root.which-hand, i); } }
+                    }
+
+                    Head { text: "DOTS"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KButton { horizontal-stretch: 1; text: "Body"; tip: "Dots on the body"; checked: root.dots-body; clicked => { root.dots-toggled(0); } }
+                        if root.has-fingers : KButton { horizontal-stretch: 1; text: "Fingers"; tip: "Dots on the fingers"; checked: root.dots-fingers; clicked => { root.dots-toggled(1); } }
+                        if root.has-more : KButton { horizontal-stretch: 1; text: "More"; tip: "Dots on ears, jaw, hair and other small parts"; checked: root.dots-more; clicked => { root.dots-toggled(2); } }
+                    }
+
+                    Head { text: "MY POSES"; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 84px;
+                        preferred-height: 84px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        border-radius: Theme.radius;
+                        background: Theme.bg;
+                        clip: true;
+                        if root.saved-count == 0 : Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: "No poses yet. Type a name below and click Save.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        list := ListView {
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "My poses";
+                            for row[i] in root.saved : Rectangle {
+                                height: Theme.row-h;
+                                background: keys.has-focus ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: row.label + (row.detail == "" ? "" : ", made on " + row.detail);
+                                accessible-item-index: i;
+                                accessible-action-default => { root.load(i); }
+                                keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if e.text == " " || e.text == Key.Return { root.load(i); return accept; }
+                                        reject
+                                    }
+                                    touch := TouchArea { clicked => { root.load(i); } }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 14px;
+                                    spacing: 8px;
+                                    Text { horizontal-stretch: 1; min-width: 60px; text: row.label; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                    Text { max-width: 130px; text: row.detail; color: Theme.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> list.content-y;
+                            content-height: list.content-height;
+                            visible-height: list.visible-height;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        name-field := PField {
+                            horizontal-stretch: 1;
+                            height: 28px;
+                            placeholder: "Name of the pose";
+                            label: "Name of the pose";
+                            accepted(t) => { root.save(t); }
+                        }
+                        KButton { text: "Save"; primary: true; enabled: root.posing; clicked => { root.save(name-field.text); } }
+                        KButton { text: "Folder"; tip: "Open the folder with your poses"; clicked => { root.open-folder(); } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                height: 44px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: root.status;
+                }
+                if root.asking : VerticalLayout { alignment: center; KButton { text: "Replace"; primary: true; clicked => { root.replace(true); } } }
+                if root.asking : VerticalLayout { alignment: center; KButton { text: "No"; tip: "Do not replace it"; clicked => { root.replace(false); } } }
+            }
+        }
+    }
+}

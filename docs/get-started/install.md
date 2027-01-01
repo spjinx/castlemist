@@ -24,6 +24,12 @@ Optional:
 
 There is no installer. To remove Castlemist, delete the folder.
 
+## Update
+
+Close Castlemist and unzip the new version over the old folder. Your looks,
+lists and other files stay. If you use a new folder, copy
+[your own files](files.md#yours-keep-these) into it.
+
 ## What is in the zip
 
 | File or folder | What it is |

@@ -104,7 +104,7 @@ private:
     bool reveal_ = false;     ///< bring the picked object's row into view when the list comes
     uint32_t base_ = 0;
 
-    uint64_t db_seen_ = 0, list_seen_ = 0;
+    uint64_t db_seen_ = 0, list_seen_ = 0, text_seen_ = 0;
     std::shared_ptr<const cm::ContentDb> db_;
     std::shared_ptr<const std::vector<cm::ContentKey>> objects_;
     int listed_type_ = -1;    ///< the type objects_ was listed for

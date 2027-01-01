@@ -1,0 +1,8 @@
+{
+  "30703": [
+    {"Test Greatsword": {"printouts": {"c": ["Item"], "n": ["Test Greatsword"], "i": [30703], "k": []}, "fulltext": "Test Greatsword", "namespace": 0, "exists": "1"}}
+  ],
+  "Who? & Why": [
+    {"Who? & Why": {"printouts": {"c": ["Object"], "n": ["Who? & Why"], "i": [], "k": [{"fulltext": "Category:Books"}]}, "fulltext": "Who? & Why", "namespace": 0, "exists": "1"}}
+  ]
+}

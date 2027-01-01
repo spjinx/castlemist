@@ -43,6 +43,8 @@ inline Mat4 mul(const Mat4& a, const Mat4& b) {
         }
     return r;
 }
+/// The inverse of @p m; the identity when there is none (shader_standins.cpp).
+Mat4 inverse(const Mat4& m);
 inline Mat4 perspective(float fovy, float aspect, float zn, float zf) {
     float f = 1.0f / std::tan(fovy * 0.5f);
     Mat4 r{};
@@ -125,11 +127,10 @@ inline void quatMul(const float a[4], const float b[4], float o[4]) {
 
 // Which way is UP in GW2 world space.
 //
-// The vertical axis is Z, but it points DOWN: +Z goes into the ground. Tyria3D,
-// whose map placement matches the client exactly, maps GW2 (x,y,z) into its own
-// Y-up space as (x, -z, -y) -- its up (+Y) is **-gw.z**. Map heightfields agree:
-// a map's ground sits at a POSITIVE z (the 179282 test map is z=+100 almost
-// everywhere) with peaks at larger values still.
+// The vertical axis is Z, but it points DOWN: +Z goes into the ground (proven in
+// docs/research/gw2-world-frame.md §1.1). Map heightfields
+// agree: a map's ground sits at a POSITIVE z (the 179282 test map is z=+100
+// almost everywhere) with peaks at larger values still.
 //
 // So a map camera that treats +Z as up is underneath the world looking up
 // through it: terrain reads inside-out (hills become craters), and anything
@@ -173,9 +174,8 @@ inline Mat4 scaleMat(float s) {
 //
 // which is Ry(-r1) * Rx(-r0) * Rz(-r2) for column vectors; transposed into the
 // row-vector basis used here that is rotZ(-r2) * rotX(-r0) * rotY(-r1), built
-// below. Cross-checked numerically against Tyria3D, whose props are placed
-// correctly: its three.js matrix, mapped back out of its Y-up basis, reproduces
-// the client matrix to 1e-14.
+// below. world/props.h client_world_matrix is the same matrix, and
+// tests/test_world_dat.cpp checks that one on every prop of three maps.
 //
 // Composing it as rotY(r1) * rotX(r0) * rotZ(r2) -- what this used to do -- picks
 // the client's *ordering* but not its vector convention, so every prop received

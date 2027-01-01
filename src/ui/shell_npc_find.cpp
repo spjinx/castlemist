@@ -18,6 +18,7 @@ namespace castlemist::ui::shell {
 namespace {
 
 constexpr uint64_t kScene = 1ull << 32;   // above every textId
+constexpr uint64_t kSkillName = 1ull << 33;
 
 std::wstring wide(std::string_view s) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -78,8 +79,29 @@ bool npc_has(const std::wstring& words, const std::string& query) {
     return !needle.empty() && !words.empty() && npc_fold(npc_utf8(words)).find(needle) != std::string::npos;
 }
 
-NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts_(source.facts) {
+std::string npc_family_name(const npc::CreatureFamily& family, const NpcWords* words) {
+    if (const NpcText* t = words ? words->find(family.name_text) : nullptr; t && !t->locked)
+        // The game's writers left "(new string)" where a word was still to come.
+        if (std::string word = cmap::clean_text_name(npc_utf8(t->text)); !word.empty() && word != "(new string)") return word;
+    return family.code_name == "None" ? std::string() : family.code_name;
+}
+
+std::string npc_skill_name(const npc::CreatureBook& book, uint32_t skill, const NpcWords* words, bool& named) {
+    named = false;
+    const npc::SkillFacts* facts = book.skill(skill);
+    const NpcText* t = facts && words ? words->find(facts->name_text) : nullptr;
+    if (!t) return {};
+    if (t->locked) return "Locked (text " + std::to_string(facts->name_text) + ")";
+    std::string word = cmap::clean_text_name(npc_utf8(t->text));
+    named = !word.empty();
+    return word;
+}
+
+NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts_(source.facts), book_(source.book) {
     if (!catalogue_) return;
+    std::vector<std::string> families;
+    if (book_)
+        for (const npc::CreatureFamily& f : book_->families) families.push_back(npc_family_name(f, source.words.get()));
     std::vector<std::string> keys;
     std::vector<Row> rows;
     rows.reserve(catalogue_->npcs.size());
@@ -89,6 +111,8 @@ NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts
         Row r;
         r.npc = &n;
         r.fact = facts_ ? facts_->find(n.id) : nullptr;
+        r.creature = book_ ? book_->find(n.id) : nullptr;
+        if (r.creature && r.creature->family >= 0) r.family = families[static_cast<size_t>(r.creature->family)];
         bool locked = false;
         std::string game;
         if (const NpcText* text = source.words && r.fact ? source.words->find(r.fact->name_text) : nullptr) {
@@ -98,7 +122,7 @@ NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts
             game = source.game_name(n.id);
         }
         if (!game.empty()) r.name = std::move(game), r.named = NpcNamed::Game;
-        else if (!n.name.empty()) r.name = n.name, r.named = NpcNamed::Online;
+        else if (!n.name.empty() && !cmap::is_missing_text(n.name)) r.name = n.name, r.named = NpcNamed::Online;
         else if (locked) r.name = "Locked (text " + std::to_string(r.fact->name_text) + ")", r.named = NpcNamed::Locked;
         else if (n.minipet) r.name = "(mini " + std::to_string(n.minipet) + ")", r.named = NpcNamed::Mini;
         named_ += r.has_name();
@@ -133,10 +157,12 @@ NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts
         const Row& r = rows_[i];
         const npc::NpcRecord& n = *r.npc;
         std::string words = std::to_string(n.id) + '\t' + std::to_string(n.model);
-        for (const std::string* s : {&n.codename, &n.race, &n.name, &r.looks})
+        for (const std::string* s : {&n.codename, &n.race, &n.name, &r.looks, &r.family})
             if (!s->empty()) words += '\t' + *s;
         if (r.named == NpcNamed::Game) words += '\t' + r.name;
-        if (source.skill_name)
+        if (r.creature)
+            for (const npc::CreatureSkill& s : book_->skills_of(*r.creature)) lines.emplace_back(kSkillName | s.skill, i);
+        else if (source.skill_name)
             for (uint32_t id : n.skills)
                 if (const std::string& s = skill(id); !s.empty()) words += '\t' + s;
         for (char& c : words)
@@ -173,7 +199,13 @@ NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts
         if (!source.words) break;
         if (said_text_.empty() || said_text_.back() != text) {
             std::wstring words;
-            if (text & kScene) {
+            if (text & kSkillName) {
+                const auto id = static_cast<uint32_t>(text);
+                bool named = false;
+                std::string name = npc_skill_name(*book_, id, source.words.get(), named);
+                if (!named) name = source.skill_name ? source.skill_name(id) : std::string();
+                words = wide(name);
+            } else if (text & kScene) {
                 if (const auto s = source.words->scenes.find(static_cast<uint32_t>(text)); s != source.words->scenes.end())
                     for (const NpcSceneLine& l : s->second) words += (words.empty() ? L"" : L"\t") + l.text;
             } else if (const NpcText* t = source.words->find(static_cast<uint32_t>(text)); t && !t->locked) {
@@ -191,7 +223,8 @@ NpcFinder::NpcFinder(const Source& source) : catalogue_(source.catalogue), facts
     }
 }
 
-std::vector<uint32_t> NpcFinder::find(const std::string& query, bool named_only) const {
+std::vector<uint32_t> NpcFinder::find(const NpcQuery& asked) const {
+    const std::string& query = asked.text;
     std::vector<uint32_t> out;
     std::string needle = npc_fold(trimmed(query));
     uint32_t number = 0, own = 0;
@@ -206,13 +239,8 @@ std::vector<uint32_t> NpcFinder::find(const std::string& query, bool named_only)
         if (parsed.ec != std::errc{} || parsed.ptr != needle.data() + needle.size()) number = 0;
         own = number;
     }
-    if (needle.empty()) {
-        for (uint32_t i = 0; i < rows_.size(); ++i)
-            if (!named_only || rows_[i].has_name()) out.push_back(i);
-        return out;
-    }
-    std::vector<uint8_t> hit(rows_.size(), 0);
-    if (!whole) {
+    std::vector<uint8_t> hit(rows_.size(), needle.empty() ? 1 : 0);
+    if (!whole && !needle.empty()) {
         std::replace(needle.begin(), needle.end(), '\n', ' ');
         each_hit(find_, find_end_, needle, [&](uint32_t row) { hit[row] = 1; });
         each_hit(said_, said_end_, needle, [&](uint32_t line) {
@@ -225,7 +253,9 @@ std::vector<uint32_t> NpcFinder::find(const std::string& query, bool named_only)
             hit[it->second] = 1;
     size_t first = 0;
     for (uint32_t i = 0; i < rows_.size(); ++i) {
-        if (!hit[i] || (named_only && !rows_[i].has_name())) continue;
+        const Row& r = rows_[i];
+        if (!hit[i] || (asked.named_only && !r.has_name()) || (asked.has_skills && !r.skills()) || (asked.has_model && !r.has_model())) continue;
+        if (asked.rank >= 0 && (!r.creature || static_cast<int>(r.creature->rank) != asked.rank)) continue;
         if (own && rows_[i].npc->id == own) out.insert(out.begin() + static_cast<ptrdiff_t>(first++), i);
         else out.push_back(i);
     }

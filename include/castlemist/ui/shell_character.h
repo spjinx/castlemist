@@ -38,11 +38,13 @@
 #include "castlemist/character/manifest.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/atlas.h"
+#include "castlemist/ui/char_export.h"
 #include "castlemist/ui/preview_controls.h"
 #include "castlemist/ui/shell_photo.h"
 #include "castlemist/ui/shell_dress.h"
 
 namespace castlemist::ui {
+class CharacterSounds;
 class ModelSurface;
 }
 
@@ -74,6 +76,11 @@ public:
 
     std::function<void()> on_change;        ///< names, selection, name or message changed
     std::function<void()> on_keys_changed;  ///< the store was written (the Ripper refills its list)
+
+    /// Whether a character read with a key that wears guild gear gets its guild's emblem from the web API. On
+    /// unless turned off; kept.
+    static bool ask_guild_emblem();
+    static void set_ask_guild_emblem(bool on);
 
     std::vector<std::string> names() const;
     int selected() const { return selected_; }
@@ -120,7 +127,7 @@ public:
     static constexpr int kLookTabs = 6;      ///< Face, Hair, Ears, Pattern, Face details, Beard
     static constexpr int kColours = 6;       ///< Skin, Hair, Hair 2, Eyes, Pattern, Glow
     static constexpr int kPatternTab = 3, kFaceDetailsTab = 4, kBeardTab = 5;
-    static constexpr int kThumb = 112;       ///< a look picture's side, px
+    static constexpr int kThumb = 112;       ///< a look picture's side until set_look_side() says another, px
     /// How long the options rest before the preview is composed again.
     static constexpr unsigned kPreviewRestMs = 150;
 
@@ -169,6 +176,7 @@ public:
     /// The classic dialog's first steps: the key store (questions over @p owner),
     /// the key list, the data-status warning.
     void start(HWND owner);
+    void archive_changed(bool another);   ///< another archive is open, or its index came or went
     /// The key store was changed elsewhere (Manage keys).
     void reload_keys();
 
@@ -183,17 +191,20 @@ public:
     int piece() const { return piece_; }
     const std::vector<PartRow>& parts() const { return parts_; }
     const std::string& status() const { return status_; }
-    bool busy() const { return busy_; }
+    bool busy() const { return busy_ || exporter_->busy(); }
     bool has_character() const;
     /// "Name - race gender profession", or "" before a character is fetched.
     std::string title() const;
-    bool combine() const { return combine_; }
+    bool combine() const { return exporter_->combine(); }
     /// "Hide body under armor": the one-file export leaves out what the picture does.
-    bool hide_covered() const { return hide_covered_; }
+    bool hide_covered() const { return exporter_->hide_covered(); }
     bool preview_weapons() const { return preview_weapons_; }
     bool preview_busy() const { return preview_busy_; }
     const std::string& preview_note() const { return preview_note_; }
     ModelSurface* surface() { return surface_.get(); }
+    /// Free, or one of the game's cameras.
+    CharacterView::Camera camera() const { return view_->camera(); }
+    void set_camera(CharacterView::Camera camera);
     /// How many previews were composed (the tests and the tour).
     unsigned previews_done() const { return previews_done_; }
 
@@ -211,6 +222,10 @@ public:
     void set_outfit(uint32_t id);   ///< 0 takes it off
     bool outfit_helm_shown() const { return dress_->outfit_helm(); }
     void show_outfit_helm(bool on);
+    /// The parts of the back item on show that the game hides while it is worn. A shown one is in the preview and
+    /// the exports; the choice goes with the skin and is not saved. @p row -1: all of them.
+    std::vector<castlemist::ripper::BackPart> back_parts() const;
+    void show_back_part(int row, bool on);
     const preview::Light& light() const { return light_; }
     void set_light(const preview::Light& light);
     /// The race's moves on the preview (its clips); off by default, as loading them is slow.
@@ -231,6 +246,11 @@ public:
     void pause_on_frame(int frame);
     int frame_count() const;
     int frame() const;
+    /// Plays what the clip passed since the last call, while the sounds are on (model_sounds.h): call it on
+    /// every frame of a playing clip, and when the clip or the clothes change.
+    void follow_sounds();
+    void stop_sounds();
+    std::string sound_note() const;
     /// The "Dress up" page. The preview and every export wear what it puts on.
     DressTool& dress() { return *dress_; }
     /// What the exports write: the character's manifest in the look of the Dress up page.
@@ -245,6 +265,9 @@ public:
                        const castlemist::character::WornOutfit& outfit)>
         on_open_game11;
     void open_game11();
+    /// What open_game11() would build, as a look in the closet of Character Creation (character/closet_store.h).
+    /// It is named after the clothes, not after the character. False: the status line says why.
+    bool add_to_closet();
     /// Photo mode's subject: the preview, and the same character with every move of the race.
     PhotoSource photo();
 
@@ -252,9 +275,17 @@ public:
     const castlemist::character::CharacterLook& look() const { return look_; }
     bool look_dirty() const { return !(look_ == saved_look_); }
     int look_tab() const { return look_tab_; }
-    /// The pictures of the tab on show: null while they render (options_pending()).
+    /// The pictures of the tab on show, each as high as look_side() and a pattern twice as wide: null until it is known
+    /// how many there are. While they render (options_pending()) one that is not there yet is empty, or, after a change
+    /// of colour or size, the one from before. on_option tells of each new one.
     const std::vector<castlemist::ripper::ImageRgba>* options() const;
-    bool options_pending() const { return !pending_key_thumbs_.empty(); }
+    bool options_pending() const;
+    std::function<void(int index)> on_option;
+    /// How large the window draws them, px. Another size draws them again.
+    int look_side() const { return look_side_; }
+    void set_look_side(int side);
+    /// The pictures in view (@p first on, @p count of them) are drawn before the others.
+    void set_options_in_view(int first, int count);
     /// False: a crossed-out picture (this Gw2.dat has no model for it). It cannot be picked.
     bool option_available(int index) const;
     bool options_have_none() const { return look_tab_ == kPatternTab || look_tab_ == kBeardTab; }
@@ -273,9 +304,9 @@ public:
     int glow_percent() const;
     /// Why the glow slider does nothing for the look on show ("" when it works).
     std::string glow_note() const;
-    /// 0 = not set, then Physique 1..N.
+    /// 0 = not set, then Physique 1..N, then the ones the game has with another skin too.
     std::vector<std::string> physiques() const;
-    int physique() const { return look_.physique + 1; }
+    int physique() const;
 
     // ---- actions
     void select_key(int row);
@@ -285,7 +316,7 @@ public:
     void select_piece(int row) { piece_ = row; }
     void open_model();
     void build_map();
-    void set_combine(bool on) { combine_ = on; }
+    void set_combine(bool on) { exporter_->set_combine(on); }
     void set_hide_covered(bool on);
     /// @p part as the parts table shows it, given what the picture's build reported.
     static PartRow part_row(const castlemist::ripper::AssemblyPart& part, bool hide_covered);
@@ -293,6 +324,8 @@ public:
     /// Export for VRChat writes the avatar (off).
     void set_preview_weapons(bool on);
 
+    /// The exports (char_export.h), which Character Creation has too.
+    CharacterExporter& exporter() { return *exporter_; }
     /// Why an export cannot start now ("" when it can): asked before a chooser opens.
     std::string export_blocker() const;
     /// The character's name as a file name.
@@ -345,18 +378,24 @@ private:
     void match_face_sliders();
     castlemist::ripper::AssemblyOptions preview_options() const;
     void fill_parts();
+    castlemist::ripper::AssemblyOptions body_options() const;
 
     std::unique_ptr<Impl> impl_;
+    std::shared_ptr<CharacterView> view_ = std::make_shared<CharacterView>();   // the surface's camera
     std::unique_ptr<ModelSurface> surface_;
+    std::unique_ptr<CharacterSounds> sounds_;
     std::unique_ptr<DressTool> dress_;
+    std::unique_ptr<CharacterExporter> exporter_;   // after impl_: its host reads that
     std::vector<std::string> key_names_, tab_names_;
     std::vector<PieceRow> pieces_;
     std::vector<PartRow> parts_;
     int key_ = -1, character_ = -1, tab_ = -1, piece_ = -1;
     std::string status_, preview_note_;
-    bool busy_ = false, combine_ = false, hide_covered_ = false, preview_weapons_ = true, preview_busy_ = false;
+    bool busy_ = false, preview_weapons_ = true, preview_busy_ = false;
     unsigned previews_done_ = 0, faces_posed_ = 0;
     preview::ArmorToggles armor_;
+    std::set<uint64_t> back_shown_;        ///< AssemblyOptions::back_parts for the skin back_skin_
+    uint32_t back_skin_ = 0;
     preview::Light light_;
     preview::Pose pose_;
     std::vector<ClipRow> clips_;
@@ -367,9 +406,11 @@ private:
     void fill_clips();
     bool play_idle();
     castlemist::character::CharacterLook look_, saved_look_;
-    int look_tab_ = 0, palette_target_ = -1, physique_count_ = 0;
-    std::string shown_key_thumbs_, pending_key_thumbs_;
-    std::shared_ptr<int> life_ = std::make_shared<int>(0);   ///< what outlives this tool asks it first
+    int look_tab_ = 0, palette_target_ = -1;
+    std::vector<castlemist::ripper::BodyType> body_types_;
+    std::vector<castlemist::ripper::BodyType> listed_types() const;
+    std::string shown_looks_;               ///< the pictures on show: a key of Impl::looks
+    int look_side_ = kThumb;
 };
 
 } // namespace castlemist::ui::shell

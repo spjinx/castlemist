@@ -5,7 +5,7 @@
 Castlemist didn't find Blender.
 
 - Install Blender 4.x in the default place. See [Install Blender](install.md).
-- Or set **Blender executable** in **Tools > Set up castlemist... > Locations...**.
+- Or set **Blender executable** in **Help > Set up castlemist > Locations...**.
 - Then make the `.fbx` from the `.glb` you have:
     - a model or character: run [castlemist_vrchat.py](scripts.md#castlemist_vrchatpy) on it;
     - a map: run [`gw2dat_cli world-fbx --dir <folder>`](../cli/maps.md#just-the-fbx-step).

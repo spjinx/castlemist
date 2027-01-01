@@ -7,10 +7,12 @@
 #include "detail/game_light_axes.h"
 #include "detail/game_uniforms.h"
 #include "castlemist/extract/material_edit.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/extract/shader_recipe.h"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include "detail/light_calib.h"
 #include "detail/preview_rig.h"
+#include "detail/sampler_wrap.h"
 #include "world_materials.h"
 
 #include <algorithm>
@@ -58,33 +60,6 @@ D3D11_BLEND bgfx_blend(uint32_t v, int col = 0) {
 // material path (build below) so BOTH draw transparent materials with the
 // material's own real blend function instead of a single hardcoded
 // SrcAlpha/InvSrcAlpha guess.
-// Render-target write mask, built exactly as the engine builds it from an effect's
-// shaderPassFlags (Gw2-64 sub_140AAFDB0, BgfxDraw.cpp):
-//
-//     if (flags & 0x0004)  mask = 0                 // depth-only pass
-//     else                 mask = (flags & 0x0008 ? 0 : RGB)
-//                               | (flags & 0x4000 ? 0 : A)
-//
-// bgfx then hands `state & 0xF` straight to D3D11 as RenderTargetWriteMask
-// (sub_140B744E0 masks the state with 0xFFFFFF00F and does
-// `LOBYTE(desc.RenderTargetWriteMask) = state & 0xF`), and the bit order matches
-// D3D11_COLOR_WRITE_ENABLE_* one-for-one.
-//
-// This replaces the old hardcoded "blended draws get mask 7, everything else 15".
-// The observation behind that was right -- in the capture every blended draw does
-// use mask 7, because the target's alpha is a submodel/stencil id the opaque pass
-// owns -- but the cause is the 0x4000 flag on those effects, not the fact that
-// they blend. Reading it off the flag also covers the opaque effects that mask
-// alpha and the (rare) blended ones that do not.
-UINT8 game_write_mask(uint32_t passFlags) {
-    if (passFlags & 0x0004u) return 0;
-    UINT8 m = 0;
-    if (!(passFlags & 0x0008u))
-        m |= D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
-    if (!(passFlags & 0x4000u)) m |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
-    return m;
-}
-
 // Blending DISABLED, write mask from the effect's own shaderPassFlags. This is the
 // opaque counterpart of make_blend_state_from_bgfx: the game's material pass does
 // not use one shared all-channel opaque state, it masks per effect (a real frame
@@ -110,6 +85,22 @@ ComPtr<ID3D11BlendState> make_opaque_blend_state(uint32_t passFlags) {
     const D3D11_BLEND_DESC bd = game_opaque_blend_desc(passFlags);
     g_dev->CreateBlendState(&bd, &out);
     return out;
+}
+
+void set_solid_blend(ID3D11BlendState* own) {
+    const float s = g_guest_strength, bf[4] = {s, s, s, s};
+    ComPtr<ID3D11BlendState> weak;
+    if (s < 1 && own) {
+        D3D11_BLEND_DESC bd{};
+        own->GetDesc(&bd);
+        auto& rt = bd.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
+        rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
+        rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        g_dev->CreateBlendState(&bd, &weak);
+    }
+    g_ctx->OMSetBlendState(weak ? weak.Get() : own, bf, 0xffffffff);
 }
 
 bool game_blend_desc(uint64_t st, uint32_t passFlags, D3D11_BLEND_DESC& out) {
@@ -206,16 +197,16 @@ void game_uv_scrolls(const std::vector<GameShaderUniform>& u, const std::vector<
             if (x.type != 0 && x.name == name) return &x;
         return nullptr;
     };
-    uint32_t done = 0;  // uvIndex bits already written: the first animating entry per set wins
+    uint32_t done = 0;  // uvIndex bits already written: the first moving entry per set wins
     for (const ModelTexTransformCPU& t : tts) {
-        if (t.uvIndex >= kGameTexTransforms || (done >> t.uvIndex & 1u) || !tex_transform_animates(t)) continue;
+        if (t.uvIndex >= kGameTexTransforms || (done >> t.uvIndex & 1u) || !castlemist::world::tex_transform_moves(t)) continue;
         const std::string k = "TexTransform" + std::to_string(t.uvIndex);
         const GameShaderUniform* a = find(k + "A");
         const GameShaderUniform* b = find(k + "B");
         if (!a && !b) continue;
         done |= 1u << t.uvIndex;
-        if (a) out.push_back({a->byteOff, 0, t.scroll[0], t.uvIndex});
-        if (b) out.push_back({b->byteOff, 1, t.scroll[1], t.uvIndex});
+        if (a) out.push_back({a->byteOff, 0, t.scroll[0], t.uvIndex, t});
+        if (b) out.push_back({b->byteOff, 1, t.scroll[1], t.uvIndex, t});
     }
 }
 
@@ -236,13 +227,17 @@ void game_uv_transform_consts(const std::vector<GameShaderUniform>& u, const std
                               double seconds, const castlemist::extract::ClipMaterialFrame* clip,
                               std::vector<GameConstOverride>& out) {
     // Per UV set: the static scroll's wrapped offset per axis, and whether the set has one.
-    float off[kGameTexTransforms][2] = {};
+    float off[kGameTexTransforms][2] = {}, turn[kGameTexTransforms][2][2] = {};
+    for (auto& t : turn) t[0][0] = t[1][1] = 1;
     uint32_t written = 0;
     std::vector<GameUvScroll> s;
     game_uv_scrolls(u, tts, s);
     for (const GameUvScroll& x : s) {
         if (x.uvSet < 0 || x.uvSet >= kGameTexTransforms) continue;
-        off[x.uvSet][x.axis] = game_uv_scroll_offset(x.rate, seconds, 1.0f);
+        float r[6];
+        castlemist::world::tex_transform_rows(x.motion, seconds, r);
+        for (int i = 0; i < 2; ++i) turn[x.uvSet][x.axis][i] = r[x.axis * 3 + i];
+        off[x.uvSet][x.axis] = r[x.axis * 3 + 2];
         written |= 1u << x.uvSet;
     }
     if (clip)
@@ -257,8 +252,8 @@ void game_uv_transform_consts(const std::vector<GameShaderUniform>& u, const std
         const std::string k = "TexTransform" + std::to_string(n);
         for (const auto& x : u) {
             if (x.type == 0) continue;
-            if (x.name == k + "A") out.push_back({x.byteOff, {1, 0, off[n][0], 0}});
-            else if (x.name == k + "B") out.push_back({x.byteOff, {0, 1, off[n][1], 0}});
+            if (x.name == k + "A") out.push_back({x.byteOff, {turn[n][0][0], turn[n][0][1], off[n][0], 0}});
+            else if (x.name == k + "B") out.push_back({x.byteOff, {turn[n][1][0], turn[n][1][1], off[n][1], 0}});
         }
     }
 }
@@ -407,7 +402,7 @@ void apply_env_uniforms() {
         PreviewRigUniforms u = eval_preview_rig(lit);
         for (float* v : {u.shRed, u.shGreen, u.shBlue, u.shSun, u.shSunData, u.backlightDir}) {
             const float game[4] = {v[0], v[1], v[2], v[3]};
-            game_light_to_view(game, v);
+            rig_light_to_view(g_portrait, v == u.backlightDir, game, v);
             if (!g_light_follow) turn_light(g_rig_turn, v);
         }
         // Headlight: same override as the map path -- swing the key light to a
@@ -437,133 +432,6 @@ void apply_env_uniforms() {
     if (g_light_follow && !g_scene_mode) { Vec3 t = headlight_toward(); sd[0] = t.x; sd[1] = t.y; sd[2] = t.z; }
     game_map_env_uniforms(g_game_vals, r, sd, lit);
     if (!g_scene_mode) scale_preview_light(g_game_vals);
-}
-
-// The map-scene rig as the forward materials read it (detail/game_uniforms.h).
-void game_map_env_uniforms(GameVals& vals, const MapEnvRig& r, const float sunToward[3], float lit) {
-    auto put = [&](const char* n, std::initializer_list<float> f) { vals[n] = std::vector<float>(f); };
-    // The backlight pair has no MapEnvRig field yet (the mapc `env` chunk does carry
-    // backlightColor/backlightIntensity -- see docs/research/gw2-map-lighting.md --
-    // we just don't parse them), so write an explicit zero rather than leave the
-    // cbuffer slot to chance. Zero = no backlight, which is the safe neutral.
-    put("BacklightColor", {0, 0, 0, 0});
-    put("BacklightDirection", {0, 0, 1, 0});
-
-    float sd[3] = {sunToward[0], sunToward[1], sunToward[2]};
-    { float l = std::sqrt(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]); if (l > 1e-6f) { sd[0]/=l; sd[1]/=l; sd[2]/=l; } }
-    put("shSun", {sd[0], sd[1], sd[2], 0});
-    put("shSunData", {sd[0], sd[1], sd[2], 0});
-    // Calibrated against the REAL light buffer, not by eye. Decoding the game's own
-    // buffer (sample1 RT 6826, x4) gives this distribution over the frame:
-    //     p1 0.32   p10 0.49   p25 0.78   p50 0.98   p90 1.06   max 1.28
-    // Two things to match: a fully lit surface sits near 1.0-1.28, and -- easy to
-    // miss -- the buffer NEVER drops below ~0.32, so shadowed sides stay well off
-    // black.
-    //
-    // These are the same numbers the forward materials want. GW2's deferred light
-    // pass and its forward material shaders run the SAME model off the SAME rig:
-    //     colour = dot(float4(N,1), sh{Red,Green,Blue})            // SH ambient
-    //            + saturate(dot(float4(N,1), shSun)) * shSunColor  // sun
-    // (deferred: sample1 ps 8641 cb0[50..54]; forward: AMAT 135429 ps 4 cb0[1..6]),
-    // so one calibration serves both.
-    //
-    // Solved for the measured targets rather than dialled in: with
-    // luminance(sunColor) = 0.92 and luminance(fillColor) = 0.66,
-    //     ambient DC  0.32 / 0.66 = 0.49  -> shadow side lands on the measured p1
-    //     sun         0.75 / 0.92 = 0.82  -> 0.32 + 0.75 = 1.07, the measured p90
-    // The previous 0.62 sun / 0.12 ambient gave ~0.68 lit and ~0.08 shadow: about
-    // 4x too dark in shadow. That was survivable only because a 1.9x post exposure
-    // and 1.18 gamma sat on top of it; both are gone now (they were compensating for
-    // the unlit normal-prepass shader being drawn), so the rig has to be right here.
-    // (kCalibSunLum = 0.919, kCalibFillLum = 0.656: the default sun / fill
-    // luminances; detail/light_calib.h, shared with WorldView's textured shaders.)
-    // Those two are the DEFAULT rig's luminances, so they did not move when
-    // parseMapEnv's R/B swap was fixed (final review I1). A map's own rig did:
-    // its colours now arrive R, G, B instead of B, G, R, so a warm sun gains
-    // luminance (red weighs 0.2126, blue 0.0722) and a cool fill loses some.
-    // The measured targets above came from the game's light buffer, not from
-    // castlemist's reading of the rig, so the calibration itself stands.
-    float sunC[3], amb[3];
-    calibrated_light(r.sunColor, r.sunIntensity, r.fillColor, r.fillIntensity, lit, sunC, amb);
-    put("shSunColor", {sunC[0], sunC[1], sunC[2], 1});
-    // SH-ambient DC from the intensity-weighted fill/sky colour, plus a modest
-    // up-facing sky gradient (.y). The floor is the measured p1 (~0.32 luminance),
-    // so shadow sides keep material detail exactly as the game's buffer does.
-    float aR = amb[0], aG = amb[1], aB = amb[2];
-    const float gy = 0.30f;                              // share of ambient added to the .y (sky) term
-    put("shRed",   {0, aR*gy, 0, aR});
-    put("shGreen", {0, aG*gy, 0, aG});
-    put("shBlue",  {0, aB*gy, 0, aB});
-    put("SunColor", {0, 0, 0, 0});
-    put("SunDirection", {-sd[0], -sd[1], -sd[2], 0}); // travel direction = -toward-light
-}
-
-// The engine uniforms that are neither rig nor camera (detail/game_uniforms.h).
-void game_base_uniforms(GameVals& vals, float lit) {
-    auto put = [&](const char* n, std::initializer_list<float> f) { vals[n] = std::vector<float>(f); };
-    // Identity for every UV set a VS may transform. Only 0 and 1 used to be filled, so a
-    // VS reading TexTransform2..4 (AMAT 3845942) got zeros and every texture on those UV
-    // sets sampled the single texel at (0, 0).
-    for (int n = 0; n < kGameTexTransforms; ++n) {
-        const std::string k = "TexTransform" + std::to_string(n);
-        put((k + "A").c_str(), {1, 0, 0, 0});
-        put((k + "B").c_str(), {0, 1, 0, 0});
-    }
-    // `LightBuffer` is NOT a scalar -- it is the engine's shared range-compression
-    // constant VECTOR, and each lane means something different. Measured identical in
-    // every material cbuffer of the capture (sample1 eid 1650 cb0[0], and the light
-    // pass's own cb0[0] at eid 1599):
-    //
-    //     .x = 0.25   light-buffer ENCODE  (the light pass ends `mul o0, light, .x`)
-    //     .y = 4.0    light-buffer DECODE  (materials do `light * .y`)
-    //     .z = 1/128  reciprocal of .w
-    //     .w = 128    SPECULAR POWER scale (`pow(NdotH, gloss * .w)`)
-    //
-    // This used to broadcast 0.8 into all four lanes, which silently wrecked the two
-    // lanes that are not the decode: every shader computing specular got an exponent
-    // of gloss*0.8 instead of gloss*128, turning a tight highlight into a wash across
-    // the whole surface.
-    //
-    // Only the DECODE is ours to change: our light buffer is stored display-referred
-    // rather than pre-divided by 4 (see kLightBufferDecode in state.h), so the
-    // matching decode is 1.0 and `buffer * decode` lands on the same physical light
-    // as the game's 0.245 * 4.0. The other three lanes are the game's own values.
-    put("LightBuffer", {kLightBufferEncode * 0.25f, kLightBufferDecode * lit, 1.0f / 128.0f, 128.0f});
-    // Character shaders pass the light through this curve: left unset they draw black.
-    put("CharLightCurve", {kCharLightCurve[0], kCharLightCurve[1], kCharLightCurve[2], kCharLightCurve[3]});
-    put("fxclr", {1, 1, 1, 1});                        // stipple-fade visibility (0 = discards all)
-    put("StippleDensity", {0, 0, 0, 0}); put("StencilId", {0, 0, 0, 0});
-    // Paired with ScreenDims in the deferred light-buffer fetch:
-    //     uv = (screenPos.xy + TexelOffset.x) * ScreenDims.xy
-    // Zero is correct on D3D11, where pixel centres already sit at the half-texel;
-    // this is the D3D9-era half-pixel fixup. Set explicitly so the value is a
-    // decision rather than an unwritten cbuffer slot that happens to be zero.
-    put("TexelOffset", {0, 0, 0, 0});
-    put("AmbientColor", {0, 0, 0, 0}); put("fadedif", {1, 1, 1, 1});
-    // Alpha-test reference. Measured from a real frame: the material cbuffer holds
-    // 0.25 here, and every cutout shader discards where diffuse alpha < 0.25 (they
-    // spell it `saturate(2a) < 0.5`). Leaving this at 0 disabled the cutout in the
-    // game shaders that read AlphaRef instead of hardcoding the constant, which drew
-    // masked geometry (foliage, grates, hair) as solid quads.
-    put("AlphaRef", {0.25f, 0.25f, 0.25f, 0.25f});
-    put("FogColorNearMinusFar", {0, 0, 0, 0}); put("FogColorFar", {0, 0, 0, 0}); put("FogColorHeight", {0, 0, 0, 0});
-    put("FogDepthCue", {0, 0, 0, 0}); put("FogParam0", {0, 0, 0, 0});
-    put("WorldToShadowA", {0, 0, 0, 0}); put("WorldToShadowB", {0, 0, 0, 0}); put("WorldToShadowC", {0, 0, 0, 0});
-    // Shadowing, explicitly disabled rather than left to chance. The lit material
-    // shaders sample the shadow map at gSs15 (bound to solid WHITE by
-    // build_one_game_mat) and then fade the result with WorldToShadowD:
-    //     shadow = saturate(v7.w * WorldToShadowD.x + WorldToShadowD.y)
-    // blended toward the sampled value. With a white map and D = 0 the whole chain
-    // collapses to shadow = 1.0 (fully lit) -- traced through the real shader,
-    // AMAT 135429 ps 4 instructions 8..30. That is the right offline answer: we
-    // have no shadow-caster render, so nothing should be in shadow.
-    put("WorldToShadowD", {0, 0, 0, 0});
-    // No local lights. GW2's forward materials loop over LightCount point/spot
-    // lights supplied per object by the engine; offline there are none, so the model
-    // is lit by the global environment rig alone (SH ambient + sun), which is what
-    // "lit like the game" means for a map's daylight.
-    put("LightCount", {0, 0, 0, 0});
-    put("LightPointAndSpotData", {0, 0, 0, 0});
 }
 
 void setup_game_uniforms() {
@@ -631,6 +499,12 @@ void hold_blint(GameMatGPU& g) {
 
 } // namespace
 
+void bind_game_samplers(const GameMatGPU* g) {
+    ID3D11SamplerState* samps[16];
+    for (int i = 0; i < 16; ++i) samps[i] = g && g->samp[i] ? g->samp[i].Get() : g_samp.Get();
+    g_ctx->PSSetSamplers(0, 16, samps);
+}
+
 // Builds ONE GameMatGPU from a GameMaterial (game DXBC VS+PS, input layout from
 // the VS reflection, DYNAMIC cbuffers, one SRV per PS sampler slot). Shared by the
 // single-model path (build_game_materials) and the map-scene path
@@ -687,18 +561,39 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 
     for (const auto& s : c.samplers) {
         if (s.slot < 0 || s.slot >= 16) continue;
-        if (s.global == 2) g.srv[s.slot] = make_solid_cube(64);
+        if (s.global == 0 && s.wrap) {
+            D3D11_SAMPLER_DESC sd{};
+            g_samp->GetDesc(&sd);
+            sd.AddressU = sampler_address(s.wrap);
+            sd.AddressV = sampler_address(static_cast<uint8_t>(s.wrap >> 2));
+            g_dev->CreateSamplerState(&sd, &g.samp[s.slot]);   // failed: null, it repeats
+        }
+        // A cube register takes a cube: the material's own, else the grey one. A flat view there reads black.
+        if (s.isCube && s.cube) g.srv[s.slot] = make_cube(g_dev.Get(), *s.cube);
+        if (s.global == 2 || s.isCube) {
+            if (!g.srv[s.slot]) g.srv[s.slot] = make_solid_cube(64);
+        }
         else if (s.global == 3) g.srv[s.slot] = make_solid(255, 255, 255, 255); // shadow map: unshadowed
-        else if (s.global == 4) g.srv[s.slot] = make_solid_float(kFarSceneDepth); // nothing behind the model
+        else if (s.global == 4) {   // nothing solid behind it, until render_game binds what is
+            g.srv[s.slot] = make_solid_float(kFarSceneDepth);
+            if (castlemist::extract::reads_scene_depth(g.psU)) g.depthSlots |= static_cast<uint16_t>(1u << s.slot);
+        }
+        // A slot of the material's own with no texture: a bare coat, whose colour and normals the
+        // client paints per character. That colour's alpha is glow below 0.5 and gloss above.
+        else if (s.global == 1 && (s.role == "diffuse" || s.role == "normal"))
+            g.srv[s.slot] = s.role == "normal" ? make_solid(128, 128, 255, 255) : make_solid(110, 110, 110, 128);
         // Light-buffer / other global engine textures: a dark-grey stand-in
         // (not white) so deferred albedo*lightBuffer terms don't blow out to a
         // flat "lamp". Tunable via GW2_GLOBALLIT (0..255, default 110).
+        else if (s.global == 1 && s.glowMask) g.srv[s.slot] = make_solid(0, 0, 0, 255);   // no pattern: no glow
+        else if (s.global == 1 && s.role.starts_with("emblem")) g.srv[s.slot] = make_solid(0, 0, 0, 0);   // no guild: clear, as the client has it
         else if (s.global == 1) {
             int lv = 110;
             if (const char* e = std::getenv("GW2_GLOBALLIT")) { int v = std::atoi(e); if (v >= 0 && v <= 255) lv = v; }
             g.srv[s.slot] = make_solid(static_cast<uint8_t>(lv), static_cast<uint8_t>(lv), static_cast<uint8_t>(lv), 255);
             // Role 36 is the scene behind the surface, any other the deferred light buffer (gSs14).
             (s.engineRole == 36 ? g.sceneSlots : g.lightSlots) |= static_cast<uint16_t>(1u << s.slot);
+            if (s.engineRole == 38) g.eyeSlots |= static_cast<uint16_t>(1u << s.slot);
         }
         else if (s.gameTex >= 0 && s.gameTex < static_cast<int>(model.textures.size())) {
             const auto& t = model.textures[s.gameTex];
@@ -825,6 +720,7 @@ bool set_game_material_constants(const GameMaterial& mat) {
         g.vsConsts = mat.vsConsts;
         g.psConsts = mat.psConsts;
         hold_blint(g);
+        ++g_edited_materials;
         return true;
     }
     return false;

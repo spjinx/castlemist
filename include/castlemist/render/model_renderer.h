@@ -3,8 +3,11 @@
 
 #include <windows.h>
 
+#include "castlemist/extract/clip_visibility.h"
 #include "castlemist/extract/entry_extractor.h" // ModelPreview
 #include "castlemist/extract/skeleton_nodes.h"
+#include "castlemist/native/granny_pose.hpp"  // MixLayer, PoseMixer
+#include "castlemist/render/clip_run.h"
 
 /// Direct3D 11 orbit-camera viewer for GW2 .modl models. Its own device +
 /// swapchain + depth buffer, bound to a dedicated child window (a sibling of the
@@ -46,12 +49,19 @@ bool on_resize(int width, int height);
 /// A mesh with blend shapes (ModelMeshCPU::morphs) is drawn with them on, at their default
 /// weights, as the glTF writer gives them to a viewer.
 void set_model(const ModelPreview& model);
+/// The same file with another of its sets of materials: puts @p model up in place of the one on show,
+/// and the camera, the clip, the pose and what the user picked stay as they are.
+void swap_model(const ModelPreview& model);
 /// Replaces @p count of the shown model's vertices from vertex @p first on (counted over its
 /// meshes in order), in every display mode, posed or not: another blend of its blend shapes.
 /// The camera, the clip and the materials stay. False when the model has no such vertices.
 bool update_vertices(size_t first, const GVertex* vertices, size_t count);
 /// Goes up with every set_model(): update_vertices() changes made before it are gone.
 uint64_t model_generation();
+/// Lays a square picture (RGBA) on the ground under the model on show, in the classic view: a capture point's
+/// ring. Its size is ours. Side 0 takes it away; so does the next model.
+void set_ground_picture(int side, std::vector<uint8_t> rgba);
+bool has_ground_picture();
 void clear_model();
 
 /// Re-uploads the current model's material textures (reconstruction and game
@@ -152,9 +162,22 @@ bool submesh_tex_reduced(int i);
 /// part_slot is the mesh's place in the file's list: the same number names it in Game 1:1.
 uint32_t part_slot(int sub);
 bool part_shown(int sub);
+/// 1 = the part is drawn now, 0 = listed but not drawn (the clip or the user hides it, or it is a
+/// far copy, which the user can tick on), -1 = not at the shown level.
+int part_state(int sub);
+bool part_far_copy(int sub);   ///< a far stand-in of a model that has ordinary parts too
 bool part_picked(int sub);
 void set_part_shown(int sub, bool on);
 void reset_parts();
+
+/// --- blend shapes (src/render/shape_view.cpp) -------------------------------
+/// The selected clip (or the mix) moves the shapes of the file on show, in every display mode.
+/// A shape held by hand keeps its weight, whatever the clip says, until release_shapes() or
+/// another model. `name` as FileShapes::Shape::name (extract/clip_shapes.h).
+bool has_clip_shapes();   ///< the model on show has some
+void hold_shape(const std::string& name, float weight);
+void release_shapes();
+float shape_weight(const std::string& name);   ///< as last drawn
 
 /// Highlights one submesh in the 3D preview with a bright wireframe overlay,
 /// so a submesh picked in the UI (e.g. the submesh combo) is visually
@@ -426,7 +449,23 @@ bool animation_has_motion(int i);     // true if clip i has real keyframed motio
 int  first_motion_animation(int own = 0);
 void set_animation(int clip_index);   // -1 = bind pose
 int  current_animation();             // active clip index (-1 = bind)
+/// Plays the run's clips in a row, from the first one's start. current_animation() goes along;
+/// after a run that does not repeat, playback is off and the last pose stays. set_animation(),
+/// new clips and another model end it.
+void play_clip_run(const ClipRun& run);
+/// What is left of it, the clip on show first; empty when none plays.
+const ClipRun& clip_run();
 void set_anim_time(float seconds);    // scrub to an absolute time
+/// Several clips at once (granny::composeMix): from begin to end the mix poses the rig, whatever
+/// clip is selected. The caller owns the clock and says after each step what plays, how strong
+/// and how far. Another model ends it.
+using ClipParts = std::shared_ptr<const std::vector<castlemist::extract::ClipVisTracks>>;   ///< by clip: what it shows and hides
+void begin_pose_mix(castlemist::granny::PoseMixer::Clips clips, ClipParts parts = {});
+void set_pose_mix(const std::vector<castlemist::granny::MixLayer>& layers, float yaw_radians, float pitch_radians,
+                  float roll_radians = 0.0f);
+void end_pose_mix();
+/// Whether a mix poses the model on show: false after its end, and once another model is up.
+bool pose_mixing();
 float anim_time();                    // current playback time
 void set_playing(bool playing);
 /// How fast this view plays: its clip and its effects alike, on top of set_effect_speed's own

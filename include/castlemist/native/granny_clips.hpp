@@ -23,9 +23,35 @@
 
 namespace castlemist::granny {
 
+// The clip's shape weights: every vector track of its morphTrackGroups, by the track's name as a
+// token64. The client reads them the same way (docs/research/gw2-blend-shapes.md).
+inline void markShapeTracks(Anim& a, const std::vector<uint16_t>& groups) {
+    a.shapeTracks.clear();
+    for (const uint16_t g : groups)
+        for (size_t i = 0; i < a.vectorTracks.size(); ++i)
+            if (a.vectorTracks[i].group == g)
+                a.shapeTracks.push_back({model::tokenizeBoneName(a.vectorTracks[i].name), static_cast<uint32_t>(i)});
+}
+
+// The clip's say on spring bones, tied to the vector tracks its blob has.
+inline void markSpringTracks(Anim& a, const std::vector<model::AnimClip::SpringTrack>& tracks) {
+    a.springTracks.clear();
+    for (const auto& t : tracks) {
+        SpringTrack s{t.bone, t.value, -1, t.initial};
+        for (size_t i = 0; i < a.vectorTracks.size() && s.track < 0; ++i)
+            if (a.vectorTracks[i].group == t.trackGroup && a.vectorTracks[i].index == t.vectorTrack) s.track = static_cast<int>(i);
+        a.springTracks.push_back(s);
+    }
+}
+
 // Decode one clip's blob with the width its packfile declared (AnimClip::ptrSize).
 inline Anim decodeClip(const model::AnimClip& c) {
-    return parse(c.rawGranny.data(), c.rawGranny.size(), c.ptrSize);
+    Anim a = parse(c.rawGranny.data(), c.rawGranny.size(), c.ptrSize);
+    if (!c.morphGroups.empty()) markShapeTracks(a, c.morphGroups);
+    if (!c.springTracks.empty()) markSpringTracks(a, c.springTracks);
+    for (const model::AnimClip::Mark& m : c.marks) a.marks.push_back({m.token, m.at});
+    a.moveSpeed = c.moveSpeed;
+    return a;
 }
 
 // A clip whose blob decoded Malformed: which clip, and why.

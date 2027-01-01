@@ -53,7 +53,7 @@ use it now: MW = Map Window, B = Blender import.
 | No mesh at all (effects, sounds) | 261 | 26,861 | 519 | effects only | no |
 | Own LOD distances (`flags` bit 16) | 265 | 420,628 | 12,190 | screen size instead | no |
 | Clip (`animSequence`) | 277 | 66,122 | 3,292 | yes | yes |
-| On a numbered layer (`laye`) | 157 | 126,139 | 6,522 | all shown | all shown |
+| On a numbered layer (`laye`) (4) | 157 | 126,139 | 6,522 | all shown | all shown |
 | Decals (`dcal`), records | 141 | 2,498 | | see `gw2-terrain-to-unity.md` | |
 | Zone layers (`zon2`), records | 258 | 12,628 | 1,001 | see `gw2-terrain-to-unity.md` | |
 | Shore strips (`shor`) | 0 | 0 | | none exist | |
@@ -67,6 +67,9 @@ the time.
 
 (3) In-game and Shader looks: always, by the game's own shader. Materials look and Blender: only
 where the colour is on the whole texture (see §2, `color`).
+
+(4) 2026-12-30: a layer shows, hides or animates its props when the server turns it on (festivals, event phases, story).
+Only 37,107 props in the whole game are on a layer that does so ([gw2-content-rules.md](gw2-content-rules.md) §8).
 
 No placement names an AMAT. The only way a placed object gets another AMAT is
 `permutation`.
@@ -105,8 +108,9 @@ far away. Drawn with the real meshes, it pokes out of them: the white patches on
 switches that bone on and off. Castlemist leaves out the parts that the placement's clip never
 shows. It does not switch parts on and off while the clip plays.
 
-**Layers.** The map stores only numbers. What a number means (a festival, a story
-step, an event) is not in the map file, so it is not known here.
+**Layers.** The map stores numbers, and for some layers also tags. Content types 272 and 273 say
+what a tag shows, hides or plays, and which states exclude each other. Which state is on comes from
+the server. See [gw2-engine-gadgets.md](gw2-engine-gadgets.md) §6.
 
 See [gw2-world-materials.md](gw2-world-materials.md) §3 for `blitTextures` and
 `constants`.

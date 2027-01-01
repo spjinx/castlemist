@@ -24,6 +24,7 @@
 #include "castlemist/exportgltf/unity_project.h"
 #include "castlemist/npc/catalogue.h"
 #include "castlemist/ripper/assemble.h"
+#include "castlemist/ui/export_jobs.h"
 
 namespace castlemist::ui {
 
@@ -70,9 +71,10 @@ void do_export_unity(HWND hwnd);
 void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, const std::string& dat_path,
                       bool whole_body, UnityProgress progress);
 /// The Character Ripper's Export to Unity...: the avatar with its GW2 moves
-/// (Avatars/<name>/: .fbx, .avatar.json, .animator.json). @p options as the VRChat export's.
+/// (Avatars/<name>/: .fbx, .avatar.json, .animator.json). @p options as the VRChat export's. @p job_of: whose window
+/// shows its progress.
 void export_unity_avatar(HWND owner, const castlemist::character::CharacterManifest& manifest,
                          const castlemist::ripper::AssemblyOptions& options, const std::string& dat_path,
-                         UnityProgress progress);
+                         UnityProgress progress, ExportOwner job_of = ExportOwner::Character);
 
 } // namespace castlemist::ui

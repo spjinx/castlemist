@@ -11,6 +11,7 @@
 #include "sound_fields_fixture.h"
 
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -262,41 +263,29 @@ CM_TEST(sound_fields, a_sound_without_attenuation_has_no_curves) {
 
 // ---------------------------------------------------------------- enum names --
 
-// Proven: the label ArenaNet's tool shows for a sound whose shipped script (84846) holds
-// that number. Everything else that has a name is marked as a guess.
-CM_TEST(sound_fields, proven_enum_names_are_not_marked_as_guesses) {
-    CHECK_EQ(ex::script_position_mode(0).text, std::string("World relative"));
-    CHECK_FALSE(ex::script_position_mode(0).guess);
-    CHECK_EQ(ex::script_channel_priority(2).text, std::string("Normal priority"));
-    CHECK_FALSE(ex::script_channel_priority(2).guess);
-    CHECK_EQ(ex::script_envelope_input(1).text, std::string("Target distance"));
-    CHECK_FALSE(ex::script_envelope_input(1).guess);
-    for (int t = 0; t < 3; ++t) CHECK_FALSE(ex::script_param_type(t).guess);
-    CHECK_EQ(ex::script_param_type(1).text, std::string("Randomized"));
-}
-
-CM_TEST(sound_fields, guessed_enum_names_are_marked) {
-    // Loop mode 0: the tool says "No Looping" of "fabric" and "Looping" of "sails", and
-    // the shipped script stores 0 for both.
-    CHECK(ex::script_loop_mode(0).guess);
+// What each value does was read in the game program (docs/research/gw2-proofs-sound.md).
+CM_TEST(sound_fields, the_enum_values_have_their_names) {
     CHECK_EQ(ex::script_loop_mode(0).text, std::string("No looping"));
-    CHECK_FALSE(ex::script_loop_mode(1).guess);   // proven by count
-    CHECK(ex::script_loop_mode(1).named);
     CHECK_EQ(ex::script_loop_mode(1).text, std::string("Looping"));
-    for (int v : {1, 2}) CHECK(ex::script_position_mode(v).guess);
-    for (int v : {0, 1, 3, 4}) CHECK(ex::script_channel_priority(v).guess);
-    for (int v : {3, 4}) CHECK(ex::script_envelope_input(v).guess && ex::script_envelope_input(v).named);
+    CHECK_EQ(ex::script_position_mode(0).text, std::string("World relative"));
+    CHECK_EQ(ex::script_position_mode(2).text, std::string("Random spot around the listener"));
+    CHECK_EQ(ex::script_channel_priority(2).text, std::string("Normal priority"));
+    CHECK_EQ(ex::script_envelope_input(1).text, std::string("Target distance"));
+    CHECK_EQ(ex::script_envelope_input(2).text, std::string("Angle to the camera"));
+    CHECK_EQ(ex::script_param_type(1).text, std::string("Randomized"));
+    CHECK_EQ(ex::script_bias(1).text, std::string("Mostly low"));
+    for (int v = 0; v < 2; ++v) CHECK_FALSE(ex::script_loop_mode(v).guess);
+    for (int v = 0; v < 3; ++v) CHECK_FALSE(ex::script_position_mode(v).guess || ex::script_param_type(v).guess);
+    for (int v = 0; v < 5; ++v) CHECK_FALSE(ex::script_channel_priority(v).guess || ex::script_envelope_input(v).guess || ex::script_bias(v).guess);
 }
 
 CM_TEST(sound_fields, a_value_with_no_name_reads_as_its_number) {
-    const ex::ScriptEnum e = ex::script_envelope_input(2);
+    const ex::ScriptEnum e = ex::script_envelope_input(5);
     CHECK_FALSE(e.named);
     CHECK(e.guess);
-    CHECK_EQ(e.text, std::string("2"));
+    CHECK_EQ(e.text, std::string("5"));
     CHECK_EQ(ex::script_loop_mode(7).text, std::string("7"));
     CHECK_FALSE(ex::script_loop_mode(7).named);
-    // No bias value has a name.
-    for (int b = 0; b < 5; ++b) CHECK_FALSE(ex::script_bias(b).named);
 }
 
 // ----------------------------------------------------------- shared scripts --

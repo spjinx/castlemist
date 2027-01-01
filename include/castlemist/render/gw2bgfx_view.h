@@ -8,12 +8,18 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <windows.h>
 
+#include "castlemist/extract/clip_visibility.h"
+#include "castlemist/extract/foot_pose.h"
+#include "castlemist/extract/item_versions.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/native/granny_pose.hpp"  // MixLayer, PoseMixer
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/render/clip_run.h"
 
 /// @file
 /// @brief The "Game 1:1" surface -- a second, independent 3D view that draws a
@@ -34,6 +40,9 @@
 /// from an already-built ModelPreview, deliberately: the whole point of the view
 /// is that nothing between the .dat and the draw call has been reinterpreted.
 namespace castlemist::infusion { struct Effects; }
+namespace castlemist::extract { struct PortraitCamera; }
+namespace castlemist::render { struct CharacterPlace; }
+namespace castlemist::extract { struct RiderScene; struct WornLive; struct WornMore; }
 
 namespace castlemist::gw2bgfxview {
 
@@ -71,13 +80,14 @@ struct DecodedTextures;   ///< decode_model_textures()
 ///         otherwise good load, and last_status() counts it ("N passes not built").
 /// @param decoded The model's textures, decoded ahead (decode_model_textures); it is emptied.
 ///        Such a load is for a bake: it reads no clips.
-bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextures* decoded = nullptr);
+/// @param materials The named set of materials to take (ModelLoadOptions::permutation); 0: the first.
+bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error, DecodedTextures* decoded = nullptr, uint64_t materials = 0);
 
 /// @brief Decodes the textures of model row @p mft_index on all cores, for set_model(): most of a
 ///        load's time. For any thread; it draws nothing. @p cancel (or null) stops it early. A
-///        texture it leaves out is decoded by set_model() as ever.
+///        texture it leaves out is decoded by set_model() as ever. @p materials as for set_model().
 std::shared_ptr<DecodedTextures> decode_model_textures(Gw2Dat& dat, uint32_t mft_index,
-                                                       const std::atomic<bool>* cancel = nullptr);
+                                                       const std::atomic<bool>* cancel = nullptr, uint64_t materials = 0);
 /// @brief Gives one more of them to the device, a short piece of work for the window's thread.
 ///        False when there is no more to give. set_model() then has little left to do.
 bool upload_decoded(DecodedTextures& decoded);
@@ -136,6 +146,7 @@ struct EquipItem {
     std::string socket;      ///< character bone override; empty = automatic
     std::string grip;        ///< item bone override; empty = automatic
     bool itemPose = true;    ///< play the item's own Drawn / Stowed clip when it has one
+    char version = 0;        ///< which of its versions to show (extract/item_versions.h), by letter; 0 = the one it rests as
     /// The piece's armour atlas stand-ins (ripper::build_armor_preview), sampled where
     /// a material slot names fileId 0. Copied; null = none.
     const ModelTextureCPU* atlasDiffuse = nullptr;
@@ -149,8 +160,18 @@ struct EquipItem {
     std::vector<std::string> extraBones;
     /// Shader values by uniform name for this item only, over its materials' own (its dyes).
     std::map<std::string, std::array<float, 4>> uniforms;
+    /// A back item's parts that the game hides while worn, by bone, to draw all the same (extract/back_item.h).
+    std::set<uint64_t> backParts;
+    /// Whether the back item's skin puts it on the body's own bones (cmap::back_on_body()); empty: its bones say.
+    std::optional<bool> backOnBody;
+    /// What kind of weapon it is and the place its skin names (cmap::weapon_facts()), which say where it goes; empty: not known.
+    std::optional<uint8_t> weaponType;
+    uint8_t weaponPlace = 0;
     /// The infusion on the body, for a piece worn on it; null = none. Not for what hangs from a bone.
     std::shared_ptr<const castlemist::infusion::Effects> infusion;
+    /// What of it lives (ripper::WornReader::piece): its own bones' clips, effects and glow; null = nothing. For a piece
+    /// worn on the body.
+    std::shared_ptr<const castlemist::extract::WornLive> live;
 };
 
 /// @brief Puts @p item in its slot. The slot's previous model is replaced only once
@@ -164,10 +185,32 @@ void unequip(int slot);
 /// @return whether the slot was drawn again; @p error when it had to be and could not.
 bool infuse(Gw2Dat& dat, int slot, std::shared_ptr<const castlemist::infusion::Effects> infusion, std::string& error);
 
+/// As castlemist::render's (render/worn_view.h), for the character of this view.
+void set_in_combat(bool on);
+bool in_combat();
+bool has_combat_look();
+void advance_worn(double seconds);
+/// What the character on show leaves at its steps and shows with an emote (extract/worn_live.h). After load_character_rig(),
+/// for as long as that character is on; @p dat must stay as long.
+void set_worn_more(Gw2Dat& dat, std::shared_ptr<const castlemist::extract::WornMore> more);
+
 /// @brief Re-uploads a slot's atlas stand-ins in place (a re-tint): no reload.
 bool set_part_atlas(int slot, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal);
 /// @brief The same for several slots that share one atlas; its smaller levels are made once.
 void set_part_atlases(const std::vector<int>& slots, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal);
+
+/// @brief The skin pattern's glow on the character, for every part whose skin has a glow mask without a file
+///        (kGlowMaskSide square, white where it glows). Null: black, nothing glows. A new character has none.
+inline constexpr int kGlowMaskSide = 640;
+void set_character_glow(const ModelTextureCPU* mask);
+
+/// @brief The guild emblem on what is worn: kEmblemSide wide and high, RGBA8, the alpha as ripper::draw_emblem()
+///        leaves it. Null: clear, as without a guild. Read by nothing again; a new character has none.
+inline constexpr int kEmblemSide = 256;
+void set_character_emblem(std::shared_ptr<const std::vector<uint8_t>> rgba);
+
+/// @brief EquipItem::uniforms' value @p name on every piece there: another glow colour without reading them again.
+void set_character_uniform(const std::string& name, const std::array<float, 4>& value);
 
 /// What is equipped, for the editor's status line.
 struct PartInfo {
@@ -178,6 +221,10 @@ struct PartInfo {
     std::string socket, grip;  ///< bone names when hung from a socket; grip "" = item origin
     std::string how;           ///< render::character::Pairing::how
     std::string pose;          ///< the item's own clip, "" = bind
+    int hidden = 0;            ///< a back item's meshes left out: the game hides them while worn
+    std::vector<castlemist::extract::ItemVersion> versions;   ///< of what hangs from a socket; empty = it has one
+    bool emblem = false;       ///< it has a place for a guild's emblem
+    bool underShield = false;  ///< a back item that is not drawn, as a shield or a weapon is on the middle of the back
 };
 std::vector<PartInfo> equipped_parts();
 
@@ -242,6 +289,17 @@ struct ViewTurn {
 };
 ViewTurn view_turn();
 void set_view_turn(const ViewTurn& turn);
+/// @brief castlemist::render::place_portrait() for this view: the same camera and light. reset_view()
+///        ends it; orbit() then turns about the head.
+void place_portrait(const castlemist::extract::PortraitCamera& camera);
+/// @brief Nobody turned or zoomed since.
+bool at_portrait();
+/// @brief Where this view's camera is now, when it is or was at a portrait; and the light it has.
+struct PortraitNow;
+std::optional<PortraitNow> portrait();
+/// @brief The game's own camera before a character on this view, as castlemist::render::place_character().
+///        reset_view() and set_view_turn() end it. orbit() and zoom() are not for it: place it again.
+void place_character(const castlemist::render::CharacterPlace& place);
 
 /// @brief Gives this view what set_model() and a bake take from the surface: the main one's atlas
 ///        stand-ins, uniform overrides, rotation trim, rig turn and two-sided switch. Before
@@ -307,6 +365,8 @@ int skeleton_bone_count();
 int animation_count();
 const char* animation_name(int clip_index);
 float animation_duration(int clip_index);
+uint64_t animation_token(int clip_index);      ///< its name as the game's files write it; 0 = no such clip
+float animation_move_speed(int clip_index);    ///< the ground speed it was made for, inches a second; 0 = none stored
 
 /// @brief Which file a clip came from: 0 for the model's own ANIM chunk, else
 ///        the fileId of an imported animation bank
@@ -333,15 +393,30 @@ void set_model_clips(const ModelPreview& model);
 ///        so leaves every vertex where the archive put it.
 void set_animation(int clip_index);
 int current_animation();
+/// As castlemist::render::play_clip_run and clip_run.
+void play_clip_run(const castlemist::render::ClipRun& run);
+const castlemist::render::ClipRun& clip_run();
 
 /// @brief Scrub to an absolute time in seconds. Wrapped into the clip's
 ///        duration at sample time, so a value past the end is not an error.
 void set_anim_time(float seconds);
+/// As castlemist::render::begin_pose_mix and its two companions.
+void begin_pose_mix(castlemist::granny::PoseMixer::Clips clips,
+                    std::shared_ptr<const std::vector<castlemist::extract::ClipVisTracks>> parts = {});
+void set_pose_mix(const std::vector<castlemist::granny::MixLayer>& layers, float yaw_radians, float pitch_radians,
+                  float roll_radians = 0.0f);
+void end_pose_mix();
+/// As castlemist::render::set_ground_offset: here only what effects leave behind goes along.
+void set_ground_offset(float x, float y);
 float anim_time();
 
 /// @brief Advance `anim_time` from the frame clock inside render().
 void set_playing(bool playing);
 bool is_playing();
+
+/// The model bent by hand (render/pose_view.h): one entry a bone, in place of the clip's pose until
+/// the clip plays or another clip, moment or model is chosen. Empty: none.
+void set_hand_pose(std::vector<castlemist::granny::PoseXform> pose);
 
 /// How fast the clip and the effects play here, as render::set_playback_speed: 1 = as
 /// authored, clamped 0.05..8, kept across models. This view's own.
@@ -352,10 +427,25 @@ float playback_speed();
 /// clip says, until reset_parts() or another model. The view only: a bake does not read it.
 void set_part_shown(uint32_t slot, bool on);
 void reset_parts();
+/// The file's blend shapes, as render::has_clip_shapes and its companions: the clip moves them, a
+/// held one stays. Not a character's: set_character_morphs.
+bool has_clip_shapes();
+void hold_shape(const std::string& name, float weight);
+void release_shapes();
+float shape_weight(const std::string& name);
 /// The particle effects of the model on show, which @p model (the same file's preview) holds.
 /// They play at the view's speed beside its clip, until another model loads.
 /// @return false when there are none.
 bool set_effects(const ModelPreview& model);
+/// The model on show looks at the camera (render/aim_view.h), with the settings and what the
+/// clips ask for of @p model (the same file's preview), until another model loads. @p at_once: the next
+/// frame shows it done. set_look_at_camera() without a rig that can does nothing.
+void set_aim_rig(const ModelPreview& model);
+void set_look_at_camera(bool on, bool at_once = false);
+/// The model on show stands on this ground (render/ground_view.h), when the game puts its feet there; a
+/// character has its rig from load_character_rig(), any other model from set_aim_rig().
+void set_ground(const castlemist::extract::SlopedGround& ground);
+bool can_stand_on_ground();
 void set_show_effects(bool on);   ///< on at first; hidden, they wait where they are
 /// How many sprites the last frame drew.
 size_t effect_sprites();
@@ -365,8 +455,8 @@ bool effect_origin(size_t emitter, float out[3]);
 /// The next frame can differ with nobody touching anything: the clip, live effects, or a shown
 /// part whose material moves by the clock (scrolling water, a pulsing glow).
 bool moves_by_itself();
-/// 1 = the part is drawn now, 0 = the clip or the user hides it, -1 = never drawn here (no such
-/// mesh, or a far stand-in: this view shows full detail only).
+/// 1 = the part is drawn now, 0 = the clip or the user hides it, or it is a far copy, which the user
+/// can tick on (this view shows full detail else); -1 = never drawn here (no such mesh).
 int part_state(uint32_t slot);
 
 /// @brief Whether playback would actually change the picture.
@@ -491,6 +581,18 @@ struct BakeHost {
 bool bake_model_atlas(ModelPreview& model, uint32_t resolution = 2048,
                       const std::set<uint32_t>* onlyMaterials = nullptr, BakeLight light = BakeLight::Game,
                       const BakeHost& host = {});
+
+/// @name Riders
+/// The people on the model, drawn beside it and in step with it, as castlemist/render/riders.h does
+/// it for the other modes. They are no part of the model: no list, bake or export here knows them. A
+/// new model takes them off.
+/// @{
+/// Null takes them off. False + @p error when the body could not be drawn.
+bool set_riders(Gw2Dat& dat, std::shared_ptr<const castlemist::extract::RiderScene> scene, std::string& error);
+bool has_riders();
+/// A rider had no clip for what the model does in the last frame, and holds a pose.
+bool rider_holds_pose();
+/// @}
 
 /// @brief Human-readable summary of the last load ("9 draws from 9 geosets"),
 ///        or the reason it failed. Shown in the UI's status text.

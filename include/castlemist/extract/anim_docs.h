@@ -11,14 +11,12 @@
 /// `scal` chunk.
 ///
 /// What is PROVEN and what is not (2026-12-19):
-///   - Sequences: the stored dwords read as milliseconds (anim_view.h states the
-///     evidence: 264 of 487 sequences of the human female rig sum to their clip's
-///     length within 50 ms). A trigger's number, a step's type byte and every flags
-///     field are shown as stored: what they mean is UNPROVEN.
+///   - Sequences: anim_view.h's file comment says which times, speeds, flags and trigger
+///     numbers are proven. The rest is shown as stored: what it means is UNPROVEN.
 ///   - Emotes: intro, loop and outro are milliseconds; a loop of 0 is a one-shot; the
 ///     emote's parts are three clips whose token carries variant nibble 4, 8 and 12
-///     (docs/research/gw2-anim-blend-trees.md, "Emotes"). `StartOffset` is shown as
-///     stored (UNPROVEN).
+///     (docs/research/gw2-anim-blend-trees.md, "Emotes"). `StartOffset` is
+///     where in the clip it starts, in milliseconds.
 ///   - Bone scales: a `bone` file carries its own type names
 ///     ("PackCompositeBoneScaleV20", "...RegionV20", "...ParamV20", "...MorphWeightV20")
 ///     and its payload matches the template's PackCompositeBoneScale* structs of that
@@ -35,7 +33,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::extract {
 

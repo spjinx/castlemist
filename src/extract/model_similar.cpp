@@ -421,7 +421,7 @@ SimilarAnswer similar_models(uint32_t base_id, size_t max) {
     if (!now.connection || !now.usable)
         return answer(SimilarAnswer::NoIndex, "Similar models need the index. Open or build it first.");
     if (db::clue_revision_of(db::status().clue_provenance) < db::kModelShapeClueRevision)
-        return answer(SimilarAnswer::OldIndex, "This index is from an older version. To see similar models, update it with File > Build Index DB.");
+        return answer(SimilarAnswer::OldIndex, "Your index was made by an older Castlemist. Update it to see similar models.");
     constexpr const char* kUnread = "The index could not be read. Open it again to see similar models.";
 
     std::shared_ptr<const ModelPrints> shapes;

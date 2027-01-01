@@ -53,7 +53,7 @@ CM_TEST(content_links, types_without_an_api_id_show_their_number_and_no_link) {
     NameLookup lookup = [](uint32_t, uint32_t) -> const std::string* { return nullptr; };
     std::vector<LinkedObject> users{{{147, 70}, {}}};
     std::wstring t = format_content_links(users, users.size(), lookup);
-    CHECK(has(t, L"Type 147 #70"));
+    CHECK(has(t, L"Color Palette #70"));
     CHECK_FALSE(has(t, L"[&"));
     CHECK_FALSE(has(t, L"looking up"));
 }
@@ -87,7 +87,7 @@ CM_TEST(content_links, a_known_folder_is_shown_and_never_denied) {
     // With its users listed, the folder is one more line.
     t = format_content_links({{{147, 70}, {}}}, 1, lookup, true, L"Gw2.Common.Effect.MTX");
     CHECK(has(t, L"Content folder: Gw2.Common.Effect.MTX"));
-    CHECK(has(t, L"Type 147 #70"));
+    CHECK(has(t, L"Color Palette #70"));
 }
 
 // ---- content folders (detail/content_folders.h) -----------------------------------------------
@@ -260,6 +260,16 @@ CM_TEST(content_names, crash_tail_is_cut_before_append_and_never_loaded) {
     CHECK_EQ(second.size(), size_t{2});
     CHECK(second.count(content_name_key(123, 456)) == 0);   // never "Par"
     CHECK_EQ(second[content_name_key(7, 8)], std::string("Beta"));
+}
+
+// The web API answers "((1203710))" for a name it does not have. Kept, it stands for "no name".
+CM_TEST(content_names, a_number_in_brackets_is_no_name) {
+    const std::filesystem::path f = names_scratch("missing");
+    write_bytes(f, "1\t2\t((1203710))\n1\t3\tAlpha ((2))\n");
+    std::unordered_map<uint64_t, std::string> names;
+    CHECK(load_name_cache(f.wstring(), names));
+    CHECK(names.count(content_name_key(1, 2)) == 1 && names[content_name_key(1, 2)].empty());
+    CHECK_EQ(names[content_name_key(1, 3)], std::string("Alpha ((2))"));
 }
 
 // A file that is nothing but a torn line, one whose torn tail is longer than one read block, a

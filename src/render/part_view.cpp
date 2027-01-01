@@ -25,13 +25,23 @@ void set_part_clips(const ModelPreview& model) {
 void update_parts() {
     const bool on = g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size());
     if (!g_parts.update(on ? g_clip_index : -1, on ? g_anim_time : 0.0f)) return;
-    for (size_t i = 0; i < g_subs.size(); ++i) g_subs[i].partShown = g_parts.shown(i);
+    for (size_t i = 0; i < g_subs.size(); ++i) {
+        g_subs[i].partShown = g_parts.shown(i);
+        g_subs[i].tickedOn = g_parts.ticked_on(i) && g_parts.far_copy(i);
+    }
 }
 
 // ---- public API (model_renderer.h) ----------------------------------------
 
 uint32_t part_slot(int i) { return i >= 0 ? g_parts.slot(static_cast<size_t>(i)) : 0; }
 bool part_shown(int i) { return i >= 0 && g_parts.shown(static_cast<size_t>(i)); }
+int part_state(int i) {
+    if (i < 0 || i >= static_cast<int>(g_subs.size())) return -1;
+    const SubMesh& s = g_subs[static_cast<size_t>(i)];
+    if (s.drawn()) return 1;
+    return s.visible || (!s.discarded && part_far_copy(i)) ? 0 : -1;
+}
+bool part_far_copy(int i) { return i >= 0 && g_parts.far_copy(static_cast<size_t>(i)); }
 bool part_picked(int i) { return i >= 0 && g_parts.picked(static_cast<size_t>(i)); }
 void set_part_shown(int i, bool on) {
     if (i < 0) return;

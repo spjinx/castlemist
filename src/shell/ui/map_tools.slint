@@ -1,0 +1,341 @@
+// The Map window's Tools (shell_map_tools.cpp; castlemist/ui/shell_map_tools.h), beside the view like the prop list:
+// the collision by kind of ground and the walls you can not see, the measuring tape, the search for a place, what
+// a game update changed (map_changes.slint), and the paths creatures walk (map_paths.slint).
+// Everything goes through MapToolsUi, so the window itself only places the panel.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { ToolButton } from "viewer.slint";
+import { ChangesTab } from "map_changes.slint";
+import { PathsTab } from "map_paths.slint";
+
+export struct GroundRow {
+    kind: int,
+    name: string,        // "Sliding ice"
+    note: string,        // "" or what it does
+    count: string,       // "13,264"
+    colour: color,
+    stands-out: bool,    // drawn with stripes
+}
+
+export struct MeasureRow {
+    name: string,
+    value: string,
+}
+
+export struct PlaceRow {
+    name: string,        // "Shaemoor Waypoint"
+    note: string,        // "Waypoint, Shaemoor Fields"
+}
+
+export global MapToolsUi {
+    in-out property <bool> open;
+    in-out property <int> tab;            // 0 ground, 1 measure, 2 go to, 3 changes, 4 paths
+    in property <bool> ready;             // the map's world is in
+
+    in property <int> look;               // the Collision layer: 0 off, 1 plain, 2 by kind
+    in property <int> only: -1;
+    in property <[GroundRow]> kinds;
+    in property <string> kinds-note;      // over an empty list: why
+    in property <string> under;
+    in property <bool> walls;
+    in property <bool> walls-there;
+    in property <string> walls-words;
+
+    in property <bool> measuring;
+    in property <string> measure-words;   // what to do next
+    in property <[MeasureRow]> measured;
+
+    in-out property <string> place-text;
+    in property <[PlaceRow]> places;
+    in-out property <int> place-current;
+    in property <string> place-words;     // "20 of 140 places"
+    in property <string> place-note;      // over an empty list: why
+    in-out property <length> place-scroll;
+    in property <bool> keys-elsewhere;    // the view has the keyboard
+    in property <int> focus-ask;          // a new number puts the caret in the search box
+
+    callback toggled;
+    callback pick-tab(int);
+    callback pick-look(int);
+    callback pick-kind(int);
+    callback walls-toggled;
+    callback measure-toggled;
+    callback measure-again;
+    callback measure-copy;
+    callback place-edited(string);
+    callback place-go(int);
+    callback place-enter;
+    callback place-leave;
+    callback focus-wanted;
+}
+
+component Words inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+component Head inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    font-weight: 600;
+}
+
+// Buttons of which one is on, as wide as the panel.
+component Pick inherits Rectangle {
+    in property <[string]> names;
+    in property <int> current;
+    in property <bool> enabled: true;
+    callback picked(int);
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    HorizontalLayout {
+        for name[i] in root.names : Rectangle {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            button := ToolButton {
+                x: 0;
+                width: parent.width;
+                text: name;
+                checked: i == root.current;
+                enabled: root.enabled;
+                clicked => { root.picked(i); }
+            }
+        }
+    }
+}
+
+component GroundTab inherits VerticalLayout {
+    VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        spacing: 6px;
+        Head { height: 18px; text: "What is solid (Collision)"; }
+        Pick {
+            names: ["Off", "One color", "By kind"];
+            current: MapToolsUi.look;
+            enabled: MapToolsUi.ready;
+            picked(i) => { MapToolsUi.pick-look(i); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ToolButton {
+                text: "Walls you can not see";
+                checked: MapToolsUi.walls;
+                enabled: MapToolsUi.ready && MapToolsUi.walls-there;
+                clicked => { MapToolsUi.walls-toggled(); }
+            }
+            Words { height: 28px; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; wrap: no-wrap; overflow: elide; text: MapToolsUi.walls-words; vertical-alignment: center; }
+        }
+        Rectangle {
+            height: 34px;
+            border-radius: Theme.radius;
+            background: Theme.raised;
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text: MapToolsUi.under != "" ? MapToolsUi.under : "Point at the ground to see its kind.";
+                color: MapToolsUi.under != "" ? Theme.text : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    Rectangle { height: 1px; background: Theme.hairline; }
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Kinds of ground on this map";
+            for r in MapToolsUi.kinds : Rectangle {
+                property <bool> chosen: r.kind == MapToolsUi.only;
+                height: r.note != "" ? 40px : 26px;
+                background: self.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.count + " triangles" + (r.note != "" ? ". " + r.note : "");
+                accessible-item-selected: self.chosen;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { MapToolsUi.pick-kind(r.kind); } }
+                if self.chosen : Rectangle { x: 0; width: 3px; background: Theme.accent; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 9px;
+                    opacity: MapToolsUi.look == 2 && MapToolsUi.only >= 0 && r.kind != MapToolsUi.only ? 0.5 : 1;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 18px;
+                            height: 14px;
+                            border-radius: 3px;
+                            clip: true;
+                            background: r.colour;
+                            // The stripes it is drawn with.
+                            if r.stands-out : Rectangle { x: 4px; width: 3px; background: #000000a0; }
+                            if r.stands-out : Rectangle { x: 11px; width: 3px; background: #000000a0; }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: r.name; color: Theme.text; font-size: Theme.small; font-weight: r.stands-out ? 600 : 400; overflow: elide; }
+                        if r.note != "" : Text { text: r.note; color: Theme.muted; font-size: 11px; overflow: elide; }
+                    }
+                    Text { text: r.count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 1px;
+            height: parent.height;
+            content-y <=> list.content-y;
+            content-height: list.content-height;
+            visible-height: list.height;
+        }
+        if MapToolsUi.kinds.length == 0 : Words { x: 12px; y: 12px; width: parent.width - 24px; text: MapToolsUi.kinds-note; }
+    }
+    if MapToolsUi.kinds.length > 0 : VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        padding-top: 6px;
+        Words { text: (MapToolsUi.look == 2 ? "Props are off for now, as they would hide the colors. " : "") + "The numbers are triangles. Click a kind to see only that one. The land has no colors: point at it."; }
+    }
+}
+
+component MeasureTab inherits VerticalLayout {
+    alignment: start;
+    padding: 10px;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        ToolButton {
+            glyph: "\u{ED5E}";
+            text: MapToolsUi.measuring ? "Stop measuring" : "Measure";
+            checked: MapToolsUi.measuring;
+            enabled: MapToolsUi.ready;
+            clicked => { MapToolsUi.measure-toggled(); }
+        }
+        ToolButton {
+            text: "Copy";
+            tip: "Copy the numbers";
+            enabled: MapToolsUi.measured.length > 0;
+            clicked => { MapToolsUi.measure-copy(); }
+        }
+        ToolButton {
+            text: "Start again";
+            enabled: MapToolsUi.measured.length > 0;
+            clicked => { MapToolsUi.measure-again(); }
+        }
+    }
+    Words { text: MapToolsUi.measure-words; }
+    for r in MapToolsUi.measured : HorizontalLayout {
+        spacing: 8px;
+        Text { width: 86px; text: r.name; color: Theme.muted; font-size: Theme.small; }
+        Text { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; text: r.value; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+    }
+    if MapToolsUi.measured.length > 0 : Words { text: "In the game's units. One is an inch, and the ranges of skills use the same."; }
+}
+
+component PlacesTab inherits VerticalLayout {
+    property <int> focus-ask: MapToolsUi.focus-ask;
+    changed focus-ask => { search.focus-all(); }
+    property <int> current: MapToolsUi.place-current;
+    changed current => {
+        if self.current * 36px < -list.content-y { list.content-y = -self.current * 36px; }
+        if (self.current + 1) * 36px > list.height - list.content-y { list.content-y = list.height - (self.current + 1) * 36px; }
+    }
+    VerticalLayout {
+        padding: 8px;
+        padding-bottom: 6px;
+        spacing: 6px;
+        search := SearchBox {
+            placeholder: "Name, or three numbers";
+            name: "Place to fly to";
+            text <=> MapToolsUi.place-text;
+            edited(t) => { MapToolsUi.place-edited(t); }
+            key(e) => {
+                if e.text == Key.Return { MapToolsUi.place-enter(); return accept; }
+                if e.text == Key.DownArrow { MapToolsUi.place-current = min(MapToolsUi.place-current + 1, max(MapToolsUi.places.length - 1, 0)); return accept; }
+                if e.text == Key.UpArrow { MapToolsUi.place-current = max(MapToolsUi.place-current - 1, 0); return accept; }
+                if e.text == Key.Escape && self.text == "" { MapToolsUi.place-leave(); return accept; }
+                reject
+            }
+            TouchArea {
+                // The clear button keeps its own clicks.
+                width: parent.width - (MapToolsUi.place-text != "" ? 34px : 0px);
+                x: 0;
+                mouse-cursor: MouseCursor.text;
+                enabled: MapToolsUi.keys-elsewhere;
+                visible: MapToolsUi.keys-elsewhere;
+                clicked => { MapToolsUi.focus-wanted(); }
+            }
+        }
+        Words { text: MapToolsUi.place-words; wrap: no-wrap; overflow: elide; }
+    }
+    Rectangle { height: 1px; background: Theme.hairline; }
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Places on this map";
+            content-y <=> MapToolsUi.place-scroll;
+            for r[i] in MapToolsUi.places : Rectangle {
+                height: 36px;
+                background: i == MapToolsUi.place-current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.note;
+                accessible-item-selected: i == MapToolsUi.place-current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { MapToolsUi.place-go(i); } }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    alignment: center;
+                    Text { text: r.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                    Text { text: r.note; color: Theme.muted; font-size: 11px; overflow: elide; }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 1px;
+            height: parent.height;
+            content-y <=> list.content-y;
+            content-height: list.content-height;
+            visible-height: list.height;
+        }
+        if MapToolsUi.places.length == 0 : Words { x: 12px; y: 12px; width: parent.width - 24px; text: MapToolsUi.place-note; }
+    }
+}
+
+export component MapToolsPanel inherits Rectangle {
+    background: Theme.panel;
+    clip: true;
+    VerticalLayout {
+        VerticalLayout {
+            padding: 8px;
+            padding-bottom: 0px;
+            Pick {
+                names: ["Ground", "Measure", "Go to", "Changes", "Paths"];
+                current: MapToolsUi.tab;
+                picked(i) => { MapToolsUi.pick-tab(i); }
+            }
+        }
+        if MapToolsUi.tab == 0 : GroundTab { vertical-stretch: 1; }
+        if MapToolsUi.tab == 1 : MeasureTab { vertical-stretch: 1; }
+        if MapToolsUi.tab == 2 : PlacesTab { vertical-stretch: 1; }
+        if MapToolsUi.tab == 3 : ChangesTab { vertical-stretch: 1; }
+        if MapToolsUi.tab == 4 : PathsTab { vertical-stretch: 1; }
+    }
+}

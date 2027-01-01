@@ -18,9 +18,12 @@
 
 #include "detail/app_state.h"
 #include "detail/popup_host.h"
+#include "detail/posted_result.h"
 #include "detail/texture_gallery.h"
 #include "detail/wheel_steps.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +46,7 @@
 #include "castlemist/core/env.h"
 #include "castlemist/db/data_status.h"
 #include "castlemist/exportgltf/sky_project.h"
+#include "castlemist/ui/shell_map_pictures.h"
 
 namespace castlemist::ui {
 namespace {
@@ -88,18 +92,29 @@ uint64_t g_tg_list_stamp = 0, g_tg_cell_stamp = 0;
 struct Shared {
     std::string dat_path;
     std::vector<uint32_t> ids;                        ///< base id per entry
-    std::vector<MftData> mft;                         ///< its MFT record
+    SharedList<MftData> mft;                          ///< the archive's rows, by base id - 1
     std::unique_ptr<std::atomic<uint64_t>[]> headers; ///< gl::Header::pack() per entry, 0 = not read
     std::atomic<size_t> known{0};
     std::vector<uint32_t> scan_order;                 ///< entries the header scan visits, UI art first
     std::atomic<size_t> scan_next{0};
     std::atomic<bool> stop{false};
     HWND notify = nullptr;
+    const MftData& row(size_t entry) const { return mft[ids[entry] - 1]; }
 
     std::mutex m;
     std::condition_variable cv;
     std::deque<uint32_t> thumb_jobs;                  ///< entries to thumbnail, most wanted first
     std::unordered_set<uint32_t> in_flight;
+    /// The base ids of world map pages: their alpha is water, painted as the game does it.
+    std::shared_ptr<const std::unordered_set<uint32_t>> water = std::make_shared<const std::unordered_set<uint32_t>>();
+    void paint(uint32_t entry, gl::Rgba& img) {
+        std::shared_ptr<const std::unordered_set<uint32_t>> pages;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            pages = water;
+        }
+        if (pages->contains(ids[entry])) castlemist::format::paint_map_water(img.px.data(), img.px.size() / 4);
+    }
 
     /// Replace the thumbnail queue with @p entries (anything no longer wanted is dropped).
     void want(const std::vector<uint32_t>& entries) {
@@ -143,13 +158,15 @@ void worker_main(std::shared_ptr<Shared> sh) {
             auto done = std::make_unique<ThumbDone>();
             done->entry = job;
             try {
-                std::vector<uint8_t> bytes = gl::read_whole(dat, sh->mft[job]);
+                std::vector<uint8_t> bytes = gl::read_whole(dat, sh->row(job));
                 sh->publish(job, gl::read_header(bytes.data(), bytes.size()));
                 gl::Rgba img;
-                if (gl::decode_image(std::move(bytes), kThumbBox, img))
+                if (gl::decode_image(std::move(bytes), kThumbBox, img)) {
+                    sh->paint(job, img);
                     done->thumb = gl::make_thumb(img, kThumbBox);
-                else
+                } else {
                     done->thumb.incomplete_mips = img.incomplete_mips;
+                }
             } catch (const castlemist::cmp::entry_too_large&) {
                 done->thumb.entry_too_large = true;
             } catch (const std::exception&) {
@@ -168,7 +185,7 @@ void worker_main(std::shared_ptr<Shared> sh) {
         if (sh->headers[e].load()) continue;
         gl::Header h;
         try {
-            std::vector<uint8_t> prefix = gl::read_prefix(dat, sh->mft[e], kHeaderPrefix);
+            std::vector<uint8_t> prefix = gl::read_prefix(dat, sh->row(e), kHeaderPrefix);
             h = gl::read_header(prefix.data(), prefix.size());
         } catch (const std::exception&) {
             h.known = true;  // unreadable: hidden, like any non-image
@@ -245,12 +262,10 @@ void update_scrollbar() {
 void update_status() {
     const size_t total = g_tg->sh->ids.size();
     const size_t known = g_tg->sh->known.load();
-    wchar_t buf[256];
-    swprintf(buf, 256, L"%zu of %zu shown  |  %zu selected  |  headers %zu / %zu%ls  |  thumbs %.0f MB",
-             g_tg->shown.size(), total, g_tg->selected.size(), known, total,
-             known < total && g_tg->filter.needs_header() ? L" (list grows as they arrive)" : L"",
-             g_tg->cache.bytes() / 1048576.0);
-    std::wstring s = buf;
+    const auto n = [](size_t v) { return utf8_to_wide(shell::format_count(v)); };
+    std::wstring s = n(g_tg->shown.size()) + L" of " + n(total) + L" pictures";
+    if (!g_tg->selected.empty()) s += L"  |  " + n(g_tg->selected.size()) + L" selected";
+    if (known < total && g_tg->filter.needs_header()) s += L"  |  Reading their sizes: " + n(known) + L" of " + n(total) + L". The list still grows";
     if (!g_tg->filter_error.empty()) s += L"  |  " + utf8_to_wide(g_tg->filter_error);
     if (!g_tg->export_note.empty()) s += L"  |  " + g_tg->export_note;
     SetWindowTextW(g_tg->status, s.c_str());
@@ -590,13 +605,18 @@ void export_selected() {
     g_tg->exporting = true;
     EnableWindow(g_tg->export_btn, FALSE);
     std::vector<uint32_t> entries(g_tg->selected.begin(), g_tg->selected.end());
-    g_tg->exporter = std::thread([sh = g_tg->sh, entries, dir = std::filesystem::path(folder)] {
+    std::vector<std::vector<uint32_t>> files;   // a world map page is saved solid, its water painted
+    for (const uint32_t e : entries) files.push_back(get_by_file_id(g_app->data_gw2, g_tg->sh->ids[e]));
+    g_tg->exporter = std::thread([sh = g_tg->sh, entries, files = std::move(files), dir = std::filesystem::path(folder),
+                                  wait = map_pictures_waiter([sh = g_tg->sh] { return sh->stop.load(); })] {
+        const auto pictures = wait();
         std::ifstream dat(sh->dat_path, std::ios::binary);
         size_t failed = 0;
         for (size_t i = 0; i < entries.size() && !sh->stop; ++i) {
             try {
                 gl::Rgba img;
-                if (gl::decode_image(gl::read_whole(dat, sh->mft[entries[i]]), 0, img)) {
+                if (gl::decode_image(gl::read_whole(dat, sh->row(entries[i])), 0, img)) {
+                    if (shell::map_picture_water(*pictures, files[i])) castlemist::format::paint_map_water(img.px.data(), img.px.size() / 4);
                     exportgltf::sky::Image out{img.width, img.height, std::move(img.px)};
                     std::string err;
                     const auto path = dir / (std::to_string(sh->ids[entries[i]]) + ".png");
@@ -769,7 +789,7 @@ LRESULT CALLBACK GalleryWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         save_header_file();
         // Drop thumbs and exports still queued for this window.
         MSG m;
-        while (PeekMessageW(&m, hwnd, WM_APP_GALLERY_THUMB, WM_APP_GALLERY_THUMB, PM_REMOVE))
+        while (take_posted(m, hwnd, WM_APP_GALLERY_THUMB, WM_APP_GALLERY_THUMB))
             delete reinterpret_cast<ThumbDone*>(m.lParam);
         delete g_tg;
         g_tg = nullptr;
@@ -800,22 +820,21 @@ LRESULT CALLBACK SearchSubclass(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 }
 
 bool build_source(Gallery& g, std::wstring& why) {
-    if (!g_app || !g_app->index_loaded || !castlemist::db::is_open()) {
-        why = L"Open the index first (File > Open Index DB): the gallery lists its image entries.";
+    if (!g_app || !g_app->dat_loaded) {
+        why = utf8_to_wide(shell::needs_dat());
         return false;
     }
-    if (!g_app->dat_loaded) {
-        why = L"Open Gw2.dat first: the thumbnails are decoded from it.";
+    if (!g_app->index_loaded || !castlemist::db::is_open()) {
+        why = utf8_to_wide(shell::needs_index());
         return false;
     }
     auto sh = std::make_shared<Shared>();
     sh->dat_path = g_app->data_gw2.file_info.file_path;
-    const auto& mft = g_app->data_gw2.mft_data_list;
+    const auto& mft = sh->mft = g_app->data_gw2.mft_data_list;
     castlemist::db::load_magics({std::begin(kTypes), std::end(kTypes)},
                                 [&](uint32_t base, const char* magic, const char* type) {
                                     if (base == 0 || base - 1 >= mft.size()) return;
                                     sh->ids.push_back(base);
-                                    sh->mft.push_back(mft[base - 1]);
                                     g.kind.push_back(gl::kind_of(magic, type));
                                 });
     if (sh->ids.empty()) {
@@ -835,8 +854,66 @@ bool build_source(Gallery& g, std::wstring& why) {
 
 }  // namespace
 
-void close_texture_gallery() {
-    if (g_tg) DestroyWindow(g_tg->wnd);
+namespace {
+
+/// The controls as they were, by control id.
+struct GalleryLook {
+    std::vector<std::pair<int, bool>> checks;
+    std::vector<std::pair<int, std::wstring>> texts;
+    LRESULT size = 0;
+};
+std::optional<GalleryLook> g_tg_again;
+
+GalleryLook gallery_look() {
+    GalleryLook k;
+    std::vector<HWND> boxes(std::begin(g_tg->kinds), std::end(g_tg->kinds));
+    boxes.insert(boxes.end(), {g_tg->icons, g_tg->alpha});
+    for (const HWND b : boxes) k.checks.emplace_back(GetDlgCtrlID(b), Button_GetCheck(b) == BST_CHECKED);
+    for (const HWND e : {g_tg->min_edit, g_tg->max_edit, g_tg->search}) {
+        std::wstring text(static_cast<size_t>(GetWindowTextLengthW(e)) + 1, L'\0');
+        text.resize(static_cast<size_t>(GetWindowTextW(e, text.data(), static_cast<int>(text.size()))));
+        k.texts.emplace_back(GetDlgCtrlID(e), std::move(text));
+    }
+    k.size = SendMessageW(g_tg->size_combo, CB_GETCURSEL, 0, 0);
+    return k;
+}
+
+} // namespace
+
+void close_texture_gallery(bool to_come_back) {
+    if (!to_come_back) g_tg_again.reset();
+    if (!g_tg) return;
+    if (to_come_back && g_tg->shot_path.empty()) g_tg_again = gallery_look();
+    DestroyWindow(g_tg->wnd);
+}
+
+void texture_gallery_follow_archive() {
+    if (!g_tg_again || g_tg || !g_app || !g_app->index_loaded) return;
+    const GalleryLook k = *std::exchange(g_tg_again, std::nullopt);
+    open_texture_gallery(g_app->hwnd_main);
+    if (!g_tg) return;
+    for (const auto& [id, on] : k.checks) Button_SetCheck(GetDlgItem(g_tg->wnd, id), on ? BST_CHECKED : BST_UNCHECKED);
+    for (const auto& [id, text] : k.texts) SetDlgItemTextW(g_tg->wnd, id, text.c_str());
+    SendMessageW(g_tg->size_combo, CB_SETCURSEL, static_cast<WPARAM>(k.size), 0);
+    read_controls();
+    refilter();
+}
+
+void texture_gallery_map_pictures() {
+    if (!g_tg || !g_app) return;
+    auto pages = std::make_shared<std::unordered_set<uint32_t>>();
+    const auto pictures = castlemist::format::loaded_map_pictures();
+    for (const auto& [texture, file] : pictures->pages())
+        if (const auto* p = pictures->find(file); p && p->water())
+            if (const uint32_t base = get_by_base_id(g_app->data_gw2, texture)) pages->insert(base);
+    if (pages->empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_tg->sh->m);
+        g_tg->sh->water = std::move(pages);
+    }
+    g_tg->cache.clear();
+    ++g_tg_cell_stamp;
+    if (g_tg->grid) InvalidateRect(g_tg->grid, nullptr, FALSE);
 }
 
 void open_texture_gallery(HWND owner, const char* preset) {
@@ -847,6 +924,7 @@ void open_texture_gallery(HWND owner, const char* preset) {
         return;
     }
     static uint64_t opened = 0;
+    g_tg_again.reset();   // this one takes its place
     auto g = std::make_unique<Gallery>();
     g->instance = ++opened;
     std::wstring why;
@@ -871,6 +949,8 @@ void open_texture_gallery(HWND owner, const char* preset) {
         registered = true;
     }
     g_tg = g.release();
+    shell::want_map_pictures();
+    texture_gallery_map_pictures();
     // Not owned by the main window, like the Map window: an owned window stays
     // above its owner, and would cover the preview a click opens there.
     g_tg->wnd = CreateWindowExW(0, kWndClass, L"Texture Gallery", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
@@ -893,8 +973,8 @@ void open_texture_gallery(HWND owner, const char* preset) {
     const int y = 8, h = 22;
     auto next = [&](int w) { int at = x; x += w + 6; return at; };
     mk(L"STATIC", L"Kinds:", SS_LEFT, next(40), y + 4, 40, 16, 0);
-    const wchar_t* kind_names[gl::kKindCount] = {L"UI (ATEU)", L"World (ATEX/ATEP)", L"Web / launcher", L"DDS"};
-    const int kind_w[gl::kKindCount] = {78, 122, 102, 48};
+    const wchar_t* kind_names[gl::kKindCount] = {L"Interface", L"World", L"Web and launcher", L"DDS files"};
+    const int kind_w[gl::kKindCount] = {78, 62, 122, 78};
     for (int k = 0; k < gl::kKindCount; ++k)
         g_tg->kinds[k] = mk(L"BUTTON", kind_names[k], BS_AUTOCHECKBOX | WS_TABSTOP, next(kind_w[k]), y, kind_w[k], h,
                             ID_TG_KIND0 + k);
@@ -904,13 +984,13 @@ void open_texture_gallery(HWND owner, const char* preset) {
     mk(L"STATIC", L"to", SS_CENTER, next(14), y + 4, 14, 16, 0);
     g_tg->max_edit = mk(L"EDIT", L"", WS_BORDER | ES_NUMBER | WS_TABSTOP, next(48), y, 48, h, ID_TG_MAX);
     x += 14;
-    g_tg->icons = mk(L"BUTTON", L"Exclude square icon sizes (16-128)", BS_AUTOCHECKBOX | WS_TABSTOP, next(200), y, 200,
+    g_tg->icons = mk(L"BUTTON", L"No small square icons (16 to 128)", BS_AUTOCHECKBOX | WS_TABSTOP, next(200), y, 200,
                      h, ID_TG_ICONS);
-    g_tg->alpha = mk(L"BUTTON", L"Has alpha", BS_AUTOCHECKBOX | WS_TABSTOP, next(80), y, 80, h, ID_TG_ALPHA);
+    g_tg->alpha = mk(L"BUTTON", L"See-through", BS_AUTOCHECKBOX | WS_TABSTOP, next(80), y, 80, h, ID_TG_ALPHA);
     mk(L"STATIC", L"IDs:", SS_LEFT, 8, 40, 40, 16, 0);
     g_tg->search = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 60, 36, 400, 24, ID_TG_SEARCH);
     SendMessageW(g_tg->search, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(L"an id, a range (21900-22100) or a pasted list"));
+                 reinterpret_cast<LPARAM>(L"a number, a range (21900-22100) or a pasted list"));
     SetWindowSubclass(g_tg->search, SearchSubclass, 1, 0);
     g_tg->size_combo = mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 36, 80, 200, ID_TG_SIZE);
     for (const wchar_t* s : {L"64 px", L"96 px", L"128 px"})

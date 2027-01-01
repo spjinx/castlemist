@@ -3,14 +3,19 @@
 /// @file back_item.h
 /// @brief Where a back item goes on a character, and in which pose: the one rule of the Ripper and the game view.
 ///
-/// Measured over all 450 back skins and compared with pictures from the game
+/// The skin says it (docs/research/gw2-engine-body-and-gear.md, section 5: cmap::back_on_body()). Without a skin
+/// the bones do, measured over all 450 back skins and compared with pictures from the game
 /// (docs/research/gw2-armor-skins-and-dyes.md "Back items").
 
 #include <cstddef>
 #include <functional>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "castlemist/extract/carried_item.h"
 
 namespace castlemist {
 
@@ -31,7 +36,9 @@ struct BackJoint {
 
 /// A pet or a backpack can name its bones like the body's (the Griffon Hatchling has a Spine03 and
 /// knees of its own), so shared names alone say nothing: only a cape rig (bone:COGCape) is the body's.
-inline BackPlace back_place(const std::vector<BackJoint>& item, const std::function<bool(std::string_view)>& body_has) {
+/// @p on_body_bones is what the item's skin says, and that counts when it is known.
+inline BackPlace back_place(const std::vector<BackJoint>& item, const std::function<bool(std::string_view)>& body_has,
+                            std::optional<bool> on_body_bones = {}) {
     bool stow = false, cape = false, on_body = false, body_rig = false, weapon = false;
     for (const BackJoint& j : item) {
         stow |= j.name == kBackStowPoint;
@@ -41,33 +48,17 @@ inline BackPlace back_place(const std::vector<BackJoint>& item, const std::funct
         on_body |= j.weighted;
         body_rig |= j.name.starts_with("bone:");
     }
+    if (on_body_bones) return *on_body_bones ? BackPlace::Body : stow ? BackPlace::Stow : BackPlace::Origin;
     if (cape && (on_body || !stow)) return BackPlace::Body;
     if (stow) return BackPlace::Stow;
     // A weapon's points on a back item (two skins without a name) are not settled: left as they are.
     return body_rig || weapon ? BackPlace::Body : BackPlace::Origin;
 }
 
-/// The moment of back_worn_clip() an export stands in: its start, where the game view starts too.
-inline constexpr float kBackWornTime = 0.0f;
-
-/// The clip a back item with a stow point is worn in: folded wings, a pet that clings. -1: it has none, and
-/// is worn as its file has it. A clip's last two digits are its part, as in the emotes: 04 the way in, 08 the
-/// loop, 12 the way out ("stoweda04" ends where "stoweda08" starts in 70 of 72 skins). So the loop, else the
-/// one clip there is ("StowedA"). @p name_of gives a clip's name by index.
-template <class NameOf>
-int back_worn_clip(size_t clips, NameOf&& name_of) {
-    int first = -1;
-    for (size_t i = 0; i < clips; ++i) {
-        const std::string_view name = name_of(i);
-        constexpr std::string_view want = "stowed";
-        if (name.size() < want.size()) continue;
-        bool is = true;
-        for (size_t k = 0; k < want.size(); ++k) is = is && (name[k] | 0x20) == want[k];
-        if (!is) continue;
-        if (name.ends_with("08")) return static_cast<int>(i);
-        if (first < 0) first = static_cast<int>(i);
-    }
-    return first;
+/// Whether a worn back item shows its parts on bone @p vis_bone (ModelMeshCPU::visBone): the clip it is worn in
+/// (carried_look_clip) says so: a glider in the backpack is hidden, or the user asked for them (@p asked, by bone).
+inline bool back_part_shown(const extract::ClipVisTracks& worn, uint64_t vis_bone, const std::set<uint64_t>& asked) {
+    return extract::bone_visible_at(worn, vis_bone, kCarryTime) || asked.count(vis_bone) != 0;
 }
 
 } // namespace castlemist

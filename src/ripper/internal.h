@@ -24,7 +24,7 @@ namespace castlemist::ripper::detail {
 inline constexpr const char* kGuessedCloth = "cloth:guessed";
 
 /// The model's cloth pieces (hair fronds, cape tails) as ordinary meshes named "cloth", in their
-/// rest shape, on the file's own bone weights; normals turned to face out. A piece without
+/// rest shape, on the file's own bone weights. A piece without
 /// usable weights puts each vertex on the bones of the nearest skinned one and is labelled
 /// kGuessedCloth.
 void add_cloth_meshes(ModelPreview& m);
@@ -68,19 +68,35 @@ struct BakedTextures {
     int dyed = 0, undyed = 0;
     float scale = 2.0f;         // atlas pixels per base texel (2 = reduced copy, 1 = full-resolution copy)
     float normal_scale = 2.0f;  // the same for the normal map
+    /// Armor that lets the skin show (skin_flags): what it paints on that skin, its alpha saying how much. None: nothing.
+    std::optional<ImageRgba> on_skin;
     ImageRgba painted;          // white where the base has paint before any dye, else clear: for place_texture()
 };
 // `rest`: the colour for texels no dye mask covers (a character's skin colour
-// on the bare body, face, ears and scalp); none leaves them as authored.
+// on the bare body, face, ears and scalp); none leaves them as authored. With one, the part's cut mask puts its own
+// texture back over all of it: claws, lips, palms, teeth and eyes have no skin colour.
 std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFileData& fd,
                                        const std::vector<character::ManifestDye>& dyes,
                                        const std::optional<ColorMatrix>& rest = std::nullopt,
                                        bool preview = false);  // reduced textures, no normal map (thumbnails)
 
+/// @p dyes as the piece takes them: where its first channel is the skin's (composite::kSkinColorChannel), that one
+/// has the character's skin colour (@p skin; none = as the texture is authored), whatever dye was on it.
+std::vector<character::ManifestDye> piece_dyes(const composite::CompositeFileData& fd, std::vector<character::ManifestDye> dyes,
+                                               const std::optional<character::DyeShift>& skin);
+
 using castlemist::extract::mirror_x;  // extract/mirror.h
 
 /// The mesh's material is the body skin ("Skin", "SylvariSkin1", ...).
 bool is_skin_mesh(const ModelPreview& m, const ModelMeshCPU& mesh);
+
+/// Whether the AMAT file draws with a hair shader that reads its `normal` texture as the direction the strands run
+/// in, not as a normal map. Its pixel shader decodes n = (2r-1, 2g-1, sqrt(1-x^2-y^2)), takes n itself as the strand
+/// of the highlight (pow(sqrt(1 - dot(n, h)^2), 128)) and lights the surface by cross(cross(n, z), n). A flat map has
+/// no such direction: 128, 128 is a tilt of 0.3 degrees, the same way everywhere, so the light comes along the
+/// surface and jumps where the UVs turn. These four are all there are in the playable races' hair and beards (445
+/// styles of hair, 231 with one of them; 2026-12-29).
+bool strand_map_material(uint32_t amat);
 
 /// Marks (value 1) every atlas pixel (w x h) the meshes' UV triangles cover,
 /// UVs wrapped; skin meshes (sampling the body's region) skipped unless asked for,
@@ -106,10 +122,6 @@ void mark_dyedots(const ModelMaterialCPU& mat, int side, std::vector<uint8_t>& t
 /// texels cover clearly more of what the piece samples (`coverage`, from
 /// uv_coverage); the corner when none does.
 void place_texture(AtlasRegion& region, const ImageRgba& tex, float scale, const std::vector<uint8_t>& coverage);
-
-/// The undergarments' dyes: every channel Dye Remover (colour 1) on cloth,
-/// the colour the game shows on a channel nobody dyed.
-std::vector<character::ManifestDye> undergarment_dyes();
 
 /// The mesh's UVs wrapped into [0,1] (mirrored halves sit at u-1).
 std::vector<std::pair<float, float>> wrapped_uvs(const ModelMeshCPU& mesh);

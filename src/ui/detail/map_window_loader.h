@@ -26,15 +26,18 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "castlemist/armor/stand_figure.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/render/world_decals.h"
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/world/homestead_lookup.h"
+#include "castlemist/world/map_states.h"
 #include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/stream.h"
 #include "castlemist/world/walk.h"
@@ -42,6 +45,10 @@
 
 struct ModelPreview;
 struct CappedTexture;   // castlemist/extract/model_types.h
+
+namespace castlemist::render {
+struct WorldSkyLive;   // render/world_sky_live.h
+}
 
 namespace castlemist::ui {
 
@@ -75,16 +82,27 @@ struct MapWinLiveThread {
 ///        (which pops from the front). The scene outlives the queue.
 ///        `sequencesOf` is read-only after the constructor.
 struct MapWinModelQueue {
-    MapWinModelQueue(std::shared_ptr<const castlemist::world::WorldScene> s, const float cam[3])
+    /// @p choices: what can be picked of this map; a clip a state can tell a prop to play is kept too.
+    MapWinModelQueue(std::shared_ptr<const castlemist::world::WorldScene> s, const float cam[3],
+                     const castlemist::world::MapChoices* choices = nullptr)
         : scene(std::move(s)), queue(*scene, cam), sequencesOf(scene->models.size()),
           swaps(castlemist::world::prop_swaps(*scene)) {
         for (const castlemist::world::PropInstance& p : scene->props) {
             if (p.model >= sequencesOf.size()) continue;
+            if (p.group == castlemist::world::kHomesteadGroup) decorations.insert(p.model);
+            if (castlemist::render::plays_rest_clip(p)) resting.insert(p.model);
             if (p.animSequence == 0) { still.insert(p.model); continue; }
             std::vector<uint64_t>& seq = sequencesOf[p.model];
             if (std::find(seq.begin(), seq.end(), p.animSequence) == seq.end()) seq.push_back(p.animSequence);
         }
         for (const castlemist::world::ZoneInstance& z : scene->zones.instances) still.insert(z.model);
+        if (!choices || choices->empty()) return;
+        for (const auto& [model, clips] : castlemist::world::state_clips(*scene, *choices)) {
+            told.insert(model);
+            for (const uint64_t clip : clips)
+                if (std::vector<uint64_t>& seq = sequencesOf[model]; std::find(seq.begin(), seq.end(), clip) == seq.end())
+                    seq.push_back(clip);
+        }
     }
     std::shared_ptr<const castlemist::world::WorldScene> scene;
     castlemist::world::ModelQueue queue;
@@ -92,6 +110,9 @@ struct MapWinModelQueue {
     /// instances (whether the worker prepares skinning and keeps the clips).
     std::vector<std::vector<uint64_t>> sequencesOf;
     std::unordered_set<uint32_t> still;   ///< the models some placement or zone plant has without a clip
+    std::unordered_set<uint32_t> resting;   ///< the models some placement has that plays their rest clip
+    std::unordered_set<uint32_t> decorations;   ///< the models a layout's decorations have: these can be switched
+    std::unordered_set<uint32_t> told;   ///< the models a state of the map can give another clip
     /// Every clip the placements of model @p mi name, 0 for none (its zone plants have none).
     std::vector<uint64_t> clips_of(uint32_t mi) const {
         std::vector<uint64_t> out = mi < sequencesOf.size() ? sequencesOf[mi] : std::vector<uint64_t>{};
@@ -118,16 +139,21 @@ struct MapWinModelQueue {
 ///        terrain-texture thread. Thread-safe.
 struct MapWinTextureClaims {
     /// @brief True for the first caller of a non-zero @p fileId; false for 0
-    ///        or an id already taken.
-    bool claim(uint32_t fileId) {
+    ///        or an id already taken at @p size or larger. One thread may want a picture small and
+    ///        another want it large: the map must not look different by who came first.
+    bool claim(uint32_t fileId, int size = kFull) {
         if (fileId == 0) return false;
         std::lock_guard<std::mutex> lock(m_);
-        return taken_.insert(fileId).second;
+        int& taken = taken_[fileId];
+        if (taken >= size) return false;
+        taken = size;
+        return true;
     }
+    static constexpr int kFull = 1 << 30;   ///< as large as the cache takes any
 
 private:
     std::mutex m_;
-    std::unordered_set<uint32_t> taken_;
+    std::unordered_map<uint32_t, int> taken_;   ///< the size asked for
 };
 
 /// @brief A batch posts once its decoded textures reach this many bytes
@@ -153,12 +179,23 @@ struct MapWinWorldMsg {
     /// The decals printed on the ground (terrain_decal_parts), for set_world as well; null on error.
     std::unique_ptr<std::vector<castlemist::render::DecalPart>> groundDecals;
     std::optional<castlemist::world::HomesteadReport> homestead;   ///< how the layout went on the map; none without one
+    size_t firstHome = 0;   ///< the layout's first decoration among the scene's props
+    std::shared_ptr<const castlemist::world::MapChoices> choices;   ///< what can be picked of the map; null without any
+    double choicesSeconds = 0;   ///< what reading them added to the load
+};
+
+/// @brief WM_APP_MAPWIN_GROUND: the map's ground alone (world::load_world_ground), drawn until the whole scene
+///        is there. It may come after WM_APP_MAPWIN_WORLD, or never: a map without terrain has none.
+struct MapWinGroundMsg {
+    uint64_t gen = 0;
+    std::shared_ptr<const castlemist::world::WorldScene> scene;
+    std::shared_ptr<Gw2Dat> dat;   ///< for the terrain-texture thread
 };
 
 /// @brief WM_APP_MAPWIN_COLLISION: the walk index of the scene.
 struct MapWinCollisionMsg {
     uint64_t gen = 0;
-    std::shared_ptr<const castlemist::world::CollisionIndex> index;   ///< null when the build failed
+    std::shared_ptr<castlemist::world::CollisionIndex> index;   ///< null when the build failed
     std::string error;   ///< why the build failed
     double seconds = 0;
 };
@@ -193,6 +230,7 @@ struct MapWinSkyMsg {
     std::vector<std::string> warnings;
     std::vector<castlemist::render::WorldSkyImage> approxModes;
     std::vector<std::string> approxWarnings;
+    std::shared_ptr<const castlemist::render::WorldSkyLive> live;   ///< what moves over approxModes, and the lens flares
     double seconds = 0;   ///< texture decode + bake
 };
 
@@ -262,8 +300,11 @@ public:
     /// @brief The next model, waiting for one, and while paused; false once @p stop says so (asked four times a second).
     /// @p sequences: for each placement, the clip it plays (0: none).
     bool pop(uint32_t& model, std::vector<uint64_t>& sequences, const std::function<bool()>& stop);
+    /// @brief Some placement of @p model is a layout's decoration, or one a state gives another clip.
+    bool decoration(uint32_t model) const;
 
     const std::shared_ptr<const castlemist::world::WorldScene> scene;
+    std::unordered_set<uint32_t> told;   ///< the models of the second kind; set before the threads start
 
 private:
     struct Entry { uint32_t model; std::vector<std::array<float, 3>> at; std::vector<uint64_t> sequences; };
@@ -280,7 +321,7 @@ struct MapWinEffectsMsg {
     uint64_t gen = 0;
     std::vector<castlemist::render::WorldEffectLoad> batch;
     std::vector<std::shared_ptr<const CappedTexture>> textures;
-    bool weather = false;   ///< the rain and snow's textures (sent once, also when there are none)
+    bool weather = false;   ///< the textures of rain, snow and mist (sent once, also when there are none)
 };
 
 /// @brief Starts the threads that ready the particles of @p queue's models until the window closes: each model
@@ -315,9 +356,11 @@ void mapwin_start_sharp(uint64_t gen, std::shared_ptr<Gw2Dat> dat, std::shared_p
 
 /// @brief Opens a Gw2Dat on @p datPath and runs load_world on @p mapFileId
 ///        with the struct template, and places @p homestead's decorations (null:
-///        none) on it; posts WM_APP_MAPWIN_WORLD.
+///        none) on it; posts WM_APP_MAPWIN_WORLD. @p oldEntry: read the map file from there
+///        in place of its own entry (how it was before a game update).
 void mapwin_start_world(HWND wnd, uint64_t gen, std::string datPath, uint32_t mapFileId,
-                        std::shared_ptr<const castlemist::world::HomesteadPlan> homestead = nullptr);
+                        std::shared_ptr<const castlemist::world::HomesteadPlan> homestead = nullptr,
+                        std::optional<MftData> oldEntry = std::nullopt);
 
 /// @brief Builds CollisionIndex::build(scene, includeTerrain = true); posts
 ///        WM_APP_MAPWIN_COLLISION.
@@ -340,8 +383,16 @@ void mapwin_start_terrain_textures(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Da
 ///        kMapWinBatchTextureBytes. Each worker decodes the diffuse texture of
 ///        every material (diffuseTex >= 0, diffuseUv <= 1) whose fileId it
 ///        claim()s from @p claims and attaches it to its batch.
+///        What stands hold (PropModel::stand) one more thread builds from @p stands, one after
+///        another, so that figures share what they have in common and only one is in the making.
 /// @return the number of workers started (each posts workerDone once).
 int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std::shared_ptr<MapWinModelQueue> queue,
-                        std::shared_ptr<MapWinTextureClaims> claims);
+                        std::shared_ptr<MapWinTextureClaims> claims,
+                        std::shared_ptr<const std::vector<castlemist::armor::StandLook>> stands = nullptr,
+                        const std::string& datPath = {});
+
+/// @brief The textures of figures are made, not read: their ids in the window's texture cache start
+///        here, far past every file's.
+inline constexpr uint32_t kMapWinMadeTexture = 0xF0000000u;
 
 } // namespace castlemist::ui

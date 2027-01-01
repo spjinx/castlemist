@@ -1,0 +1,416 @@
+// Tools > All about it: everything the game files say about one thing, on one page
+// (castlemist/ui/shell_one_page.h).
+//
+// Left the thing itself, as a picture or in 3D; the 3D view is a native window over `host`, which C++
+// (src/shell/one_page_window.cpp) keeps in place. Right its name, and below it the sections. A click
+// on a row goes to that thing's page; the button at its end opens the window that shows it.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton, TabStop } from "widgets.slint";
+import { PButton, PScroll } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, Wiki, Star }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> line: 26px;
+}
+
+export struct OpLine {
+    kind: int,         // 0 a section's title, 1 a row, 2 "Show all"
+    label: string,
+    text: string,
+    note: string,
+    guess: bool,
+    clicks: bool,      // a click leads somewhere
+    opens: string,     // what the button at its end says; "" for none
+    open-tip: string,
+    icon: image,
+    has-icon: bool,
+    colour: color,
+    has-colour: bool,
+    waits: bool,       // a title: more may come
+}
+
+export struct OpFound {
+    name: string,
+    note: string,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component SmallButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    callback clicked();
+    width: words.preferred-width + 20px;
+    height: 24px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: touch.pressed ? Theme.raised.brighter(14%) : touch.has-hover ? Theme.raised.brighter(6%) : Theme.raised;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    TabStop { pressed => { root.clicked(); } }
+    words := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.small;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component OnePageWindow inherits Window {
+    title: "All about it";
+    preferred-width: 1240px;
+    preferred-height: 820px;
+    min-width: 940px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in-out property <string> search-text;
+    in property <[OpFound]> found;
+    in property <string> found-text;      // while there is no list: "Looking..."; "" for no box
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <string> back-tip: "Back";
+    in property <string> forward-tip: "Forward";
+
+    in property <bool> has-page;
+    in property <string> page-title;
+    in property <string> page-line;
+    in property <string> page-number;
+    in property <string> page-link;       // "" for none
+    in property <string> page-home;       // "Open in Recipes"; "" for none
+    in property <bool> copied;
+    in property <[OpLine]> lines;
+    in property <[string]> notes;
+
+    in property <bool> view-there;        // the 3D view
+    in property <image> large;
+    in property <bool> large-there;
+    in property <bool> large-small;       // it is not made larger
+    in property <string> view-text;
+    in property <bool> can-switch;
+    in property <bool> shows-picture;
+    in property <bool> can-open-view;
+
+    in property <string> status;
+    in property <bool> busy;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    callback search-edited(string);
+    callback search-entered();
+    callback found-picked(int);
+    callback go-back();
+    callback go-forward();
+    callback line-clicked(int);
+    callback line-opened(int);
+    callback line-unfolded(int);
+    callback copy-link();
+    callback copy-page();
+    callback open-home();
+    callback open-view();
+    callback view-reset();
+    callback view-switched();
+    callback close-window();
+    ScaleWatch { }
+
+    in-out property <length> scrolled <=> sheet.content-y;
+    out property <length> sheet-height: rows.preferred-height;
+    // Too little room under the view for the buttons' whole words.
+    property <bool> short: root.width < 1002px;
+    public function to-top() { sheet.content-y = 0; }
+    public function focus-search() { search.focus-input(); }
+
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        key-pressed(e) => {
+            if e.modifiers.alt && e.text == Key.LeftArrow { root.go-back(); return accept; }
+            if e.modifiers.alt && e.text == Key.RightArrow { root.go-forward(); return accept; }
+            if e.modifiers.control && (e.text == "f" || e.text == "l") { search.focus-all(); return accept; }
+            if e.text == Key.Backspace { root.go-back(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // The thing itself.
+                VerticalLayout {
+                    width: max(300px, min(root.width * 0.38, root.width - 640px));
+                    Rectangle {
+                        height: 48px;
+                        background: Theme.panel;
+                        HorizontalLayout {
+                            padding: 9px;
+                            spacing: 6px;
+                            IconButton { glyph: Glyph.back; enabled: root.can-back; tip: root.back-tip; clicked => { root.go-back(); } }
+                            IconButton { glyph: Glyph.forward; enabled: root.can-forward; tip: root.forward-tip; clicked => { root.go-forward(); } }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.can-back ? root.back-tip : "";
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Line { y: parent.height - 1px; height: 1px; }
+                    }
+                    host := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 160px;
+                        clip: true;
+                        background: Theme.panel;
+                        if root.large-there : Image {
+                            width: root.large-small ? min(parent.width - 24px, root.large.width * 1px) : parent.width - 24px;
+                            height: root.large-small ? min(parent.height - 24px, root.large.height * 1px) : parent.height - 24px;
+                            source: root.large;
+                            image-fit: contain;
+                        }
+                        if !root.view-there && !root.large-there : Text {
+                            width: parent.width - 48px;
+                            text: root.view-text;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Line { height: 1px; }
+                    HorizontalLayout {
+                        height: 42px;
+                        padding: 6px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        if root.can-open-view : PButton { text: root.short ? "Open" : "Open the file"; clicked => { root.open-view(); } }
+                        if root.view-there : PButton { text: "Reset view"; clicked => { root.view-reset(); } }
+                        if root.can-switch : PButton { text: root.shows-picture ? (root.short ? "3D" : "Show in 3D") : root.short ? "Picture" : "Show the picture"; clicked => { root.view-switched(); } }
+                    }
+                }
+                Line { width: 1px; }
+                // What is known of it.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        Rectangle {
+                            height: 48px;
+                            background: Theme.panel;
+                            HorizontalLayout {
+                                padding: 9px;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                search := SearchBox {
+                                    horizontal-stretch: 1;
+                                    text <=> root.search-text;
+                                    placeholder: "Name, number or chat link";
+                                    name: "Search for a thing by name, number or chat link";
+                                    edited(t) => { root.search-edited(t); }
+                                    key(e) => {
+                                        if e.text == Key.Return { root.search-entered(); return accept; }
+                                        if e.text == Key.Escape && root.search-text != "" { root.search-text = ""; root.search-edited(""); return accept; }
+                                        return reject;
+                                    }
+                                }
+                            }
+                            Line { y: parent.height - 1px; height: 1px; }
+                        }
+                        if root.has-page : VerticalLayout {
+                            padding: 14px;
+                            padding-left: 18px;
+                            padding-bottom: 10px;
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                TitleStar { }
+                                Text { horizontal-stretch: 1; text: root.page-title; color: Theme.text; font-size: 20px; font-weight: 600; wrap: word-wrap; }
+                            }
+                            if root.page-line != "" : Text { text: root.page-line; color: Theme.text; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: root.page-number; color: Theme.muted; vertical-alignment: center; }
+                                if root.page-link != "" : Text { text: root.page-link; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                if root.page-link != "" : PButton { text: root.copied ? "Copied" : "Copy link"; clicked => { root.copy-link(); } }
+                                if root.page-home != "" : PButton { text: root.page-home; clicked => { root.open-home(); } }
+                                PButton { text: "Copy the page"; clicked => { root.copy-page(); } }
+                                WikiButton { }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                        Line { height: 1px; }
+                        sheet := PScroll {
+                            vertical-stretch: 1;
+                            content-height: rows.preferred-height;
+                            rows := VerticalLayout {
+                                width: sheet.width;
+                                alignment: start;
+                                padding-bottom: 18px;
+                                for l[i] in root.lines : Rectangle {
+                                    background: l.kind == 1 && l.clicks && row-touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: l.label + " " + l.text + " " + l.note;
+                                    accessible-action-default => {
+                                        if l.kind == 1 { root.line-clicked(i); } else if l.kind == 2 { root.line-unfolded(i); }
+                                    }
+                                    TabStop { enabled: row-touch.enabled; pressed => { if l.kind == 2 { root.line-unfolded(i); } else { root.line-clicked(i); } } }
+                                    row-touch := TouchArea {
+                                        enabled: l.kind == 2 || (l.kind == 1 && l.clicks);
+                                        mouse-cursor: self.enabled ? pointer : default;
+                                        clicked => {
+                                            keys.focus();
+                                            if l.kind == 2 { root.line-unfolded(i); } else { root.line-clicked(i); }
+                                        }
+                                    }
+                                    if l.kind == 0 : HorizontalLayout {
+                                        padding-left: 18px;
+                                        padding-right: 18px;
+                                        padding-top: 16px;
+                                        padding-bottom: 5px;
+                                        spacing: 8px;
+                                        Text { text: l.text; color: Theme.accent; font-size: 15px; font-weight: 600; }
+                                        if l.waits : Text { text: "reading more..."; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if l.kind == 2 : HorizontalLayout {
+                                        padding-left: 178px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        Text { text: l.text; color: row-touch.has-hover ? Theme.text : Theme.accent; }
+                                    }
+                                    if l.kind == 1 : HorizontalLayout {
+                                        padding-left: 18px;
+                                        padding-right: 18px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            width: 122px;
+                                            alignment: start;
+                                            padding-top: 4px;
+                                            Text { text: l.label; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                                        }
+                                        VerticalLayout {
+                                            width: Drawn.line;
+                                            alignment: start;
+                                            Rectangle {
+                                                height: Drawn.line;
+                                                if l.has-icon : Image { width: Drawn.line; height: Drawn.line; source: l.icon; image-fit: contain; }
+                                                if l.has-colour : Rectangle {
+                                                    width: 18px;
+                                                    height: 18px;
+                                                    border-radius: 4px;
+                                                    border-width: 1px;
+                                                    border-color: Theme.hairline;
+                                                    background: l.colour;
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: start;
+                                            padding-top: 4px;
+                                            Text { text: (l.guess ? "~ " : "") + l.text; color: l.clicks && row-touch.has-hover ? Theme.accent : Theme.text; wrap: word-wrap; }
+                                            if l.note != "" : Text { text: l.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                                        }
+                                        if l.opens != "" : VerticalLayout {
+                                            alignment: start;
+                                            SmallButton { text: l.opens; tip: l.open-tip; clicked => { root.line-opened(i); } }
+                                        }
+                                    }
+                                }
+                                for n in root.notes : HorizontalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    padding-top: 14px;
+                                    Text { text: n; color: Theme.muted; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                    }
+                    if !root.has-page : Text {
+                        width: parent.width - 80px;
+                        text: root.can-back || root.busy ? "" : "Type a name, a number or a chat link above.\nOr right-click a file in the main list and pick \"All about it\".";
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    // What the search found, over the page.
+                    if root.found-text != "" || root.found.length > 0 : Rectangle {
+                        x: 14px;
+                        y: 44px;
+                        width: parent.width - 28px;
+                        height: root.found.length == 0 ? 38px : min(parent.height - 80px, root.found.length * 34px + 8px);
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: Theme.raised;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #00000066;
+                        TouchArea { }
+                        if root.found.length == 0 : Text { x: 12px; text: root.found-text; color: Theme.muted; }
+                        if root.found.length > 0 : PScroll {
+                            y: 4px;
+                            width: parent.width;
+                            height: parent.height - 8px;
+                            content-height: root.found.length * 34px;
+                            for f[i] in root.found : Rectangle {
+                                y: i * 34px;
+                                width: parent.width;
+                                height: 34px;
+                                background: found-touch.has-hover ? Theme.selected : transparent;
+                                accessible-role: list-item;
+                                accessible-label: f.name + ", " + f.note;
+                                accessible-action-default => { root.found-picked(i); }
+                                found-touch := TouchArea { mouse-cursor: pointer; clicked => { root.found-picked(i); } }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 16px;
+                                    spacing: 12px;
+                                    Text { horizontal-stretch: 1; text: f.name; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                    Text { text: f.note; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 32px;
+                background: Theme.panel;
+                Line { y: 0; height: 1px; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.busy : VerticalLayout {
+                        alignment: center;
+                        ProgressBar { progress: -1; }
+                    }
+                }
+            }
+        }
+    }
+    if Wiki.tip : WikiTip { room: root.width; }
+}

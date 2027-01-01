@@ -1017,7 +1017,8 @@ CM_TEST(vrchat, default_profile_blended_keeps_alpha_as_opacity) {
     CHECK(any_warning(m, "default profile on a blended preset: diffuse alpha kept as opacity, not shine"));
 }
 
-// I3: legacy-spec reads smoothness from the specular layer's alpha (exponent/128).
+// I3: legacy-spec's specular alpha is the highlight's Blinn-Phong power / 128 (at least 1): the smoothness is the one
+// whose highlight is as wide, by Unity's own rule. 13822's sibling 1749692 takes the power from speccp.w.
 CM_TEST(vrchat, legacy_spec_specular_alpha_feeds_smoothness) {
     ModelPreview model;
     ModelMaterialCPU mat = mat_with_file(13822);  // legacy-spec
@@ -1028,9 +1029,18 @@ CM_TEST(vrchat, legacy_spec_specular_alpha_feeds_smoothness) {
                                       2004)),
               0);
     MaterialMaps m = build(model, mat, BlendPreset::Opaque);
-    const int wantG[4] = {0, 85, 170, 255};
-    for (int i = 0; i < 4; ++i) CHECK_EQ(px(m.packed.tex, i, 1), wantG[i]);
-    CHECK(m.smoothSource == "specular.A (exponent/128)");
+    const double power[4] = {1.0, 128.0 / 3, 256.0 / 3, 128.0};
+    for (int i = 0; i < 4; ++i) {
+        const double s = px(m.packed.tex, i, 1) / 255.0, rough = 1.0 - s;
+        std::printf("power %.1f: smoothness %.3f\n", power[i], s);
+        CHECK_NEAR(2.0 / std::pow(rough, 4) - 2.0, power[i], 0.05 * power[i] + 0.05);
+    }
+    CHECK(m.smoothSource == "Blinn power 128 x specular.A");
+    mat.materialFile = 1749692;
+    mat.namedConstantVectors.push_back({"speccp", {1.0f, 1.0f, 1.0f, 32.0f}});
+    const MaterialMaps c = build(model, mat, BlendPreset::Opaque);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(px(c.packed.tex, i, 1), 129);   // 1 - (2 / 34)^(1/4) = 0.5075
+    CHECK(c.smoothSource == "Blinn power speccp.w");
     bool specExtra = false;
     for (const auto& x : m.extras)
         if (x.role == "specular" && x.use == "specular-color" && x.slot.present) specExtra = true;
@@ -1750,7 +1760,9 @@ CM_TEST(vrchat, gltf_effects_only_model) {
     CHECK(fs::exists(dir / "fx_particles.json"));
     json g = glb_json(dir / "fx.glb");
     CHECK_EQ(g["materials"].size(), size_t{1});
-    CHECK_FALSE(g.contains("meshes") && !g["meshes"].empty());
+    for (const auto& [key, value] : g.items())   // glTF has no empty lists
+        if (value.is_array()) CHECK_FALSE(value.empty());
+    CHECK_FALSE(g.contains("meshes"));
 
     model.clouds.clear();  // nothing at all to export: still refused
     CHECK_FALSE(export_model_gltf(model, (dir / "none.glb").string()).ok);
@@ -3090,7 +3102,7 @@ CM_TEST(vrchat, wp04_derive_from_recipe) {
     for (const auto& f : diff_profiles(profile_for(mat_with_file(53858), 0), d, false))
         if (f.field == "clips" || f.field == "cutoutRole" || f.field == "diffuseAlpha")
             CHECK(f.kind == FieldDiff::Kind::Agree);
-    ShaderRecipe none;   // psIndex -1 (46230): nothing derivable
+    ShaderRecipe none;   // psIndex -1 (1465535): nothing derivable
     CHECK(!derive_profile(none).derivable);
 }
 

@@ -201,7 +201,21 @@ bool is_scalp_mesh(const ModelPreview& hair, const ModelMeshCPU& mesh, const std
     return on_face * 2 > mesh.vertices.size();
 }
 
-std::vector<character::ManifestDye> default_preview_dyes() { return detail::undergarment_dyes(); }
+std::vector<character::ManifestDye> default_preview_dyes() {
+    std::vector<character::ManifestDye> dyes;
+    for (int slot = 0; slot < 4; ++slot) {
+        character::ManifestDye d;
+        d.slot = slot;
+        d.color_id = 1;
+        d.color_name = "Dye Remover";
+        d.material = "cloth";
+        d.shift = character::DyeShift{15.0f, 1.25f, 38.0f, 0.28125f, 1.4453125f};  // the API's cloth shift
+        d.rgb = apply_dye(dye_matrix(*d.shift), {128, 26, 26});               // cmap::Palette::base
+        d.known = true;
+        dyes.push_back(d);
+    }
+    return dyes;
+}
 
 const cmap::Palette* dye_palette() {
     constexpr uint32_t kEveryDyePalette = 82;  // docs/research/gw2-armor-skins-and-dyes.md section 6
@@ -243,13 +257,14 @@ void paint_on_skin(Gw2Dat& dat, const ModelPreview& model, const composite::Comp
                    const detail::BakedTextures& baked, const AtlasRegion& skin, const AtlasRegion& over, uint32_t body,
                    ArmorPreviewTextures& out) {
     ModelTextureCPU cut;
-    const bool masked = !skin.rects.empty() && fd.mask_cut && decode_texture_full(dat, fd.mask_cut, cut) && cut.width > 0;
+    const bool masked = !skin.rects.empty() &&
+                        (baked.on_skin || (fd.mask_cut && decode_texture_full(dat, fd.mask_cut, cut) && cut.width > 0));
     if (over.rects.empty() && !masked) return;
     ImageRgba layer{kAtlas, kAtlas, std::vector<uint8_t>(static_cast<size_t>(kAtlas) * kAtlas * 4, 0)};
     std::vector<composite::BlitRect> painted = over.rects;
     if (!over.rects.empty()) blit(layer, detail::to_image(baked.base), over, baked.scale);
     if (masked) {
-        blit(layer, with_mask_alpha(detail::to_image(baked.base), detail::to_image(cut)), skin, baked.scale);
+        blit(layer, baked.on_skin ? *baked.on_skin : with_mask_alpha(detail::to_image(baked.base), detail::to_image(cut)), skin, baked.scale);
         painted.insert(painted.end(), skin.rects.begin(), skin.rects.end());
     }
     std::optional<std::vector<uint8_t>> used;
@@ -310,11 +325,16 @@ std::optional<ArmorPreviewTextures> build_preview(Gw2Dat& dat, uint32_t mft_inde
     }
     if (!fd) return std::nullopt;
 
-    std::optional<detail::BakedTextures> baked = detail::bake_part(dat, *fd, dyes, skin);
+    std::optional<character::DyeShift> skin_colour = of.skin;
+    if (!skin_colour && (fd->flags & composite::kSkinColorChannel) && idx->comp)
+        for (const composite::CompositeRace& r : idx->comp->races)
+            if (const auto it = r.file_data.find(fd->token); it != r.file_data.end() && it->second.mesh_base == fd->mesh_base && !skin_colour)
+                skin_colour = first_skin_colour(r.name);
+    std::optional<detail::BakedTextures> baked = detail::bake_part(dat, *fd, detail::piece_dyes(*fd, dyes, skin_colour), skin, of.colours_only);
     if (!baked) return std::nullopt;
     ArmorPreviewTextures out;
     out.dyed_channels = baked->dyed;
-    for (size_t i = 0; i < 4; ++i) out.channels[i] = fd->mask_dye[i] != 0;
+    for (size_t i = 0; i < 4; ++i) out.channels[i] = fd->offers_dye(i);
     const bool cutout = alpha_cuts(baked->base);
 
     // Where the atlas puts the piece: the rects the UVs of the meshes that
@@ -332,9 +352,11 @@ std::optional<ArmorPreviewTextures> build_preview(Gw2Dat& dat, uint32_t mft_inde
     AtlasRegion region = set ? region_for(*set, uvs) : AtlasRegion{};
     // Armor by the blit set's slots, as assemble.cpp lays it out. Its UVs alone are no guide: a gauntlet's
     // overlap mesh has a few on the coat, and boots' rects without one of them can fit another corner better.
+    // 2026-12-29: a piece all of `dyedot` materials has no UVs to go by and still lies in the atlas (the Decade's
+    // Path boots drew nothing: the feet were gone).
     bool by_slots = false;
     AtlasRegion on_skin, over_skin;   // PieceRegions::skin and ::over
-    if (set && !region.rects.empty() && fd->token != composite::kUndergarmentTopToken &&
+    if (set && (uvs.empty() || !region.rects.empty()) && fd->token != composite::kUndergarmentTopToken &&
         fd->token != composite::kUndergarmentBottomToken) {
         PieceRegions slots = piece_regions(*set, fd->type, fd->hide_flags, fd->skin_flags, {}, baked->base.width,
                                            baked->base.height, baked->scale, fd->mesh_overlap != 0);
@@ -386,7 +408,7 @@ std::optional<ArmorPreviewTextures> build_preview(Gw2Dat& dat, uint32_t mft_inde
         blit(normal, detail::to_image(*baked->normal), footprint(*baked->normal, baked->normal_scale), baked->normal_scale);
         out.normal = to_texture(std::move(normal), fd->texture_normal, true, false);
     }
-    if (any_part) paint_on_skin(dat, model, *fd, *set, *baked, on_skin, over_skin, body, out);
+    if (any_part && !of.colours_only) paint_on_skin(dat, model, *fd, *set, *baked, on_skin, over_skin, body, out);
     return out;
 }
 

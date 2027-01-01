@@ -7,6 +7,7 @@
 #include "shell_app.h"
 #include "shell_cinematic_stage.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 
@@ -24,7 +25,7 @@ namespace ex = castlemist::extract;
 
 const char kDot[] = "  \xC2\xB7  ";
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::string seconds(float s) {

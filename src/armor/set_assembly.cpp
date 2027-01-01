@@ -67,7 +67,7 @@ uint8_t piece_dye_channels(const composite::Composite& comp, const std::string& 
     const composite::CompositeFileData* fd = piece_data(comp, race_and_gender, token);
     uint8_t bits = 0;
     for (size_t c = 0; fd && c < 4; ++c)
-        if (fd->mask_dye[c]) bits |= static_cast<uint8_t>(1u << c);
+        if (fd->offers_dye(c)) bits |= static_cast<uint8_t>(1u << c);
     return bits;
 }
 
@@ -156,7 +156,7 @@ SetAssembly set_assembly(const ArmorSet& set, const SetRequest& request, const c
     opt.aquatic = request.aquatic;
     opt.hide_covered_body = opt.keep_covered_body = true;  // on show; never dropped: see SetAssembly
     if (request.look) ripper::apply_look(opt, *request.look, m.race, m.gender);
-    if (request.physique >= 0) opt.physique = request.physique;
+    if (request.physique >= 0) opt.physique = request.physique, opt.skin_style = -1;
     return out;
 }
 

@@ -23,15 +23,18 @@ namespace castlemist::ui::shell {
 
 /// Ids of the shell's own commands in a menu (TrackPopupMenu returns them). Far
 /// from the classic window's ids (1001-2300).
+inline constexpr UINT_PTR kProblemReportMenuId = 1160;
 inline constexpr UINT_PTR kShellCommandBase = 0x7000;
 
 struct Command {
     const char* id;         ///< "file.open"
     const char* title;      ///< "Open .dat..."
-    const char* menu;       ///< "File", "View", "Tools", "Help" ("" = palette only)
+    const char* menu;       ///< "File", "View", "Characters", ... "Help" ("" = palette only)
     UINT_PTR legacy_id;     ///< the classic window's WM_COMMAND id; 0 for a shell command
     UINT_PTR shell_id;      ///< kShellCommandBase + n for a shell command; 0 otherwise
     const char* shortcut;   ///< "Ctrl+O", or ""
+    const char* also = "";  ///< more words a search finds it by, as an older menu name
+    const char* line = "";  ///< what it is for (windows: castlemist/ui/shell_windows.h)
 };
 
 /// Every command, in menu order.

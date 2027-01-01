@@ -7,6 +7,7 @@
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/npc/creature_book.h"
 #include "castlemist/ui/shell_npc_facts.h"
 #include "castlemist/ui/shell_textpack.h"
 
@@ -61,11 +62,48 @@ CM_TEST(ui_shell_npc, the_real_archive_names_npcs_and_gives_them_voices_and_scen
     auto facts = shell::scan_npc_facts(read, {}, never);
     std::fprintf(stderr, "  content packs: %.0f ms\n", ms_since(t0));
     t0 = std::chrono::steady_clock::now();
-    facts = shell::scan_npc_facts(read, scenes, never);
+    castlemist::npc::CreatureBookScan scan;
+    facts = shell::scan_npc_facts(read, scenes, never, {}, &scan);
     CHECK(facts.has_value());
     if (!facts) return;
     std::fprintf(stderr, "  packs and %zu scenes: %.0f ms, %u did not read\n", scenes.size(), ms_since(t0), facts->unread);
     CHECK(!facts->names_moved);
+    {
+        namespace npc = castlemist::npc;
+        t0 = std::chrono::steady_clock::now();
+        npc::CreatureBook book = scan.finish();
+        std::fprintf(stderr, "  creature book: put together in %.0f ms\n", ms_since(t0));
+        size_t ranks[npc::kRanks] = {}, skilled = 0, from[4] = {}, family = 0, folder = 0, bars = 0, sized = 0, uses[5] = {}, most = 0;
+        for (const npc::Creature& c : book.creatures) {
+            ++ranks[static_cast<size_t>(c.rank)];
+            skilled += c.skills > c.buffs;
+            family += c.family >= 0;
+            folder += c.folder >= 0;
+            bars += c.break_bar;
+            sized += c.size > 0;
+            most = std::max<size_t>(most, c.skills);
+            for (int k = 0; k < 5; ++k) uses[k] += c.uses >> k & 1;
+            for (const npc::CreatureSkill& s : book.skills_of(c)) ++from[static_cast<size_t>(s.from)];
+        }
+        std::fprintf(stderr, "  %zu creatures: ranks %zu %zu %zu %zu %zu %zu; %zu with a skill (at most %zu); rows from lists %zu, weapons %zu, own %zu, effects %zu\n",
+                     book.creatures.size(), ranks[0], ranks[1], ranks[2], ranks[3], ranks[4], ranks[5], skilled, most, from[0], from[1], from[2], from[3]);
+        std::fprintf(stderr, "  %zu with a family (%zu families), %zu with a folder (%zu folders), %zu with a break bar, %zu with a size; mini %zu, pet %zu, mount %zu, summon %zu, form %zu; %zu skills, %zu texts\n",
+                     family, book.families.size(), folder, book.folders.size(), bars, sized, uses[0], uses[1], uses[2], uses[3], uses[4], book.skill_facts.size(), book.texts().size());
+        CHECK_EQ(book.unread, uint32_t(0));
+        CHECK(book.creatures.size() > 23000 && skilled > 20000 && family > 20000 && bars > 2000 && ranks[4] > 1000 && uses[0] > 900 && uses[1] > 60);
+        const npc::Creature* boss = book.find(16123);
+        CHECK(boss && boss->rank == npc::Rank::Legendary && boss->break_bar);
+        const std::filesystem::path file = std::filesystem::temp_directory_path() / "cm-creature-book-dat.bin";
+        book.revision = "test";
+        t0 = std::chrono::steady_clock::now();
+        CHECK(npc::save_creature_book(book, file));
+        const double save_ms = ms_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        const auto back = npc::load_creature_book(file, "test");
+        std::fprintf(stderr, "  its file: %llu bytes, saved in %.0f ms, read in %.0f ms\n", static_cast<unsigned long long>(std::filesystem::file_size(file)), save_ms, ms_since(t0));
+        CHECK(back && back->creatures == book.creatures && back->skills == book.skills);
+        std::filesystem::remove(file);
+    }
 
     size_t named = 0, about = 0, speaking = 0, in_scene = 0, lines = 0, most = 0, casts = 0;
     std::vector<uint32_t> names, says;

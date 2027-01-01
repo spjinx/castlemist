@@ -43,7 +43,7 @@ const char* name_of(Dialog d) {
     switch (d) {
     case Dialog::Setup: return "Set up castlemist";
     case Dialog::DataStatus: return "Data status";
-    case Dialog::ChatLink: return "Decode Chat Link";
+    case Dialog::ChatLink: return "Decode a chat link";
     case Dialog::Locations: return "Optional setup locations";
     default: return "?";
     }
@@ -253,7 +253,7 @@ CM_TEST(ui_shell_dialogs, hidden_model_is_read_and_driven) {
         if (!model.hwnd) return;
         const shell::DialogControlState label = shell::dialog_control(Dialog::ChatLink, shell::chat_ctl::kLabel);
         CHECK(label.exists && label.shown);
-        CHECK_EQ(narrow(label.text), std::string("Paste a chat link ( [&AgH1WQAA] ):"));
+        CHECK_EQ(narrow(label.text), std::string("Paste a chat link, like [&AgH1WQAA]:"));
         CHECK_EQ(narrow(shell::dialog_control(Dialog::ChatLink, shell::chat_ctl::kDecode).text), std::string("Decode"));
         CHECK(!shell::dialog_control(Dialog::ChatLink, 1).exists);
 
@@ -265,7 +265,13 @@ CM_TEST(ui_shell_dialogs, hidden_model_is_read_and_driven) {
         const std::string out = narrow(shell::dialog_control(Dialog::ChatLink, shell::chat_ctl::kOutput).text);
         CHECK_MSG(out.find("Item id = 23029") != std::string::npos, "the readout: " + out);
         CHECK_EQ(narrow(shell::dialog_control(Dialog::ChatLink, shell::chat_ctl::kStatus).text),
-                 std::string("Search-ready: Item id = 23029"));
+                 std::string("Ready to search for: Item id 23029"));
+        // Words nobody pasted from the game, and what to do about it.
+        shell::dialog_set_text(Dialog::ChatLink, shell::chat_ctl::kInput, L"hello");
+        shell::dialog_click(Dialog::ChatLink, shell::chat_ctl::kDecode);
+        Model::pump();
+        CHECK_EQ(narrow(shell::dialog_control(Dialog::ChatLink, shell::chat_ctl::kStatus).text),
+                 std::string("This is not a chat link. One looks like [&AgH1WQAA]."));
         CHECK(!IsWindowVisible(model.hwnd));
 
         // Its Close button ends the model.

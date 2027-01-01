@@ -3,9 +3,15 @@
 
 #include "test_framework.h"
 
+#include "castlemist/ripper/dye.h"
 #include "castlemist/ripper/look.h"
 
+#include <algorithm>
+#include <array>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace castlemist::ripper;
 
@@ -16,6 +22,50 @@ CM_TEST(look, names_creator_and_dye_colours) {
     CHECK_EQ(color_name(975), std::string("Dark Pine"));        // sylvari pattern
     CHECK_EQ(color_name(1), std::string("Dye Remover"));        // API dye
     CHECK(color_name(999999).empty());
+}
+
+CM_TEST(look, the_games_shaders_glow_only_with_a_glow_colour) {
+    AssemblyOptions o;
+    CHECK((shader_glow(o) == std::array<float, 4>{}));
+    o.glow_rgb = std::array<uint8_t, 3>{255, 173, 0};
+    o.glow_swatch = std::array<uint8_t, 3>{90, 61, 0};   // the dim swatch: the shader brightens it
+    o.glow_intensity = 0.5f;
+    CHECK((shader_glow(o) == std::array<float, 4>{90 / 255.0f, 61 / 255.0f, 0, 0.5f}));
+    o.glow_intensity = 1.9f;   // the game's own strongest is 2
+    CHECK_NEAR(shader_glow(o)[3], 1.9, 1e-6);
+    o.glow_intensity = 5;
+    CHECK_NEAR(shader_glow(o)[3], 2.0, 1e-6);
+    o.glow_intensity = 0;
+    CHECK((shader_glow(o) == std::array<float, 4>{}));
+}
+
+CM_TEST(look, an_eye_without_a_chosen_colour_has_a_new_characters) {
+    // Its texture is only the base for the colour: a Charr's eyes came out bright red.
+    for (const char* race : {"Asura", "Charr", "Human", "Norn", "Sylvari"}) {
+        AssemblyOptions chosen, fresh;
+        castlemist::character::CharacterLook look;
+        look.skin_color = 494;
+        apply_look(chosen, look, race, "Male");
+        apply_first_colours(fresh, race, "Male", false);
+        CHECK(chosen.eye_tint && fresh.eye_tint);
+        CHECK_EQ(chosen.eye_tint->hue, fresh.eye_tint->hue);
+        CHECK_EQ(chosen.eye_tint->lightness, fresh.eye_tint->lightness);
+    }
+}
+
+CM_TEST(look, a_plain_body_is_not_white) {
+    // The first skin of a palette is its lightest: a Charr's was so white that daylight on a map washed it out.
+    for (const char* race : {"Asura", "Charr", "Human", "Norn"}) {
+        AssemblyOptions fresh;
+        apply_first_colours(fresh, race, "Male", false);
+        CHECK(fresh.skin_tint && fresh.hair_tint);
+        const std::array<uint8_t, 3> paint{128, 90, 70};
+        const auto rgb = apply_dye(dye_matrix(*fresh.skin_tint), paint);
+        CHECK(*std::max_element(rgb.begin(), rgb.end()) < 150);
+    }
+    AssemblyOptions charr;
+    apply_first_colours(charr, "Charr", "Female", false);
+    CHECK_EQ(charr.skin_tint->saturation, charr.hair_tint->saturation);   // the mane goes with the fur
 }
 
 CM_TEST(look, race_palettes_cover_every_playable_race) {
@@ -30,6 +80,29 @@ CM_TEST(look, race_palettes_cover_every_playable_race) {
     CHECK_EQ(race_palettes("Human", "Male").eye, 6u);
     CHECK_EQ(race_palettes("Asura", "Female").eye, 15u);
     CHECK_EQ(race_palettes("Kodan", "Male").skin, 0u);
+}
+
+CM_TEST(look, underwear_has_the_games_colours_by_race_and_sex) {
+    using castlemist::character::DyeShift;
+    const DyeShift skin{1, 2, 3, 4, 5};
+    const auto ids = [&](const char* race, const std::optional<DyeShift>& tint) {
+        std::vector<std::pair<int, uint32_t>> out;
+        for (const auto& d : underwear_dyes(race, tint)) {
+            CHECK(d.shift.has_value());
+            CHECK_EQ(d.color_name, d.color_id ? color_name(d.color_id) : std::string());
+            out.emplace_back(d.slot, d.color_id);
+        }
+        return out;
+    };
+    using Ids = std::vector<std::pair<int, uint32_t>>;
+    CHECK(ids("AsuraMale", skin) == (Ids{{0, 9}, {1, 10}}));
+    CHECK(ids("CharrFemale", skin) == (Ids{{0, 447}}));
+    CHECK(ids("HumanMale", skin) == (Ids{{0, 39}}));
+    CHECK(ids("NornMale", {}) == (Ids{{0, 465}, {1, 81}}));
+    CHECK(ids("SylvariFemale", skin) == (Ids{{0, 0}, {1, 370}, {2, 93}}));
+    CHECK(ids("SylvariFemale", {}) == (Ids{{1, 370}, {2, 93}}));   // the first channel stays as the texture is
+    CHECK(underwear_dyes("SylvariMale", skin)[0].shift->hue == skin.hue);
+    CHECK(ids("KodanMale", skin).empty());
 }
 
 CM_TEST(look, eye_swatches_use_the_iris_red_when_the_palette_has_no_base) {
@@ -190,6 +263,61 @@ CM_TEST(look, views_stay_upright_and_unmirrored) {
     CHECK(t.up[2] < -0.5);                // still upright
     const float dot = t.up[0] * t.forward[0] + t.up[1] * t.forward[1] + t.up[2] * t.forward[2];
     CHECK_NEAR(dot, 0.0, 1e-5);
+}
+
+// A card for a head, 60 away from the portrait's eye: as large as the game's lens makes it, and in the middle.
+CM_TEST(look, portrait_is_taken_from_the_models_own_points) {
+    ModelPreview m;
+    m.meshes.push_back(sheet(0, -90, 8));
+    for (GVertex& v : m.meshes[0].vertices) {
+        v.px *= 10;
+        v.pz = -90 + (v.pz + 90) * 10;
+    }
+    CHECK(render_portrait(m, 100).px.empty());   // no points
+    const struct { const char* name; float at[3]; } bones[] = {
+        {"head", {0, 0, -90}}, {"PortraitCamL", {0, -60, -90}}, {"PortraitAimL", {0, -59, -90}},
+        {"PortraitCamR", {60, 0, -90}}, {"PortraitAimR", {59, 0, -90}}};
+    for (const auto& b : bones) {
+        ModelJoint j;
+        j.name = b.name;
+        for (int k = 0; k < 3; ++k) j.pos[k] = j.localPos[k] = b.at[k];
+        for (float& q : j.localQuat) q = 0;
+        j.localQuat[3] = 1;
+        for (int k = 0; k < 9; ++k) j.localScale[k] = k % 4 == 0 ? 1.0f : 0.0f;
+        for (int k = 0; k < 16; ++k) j.invWorld[k] = k % 5 == 0 ? 1.0f : 0.0f;
+        for (int k = 0; k < 3; ++k) j.invWorld[12 + k] = -b.at[k];
+        m.joints.push_back(j);
+    }
+    ThumbnailView v;
+    v.background = {0, 0, 0, 0};
+    const ImageRgba img = render_portrait(m, 100, 0, v);
+    CHECK(img.w == 100 && img.h == 100);
+    int x0 = 100, x1 = -1, y0 = 100, y1 = -1;
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w; ++x)
+            if (img.px[(static_cast<size_t>(y) * img.w + x) * 4 + 3] > 127) {
+                x0 = std::min(x0, x); x1 = std::max(x1, x);
+                y0 = std::min(y0, y); y1 = std::max(y1, y);
+            }
+    // 10 of the 21.55 the picture is wide there
+    CHECK(std::abs(x1 - x0 + 1 - 46) <= 1 && std::abs(y1 - y0 + 1 - 46) <= 1);
+    CHECK(std::abs(x0 + x1 - 99) <= 1 && std::abs(y0 + y1 - 99) <= 1);
+    // From the other point the card is seen edge on.
+    const ImageRgba side = render_portrait(m, 100, 1, v);
+    CHECK(std::all_of(side.px.begin(), side.px.end(), [](uint8_t c) { return c == 0; }));
+    CHECK(render_portrait(m, 100, 7, v).px == side.px);   // no such one: the last
+
+    // A list takes it only when it shows something where the head is.
+    ThumbnailView whole = three_quarter_top_view();
+    whole.frame_drawn = true;
+    CHECK(render_list_picture(m, 100).px == render_portrait(m, 100, 0, whole).px);
+    CHECK(render_list_picture(m, 100, ListHead::None).px == render_thumbnail(m, 100, whole).px);
+    ModelPreview mount = m;   // the same with a seat: all of it
+    mount.joints[0].name = "actionpoint:MountA";
+    CHECK(render_list_picture(mount, 100).px == render_thumbnail(mount, 100, whole).px);
+    CHECK(render_list_picture(mount, 100, ListHead::All).px == render_portrait(mount, 100, 0, whole).px);
+    for (GVertex& q : m.meshes[0].vertices) q.pz += 60;   // a boot
+    CHECK(render_list_picture(m, 100).px == render_thumbnail(m, 100, whole).px);
 }
 
 CM_TEST(look, missing_thumbnail_is_a_crossed_out_tile) {

@@ -10,15 +10,20 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "castlemist/native/bone_offset.hpp"
 #include "castlemist/native/granny_anim.hpp"
+#include "castlemist/native/spring_bone.hpp"
 #include "castlemist/extract/color_layers.h"
 #include "castlemist/extract/effect_types.h"
+#include "castlemist/extract/rig_props.h"
+#include "castlemist/extract/sprite_law.h"
 
 namespace castlemist::model { struct Material; }
-namespace castlemist::extract { struct ShaderRecipe; }
+namespace castlemist::extract { struct ShaderRecipe; struct AimIkDoc; struct FileShapes; struct WornLive; }
 
 namespace castlemist::extract {
 
@@ -265,6 +270,13 @@ struct ModelMaterialCPU {
     ///        builds a stand-in).
     int8_t atlasDiffuseUv = -1;
     int8_t atlasNormalUv = -1;
+    /// @brief The UV channel of the material's `emblemtex` slot, where the game puts a guild's emblem
+    ///        (docs/research/gw2-guild-emblems.md); -1 when it has none.
+    int8_t emblemUv = -1;
+    /// @brief A picture laid over another mesh (ripper/worn_emblem.h), not a surface of its own: only the
+    ///        Full look and the exports draw it. The game's shaders have it in the mesh below, and a
+    ///        print has no color.
+    bool overlay = false;
     std::vector<uint32_t> textureFileIds; ///< Every texture the material references (for the info panel).
     std::vector<castlemist::extract::MissingTextureSlot> missingTextureSlots;
     /// @brief fileId of the material's own .amat/GRMT file (0 if none) --
@@ -291,10 +303,9 @@ struct ModelMaterialCPU {
     ///        "MetalBladeMat"), read straight off whichever mesh uses this
     ///        material (model_preview.cpp; the field lives per-mesh in the
     ///        file, not per-material, but is the same string for every mesh
-    ///        sharing one). spjinx/t3d's own glTF exporter names materials
-    ///        from exactly this field (RenderUtils.ts); castlemist now does
-    ///        too (material_export.cpp) rather than the numeric materialFile
-    ///        fallback. Empty when no mesh using this material named it.
+    ///        sharing one). The exports name the material by it
+    ///        (material_export.cpp). Empty when no mesh using this material
+    ///        named it; then the materialFile number is used.
     std::string materialName;
 
     /// @brief PBR metallic factor, read straight from the MODL's own `mtlness`
@@ -366,6 +377,9 @@ struct ModelMaterialCPU {
     uint64_t renderState = 0;
     /// @brief False when game-shader extraction did not run (map props) or did not resolve.
     bool hasRenderState = false;
+    /// @brief Every effect of its shader file has the colour write off: the game shows nothing of it, an invisible
+    ///        hull (AMAT 1465535, 53360). False when game-shader extraction did not run.
+    bool paintsNothing = false;
     /// @brief The same word on a load without the game's shaders (ModelLoadOptions::blendWords):
     ///        the state alone, read from the AMAT, not what the shaders do. Empty when it was
     ///        not asked for or the AMAT did not resolve. renderState stays unset then.
@@ -381,6 +395,11 @@ struct ModelMaterialCPU {
     /// @brief With blendWord: no shader of the material discards by a texture, so holes in the
     ///        diffuse's alpha are not holes (house 2599212's roof tiles keep a mask there).
     bool neverCut = false;
+    /// @brief How its shader bends it in the wind: 0 not at all, 1 as grass, 2 as a tree or a bush
+    ///        (extract::plant_kind).
+    uint8_t plant = 0;
+    /// @brief With plant: how far the leaf edges and the branches swing, and how fast each does (`grvegp`).
+    float plantSway[4] = {0, 0, 0, 0};
     /// @brief The game's shaders cut this material (its normal prepass or its colour pass has
     ///        a `discard` after sampling a material texture, not the stipple fade;
     ///        GameMaterial::prepassTextureCutout / colourDiscard). Only with hasRenderState.
@@ -388,6 +407,12 @@ struct ModelMaterialCPU {
     /// @brief The picked colour pixel shader writes 2 x texture x vertex colour
     ///        (GameMaterial::colourTimesTwo). Particle sprites take it. Only with hasRenderState.
     bool colourTimesTwo = false;
+    /// @brief How its shader makes a particle's colour and opacity, where the model has particles and shaders.
+    castlemist::extract::SpriteLaw spriteLaw;
+    /// @brief Over how many game units before the solid thing behind it the material fades out
+    ///        (GameMaterial::softFade); 0 = it has a hard edge there. Particle sprites take it.
+    ///        Only with hasRenderState.
+    float softFade = 0;
     /// @brief The picked colour pixel shader samples the scene behind the surface (AMAT texture
     ///        role 36; extract::samples_scene): a screen distortion. On a particle cloud its
     ///        vertex colour is not a colour (AMAT 2329257: x brightness, y how much of the
@@ -441,6 +466,9 @@ struct GameSamplerCPU {
     /// 1 / 2 when this is the material's `diffuse` / `normal` slot naming fileId 0:
     /// the composited armor atlas (see ModelMaterialCPU::atlasDiffuseUv).
     int atlas = 0;
+    /// The empty slot of a character's glow mask (the texture names file 0 and the blit slot `glowmask`): the game
+    /// puts the skin pattern there. Black without one, so nothing glows; never grey.
+    bool glowMask = false;
     /// @brief The material texture slot's role: its token up to the first '_'
     ///        ("diffuse", "normal", "mask", ...). Empty for an engine-global slot.
     std::string role;
@@ -451,6 +479,16 @@ struct GameSamplerCPU {
     ///        stand-in for those that do not.
     int engineRole = 0;
     uint32_t fileId = 0;   ///< The material texture's file; 0 for the atlas and the engine's own.
+    /// @brief What the AMAT says happens outside 0-1: the low bits of bgfx's sampler flags,
+    ///        U in bits 0-1 and V in bits 2-3 (0 repeat, 1 mirror, 2 clamp, 3 border). The
+    ///        client hands them to bgfx::setTexture as they are.
+    uint8_t wrap = 0;
+    /// @brief The pixel shader reads this register as a cube (`TextureCube`). Only a cube may
+    ///        be bound there: a flat picture reads as black.
+    bool isCube = false;
+    /// @brief The raw "DDS " cubemap file of the material's own cube slot (fileId); null when the
+    ///        file is no cubemap, and then a grey cube stands in.
+    std::shared_ptr<const std::vector<uint8_t>> cube;
 };
 
 /// @brief A per-material constant written straight into the shader cbuffer.
@@ -467,6 +505,7 @@ struct GameConstOverride {
 struct GameMaterial {
     uint32_t index = 0;                 ///< Matches ModelMaterialCPU::index.
     bool ok = false;                    ///< False = fall back to the reconstruction shader.
+    bool paintsNothing = false;         ///< Not ok, and rightly: every effect of its AMAT has the colour write off.
     std::vector<uint8_t> vsDXBC;        ///< Vertex shader bytecode.
     std::vector<uint8_t> psDXBC;        ///< Pixel shader bytecode.
     std::vector<GameShaderUniform> vsUniforms; ///< Vertex-stage uniform table.
@@ -501,6 +540,9 @@ struct GameMaterial {
     /// from the albedo's alpha histogram, which misfires whenever alpha holds a gloss
     /// map instead of coverage.
     bool prepassCutout = false;
+    /// @brief The AMAT's own shaders for the normal pass, which write the direction with the normal map in it and the
+    ///        gloss (AmatSet::normalPsIndex): only shaders, constants and samplers are filled. Null: it has none.
+    std::shared_ptr<const GameMaterial> normalPass;
     /// @brief A normal prepass discards based on a material texture (AmatSet::prepassTextureCutout).
     bool prepassTextureCutout = false;
     /// @brief The picked colour pixel shader discards after a material texture sample (2026-10-25).
@@ -509,6 +551,9 @@ struct GameMaterial {
     ///        it (`mul r, sample, v#` then `add r.xyz, r, r`: the particle shaders of AMAT 19255
     ///        do, 2026-12-22). Read per shader; false when the pattern is not there.
     bool colourTimesTwo = false;
+    /// @brief The game's soft edge: over how many units before the scene's depth (AMAT texture
+    ///        role 35) the picked colour pixel shader fades out (shader_depth_fade); 0 = it does not.
+    float softFade = 0;
     /// @brief The placement colour multiplies the whole texture (shader_recipe.h placement_colours_all).
     bool modelColorAll = false;
     /// @brief The AMAT (material file id) these shaders were taken from.
@@ -587,6 +632,9 @@ struct ModelMeshCPU {
     /// @brief Blend shapes (exported as glTF morph targets; Blender shape keys,
     ///        Unity blendshapes). Each delta has 3 floats per vertex.
     std::vector<MorphTargetCPU> morphs;
+    /// @brief The file's own shapes for the model view, where a clip may move them
+    ///        (extract/clip_shapes.h, ModelLoadOptions::clipShapes); null = none. Exports use `morphs`.
+    std::shared_ptr<const castlemist::extract::FileShapes> fileShapes;
     /// Export GVertex::uv1[0] as TEXCOORD_1 even when no material samples it
     /// (the character ripper's VRChat export puts UV-tile-discard tiles there).
     bool exportUv1 = false;
@@ -641,6 +689,10 @@ struct ModelJoint {
     float localScale[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; ///< Bind local 3x3 scale/shear.
     /// @brief Row-major model-to-bone bind matrix (`InverseWorld4x4`).
     float invWorld[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    /// @brief Turns to the camera: 1 about the up axis only, 2 fully, 0 not (extract/billboard_pose.h).
+    uint8_t billboard = 0;
+    /// @brief How it swings (extract/spring_bones.h); null = it does not.
+    std::shared_ptr<const castlemist::model::SpringBone> spring;
 };
 
 /// @name Baked particle / effect system
@@ -677,8 +729,10 @@ struct ParticleEmitterCPU {
     float colorPeriod = 0;              ///< Colour ping-pong period, in fractions of the particle's life.
     float offset = 0;                   ///< Sprite offset along the camera ray, world units (< 0: toward it).
     float colorFalloff[2] = {0, 0};     ///< Colour falloff `{base, span}`.
-    float spawnWindEmit[2] = {0, 0};    ///< Wind-driven emission `{base, span}`.
-    float spawnWindSpeed[2] = {0, 0};   ///< Wind-driven speed `{base, span}`.
+    /// With emitterFlags 0x2 (the wind) or 0x4 (its own speed) it makes spawnWindEmit[0] times its number at a speed of
+    /// spawnWindSpeed[0], spawnWindEmit[1] times at spawnWindSpeed[1] (units a second; fxsim::spawn_factor).
+    float spawnWindEmit[2] = {0, 0};
+    float spawnWindSpeed[2] = {0, 0};
     uint8_t windInfluence = 0;          ///< How strongly wind moves live particles.
     std::vector<std::pair<float, float>> opacityCurve; ///< (t, value) keys.
     std::vector<std::pair<float, float>> scaleCurve;   ///< (t, value) keys.
@@ -736,6 +790,7 @@ struct LightningNodeCPU {
     float radius[2] = {0, 0};          ///< {min, max} around the joint.
     uint8_t shape = 0;                 ///< 0 disc, 1 half ball (Z down), 2 ball.
     float updatePos = 0;               ///< 1: goes with its joint, 0: stays where it struck.
+    uint64_t bone = 0;                 ///< The token64 of its bone: a skill's beam ties it to a body by this name.
 };
 
 /// @brief One lightning bolt (MODL lightningData), its node tree resolved to joints.
@@ -758,6 +813,7 @@ struct LightningBoltCPU {
     uint32_t groupMin = 0, groupMax = 0;             ///< Bolts a strike.
     uint8_t opacityPreset = 0, thicknessPreset = 0, variancePreset = 0;   ///< fx::curve_preset ids.
     ParticleFlipbookCPU flipbook;                    ///< Its frames are rows of the texture.
+    uint64_t system = 0;                             ///< The token64 of its system's bone, which is the system's name too.
 };
 /// @}
 
@@ -835,10 +891,13 @@ struct ModelPreview {
     /// @name Skeleton (bind pose)
     /// @{
     std::vector<ModelJoint> joints;   ///< Empty when the model has no inline rig.
+    /// Sockets of the body this piece of armor pushes out; empty for nearly all other models.
+    std::vector<castlemist::model::BoneOffset> boneOffsets;
     float headSize = 1.0f;            ///< What a body type made the head's bones grow by (ripper/physique.h).
     int skeletonVersion = -1;         ///< `ModelFileSkeleton` chunk version (-1 = none).
     std::string skeletonType;         ///< Resolved `ModelSkeletonDataV*` template key.
     uint32_t externalSkeletonRef = 0; ///< fileId of a referenced external rig (0 = inline/none).
+    castlemist::extract::RigProps rigProps;   ///< how the rig is moved: its feet, its leg chains.
     /// @}
 
     /// @name Animation banks
@@ -867,9 +926,17 @@ struct ModelPreview {
     ///        speed the clip was authored at (GW2 units per second; 0 = in place).
     ///        The client plays a locomotion clip at movement speed / this.
     std::vector<float> animClipMoveSpeed;
+    /// @brief When a foot touches the ground, by the token64 of the clip, in seconds: the marks of its file
+    ///        (gw2model AnimClip::marks). Not parallel to @ref animClips; a clip without marks is not in it.
+    std::unordered_map<uint64_t, std::vector<float>> clipFootDowns;
     /// @brief Parallel to @ref animClips: each clip's bone visibility tracks (bone token64, the
     ///        clip times in seconds the bone's visibility toggles at; gw2model AnimClip::visTracks).
     std::vector<std::vector<std::pair<uint64_t, std::vector<float>>>> animClipVis;
+    /// @brief Parallel to @ref animClips: the aim setting each clip asks for (token64; 0 = none).
+    std::vector<uint64_t> animClipAims;
+    /// @brief The game's aim settings, one copy for all models (extract/aim_ik.h). Null when the
+    ///        rig has no eyes to aim with, or the archive no settings.
+    std::shared_ptr<const castlemist::extract::AimIkDoc> aimSettings;
     /// @brief Parallel to @ref animClips: the material constants each clip animates
     ///        (gw2model AnimClip::matConstAnims, with their granny vector tracks).
     std::vector<std::vector<ModelMatConstAnimCPU>> animClipConsts;
@@ -901,6 +968,10 @@ struct ModelPreview {
     std::vector<EffectWindCPU> effectWinds;      ///< Effect winds (`windData.effectWind`).
     /// @brief Parallel to @ref animClips: each clip's effect tracks (gw2model AnimClip::effectTracks).
     std::vector<std::vector<EffectTrackCPU>> animClipEffectTracks;
+
+    /// @brief What of a dressed character's armor lives: bones that move by themselves, effects, glow
+    ///        (extract/worn_live.h). Only a character built for a view has it (AssemblyOptions::live).
+    std::shared_ptr<const castlemist::extract::WornLive> live;
 
     /// @brief True when the model carries any baked particle or light effect.
     bool hasEffects() const { return !clouds.empty() || !effectLights.empty() || !streaks.empty(); }

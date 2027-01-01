@@ -4,6 +4,10 @@
 #include <cstdlib>
 #include <cstdio>
 #include "internal.h"
+#include "castlemist/extract/material_edit.h"
+#include "castlemist/extract/aim_ik.h"
+#include "castlemist/extract/clip_shapes.h"
+#include "castlemist/extract/billboard_pose.h"
 #include "castlemist/extract/skeleton_nodes.h"
 #include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
@@ -11,6 +15,7 @@
 #include "castlemist/extract/material_tint.h"
 #include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/see_through.h"
 #include "castlemist/extract/shader_recipe.h"
 
@@ -147,6 +152,11 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
             }
             tracks.push_back(std::move(k));
         }
+        if (clip.duration > 0.0f && !out.clipFootDowns.contains(c.token)) {
+            static const uint64_t left = castlemist::model::tokenizeBoneName("lfootdown"), right = castlemist::model::tokenizeBoneName("rfootdown");
+            for (const auto& mark : c.marks)
+                if (mark.token == left || mark.token == right) out.clipFootDowns[c.token].push_back(mark.at * clip.duration);
+        }
         out.animClips.push_back(std::move(clip));
         out.animClipBank.push_back(c.bankFileId);
         out.animClipTokens.push_back(c.token);
@@ -154,6 +164,7 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
         std::vector<std::pair<uint64_t, std::vector<float>>> vis;
         for (const auto& t : c.visTracks) vis.emplace_back(t.bone, t.keys);
         out.animClipVis.push_back(std::move(vis));
+        out.animClipAims.push_back(c.aimPreset);
         out.animClipConsts.push_back(std::move(consts));
         out.animClipEffectTracks.push_back(std::move(tracks));
         out.animClipUvs.push_back(std::move(uvs));
@@ -166,16 +177,13 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
 
 std::vector<MorphTargetCPU> game_blend_shapes(const castlemist::model::Mesh& mesh) {
     std::vector<MorphTargetCPU> out;
-    std::map<std::string, int> uses;
     const size_t n = mesh.vertices.size();
-    for (const auto& t : mesh.morphTargets) {
+    const std::vector<std::string> names = shape_names(mesh);
+    for (size_t k = 0; k < mesh.morphTargets.size(); ++k) {
+        const auto& t = mesh.morphTargets[k];
         MorphTargetCPU m;
         m.token = t.token;
-        m.name = t.name.empty() ? castlemist::model::labelName64(t.token) : t.name;
-        if (m.name.empty()) m.name = "shape";
-        // The stored name keeps twelve letters and no lone digit, so two shapes of a mesh can
-        // read the same ("blow1", "blow2"); Blender and Unity want them apart.
-        if (const int k = ++uses[m.name]; k > 1) m.name += " " + std::to_string(k);
+        m.name = names[k];
         m.delta.assign(n * 3, 0.0f);
         for (const auto& v : t.positions) {
             if (v.index >= n || (v.v[0] == 0 && v.v[1] == 0 && v.v[2] == 0)) continue;
@@ -212,6 +220,8 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
     out->lodOverride[1] = model.lodOverride[1];
     out->soundScript = model.soundScript;
     out->hasLodOverride = model.hasLodOverride;
+    out->rigProps = castlemist::extract::read_rig_props(modl_bytes);
+    out->boneOffsets = model.boneOffsets;
 
     // Resolve an external skeleton reference up front, before the mesh loop, so
     // BOTH the vertex skin bindings and the joint list bind to the right rig. A
@@ -230,6 +240,8 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                 extRig = castlemist::model::Extractor(rigBytes, tpl).extract();
                 if (!extRig.skeleton.bones.empty()) {
                     skel = &extRig.skeleton;
+                    if (!out->rigProps.found) out->rigProps = castlemist::extract::read_rig_props(rigBytes);
+                    castlemist::model::applySpringOverrides(extRig.skeleton, model.skeleton.springOverrides);
                     std::unordered_map<uint64_t, int> tokMap;
                     for (size_t i = 0; i < extRig.skeleton.bones.size(); ++i)
                         tokMap[castlemist::model::tokenizeBoneName(extRig.skeleton.bones[i].name)] = (int)i;
@@ -252,6 +264,9 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         } catch (const std::exception&) { /* leave unresolved; info panel still shows the ref */ }
     }
 
+    const auto decode = [&](uint32_t file, ModelTextureCPU& tex) {
+        return opts.reducedTextures ? decode_texture_by_fileid_res(dat, file, tex, false) : decode_texture_by_fileid(dat, file, tex);
+    };
     // The textures the materials name, decoded ahead on several threads (opts.parallel). They
     // still join out->textures in the order the materials ask for them.
     struct Ahead { bool done = false, ok = false; ModelTextureCPU tex; };
@@ -265,7 +280,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         parallel_for(todo.size(), [&](size_t i) {
             Ahead& a = *todo[i].second;
             try {
-                a.ok = decode_texture_by_fileid(dat, todo[i].first, a.tex);
+                a.ok = decode(todo[i].first, a.tex);
                 a.done = true;
             } catch (const std::exception&) {}   // not done: read again below, where it may throw
         });
@@ -283,7 +298,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             got = ahead->second.ok;
             tex = std::move(ahead->second.tex);
         } else {
-            got = opts.decodeTextures ? decode_texture_by_fileid(dat, fileId, tex)
+            got = opts.decodeTextures ? decode(fileId, tex)
                                       : peek_texture_by_fileid(dat, fileId, tex);
         }
         if (got) {
@@ -338,6 +353,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         for (const auto& t : m.textures) {
             slots.push_back({t.fileId, castlemist::model::detokenizeName64(t.token), t.uvIndex, t.uvAnimId});
             if (t.blitId && t.fileId) mat.blitSlots.push_back({t.fileId, castlemist::model::detokenizeName64(t.blitId)});
+            if (slots.back().role.starts_with("emblem")) mat.emblemUv = static_cast<int8_t>(t.uvIndex);
             if (t.fileId != 0) continue;
             if (slots.back().role == "diffuse") mat.atlasDiffuseUv = static_cast<int8_t>(t.uvIndex);
             else if (slots.back().role == "normal") mat.atlasNormalUv = static_cast<int8_t>(t.uvIndex);
@@ -461,6 +477,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                 mat.modelColor = w.modelColor;
                 mat.modelColorAll = w.modelColorAll;
                 mat.neverCut = w.neverCut;
+                mat.plant = w.plant;
             }
         }
         if (gm.ok) {
@@ -503,11 +520,13 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             mat.hasRenderState = true;
             mat.shaderDiscards = gm.prepassTextureCutout || gm.colourDiscard;
             mat.colourTimesTwo = gm.colourTimesTwo;
+            mat.softFade = gm.softFade;
             for (const auto* u : {&gm.vsUniforms, &gm.psUniforms})
                 mat.modelColor = mat.modelColor || std::any_of(u->begin(), u->end(), [](const GameShaderUniform& x) { return x.name == "ModelColor"; });
             mat.modelColorAll = gm.modelColorAll;
             mat.recipe = gm.recipe;
             mat.sceneDistortion = gm.recipe && castlemist::extract::samples_scene(*gm.recipe);
+            mat.plant = castlemist::extract::plant_kind(gm.vsDXBC, gm.vsUniforms);
             mat.passFlags = gm.shaderPassFlags;
             // The real shader's own bgfx blend word is authoritative: nonzero =>
             // the material is genuinely drawn blended (glow / glass / foliage);
@@ -520,6 +539,10 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             if (castlemist::extract::is_see_through(gm)) mat.seeThrough = std::make_shared<const GameMaterial>(gm);
         }
 
+        if (mat.plant)
+            for (const auto& [name, value] : mat.namedConstantVectors)
+                if (name == "grvegp") std::copy_n(std::begin(value), 4, mat.plantSway);
+
         // The material's one constant can be its flat colour or its fade (material_tint.h). Only by
         // name: any single constant used to count, so `diffade` (1,0,0,0), an opacity, made a
         // ring red with alpha 0, and `speccp`, a specular power, a solid half as bright with
@@ -529,6 +552,8 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                                                                    m.constants[0].value, mat.recipe.get(), mat.isEffect);
             std::copy_n(t.begin(), 4, mat.tint);
         }
+        mat.paintsNothing = gm.paintsNothing;
+        if (mat.paintsNothing) mat.tint[3] = 0.0f;   // or an export shows the hull
 
         // Which UV channel each of this material's real textures samples (see
         // ModelMaterialCPU::diffuseUv's doc comment) -- read straight off the
@@ -594,6 +619,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         mesh.meshLabel = src.meshLabel;
         mesh.visBone = src.visBone;
         mesh.sourceIndex = src.sourceIndex;
+        static_assert(castlemist::model::kFarCopyByName == castlemist::extract::kMeshFlagLodByName);
         mesh.meshFlags = src.flags;
         mesh.fvf = src.fvf;
         mesh.vertexCount = src.vertexCount;
@@ -640,6 +666,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             hi[0] = std::max(hi[0], v.px); hi[1] = std::max(hi[1], v.py); hi[2] = std::max(hi[2], v.pz);
         }
         if (opts.blendShapes) mesh.morphs = game_blend_shapes(src);
+        if (opts.clipShapes) mesh.fileShapes = file_shapes(src);
         mesh.indices = src.indices;
         mesh.lodIndices = src.lods;   // extra LOD index buffers (same verts)
         out->totalVerts += static_cast<uint32_t>(mesh.vertices.size());
@@ -699,6 +726,8 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         for (int k = 0; k < 4; ++k) j.localQuat[k] = b.localQuat[k];
         for (int k = 0; k < 9; ++k) j.localScale[k] = b.scaleShear[k];
         for (int k = 0; k < 16; ++k) j.invWorld[k] = b.invWorld[k];
+        j.billboard = castlemist::extract::billboard_kind(b.flags);
+        j.spring = b.spring;
         out->joints.push_back(std::move(j));
     }
     out->hasAnimation = model.anim.present;
@@ -734,6 +763,9 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
     } else {
         append_decoded_clips(model.anim.clips, *out);
     }
+    for (const castlemist::model::AnimClip& c : model.anim.clips)
+        if (c.legChains >= 0) out->rigProps.clip_chains[c.token] = c.legChains != 0;
+    if (opts.aimSettings) read_aim_settings(*out, dat);
 
     // Particle clouds + effect lights. Resolve each bone token64 to a joint index
     // via the same name->token hash the skeleton uses, so emitters/lights attach
@@ -830,6 +862,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                 lb.texOffset = b.texOffset; lb.texScale = b.texScale; lb.texSpeed = b.texSpeed;
                 lb.variance = b.variance; lb.noise = b.noise; lb.numSegments = b.numSegments; lb.type = b.type;
                 lb.boneJoint = resolveBone(b.bone ? b.bone : sys.bone);
+                lb.system = sys.bone;
                 lb.flags = b.flags; lb.colorPeriod = b.colorPeriod; copy2(b.colorFalloff, lb.colorFalloff);
                 lb.fps = b.fps; lb.frequency = b.frequency; lb.probability = b.probability;
                 lb.groupMin = b.groupMin; lb.groupMax = b.groupMax;
@@ -848,6 +881,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                     const auto& n = fx.lightningNodes[ni];
                     LightningNodeCPU d;
                     d.joint = resolveBone(n.bone);
+                    d.bone = n.bone;
                     d.flags = n.flags; d.probability = n.probability; copy2(n.radius, d.radius);
                     d.shape = n.shape; d.updatePos = n.updatePos;
                     for (uint16_t ci : n.children)
@@ -903,6 +937,34 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             at.push_back(b.worldPos);
         }
         rig_frame(kinds, at, out->center, out->radius);
+    }
+    if (want_game) {   // the materials that sprites and ribbons are drawn with
+        const auto mean = [&](int texture) {
+            if (texture < 0 || size_t(texture) >= out->textures.size()) return castlemist::extract::PictureMean{};
+            const ModelTextureCPU& t = out->textures[size_t(texture)];
+            CappedTexture small;
+            if (t.rgba.size() < 4 && decode_texture_capped(dat, t.fileId, 32, small) && !small.mips.empty())
+                return castlemist::extract::picture_mean(small.mips[0]);
+            return castlemist::extract::picture_mean(t.rgba);
+        };
+        const auto read = [&](uint32_t i) {
+            if (i >= out->materials.size() || i >= out->gameMaterials.size()) return;
+            ModelMaterialCPU& m = out->materials[i];
+            if (m.spriteLaw.known || m.sceneDistortion) return;
+            m.spriteLaw = castlemist::extract::read_sprite_law(out->gameMaterials[i], m.diffuseTex, mean);
+            if (m.spriteLaw.picture >= 0 && std::ranges::none_of(out->meshes, [&](const ModelMeshCPU& mesh) { return mesh.materialIndex == i; })) m.diffuseTex = m.spriteLaw.picture;
+            if (castlemist::extract::SpriteLaw& law = m.spriteLaw; law.weak_colour || law.weak_solid)   // at rest many are at 0: as strong as a clip makes it
+                for (size_t c = 0; c < out->animClipConsts.size() && c < out->animClips.size(); ++c)
+                    if (const auto* moves = castlemist::extract::clip_constant(out->animClipConsts[c], m.materialId, "diffade"))
+                        for (int step = 0; step <= 16; ++step) {
+                            float v[4];
+                            castlemist::extract::sample_clip_track(moves->hasTrack, moves->curve, moves->initial, out->animClips[c].duration * float(step) / 16, v);
+                            if (std::isfinite(v[0])) law.weak = std::max(law.weak, v[0]);
+                        }
+        };
+        for (const auto& c : out->clouds) read(c.materialIndex);
+        for (const auto& c : out->lightning) read(c.materialIndex);
+        for (const auto& c : out->streaks) read(c.materialIndex);
     }
     if (want_game && opts.decodeTextures && opts.bakeSurfaces) castlemist::extract::bake_surfaces(*out, nullptr, nullptr, opts.stop);   // not what reads the armor atlas yet
     return out;
@@ -985,11 +1047,10 @@ void read_sound_groups(ModelPreview& out, Gw2Dat& dat, const nlohmann::json& tpl
 
 // Convenience overload for the single-model preview path, which (by design,
 // see decompress_raw_entry) has no shared Gw2Dat to reuse -- it opens its own
-// short-lived one. Fine when called once; NEVER call this in a loop over many
-// models (that's exactly the per-model MFT re-parse this file used to do).
+// short-lived one. Not for a loop over many models: that one opens it once.
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes, const std::string& dat_path,
                                                    const nlohmann::json& tpl, bool want_game,
-                                                   const std::function<bool()>& stop) {
+                                                   const std::function<bool()>& stop, uint64_t materials) {
     Gw2Dat dat;
     try {
         load_dat_file(dat, dat_path);
@@ -1001,9 +1062,12 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
     ModelLoadOptions opts;
     opts.wantGame = want_game;
     opts.blendShapes = true;
+    opts.clipShapes = true;
     opts.clothMeshes = true;
+    opts.aimSettings = true;
     opts.parallel = true;
     opts.stop = stop;
+    opts.permutation = materials;
     auto out = build_model_preview(modl_bytes, dat, tpl, opts);
     if (out) read_sound_groups(*out, dat, tpl);
     return out;
@@ -1020,6 +1084,7 @@ std::shared_ptr<ModelPreview> build_anim_entry_preview(const std::vector<uint8_t
     ModelLoadOptions opts;
     opts.resolveAnimImports = !animation_entries_light();
     opts.clothMeshes = true;
+    opts.aimSettings = true;
     opts.parallel = true;
     auto out = build_model_preview(modl_bytes, dat, tpl, opts);
     if (out) read_sound_groups(*out, dat, tpl);
@@ -1074,6 +1139,8 @@ MaterialBlendWords::Word MaterialBlendWords::get(Gw2Dat& dat, uint32_t amatFile,
                         const std::vector<uint8_t>& x = set.shaders[static_cast<size_t>(i)].dxbc;
                         word.modelColor = word.modelColor || std::search(x.begin(), x.end(), kName.begin(), kName.end()) != x.end();
                     }
+                if (set.vsIndex >= 0 && static_cast<size_t>(set.vsIndex) < set.shaders.size())
+                    word.plant = castlemist::extract::plant_kind(set.shaders[static_cast<size_t>(set.vsIndex)].dxbc);
                 word.layers = std::make_shared<const castlemist::extract::ColorLayerRules>(
                     castlemist::extract::find_color_layers(set, set.psIndex));
                 word.modelColorAll = word.modelColor && castlemist::extract::placement_colours_all(set, set.vsIndex, set.psIndex);

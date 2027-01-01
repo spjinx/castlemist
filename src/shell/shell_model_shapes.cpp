@@ -5,6 +5,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_catalog.h"
 
@@ -18,7 +19,7 @@ namespace {
 
 constexpr size_t kFirstShapes = 12;   // the panel stays short; a face has some 30
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 } // namespace
 
@@ -63,8 +64,9 @@ void ModelShapesPanel::push() {
         const cm::BlendShape& s = shapes_[i];
         ModelShapeItem it{};
         it.name = ss(s.name);
-        it.detail = ss(cm::blend_shape_reach(s));
-        it.percent = static_cast<int>(std::lround(s.weight * 100.0f));
+        const int percent = static_cast<int>(std::lround(s.weight * 100.0f));
+        it.percent = std::clamp(percent, 0, 100);
+        it.detail = ss(cm::blend_shape_reach(s) + (percent == it.percent ? "" : " \xC2\xB7 the clip sets " + std::to_string(percent) + "%"));
         items.push_back(std::move(it));
     }
     if (items.size() == rows_->row_count()) {
@@ -76,11 +78,11 @@ void ModelShapesPanel::push() {
     v.set_title(ss(shapes_.empty() ? std::string()
                                    : cm::format_count(shapes_.size()) + (shapes_.size() == 1 ? " shape" : " shapes") +
                                          " in the file. " +
-                                         (can_move_ ? "Move a slider to try one. Exports stay at 0."
+                                         (can_move_ ? "Clips can move them. One you set yourself stays put until you reset. Exports stay at 0."
                                                     : "Game 1:1 cannot move them: pick another display mode.")));
     v.set_more(ss(listed < shapes_.size() ? "Show all " + cm::format_count(shapes_.size()) + " shapes" : std::string()));
     v.set_can_move(can_move_);
-    v.set_any_moved(std::any_of(shapes_.begin(), shapes_.end(), [](const auto& s) { return s.weight > 0; }));
+    v.set_any_moved(std::any_of(shapes_.begin(), shapes_.end(), [](const auto& s) { return s.held; }));
 }
 
 } // namespace castlemist::shell

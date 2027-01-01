@@ -1,0 +1,11 @@
+{
+  "addon": 1,
+  "name": "Byte picture",
+  "version": "1.0",
+  "author": "Castlemist",
+  "about": "Draws a file as a picture, one dot for each byte, so you see where it holds text, numbers or packed data. An example for people who write add-ons.",
+  "for": ["*"],
+  "with": "python",
+  "run": "byte_picture.py",
+  "seconds": 20
+}

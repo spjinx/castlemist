@@ -442,7 +442,7 @@ std::vector<CineRecordRow> cine_light_swatches(const ex::CinematicGroupView& g) 
             rgb = (rgb << 8) | static_cast<uint32_t>(std::lround(k.value));
             values += fmt("  %.9g", k.value);
         }
-        rows.push_back({fmt("Light colour at %.9g s", curves->front()[i].time), values,
+        rows.push_back({fmt("Light color at %.9g s", curves->front()[i].time), values,
                         "Tracks 9, 8 and 7", 0xFF000000u | rgb});
     }
     return rows;

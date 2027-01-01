@@ -1,0 +1,22 @@
+// The new-version line and the Settings card alone in a window, for
+// tests/test_shell_ui_new_version.cpp.
+import { NewVersion, NewVersionLine, SettingsCard } from "../../src/shell/ui/new_version.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { NewVersion } from "../../src/shell/ui/new_version.slint";
+export { Wiki } from "../../src/shell/ui/wiki.slint";
+
+export component NewVersionWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in property <bool> short;
+    out property <length> line-width: line.preferred-width;
+    if NewVersion.version != "" : HorizontalLayout {
+        x: 0px; y: 0px;
+        width: line.preferred-width;
+        height: 28px;
+        NewVersionLine { short: root.short; }
+    }
+    line := NewVersionLine { visible: false; y: 300px; height: 28px; short: root.short; }
+    callback closed();
+    if NewVersion.settings-open : SettingsCard { x: 0px; y: 40px; closed => { root.closed(); } }
+}

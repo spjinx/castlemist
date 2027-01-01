@@ -4,10 +4,12 @@
 /// The same steps as `gw2dat_cli npc-folder` (tools/gw2dat_cli/main.cpp), so the app's
 /// "Export to Unity project" and the command line give Unity the same folder.
 
+#include "castlemist/core/long_path.h"
 #include "castlemist/npc/unity_folder.h"
 
 #include "castlemist/npc/export.h"
 
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/world_export.h"
@@ -33,7 +35,7 @@ std::string utf8(const std::filesystem::path& p) {
 UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, size_t look,
                                           const std::filesystem::path& folder, bool fbx, const std::string& blender,
                                           const std::atomic<bool>* cancel, bool whole_body,
-                                          core::JobProgress* progress) {
+                                          core::JobProgress* progress, bool keep_far_copies) {
     namespace fs = std::filesystem;
     namespace eg = castlemist::exportgltf;
     UnityFolderResult r;
@@ -49,11 +51,12 @@ UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, 
             r.error = "This NPC has no body to export.";
             return r;
         }
+        if (!keep_far_copies) r.farCopies = eg::leave_out_far_copies(*nm.model).meshes;
         // A dressed body has no model fileId: as npc-folder, a key past every fileId names it.
         const uint32_t key = record.model ? record.model : 0x80000000u + record.id;
         r.stem = record.model ? std::to_string(record.model) : "npc" + std::to_string(record.id);
         std::error_code ec;
-        fs::create_directories(folder, ec);
+        core::make_dirs(folder, ec);
         eg::VrchatFolderOptions vo;
         vo.gltf.rootMatrix = eg::map_to_gltf_root(1.0);
         vo.gltf.uv1CopyToUv4 = true;
@@ -76,6 +79,7 @@ UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, 
             const std::string meshUtf8 = utf8(mesh);
             if (std::find(glbs.begin(), glbs.end(), meshUtf8) != glbs.end()) continue;   // two emitters, one mesh
             if (auto mm = load_model_by_fileid(dat, em.meshFileId)) {
+                if (!keep_far_copies) r.farCopies += eg::leave_out_far_copies(*mm).meshes;
                 const eg::GltfExportResult er = eg::export_model_gltf(*mm, meshUtf8, {.rootRotation = eg::kHangingRoot});
                 r.missingTextures.insert(r.missingTextures.end(), er.missingTextures.begin(), er.missingTextures.end());
                 if (er.ok) glbs.push_back(meshUtf8);
@@ -106,7 +110,7 @@ castlemist::exportgltf::UnityExportSummary export_npc_unity(Gw2Dat& dat, const N
                                                             const std::string& blender,
                                                             const std::atomic<bool>* cancel,
                                                             UnityFolderResult* detail, bool whole_body,
-                                                            core::JobProgress* progress) {
+                                                            core::JobProgress* progress, bool keep_far_copies) {
     namespace eg = castlemist::exportgltf;
     eg::UnityExportSummary s = ripper::unity_summary_of(t);
     const eg::UnityClaim claim = eg::claim_unity_target(t);
@@ -114,13 +118,15 @@ castlemist::exportgltf::UnityExportSummary export_npc_unity(Gw2Dat& dat, const N
         s.error = claim.why;
         return s;
     }
-    UnityFolderResult r = export_npc_unity_folder(dat, record, look, claim.writeTo, fbx, blender, cancel, whole_body, progress);
+    UnityFolderResult r = export_npc_unity_folder(dat, record, look, claim.writeTo, fbx, blender, cancel, whole_body, progress,
+                                                  keep_far_copies);
     s.ok = r.ok;
     s.error = r.error;
     ripper::unity_check_fbx(s, fbx, r.fbx, r.fbxLog);
     eg::unity_add_texture_issues(s, r.missingTextures);
     if (s.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
     else eg::abandon_unity_export(t, claim);
+    if (s.ok) eg::unity_add_note(s, eg::far_copies_note(r.farCopies));
     if (!s.ok && !r.fbx && fbx && r.ok) r.fbxLog = s.fbxWhy;
     r.folder = t.folder;
     // Blender's log names the staging folder, which is gone now: name the export folder instead.

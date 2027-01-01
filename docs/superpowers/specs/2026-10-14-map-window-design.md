@@ -9,6 +9,11 @@ status: active
 
 # Map Window — Design (sub-project 2 of the World Engine)
 
+> **Note, 2026-12-31.** This is an old plan, kept as it was written. It compares
+> with T3D (Tyria3D), which showed these formats first. Today's code follows the
+> game's own files and program, and the comparison is gone. The current rules:
+> [gw2-world-frame.md](../../research/gw2-world-frame.md).
+
 Date: 2026-10-14
 Status: written as a record (the user asked for sub-projects 2–4 to be built in
 order without sign-off gates; see the World Data Core spec's roadmap)

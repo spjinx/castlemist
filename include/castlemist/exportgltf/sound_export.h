@@ -7,6 +7,8 @@
 #pragma once
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/sound_code.h"
 #include "castlemist/native/gw2model.hpp"
 
 #include <nlohmann/json.hpp>
@@ -25,7 +27,7 @@ namespace castlemist::exportgltf {
 ///        random, envelope}, rolloff = attenuation volumeA's envelope or null, fades, ranges,
 ///        loop and playback modes as stored), `triggers[]` (id, name, clip = the model clip
 ///        whose token resolves to it (world::resolve_prop_clip) or null, markers {sound id,
-///        time, type}) and `handlers[]` (names; their bytecode is not decoded).
+///        time, type}) and `handlers[]` (names).
 ///
 ///        2026-12-22, added, nothing above changed:
 ///          - `more` on every sound: `channel` {priority, max, mode, fadeIn, fadeOut},
@@ -45,6 +47,17 @@ nlohmann::json sound_sidecar_json(const ModelPreview& model, const castlemist::m
                                   uint32_t scriptId, const std::map<uint32_t, std::string>& audioPaths,
                                   std::vector<std::string>* warnings = nullptr);
 
+/// The sounds each marker's cue starts through a handler, added to the sidecar @p j of the
+/// script (`triggers` in its order): a marker whose cue runs a handler, or is a sound of
+/// another script it uses, gets
+///   `plays` [{sound, name, script, time, volume, pitch}]: the sounds it starts for another
+///           character on plain ground (dirt), `time` with the marker's own added, `volume` in
+///           decibels and `pitch` in semitones on top of the sound's own. `script` is only
+///           there for a sound of another script. Empty: it starts nothing then.
+/// A marker that names a sound of the script itself has no such key; nothing else changes.
+void add_sound_plays(nlohmann::json& j, const castlemist::extract::SoundScriptView& script,
+                     const castlemist::extract::SoundRunSet& programs);
+
 /// The sidecar's `footsteps` block: the script's step sounds by ground, or null for a
 /// script with none (the sidecar then has no such key).
 ///   `grounds` [{word, name}]: the ground words with a step ("snd", "Sand"); `name` is
@@ -53,7 +66,7 @@ nlohmann::json sound_sidecar_json(const ModelPreview& model, const castlemist::m
 ///             sound of `sounds`; `who` is "own" (the player's own character), "others"
 ///             or ""; `part` is "f", "r" or "" as the name has it (front / rear: a guess);
 ///   `terrain` [{terrain, ground}]: the map terrain word that picks each ground, read
-///             from @p handlerCode (the handlers' byte code) by a fixed pattern. UNPROVEN.
+///             from @p handlerCode (the handlers' byte code).
 /// See castlemist/extract/audio_view.h (ScriptFootsteps).
 nlohmann::json sound_footsteps_json(const castlemist::model::SoundScript& script,
                                     const std::vector<std::vector<uint8_t>>& handlerCode);

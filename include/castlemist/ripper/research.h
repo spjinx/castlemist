@@ -77,7 +77,8 @@ nlohmann::json research_look_record(const character::CharacterLook& look, bool s
 ///    "loopReason" (no data, or the uses disagree: the reason names them);
 ///    "loopSource" says what a known value rests on;
 ///  - "ambiguous": the clip plays in more than one state, transition or part;
-///  - "uses": each use (stance, exact, role, name, loop or null).
+///  - "uses": each use (stance, exact, role, name, loop or null; "source": its "own" clip,
+///    the "game"'s stand-in or our "guess", null for an emote).
 /// `stances` = the letters the plans covered ("" = no plan; `unavailable` says why).
 nlohmann::json research_clip_playback(uint64_t token, const std::vector<AnimatorClipUse>& uses,
                                       const std::string& stances, const std::string& unavailable);

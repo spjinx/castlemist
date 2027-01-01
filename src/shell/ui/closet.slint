@@ -1,0 +1,331 @@
+// The Closet page of Character Creation: saved looks as pictures, and what differs between two.
+// src/shell/closet_panel.cpp fills the global and handles its callbacks. Only the pictures on show
+// exist: it fills `cells` whenever `first`, `shown` or the list changes.
+
+import { Theme } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { PButton, PField, PScroll } from "popup_widgets.slint";
+import { ChoiceButton } from "viewer.slint";
+
+export struct ClosetCell {
+    at: int,           // its place in the list
+    name: string,
+    detail: string,    // "Human Male"
+    when: string,
+    picture: image,
+    state: int,        // 0 being drawn, 1 there, 2 none
+}
+
+export struct ClosetLine {
+    what: string,
+    left: string,
+    right: string,     // both empty: it differs, and there is no name for how
+}
+
+export global Closet {
+    out property <length> picture-h: 168px;   // C++ makes the pictures as high; they are not as wide
+    in property <bool> live;               // there is a character to save
+    in property <[ClosetCell]> cells;
+    in property <int> count;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in property <string> note;             // a line over the list, "" for none
+    in-out property <string> query;
+    in-out property <int> naming;          // the name line: 0 not there, 1 for a new look, 2 for another name
+    in-out property <string> name;
+    // Two side by side.
+    in property <bool> comparing;
+    in property <string> left;
+    in property <string> right;
+    in property <[ClosetLine]> lines;
+    in property <string> lines-note;
+    // The pictures on show: from which, and how many.
+    in-out property <int> first;
+    in-out property <int> shown;
+    in-out property <int> to-top;          // raised to start the list over
+
+    callback save-asked();
+    callback name-given(string);
+    callback open-file();
+    callback searched(string);
+    callback picked(int);
+    callback cells-moved();
+    callback wear();
+    callback clothes();
+    callback compare();
+    callback rename-asked();
+    callback save-file();
+    callback delete-asked();
+    callback pick-left(length, length);
+    callback pick-right(length, length);
+    callback compare-done();
+}
+
+component Small inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+component Grid inherits Rectangle {
+    property <int> cols: max(1, floor((self.width - 12px) / 148px));
+    property <length> cell-w: (self.width - 12px) / self.cols;
+    property <length> pic-h: Closet.picture-h + 8px;
+    property <length> cell-h: self.pic-h + 48px;
+    property <length> scroll-y;            // <= 0; whole rows are shown from `top`
+    property <length> wheel;
+    property <int> total-rows: ceil(Closet.count / self.cols);
+    property <int> full-rows: max(1, floor(self.height / self.cell-h));
+    property <int> shown-rows: max(1, ceil(self.height / self.cell-h));
+    property <int> max-top: max(0, self.total-rows - self.full-rows);
+    property <int> top: clamp(round(-self.scroll-y / self.cell-h), 0, self.max-top);
+    property <int> first: self.top * self.cols;
+    property <int> shown: self.shown-rows * self.cols;
+    property <int> restart: Closet.to-top;
+    property <int> under: !touch.has-hover || touch.mouse-x >= self.cols * self.cell-w ? -1
+        : (self.top + floor(touch.mouse-y / self.cell-h)) * self.cols + floor(touch.mouse-x / self.cell-w);
+    clip: true;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    init => { root.tell(); }
+    changed first => { root.tell(); }
+    changed shown => { root.tell(); }
+    changed restart => { root.scroll-to(0); }
+    function tell() {
+        Closet.first = root.first;
+        Closet.shown = root.shown;
+        Closet.cells-moved();
+    }
+    function scroll-to(row: int) { root.scroll-y = -clamp(row, 0, root.max-top) * root.cell-h; }
+    function move-to(at: int) {
+        if Closet.count == 0 { return; }
+        if floor(clamp(at, 0, Closet.count - 1) / root.cols) < root.top {
+            root.scroll-to(floor(clamp(at, 0, Closet.count - 1) / root.cols));
+        } else if floor(clamp(at, 0, Closet.count - 1) / root.cols) >= root.top + root.full-rows {
+            root.scroll-to(floor(clamp(at, 0, Closet.count - 1) / root.cols) - root.full-rows + 1);
+        }
+        Closet.picked(clamp(at, 0, Closet.count - 1));
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow { root.move-to(Closet.current - 1); return accept; }
+            if e.text == Key.RightArrow { root.move-to(Closet.current + 1); return accept; }
+            if e.text == Key.UpArrow { root.move-to(Closet.current - root.cols); return accept; }
+            if e.text == Key.DownArrow { root.move-to(Closet.current + root.cols); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(Closet.count - 1); return accept; }
+            if e.text == Key.Return && Closet.current >= 0 { Closet.wear(); return accept; }
+            if e.text == Key.Delete && Closet.current >= 0 { Closet.delete-asked(); return accept; }
+            return reject;
+        }
+    }
+
+    for c in Closet.cells : Rectangle {
+        x: mod(c.at, root.cols) * root.cell-w + 3px;
+        y: (floor(c.at / root.cols) - root.top) * root.cell-h + 3px;
+        width: root.cell-w - 4px;
+        height: root.cell-h - 4px;
+        border-radius: Theme.radius;
+        border-width: c.at == Closet.current ? 1px : 0px;
+        border-color: Theme.accent;
+        background: c.at == Closet.current ? Theme.selected : c.at == root.under ? Theme.hover : transparent;
+        accessible-role: list-item;
+        accessible-label: c.name + ", " + c.detail;
+        accessible-item-selected: c.at == Closet.current;
+        accessible-item-index: c.at;
+        accessible-action-default => { Closet.picked(c.at); }
+        if c.state == 1 : Image {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: Closet.picture-h;
+            source: c.picture;
+            image-fit: contain;
+        }
+        if c.state != 1 : Text {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: Closet.picture-h;
+            text: c.state == 0 ? "Drawing..." : "No picture";
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 6px;
+            y: root.pic-h;
+            width: parent.width - 12px;
+            height: 18px;
+            text: c.name;
+            color: Theme.text;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 6px;
+            y: root.pic-h + 18px;
+            width: parent.width - 12px;
+            height: 18px;
+            text: c.detail + (c.when == "" ? "" : " \u{00B7} " + c.when);
+            color: Theme.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        width: parent.width - 12px;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                keys.focus();
+                if root.under >= 0 && root.under < Closet.count { Closet.picked(root.under); }
+            }
+        }
+        double-clicked => {
+            if root.under >= 0 && root.under < Closet.count { Closet.wear(); }
+        }
+        scroll-event(e) => {
+            // A row a notch; a touchpad's small steps add up.
+            root.wheel += e.delta-y;
+            if abs(root.wheel / 1px) >= 50 {
+                root.scroll-to(root.top - round(root.wheel / 60px));
+                root.wheel = 0;
+            }
+            return accept;
+        }
+    }
+
+    if Closet.count == 0 : Text {
+        width: parent.width - 32px;
+        text: Closet.empty-text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> root.scroll-y;
+        content-height: root.total-rows * root.cell-h;
+        visible-height: root.full-rows * root.cell-h;
+    }
+}
+
+component Looks inherits VerticalLayout {
+    padding: 12px;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        PButton { text: "Save this look"; primary: Closet.naming != 1; enabled: Closet.live; clicked => { Closet.save-asked(); } }
+        PButton { text: "Open file..."; clicked => { Closet.open-file(); } }
+    }
+    if Closet.naming != 0 : HorizontalLayout {
+        spacing: 6px;
+        name-box := PField {
+            horizontal-stretch: 1;
+            text <=> Closet.name;
+            placeholder: "A name for this look";
+            accepted(t) => { Closet.name-given(t); }
+            init => { self.edit-all(); }
+        }
+        PButton { text: Closet.naming == 2 ? "Rename" : "Save"; primary: true; clicked => { Closet.name-given(Closet.name); } }
+        PButton { text: "Cancel"; clicked => { Closet.naming = 0; } }
+    }
+    SearchBox {
+        text <=> Closet.query;
+        placeholder: "Search by name, race or skin";
+        name: "Search the closet";
+        key(e) => {   // no redo of the window's while somebody types
+            if e.modifiers.control && e.modifiers.shift && (e.text == "Z" || e.text == "z") { return accept; }
+            return reject;
+        }
+        edited(t) => { Closet.searched(t); }
+    }
+    if Closet.note != "" : Small { text: Closet.note; }
+    Grid { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 6px;
+        PButton { horizontal-stretch: 1; text: "Wear"; primary: true; enabled: Closet.current >= 0; clicked => { Closet.wear(); } }
+        PButton { horizontal-stretch: 1; text: "Only the clothes"; enabled: Closet.current >= 0 && Closet.live; clicked => { Closet.clothes(); } }
+        PButton { horizontal-stretch: 1; text: "Compare"; enabled: Closet.current >= 0; clicked => { Closet.compare(); } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        PButton { horizontal-stretch: 1; text: "Rename"; enabled: Closet.current >= 0; clicked => { Closet.rename-asked(); } }
+        PButton { horizontal-stretch: 1; text: "Save to file..."; enabled: Closet.current >= 0; clicked => { Closet.save-file(); } }
+        PButton { horizontal-stretch: 1; text: "Delete"; enabled: Closet.current >= 0; clicked => { Closet.delete-asked(); } }
+    }
+}
+
+component Compare inherits VerticalLayout {
+    padding: 12px;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text { width: 40px; text: "Left"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        ChoiceButton { horizontal-stretch: 1; text: Closet.left; tip: "The look on the left"; open(x, y) => { Closet.pick-left(x, y); } }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { width: 40px; text: "Right"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        ChoiceButton { horizontal-stretch: 1; text: Closet.right; tip: "The look on the right"; open(x, y) => { Closet.pick-right(x, y); } }
+    }
+    Small { text: Closet.lines-note; }
+    PScroll {
+        vertical-stretch: 1;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: Theme.bg;
+        content-height: all.preferred-height;
+        all := VerticalLayout {
+            width: parent.width - 12px;
+            alignment: start;
+            for l in Closet.lines : VerticalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 3px;
+                Text { text: l.what + (l.left == "" && l.right == "" ? ": different" : ""); color: Theme.text; font-size: Theme.small; font-weight: 600; wrap: word-wrap; }
+                if l.left != "" || l.right != "" : HorizontalLayout {
+                    spacing: 8px;
+                    Small { width: (parent.width - 24px) / 2; text: l.left; }
+                    Small { width: (parent.width - 24px) / 2; text: l.right; }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        PButton { text: "Stop comparing"; primary: true; clicked => { Closet.compare-done(); } }
+    }
+}
+
+export component ClosetPage inherits Rectangle {
+    if !Closet.comparing : Looks { width: parent.width; height: parent.height; }
+    if Closet.comparing : Compare { width: parent.width; height: parent.height; }
+}
+
+// Over the two pictures: whose they are.
+export component ClosetNames inherits Rectangle {
+    background: Theme.panel;
+    HorizontalLayout {
+        for name in [Closet.left, Closet.right] : Text {
+            width: parent.width / 2;
+            text: name;
+            color: Theme.text;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

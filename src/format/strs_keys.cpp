@@ -105,6 +105,77 @@ std::wstring bitunpack(const uint8_t* pl, size_t n, uint16_t baseChar, uint8_t r
     return out;
 }
 
+// The record @p index of a strs blob.
+struct RecordAt {
+    uint16_t base = 0;
+    uint8_t bits = 0;
+    const uint8_t* payload = nullptr;
+    size_t size = 0;
+    bool plain() const { return base == 0 && bits == 16 && size % 2 == 0; }
+};
+bool find_record(const uint8_t* data, size_t size, uint32_t index, RecordAt& out) {
+    if (size < 4 || std::memcmp(data, "strs", 4) != 0) return false;
+    size_t off = 4;
+    for (uint32_t i = 0; off + 6 <= size; ++i) {
+        const uint16_t len = rd16(data + off);
+        if (len < 6 || off + len > size) return false;
+        if (i == index) {
+            out = {rd16(data + off + 2), data[off + 4], data + off + 6, size_t{len} - 6u};
+            return true;
+        }
+        off += len;
+    }
+    return false;
+}
+
+// Whether a key opens a record. Any key gives some text, so what comes out must look the way
+// the game packs one (measured 2026-12-30 on 2,500 texts with their key and 10,000 with a wrong
+// one: 2,493 and 39 pass). Its lowest letter is the record's base, its highest needs all the
+// bits, nothing but zeros is left at the end, and it has no sign a text does not have.
+bool key_opens(const RecordAt& r, uint64_t key) {
+    if (r.bits < 5 || r.bits > 16 || !r.size) return false;
+    std::vector<uint8_t> buf(r.payload, r.payload + r.size);
+    uint8_t key20[20];
+    expand_key(key, key20);
+    rc4(key20, buf);
+
+    std::vector<uint32_t> symbols;
+    uint32_t acc = 0;
+    int have = 0;
+    for (uint8_t b : buf) {
+        acc |= static_cast<uint32_t>(b) << have;
+        have += 8;
+        while (have >= r.bits) {
+            symbols.push_back(acc & ((1u << r.bits) - 1));
+            acc >>= r.bits;
+            have -= r.bits;
+        }
+    }
+    if (acc) return false;
+    if (!symbols.empty() && symbols.back() == 0) symbols.pop_back();
+    if (symbols.empty()) return false;
+    uint32_t low = 0xffffffff, high = 0;
+    size_t odd = 0;
+    wchar_t before = 0;
+    const auto upper = [](wchar_t c) { return c >= L'A' && c <= L'Z'; };
+    const auto lower = [](wchar_t c) { return c >= L'a' && c <= L'z'; };
+    const auto digit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+    for (uint32_t s : symbols) {
+        if (s == 0) return false;
+        high = s > high ? s : high;
+        if (s >= 0x20) low = s < low ? s : low;
+        const uint32_t c = s < 0x20 ? static_cast<uint32_t>(kSymTable[s - 1]) : s + r.base - 0x20;
+        if ((c < 0x20 && c != L'\n') || (c >= 0x7f && c < 0xa0) || (c >= 0xd800 && c < 0xf900) || c >= 0xfff0) return false;
+        const auto w = static_cast<wchar_t>(c);
+        // "aB", "a1", "1a": now and then in a name, all over in junk.
+        odd += (lower(before) && upper(w)) || (digit(before) && (lower(w) || upper(w))) || (digit(w) && (lower(before) || upper(before)));
+        before = w;
+    }
+    if (low != 0xffffffff && low != 0x20) return false;
+    if (high >> (r.bits - 1) == 0) return false;
+    return odd * 8 <= symbols.size();
+}
+
 // Parse "a,b" integer rows; skip blank / '#' / header. cb(col0,col1_str).
 template <class F>
 long parse_csv(const std::wstring& path, F&& cb) {
@@ -155,6 +226,22 @@ long load_keys(const std::wstring& path) {
     const long n = read_keys(path, *next);
     if (n >= 0) publish(std::move(next));
     return n;
+}
+
+PastedKey try_pasted_key(const uint8_t* data, size_t size, long long baseTextId, uint32_t index, uint64_t key) {
+    RecordAt r;
+    if (baseTextId < 0 || !find_record(data, size, index, r)) return PastedKey::NoText;
+    if (!r.size) return PastedKey::Blank;
+    if (r.plain()) return PastedKey::WasOpen;
+    const auto text = static_cast<uint32_t>(baseTextId + index);
+    std::lock_guard<std::mutex> loading(g_load_mutex);
+    const Snapshot now = snapshot();
+    if (const auto have = now->keys.find(text); have != now->keys.end() && key_opens(r, have->second)) return PastedKey::WasOpen;
+    if (!key || !key_opens(r, key)) return PastedKey::DoesNotOpen;
+    auto next = std::make_shared<Tables>(*now);
+    next->keys[text] = key;
+    publish(std::move(next));
+    return PastedKey::Opened;
 }
 
 long load_textbase(const std::wstring& path) {

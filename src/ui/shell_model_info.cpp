@@ -11,8 +11,13 @@
 #include <memory>
 #include <set>
 
+#include "castlemist/render/aim_view.h"
+#include "castlemist/render/ground_view.h"
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/render/photo.h"
+#include "castlemist/render/plant_view.h"
+#include "castlemist/render/spring_view.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
 
@@ -91,6 +96,9 @@ bool parts_have_own_slots() {
     return true;
 }
 
+constexpr const wchar_t* kSwingPref = L"ModelSwingingParts";
+constexpr const wchar_t* kWindPref = L"ModelPlantWind";
+
 void repaint_views() {
     if (!g_app) return;
     if (g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
@@ -106,14 +114,28 @@ std::vector<ModelPart> model_parts() {
     if (game && (!gv::has_model() || !parts_have_own_slots())) return {};
     std::vector<ModelPart> out;
     for (const ModelPart& p : named_parts(model)) {
-        const int state = game ? gv::part_state(r::part_slot(p.index)) : r::submesh_visible(p.index) ? r::part_shown(p.index) : -1;
+        const int state = game ? gv::part_state(r::part_slot(p.index)) : r::part_state(p.index);
         if (state < 0) continue;
         out.push_back(p);
         out.back().vertices = r::submesh_vertices(p.index, game ? 0 : r::submesh_lod(p.index));   // "Game 1:1" draws LOD 0
         out.back().shown = state == 1;
         out.back().picked = r::part_picked(p.index);
+        out.back().far_copy = r::part_far_copy(p.index);
+        if (out.back().far_copy) out.back().mesh = L"far copy";
     }
+    std::stable_partition(out.begin(), out.end(), [](const ModelPart& p) { return !p.far_copy; });
     return out;
+}
+
+std::string model_parts_title(const std::vector<ModelPart>& parts) {
+    if (parts.empty()) return {};
+    const auto far_ones = static_cast<size_t>(std::count_if(parts.begin(), parts.end(), [](const ModelPart& p) { return p.far_copy; }));
+    const bool beside = far_ones < parts.size();
+    const auto shown = static_cast<size_t>(
+        std::count_if(parts.begin(), parts.end(), [&](const ModelPart& p) { return p.shown && !(beside && p.far_copy); }));
+    std::string s = "Parts: " + format_count(shown) + " of " + format_count(beside ? parts.size() - far_ones : far_ones) + " shown";
+    if (beside && far_ones) s += ", " + format_count(far_ones) + (far_ones == 1 ? " far copy" : " far copies");
+    return s;
 }
 
 void show_model_part(int index, bool on) {
@@ -124,7 +146,9 @@ void show_model_part(int index, bool on) {
 }
 
 void hide_model_parts() {
-    for (const ModelPart& p : model_parts()) show_model_part(p.index, false);
+    // A far copy that is off anyway needs no choice: it would then be off at the far level too.
+    for (const ModelPart& p : model_parts())
+        if (p.shown || !p.far_copy) show_model_part(p.index, false);
 }
 
 void reset_model_parts() {
@@ -134,6 +158,8 @@ void reset_model_parts() {
 }
 
 void carry_parts_to_game_view() {
+    gv::release_shapes();
+    for (const castlemist::extract::HeldShape& s : r::model_look().shapes) gv::hold_shape(s.name, s.weight);
     gv::reset_parts();
     if (!parts_model() || !parts_have_own_slots()) return;
     for (int i = 0; i < r::submesh_count(); ++i)
@@ -159,7 +185,7 @@ std::vector<BlendShape>& listed_shapes(const std::shared_ptr<const ModelPreview>
             if (!t.moved) continue;   // one Castlemist made
             auto it = std::find_if(g_shapes.shapes.begin(), g_shapes.shapes.end(),
                                    [&](const BlendShape& s) { return s.name == t.name; });
-            if (it == g_shapes.shapes.end()) it = g_shapes.shapes.insert(it, BlendShape{t.name, 0, {}, 0});
+            if (it == g_shapes.shapes.end()) it = g_shapes.shapes.insert(it, BlendShape{t.name, 0, {}, 0, false});
             it->vertices += t.moved;
             it->meshes.push_back(static_cast<int>(i));
         }
@@ -184,7 +210,12 @@ void pose_mesh(const ModelPreview& model, size_t mesh, const std::vector<BlendSh
 
 std::vector<BlendShape> model_blend_shapes() {
     const std::shared_ptr<const ModelPreview> model = parts_model();
-    return model ? listed_shapes(model) : std::vector<BlendShape>();
+    if (!model) return {};
+    std::vector<BlendShape> out = listed_shapes(model);
+    const bool game = g_app->bgfx_view_active;
+    if (game ? gv::has_clip_shapes() : r::has_clip_shapes())   // the clip has its say in them
+        for (BlendShape& s : out) s.weight = game ? gv::shape_weight(s.name) : r::shape_weight(s.name);
+    return out;
 }
 
 std::string blend_shape_reach(const BlendShape& s) {
@@ -192,7 +223,7 @@ std::string blend_shape_reach(const BlendShape& s) {
            (s.meshes.size() == 1 ? "mesh " + std::to_string(s.meshes[0]) : format_count(s.meshes.size()) + " meshes");
 }
 
-bool blend_shapes_move() { return g_app && !g_app->bgfx_view_active; }
+bool blend_shapes_move() { return g_app && (!g_app->bgfx_view_active || gv::has_clip_shapes()); }
 
 void set_blend_shape(const std::string& name, float weight) {
     const std::shared_ptr<const ModelPreview> model = parts_model();
@@ -200,14 +231,25 @@ void set_blend_shape(const std::string& name, float weight) {
     std::vector<BlendShape>& shapes = listed_shapes(model);
     const auto it = std::find_if(shapes.begin(), shapes.end(), [&](const BlendShape& s) { return s.name == name; });
     weight = std::min(weight, 1.0f);
-    if (it == shapes.end() || it->weight == weight) return;
+    if (it == shapes.end() || (it->weight == weight && it->held)) return;
     it->weight = weight;
-    for (const int mesh : it->meshes) pose_mesh(*model, static_cast<size_t>(mesh), shapes);
+    it->held = true;
+    gv::hold_shape(name, weight);
+    if (r::has_clip_shapes()) r::hold_shape(name, weight);
+    else
+        for (const int mesh : it->meshes) pose_mesh(*model, static_cast<size_t>(mesh), shapes);
     repaint_views();
 }
 
 void reset_blend_shapes() {
-    for (const BlendShape& s : model_blend_shapes()) set_blend_shape(s.name, 0.0f);
+    const std::shared_ptr<const ModelPreview> model = parts_model();
+    if (!model) return;
+    for (const BlendShape& s : listed_shapes(model))
+        if (s.held && s.weight != 0) set_blend_shape(s.name, 0.0f);
+    for (BlendShape& s : listed_shapes(model)) s.held = false;
+    r::release_shapes();
+    gv::release_shapes();
+    repaint_views();
 }
 
 float model_speed() { return r::playback_speed(); }
@@ -216,6 +258,65 @@ void set_model_speed(float speed) {
     r::set_playback_speed(speed);
     gv::set_playback_speed(speed);
 }
+
+LookAtCamera look_at_camera() {
+    LookAtCamera l;
+    if (!g_app || !g_app->has_loaded_entry || r::scene_shown()) return l;
+    l.ok = r::can_look_at_camera();
+    l.on = l.ok && r::looks_at_camera();
+    if (!l.ok) l.note = r::has_skeleton() ? "The game has no look settings for this model's bones" : "This model has no bones to turn";
+    else if (l.on && !r::aim_setting()) l.note = "This clip keeps its own look";
+    return l;
+}
+
+void set_look_at_camera(bool on) {
+    r::set_look_at_camera(on);
+    gv::set_look_at_camera(on);
+    repaint_views();
+}
+
+GroundUnder ground_under() {
+    GroundUnder u;
+    if (!g_app || !g_app->has_loaded_entry || r::scene_shown()) return u;
+    u.ok = r::can_stand_on_ground();
+    u.ground = r::ground();
+    if (!u.ok) u.note = r::has_skeleton() ? "The game does not put this model's feet on the ground" : "This model has no bones to move";
+    return u;
+}
+
+void set_ground_under(const castlemist::extract::SlopedGround& ground) {
+    if (ground.on && !r::ground().on) {   // the grid shows it
+        r::set_show_grid(true);
+        SendMessageW(g_app->hwnd_gizmo_grid, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    r::set_ground(ground);
+    gv::set_ground(ground);
+    repaint_views();
+}
+
+SwingingParts swinging_parts() {
+    return {g_app && g_app->has_loaded_entry && !r::scene_shown() && r::has_springs(), r::springs_swing()};
+}
+
+void set_swinging_parts(bool on) {
+    r::set_springs_swing(on);
+    write_ui_pref_dword(kSwingPref, on);
+    repaint_views();
+}
+
+void restore_swinging_parts() { r::set_springs_swing(read_ui_pref_dword(kSwingPref).value_or(1) != 0); }
+
+PlantWind plant_wind() {
+    return {g_app && g_app->has_loaded_entry && !r::scene_shown() && (r::has_plants() || r::has_windy_effects()), r::plants_in_wind()};
+}
+
+void set_plant_wind(bool on) {
+    r::set_plants_in_wind(on);
+    write_ui_pref_dword(kWindPref, on);
+    repaint_views();
+}
+
+void restore_plant_wind() { r::set_plants_in_wind(read_ui_pref_dword(kWindPref).value_or(1) != 0); }
 
 std::string distance_label(float units) {
     if (!(units > 0)) return {};

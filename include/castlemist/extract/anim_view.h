@@ -18,18 +18,19 @@
 ///     clips that have any), and the tokens read as names in the bone-name packing:
 ///     bowdraw, bowrelease, lfootdown, lfootup, rfootdown, rfootup, blur,
 ///     illshatter. Shown as named triggers at their stored time (seconds).
-///   - `properties` ids read as names too (aimikpreset, animcustlod, torient, ...).
-///     The value's format per `type` is INFERRED from the data, not read from the
-///     client: 0 and 3 an integer, 1 a float in the low dword (torientfw =
-///     0x42a00000 = 80.0), 2 a token (aimikpreset = "idle", a name the anic file's
-///     cnfg chunk lists). What the client does with a property is UNPROVEN.
-///   - The anic `seqn` chunk keys trigger NUMBERS (0..13 seen) on a dword time and
-///     gives each step a dword duration. The unit reads as milliseconds: on the
-///     human female rig (file 29193) the default variant's step durations sum to
-///     the length of the clip named as the sequence for 264 of 487 sequences, to
-///     within 50 ms. The others differ, so a sequence's times are not clamped to
-///     the clip. What each trigger number and step flag means is UNPROVEN and
-///     shown as stored.
+///   - `properties` ids are names too, and the game's program lists them with what they
+///     do (feet reaching for the ground, tilting with it, the aiming setup: aimikpreset =
+///     "idle" is a name the anic file's cnfg chunk lists, docs/research/gw2-aim-ik.md). It also
+///     names the value types: 0 bool, 1 float, 2 token64, 3 int, 4 string.
+///     An id outside that list is marked unproven.
+///   - A `seqn` sequence is a skill's animation. Step durations and trigger times are
+///     milliseconds; while a step runs the clip plays at the step's speed, so an event's
+///     place on the clip is its time multiplied by the speeds up to it. On the human female
+///     rig (file 29193), of 1540 variants with a speed other than 1, that gives the
+///     clip's length for 772 and the plain time for 103. Step flags 16 and 32 start and end
+///     the part that repeats; trigger 0 ends the cast. The other step flags and trigger
+///     numbers are shown as stored, marked unproven.
+///     Evidence for all of it: docs/research/gw2-proofs-movement.md.
 ///   - Sounds come from the host model's AMSP sound script: a trigger key named as
 ///     the clip plays its markers' cues at their times (gw2model.hpp SoundScript).
 
@@ -47,7 +48,7 @@
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::extract {
 
@@ -130,12 +131,15 @@ struct AnimClipRequest {
     uint64_t token = 0;
     int ownIndex = -1;
     uint32_t bankFileId = 0;
+    bool parts = false;  ///< a name that plays three clips in a row (AnimCompound) loads them all
 };
 
 /// A clip ready to decode, with the events its bank entry keys.
 struct AnimClipLoad {
     castlemist::model::AnimClip clip;
     std::vector<AnimEvent> events;  ///< as AnimClipInfo::events, read from the bank that holds the clip
+    int part = -1;                  ///< of a clip in parts: 0 its start, 1 the loop, 2 the end
+    std::vector<AnimClipLoad> next; ///< the parts that play after this one, in order
 };
 
 /// @brief One clip of @p modl with its full curves: the bank entry, then
@@ -144,6 +148,17 @@ struct AnimClipLoad {
 std::optional<AnimClipLoad> fetch_anim_clip(const std::vector<uint8_t>& modl, const nlohmann::json& tpl,
                                             const AnimReadFile& read, const AnimClipRequest& what,
                                             std::string* error = nullptr);
+
+/// Many clips of one file, full curves (fetch_anim_clip for each, but every bank is read once).
+struct AnimClipBatch {
+    std::vector<castlemist::model::AnimClip> clips;   ///< the ones found, in the order asked for
+    std::vector<char> additive;                       ///< by clip: its bank says `isAdditive`
+    /// The names asked for that are three clips in a row; those clips are among `clips`.
+    std::vector<castlemist::model::AnimCompound> compounds;
+};
+/// @p stop is asked before each bank and clip; true ends it with what is there.
+AnimClipBatch fetch_anim_clips(const std::vector<uint8_t>& modl, const nlohmann::json& tpl, const AnimReadFile& read,
+                               const std::vector<uint64_t>& tokens, const std::function<bool()>& stop = {});
 
 /// @brief Reads files of @p dat by fileId (decompressed; empty when missing). The
 ///        reader keeps a reference to @p dat.
@@ -193,9 +208,22 @@ struct AnimGraphView {
 };
 AnimGraphView read_anim_graph(const std::vector<uint8_t>& anic, const nlohmann::json& tpl);
 
-/// @brief A sequence variant's steps, charge stages and triggers as events, times in
-///        seconds (the stored dwords read as milliseconds; see the file comment).
+/// @brief A sequence variant's steps, charge stages and triggers as events. The times are
+///        places on the clip, in seconds: the stored milliseconds, each multiplied by the
+///        speed the clip plays at then (see the file comment). The payload has the stored ones.
 std::vector<AnimEvent> sequence_events(const castlemist::model::AnimSequenceData& data);
+/// The same, on the file's own time: a step's milliseconds, not the clip's time.
+std::vector<AnimEvent> sequence_events_plain(const castlemist::model::AnimSequenceData& data);
+/// Where the clip is, in seconds, @p ms milliseconds after the variant starts.
+double sequence_clip_time(const castlemist::model::AnimSequenceData& data, double ms);
+/// What a step's flags say ("the repeat starts here", ...); empty for the ones not known.
+std::string sequence_flags_text(uint32_t flags);
+/// True when every flag set on a step is one sequence_flags_text() knows.
+bool sequence_flags_known(uint32_t flags);
+/// What a trigger number does ("the cast ends"); empty for the ones not known.
+std::string sequence_trigger_text(uint32_t number);
+/// What the game does with a clip property of this id; empty for one its list does not have.
+std::string clip_property_text(uint64_t id);
 /// The sum of the variant's step durations, in seconds.
 float sequence_length(const castlemist::model::AnimSequenceData& data);
 

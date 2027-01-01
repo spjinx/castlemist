@@ -43,7 +43,7 @@ const std::vector<ClassicControl> kClassic = {
     {CM_CTL(hwnd_submesh_combo), "submesh list (All submeshes)", C::Submesh, nullptr},
     {CM_CTL(hwnd_lod_combo), "LOD list", C::Lod, nullptr},
     {CM_CTL(hwnd_lod_side), "Side by side", C::LodSideBySide, nullptr},
-    {CM_CTL(hwnd_color_by), "colour-by list (Colour: shading, by submesh, material, UV island, normals)", C::ColorBy, nullptr},
+    {CM_CTL(hwnd_color_by), "color-by list (Color: shading, by submesh, material, UV island, normals)", C::ColorBy, nullptr},
     {CM_CTL(hwnd_alpha_cutoff), "alpha cutoff slider", C::AlphaCutoff, nullptr},
     {CM_CTL(hwnd_alpha_cutoff_reset), "Own cutoff", C::AlphaCutoffReset, nullptr},
     // Model: textures and materials
@@ -139,7 +139,7 @@ const Meta kMeta[kControlCount] = {
     {"Mute", ControlKind::Toggle},           {"Subtitles", ControlKind::Toggle},
     {"Audio track", ControlKind::Choice},    {"Clip", ControlKind::Choice},
     {"Position", ControlKind::Slider},       {"Volume", ControlKind::Slider},
-    {"Time", ControlKind::Label},            {"Colour by", ControlKind::Choice},
+    {"Time", ControlKind::Label},            {"Color by", ControlKind::Choice},
     {"Alpha cutoff", ControlKind::Slider},   {"Own value", ControlKind::Button},
     {"Light turn", ControlKind::Slider},     {"Light height", ControlKind::Slider},
     {"Reset light", ControlKind::Button},

@@ -6,9 +6,11 @@
 
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/world/decal_look.h"
+#include "castlemist/world/water_shape.h"
 #include "castlemist/world/zones.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <string>
 #include <vector>
@@ -74,6 +76,9 @@ struct TerrainMaterial {
     TerrainUvData uvData;                   ///< as stored
 };
 
+/// @brief "Not said": no row of MapExtras::surfaces' attributes.
+inline constexpr uint16_t kNoSurface = 0xFFFF;
+
 /// @brief One heightfield chunk (layout: docs/research/gw2-world-frame.md §3).
 struct TerrainChunk {
     int cx = 0, cy = 0;                     ///< cx counts east from the map's west edge, cy south from its north edge
@@ -91,6 +96,10 @@ struct TerrainChunk {
     /// surfaces, not holes. Kept per tile so every consumer asks terrain_tile_is_hole (terrain.h): the map
     /// window's draw and CollisionIndex, the exports and the manifest.
     std::vector<uint8_t> holes;
+    /// (samples-1)^2 tiles as `holes`: which of `surfaces` the tile is made of (0 to 3); empty = not read.
+    std::vector<uint8_t> tileCodes;
+    /// Rows of MapExtras::surfaces' attributes, one for each tile code; kNoSurface = none.
+    uint16_t surfaces[4] = {kNoSurface, kNoSurface, kNoSurface, kNoSurface};
 };
 
 /// @brief `trn.chunkArray[].chunkFlags` bits that remove a chunk in the client: 2 = not drawn, 4 = no terrain
@@ -129,6 +138,9 @@ struct PropModel {
     /// prp2 `permutation` (token64): the named set of the model's materials these placements
     /// use; 0 = its first set. The same file under two sets is two models.
     uint64_t permutation = 0;
+    /// What a homestead stand holds (world/homestead_lookup.h HomesteadPlan::stands, by index): built,
+    /// not a file of the archive (fileId 0). -1: a model file.
+    int32_t stand = -1;
 };
 
 /// @brief One shader value a placement sets for itself (prp2 `constants`).
@@ -152,50 +164,63 @@ struct PropInstance {
     uint32_t flags = 0;
     std::string group;                      ///< "propArray" | "propAnimArray" | "propMetaArray" | "propInstanceArray"
     uint64_t guid = 0;                      ///< prp2 `guid`, as stored (a propInstanceArray transform: its base record's)
+    uint64_t own = 0;                       ///< the placement's own number: `guid`, or a transform's entry of `origGuidArray`
     uint32_t blit[8] = {};                  ///< prp2 `blitTextures`, as stored (0 = no swap; MapProp::blit)
     uint32_t blitCount = 0;
     std::vector<PropConstant> constants;    ///< prp2 `constants`, stored order
+    uint32_t on = UINT32_MAX;               ///< what a stand holds: the stand's place in WorldScene::props
+    uint32_t sound = 0;                     ///< a decoration's sound script, 0 = none (homestead_lookup.h play_pieces)
 };
 
 /// @brief A collision mesh in local space.
-struct CollisionMesh { std::vector<float> verts; std::vector<uint32_t> indices; };
-
+struct CollisionMesh {
+    std::vector<float> verts;
+    std::vector<uint32_t> indices;
+    /// What each triangle is made of: an index into Extras::surfaces' attributes, kNoSurface = not said.
+    /// One entry stands for the whole hull; empty = none stored.
+    std::vector<uint16_t> surfaces;
+};
 /// @brief One placed collision mesh (docs/research/gw2-world-frame.md §7).
 struct CollisionInstance {
     uint32_t mesh = 0;                      ///< index into Collision::meshes (= havk collision index)
     float world[16] = {};                   ///< column-major, hull-local -> map space
     std::string group;                      ///< "obs" | "prop" | "zone"
     uint32_t placement = 0;                 ///< index of the placement in its group's havk model array
+    uint64_t token = 0;                     ///< "prop": the PropInstance::own of the prop it belongs to; 0 elsewhere
 };
 
 struct Collision { std::vector<CollisionMesh> meshes; std::vector<CollisionInstance> instances; };
 
-/// @brief A river's centreline (`rive` chunk), as stored.
+/// @brief A river's centreline (`rive` chunk), as stored. Its shape: water_shape.h.
 struct River {
     std::string name;                       ///< `name` as stored ("" where the version has none)
     std::vector<float> points;              ///< x,y,z triples, map space (up = -Z)
     uint64_t guid = 0;                      ///< WP07: `guid` as stored
-    /// WP07: the `properties` bag and each reach's, raw (hash keys not decoded; meaning UNPROVEN).
+    /// WP07: the `properties` bag and each reach's, raw (what the keys mean: gw2-proofs-maps.md §5).
     std::vector<castlemist::model::Extractor::MapRivers::Property> properties;
     std::vector<std::vector<castlemist::model::Extractor::MapRivers::Property>> reaches;
 };
 
 /// @brief The map's water as the dat describes it (docs/research/gw2-world-frame.md §6).
 struct Water {
-    /// `watr` V1 `waterPlaneZ` as stored, map-space z. A height only; no
-    /// chunk outlines the area it covers, and that the game draws its water
-    /// at this value is UNPROVEN (every test map stores 0, §6.2).
+    /// The map-wide water plane: `watr` V1 `waterPlaneZ`, map-space z, on when
+    /// waterFlags has bit 0; height 0 for a map with no `watr` chunk. It has no
+    /// outline: the ground hides it where it is dry (gw2-proofs-maps.md §1).
     bool hasPlane = false;
     float planeZ = 0;
-    uint32_t planeFlags = 0;                ///< `watr` V1 `waterFlags` as stored (meaning UNPROVEN)
+    uint32_t planeFlags = 0;                ///< `watr` V1 `waterFlags` as stored: 1 = plane, 2 = deep over cut ground
     /// `havk` `waterSurfaceZ` (collision versions 15+), map-space z.
     bool hasHavkSurfaceZ = false;
     float havkSurfaceZ = 0;
+    uint32_t havkFlags = 0;                 ///< `havk` `flags`; bit 0: the game has water everywhere below `havkSurfaceZ`
     std::vector<castlemist::model::Extractor::MapWaterSurface> surfaces;   ///< `watr` V1 `waterSurfaces`
     std::vector<River> rivers;
     castlemist::model::Extractor::MapShore shore;
-    /// WP07: `havk` waterVolumes, as stored (what they drive is UNPROVEN).
+    /// `havk` waterVolumes, as stored: pools, and with flag bit 0 dry rooms in the sea (gw2-day-night.md).
     std::vector<castlemist::model::Extractor::MapWaterVolume> volumes;
+    /// The rivers and the extra surfaces ready to draw, one for each entry above (build_water_shapes).
+    std::vector<RiverShape> riverShapes;
+    std::vector<WaterSurfaceShape> surfaceShapes;
 };
 
 struct Environment {
@@ -209,6 +234,8 @@ struct Environment {
     castlemist::model::Extractor::MapLayers layers;
     /// WP07: the `cube` chunk's cubemap samples and params, as stored.
     castlemist::model::Extractor::MapCubeMaps cubemaps;
+    /// The `shex` chunk's file: the map's baked sun shadow (format/map_shadow.h). 0: the map has none.
+    uint32_t shadowFile = 0;
 };
 
 /// @brief WP07: one packfile chunk and whether load_world reads it (the manifest's `chunks` block).
@@ -271,6 +298,13 @@ struct MapExtras {
 /// @brief Animated content.
 struct Motion { std::vector<uint32_t> animatedProps; };   ///< indices into props
 
+/// @brief The piece of the map a scene was cut down to (map_piece.h).
+struct MapPiece {
+    float rect[4] = {0, 0, 0, 0};           ///< x0, y0, x1, y1 in the map's own numbers
+    float shift[2] = {0, 0};                ///< the scene's x, y + this = the place in the map; 0 when nothing was moved
+    float mapBounds[4] = {0, 0, 0, 0}; bool hasMapBounds = false;   ///< the whole map's, in its own numbers
+};
+
 /// @brief Everything known about one map.
 struct WorldScene {
     uint32_t mapFileId = 0;
@@ -290,6 +324,7 @@ struct WorldScene {
     MapExtras extras;                       ///< WP13: dcal, msn, area, audi, surf and the env spawn lists
     MapDef mapDef;                          ///< WP13: the map content objects (filled by the CLI, not load_world)
     uint32_t audioSettingsScript = 0;       ///< WP13: the global audio settings AMSP (--audio-settings; 0 = no music)
+    std::optional<MapPiece> piece;          ///< set by cut_to_piece(): only this piece of the map is here
     std::vector<std::string> warnings;
 };
 

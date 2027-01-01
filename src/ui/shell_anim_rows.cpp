@@ -249,7 +249,7 @@ const char* anim_event_kind_label(ex::AnimEventKind kind) {
     return "Event";
 }
 
-AnimTimeline anim_timeline(const std::vector<ex::AnimEvent>& events, float duration) {
+AnimTimeline anim_timeline(const std::vector<ex::AnimEvent>& events, float duration, const char* what) {
     AnimTimeline out;
     const float d = duration > 1e-6f ? duration : 0.0f;
     for (const ex::AnimEvent& e : events) {
@@ -270,7 +270,7 @@ AnimTimeline anim_timeline(const std::vector<ex::AnimEvent>& events, float durat
         r.name = e.name;
         r.payload = e.payload;
         r.proven = e.proven;
-        if (m.outside) r.payload += r.payload.empty() ? "outside the clip" : "  (outside the clip)";
+        if (m.outside) r.payload += r.payload.empty() ? std::string("outside the ") + what : std::string("  (outside the ") + what + ")";
         if (!e.proven) r.payload += r.payload.empty() ? "UNPROVEN" : "  UNPROVEN";
         out.rows.push_back(std::move(r));
     }

@@ -96,7 +96,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         }
         if (m < 701.5)
         {
-            // 701: batch 44's / 45's old unlit shaders (no material constants; slot binding UNPROVEN, by order)
+            // 701: batch 44's / 45's old unlit shaders (no material constants; slots by order, the same colours as the game's)
             half4 T = CM_VdG(CM_FIRE_TEX(_MainTex, g0));
             if (_VdSub < 0.5)
             {
@@ -142,7 +142,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         }
         if (m < 703.5)
         {
-            // 703: B44-TRIPLANAR on GW2 world positions (object vs world UNPROVEN): _VdSub 1 = 959403 (1b85; SrcAlpha / InvSrcAlpha), 2 =
+            // 703: B44-TRIPLANAR (object position; world for sub 1 and sub 2's perturb): _VdSub 1 = 959403 (1b85; SrcAlpha / InvSrcAlpha), 2 =
             // 959652 (0567; opaque), 3 = 1126783 (6072; opaque), 4 = 3804165 (batch 49 0fc9, "TriRimDissolve", 6072's maths with
             // uniforms). t0 _MainTex, t1 _FrPerturb, t2 _MaskTex (the clip alpha), t3 _VdTex (6072 / 0fc9 colour)
             if (_VdSub > 1.5) clip(saturate(2 * CM_FIRE_TEX(_MaskTex, g0).a) - 0.5);
@@ -158,16 +158,18 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
             if (_VdSub < 2.5)
             {
                 float2 pt = R7TRI(_FrPerturb, Pw, 0.08, float2(0, 0.3 * t)).rg;
-                half3 C = R7TRIG(_MainTex, Pw, 0.03, 0.1 * pt + float2(0, -0.1 * t)).rgb;
+                half3 C = R7TRIG(_MainTex, CM_ObjG(i), 0.03, 0.1 * pt + float2(0, -0.1 * t)).rgb;
                 half rim = CM_Smooth01(saturate(1 - nv / max(pt.x, 1e-4)));
                 return R7Fog(i, half4(CM_VdL(C + rim * half3(0.427451, 0.282353, 0.462745)), 1), true);
             }
+            float3 Po = CM_ObjG(i);
             float sP = _VdSub < 3.5 ? 0.01 : 0.01 * _CxA.x, sH = _VdSub < 3.5 ? 0.05 : 0.01 * _CxA.w, sC = _VdSub < 3.5 ? 0.05 : 0.02 * _CxB.x;
             float vP = _VdSub < 3.5 ? -0.1 * t : t * _CxA.y;
-            float2 pt = R7TRI(_FrPerturb, Pw, sP, float2(0, vP)).rg * 2 - 1;
+            float2 pt = R7TRI(_FrPerturb, Po, sP, float2(0, vP)).rg * 2 - 1;
             pt += _VdSub < 3.5 ? float2(0, -0.1 * t) : float2(0, t * _CxA.z);
-            half h = R7TRI(_MainTex, Pw, sH, pt).r;
-            half3 C = R7TRIG(_VdTex, Pw, sC, _VdSub < 3.5 ? float2(0.02, 0.01) * t : t * _CxB.yz).rgb;
+            half h = R7TRI(_MainTex, Po, sH, pt).r;
+            tw = CM_TriW(CM_ToGW2(CM_ObjNormal(i, Nw)));   // the colour by the object normal
+            half3 C = R7TRIG(_VdTex, Po, sC, _VdSub < 3.5 ? float2(0.02, 0.01) * t : t * _CxB.yz).rgb;
             half s1 = CM_Smooth01(saturate((nv - 1.35) / min(h - 1.35, -1e-4)));
             half e = CM_Smooth01(saturate((nv - 1.5 * h) / (abs(0.2 - 1.5 * h) > 1e-4 ? 0.2 - 1.5 * h : 1e-4)));
             half3 rgb;
@@ -221,7 +223,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
             // 707: 1998487 "TriEdge" (batch 49 3125; One / InvSrcAlpha, fog to black) -- the TriFresnel extension (round r7 owns it): a world
             // triplanar perturb (t1, _FrPerturb .rg; GW2 units, scale 0.02 sclspd.y, v + t sclspd.w) offsets a triplanar colour (t0, _MainTex,
             // 0.02 sclspd.x, + (0.1 P.x, 0.1 P.y + t sclspd.z)); the edge e = 1 - smooth(sat((|N.V|^edgthik - 1) / (P.x - 1))) x the mask
-            // sat(2 t2.a) (_MaskTex) x a height fade above the model origin (fadeh; GW2 z down: height = -(z - modlpos.z), UNPROVEN sign) x
+            // sat(2 t2.a) (_MaskTex) x a height fade above the model origin (fadeh; GW2 z down: height = -(z - modlpos.z)) x
             // opacity x soft(depdist). rgb = sat(2 M k C color), a = sat(M k C.r).
             // _CxA sclspd, _CxB (edgthik, depdist, fadeh.x, fadeh.y), _CxC.y opacity, _SwColor color
             float2 P = R7TRI(_FrPerturb, Pw, 0.02 * _CxA.y, float2(0, t * _CxA.w)).rg;
@@ -237,20 +239,20 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         }
         if (m < 708.5)
         {
-            // 708: rim glow's alpha tail (57320: soft, the 0.3 sin cos pulse, |height| over 23) on a normal-mapped facing fade (One /
+            // 708: rim glow's alpha tail (57320: soft, the 0.3 Time.z Time.w pulse) on a normal-mapped facing fade (One /
             // InvSrcColor, fog to black). _VdSub 0 = 674708 (batch 47 2868, B47-REPFADE): + a noisy rise (t2 _VdTex .b at uv1 + t anim); 1 =
-            // 2211967 (batch 49 f43a, "UpFadeGlow"). Height = the object y (GW2 units; GW2's v1.z - modlpos.z read as -y, UNPROVEN).
+            // 2211967 (batch 49 f43a, "UpFadeGlow"). Height = above the model's origin (GW2's modlpos.z - z).
             // _SwColor (repcolr / colr, w the band), _CxA (repfade / fader, perturb, fadeupd, fadeupw), _CxB (anim, 0, 0, depdist)
             float3 Nm = R7MappedN(i);
             half vn = dot(Vw, Nm);
             half nz = -Nm.y;   // GW2 N.z (z down)
             half4 T = CM_VdG(CM_FIRE_TEX(_MainTex, g0));
-            float h = CM_ObjPos(i).y;
+            float h = CM_ToGW2(CM_ObjOrigin(i)).z / us - Pw.z;
             half up = _VdSub < 0.5 ? CM_Smooth01(1 - saturate(-nz)) : CM_Smooth01(1 - saturate(nz));
             half w = CM_Smooth01(saturate((vn - 0.25) * 1.455238)) * up * _CxA.x;
             half3 C = 0.65 * (2 * w * T.rgb * _SwColor.rgb) + 0.2;
             half soft = sceneD >= 0 ? CM_Smooth01(saturate(dGap / max(_CxB.w, 1e-4))) : 1;
-            half a = saturate(2 * T.a) * soft * saturate(1 - 0.3 * sin(t) * cos(t)) * CM_Smooth01(saturate((abs(h) - 1) / 23));
+            half a = saturate(2 * T.a) * soft * CM_GW2Flicker();
             float b = min(36 - 72 * _SwColor.w, 1);
             a *= R7Step(-h, b, -72 * _SwColor.w);
             if (_VdSub < 0.5)
@@ -260,7 +262,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         if (m < 709.5)
         {
             // 709: 2672202 (batch 47 8418, B47-ZOOMGLOW; additive, alpha 0, fog to black): two zoom phases of t0 toward goffset, crossfaded;
-            // + the glow colour x mask t1.a x the 0.3 |sin t| + 0.3 pulse (Time.z read as sin t, UNPROVEN); x the vertex alpha (UNPROVEN) x
+            // + the glow colour x mask t1.a x the 0.3 |Time.z| + 0.3 pulse; x the vertex alpha x
             // soft(dfade). _CxA (gloscrl, scale, amglow, perturb), _CxB (goffset.xy, gloscl.xy), _CxC.x dfade, _SwColor glocol (w igover)
             float q = frac(t * _CxA.x + 0.5);
             float p0 = frac(t * _CxA.x) + _CxA.y, p1 = q + _CxA.y;
@@ -269,13 +271,13 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
             half3 A = CM_VdG(CM_FIRE_TEX(_MainTex, d * p0 + G)).rgb, B = CM_VdG(CM_FIRE_TEX(_MainTex, d * p1 + G)).rgb;
             half3 c = lerp(B, A, abs(2 * q - 1)) * _CxA.z;
             half4 M = CM_VdG(CM_FIRE_TEX(_MaskTex, g0));
-            half3 rgb = 2 * c * M.rgb + 2 * _SwColor.rgb * _SwColor.w * M.a * (0.3 * abs(sin(t)) + 0.3);
+            half3 rgb = 2 * c * M.rgb + 2 * _SwColor.rgb * _SwColor.w * M.a * (0.3 * abs(CM_GW2Time().z) + 0.3);
             rgb *= i.color.a * (sceneD >= 0 && _CxC.x > 0 ? CM_Smooth01(saturate(dGap / _CxC.x)) : 1);
             return R7Fog(i, half4(CM_VdL(rgb), 0), false);
         }
         if (m < 710.5)
         {
-            // 710: 1996480 (batch 47 1800, B47-RIMBAND; SrcAlpha / InvSrcAlpha UNPROVEN, fog colour): a fresnel ramp (t1, _FrRamp at |N.V|)
+            // 710: 1996480 (batch 47 1800, B47-RIMBAND; SrcAlpha / InvSrcAlpha as stored, fog colour): a fresnel ramp (t1, _FrRamp at |N.V|)
             // between rima (_SwColor) and the blend colour C = (ramp t2 (_RampTex) at (blndcol, GW2 v 1) x texmod, texmod), a depth band in
             // rima, + two scrolled t0.a taps x C x soft. _CxA uva, _CxB uvb, _CxC (depth, texmod, blndcol)
             half f = sceneD >= 0 && _CxC.x > 0 ? CM_Smooth01(saturate(dGap / _CxC.x)) : 1;
@@ -291,37 +293,37 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         }
         if (m < 711.5)
         {
-            // 711: 1996481 (batch 47 9303; = 1761213 with a ramp tint; fog to black): T = t0 at v1.xy (read as uv2, UNPROVEN); a = T.a
-            // ramp(|N.V|).r (t1, _FrRamp), AlphaRef; n = t3 (_VdTex) at uv1 + P perturb, P = t4 (_FrPerturb) raw at v1.xy + t (ptrbu, ptrbv);
-            // rgb = 2 T lerp(nintens, 1, n) t2(uv0) (_MaskTex) C, C = the ramp t5 (_RampTex) at (blndcol, GW2 v 1).
+            // 711: 1996481 (batch 47 9303; = 1761213 with a ramp tint; fog to black): T = t0 at uv0; a = T.a
+            // ramp(|N.V|).r (t1, _FrRamp), AlphaRef; n = t3 (_VdTex) at uv2 + P perturb, P = t4 (_FrPerturb) raw at uv0 + t (ptrbu, ptrbv);
+            // rgb = 2 T lerp(nintens, 1, n) t2(uv1) (_MaskTex) C, C = the ramp t5 (_RampTex) at (blndcol, GW2 v 1).
             // _CxA (ptrbu, ptrbv, perturb, nintens), _CxC.z blndcol
-            half4 T = CM_VdG(CM_FIRE_TEX(_MainTex, g2));
+            half4 T = CM_VdG(CM_FIRE_TEX(_MainTex, g0));
             half a = T.a * CM_FIRE_TEX(_FrRamp, anv.xx).r;
             clip(a - _Cutoff);
-            float2 P = CM_FIRE_TEX(_FrPerturb, g2 + t * _CxA.xy).rg;
-            half k = lerp(_CxA.w, 1, CM_FIRE_TEX(_VdTex, g1 + P * _CxA.z).r);
+            float2 P = CM_FIRE_TEX(_FrPerturb, g0 + t * _CxA.xy).rg;
+            half k = lerp(_CxA.w, 1, CM_FIRE_TEX(_VdTex, g2 + P * _CxA.z).r);
             half3 C = CM_VdG(CM_TEX_CLAMP(_RampTex, float2(_CxC.z, 0))).rgb;
-            return R7Fog(i, half4(CM_VdL(2 * T.rgb * k * CM_VdG(CM_FIRE_TEX(_MaskTex, g0)).rgb * C), a), false);
+            return R7Fog(i, half4(CM_VdL(2 * T.rgb * k * CM_VdG(CM_FIRE_TEX(_MaskTex, g1)).rgb * C), a), false);
         }
         if (m < 712.5)
         {
-            // 712: 1766540 (batch 49 269b, "FlowRampCut"; opaque, fog colour): GW2's two-phase flow of t0 (uv1) by t1 (_FlowTex at uv0),
-            // discard t3 (_MaskTex at v1.xy, read as uv2) < 0.5 pushed by the colour; rgb = 2 C ramp t2 (_RampTex) at (t colorsp, C.r).
+            // 712: 1766540 (batch 49 269b, "FlowRampCut"; opaque, fog colour): GW2's two-phase flow of t0 (uv0) by t1 (_FlowTex at uv1),
+            // discard t3 (_MaskTex at uv2) < 0.5 pushed by the colour; rgb = 2 C ramp t2 (_RampTex) at (t colorsp, C.r).
             // _CxA (flowspd, flow, pedge, colorsp)
-            float2 F = CM_FIRE_TEX(_FlowTex, g0).rg * 2 - 1;
+            float2 F = CM_FIRE_TEX(_FlowTex, g1).rg * 2 - 1;
             float p0 = frac(t * _CxA.x), p1 = frac(t * _CxA.x + 0.5);
-            half3 C = lerp(CM_VdG(CM_FIRE_TEX(_MainTex, g1 + p0 * F * _CxA.y)).rgb, CM_VdG(CM_FIRE_TEX(_MainTex, g1 + p1 * F * _CxA.y)).rgb, abs(2 * p0 - 1));
+            half3 C = lerp(CM_VdG(CM_FIRE_TEX(_MainTex, g0 + p0 * F * _CxA.y)).rgb, CM_VdG(CM_FIRE_TEX(_MainTex, g0 + p1 * F * _CxA.y)).rgb, abs(2 * p0 - 1));
             clip(CM_FIRE_TEX(_MaskTex, g2 + (C.rg * 2 - 1) * _CxA.z).r - 0.5);
             return R7Fog(i, half4(CM_VdL(2 * C * CM_VdG(CM_FIRE_TEX(_RampTex, float2(t * _CxA.w, C.r))).rgb), 1), true);
         }
         if (m < 713.5)
         {
             // 713: 2037985 (batch 49 ae61, "FlickerNoise"; One / InvSrcAlpha, alpha 0): fl = frac(sin 2t flicker) frac(sin(t frequen)); n =
-            // smooth(sat(2 (t2 (_VdTex at uv0 nscale) fl - 0.5))); C = t0 at v1.xy (uv2, UNPROVEN) + (t1 (_FrPerturb, uv1) x 2 - 1) perturb;
+            // smooth(sat(2 (t2 (_VdTex at uv2 nscale) fl - 0.5))); C = t0 at uv0 + (t1 (_FrPerturb, uv1) x 2 - 1) perturb;
             // rgb = 2 n color C; GW2's fog x fogmod: plain fog to black here. _CxA (flicker, frequen, nscale, perturb), _SwColor color
             half fl = frac(sin(2 * t) * _CxA.x) * frac(sin(t * _CxA.y));
-            half3 n = CM_Smooth01(saturate(2 * (CM_FIRE_TEX(_VdTex, g0 * _CxA.z).rgb * fl - 0.5)));
-            half3 C = CM_VdG(CM_FIRE_TEX(_MainTex, g2 + (CM_FIRE_TEX(_FrPerturb, g1).rg * 2 - 1) * _CxA.w)).rgb;
+            half3 n = CM_Smooth01(saturate(2 * (CM_FIRE_TEX(_VdTex, g2 * _CxA.z).rgb * fl - 0.5)));
+            half3 C = CM_VdG(CM_FIRE_TEX(_MainTex, g0 + (CM_FIRE_TEX(_FrPerturb, g1).rg * 2 - 1) * _CxA.w)).rgb;
             return R7Fog(i, half4(CM_VdL(2 * n * _SwColor.rgb * C), 0), false);
         }
     }
@@ -362,7 +364,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         if (m < 717.5)
         {
             // 717: 1767754 (batch 46 89be, B46-VIEWSPRITE; no fog): t0 at (View(modlpos) - View(pixel)).xy 0.001 + (0.5, 0.524793) (the
-            // literal UNPROVEN, view axes as _CxMode 1); a = smooth(sat((T.a addcolr.a - smstmin) / (smstmax - smstmin))), AlphaRef.
+            // game's literals and view axes); a = smooth(sat((T.a addcolr.a - smstmin) / (smstmax - smstmin))), AlphaRef.
             // _SwColor addcolr, _CxA (smstmin, smstmax)
             half4 T = CM_VdG(CM_FIRE_TEX(_MainTex, R7ViewDelta(i, us) * 0.001 + float2(0.5, 0.524793)));
             half a = R7Step(T.a * _SwColor.a, _CxA.x, _CxA.y);
@@ -372,24 +374,24 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         if (m < 718.5)
         {
             // 718: 3806811 (batch 46 f403, B46-SEER; opaque): a whole-mesh show / hide by alpstp; a view-projected macro (t0) around the model
-            // (cntrpos not ported) + the view normal x macnorm, its edge toward edgcolr by N.V; a screen-tiled overlay (t1, _VdTex) at uv0
-            // seertil + t + prjnorm N.xy mixed by M.a - |S.r|^1.5; GW2's fog x fogamt: plain fog colour. v0 / v2 as V / N (UNPROVEN).
+            // (cntrpos not ported) + the world normal's xy (GW2 axes) x macnorm, its edge toward edgcolr by N.V; a screen-tiled overlay (t1, _VdTex) at the
+            // view-space direction to the camera (xy) seertil + t + prjnorm N.xy mixed by M.a - |S.r|^1.5; GW2's fog x fogamt: plain fog colour.
             // _CxA macrouv, _CxB seertil, _CxC (alpstp.x, alpstp.y, macnorm, prjnorm), _CxD (edgefal.x, edgefal.y), _SwColor edgcolr
             clip(R7Step(1, _CxC.x, _CxC.y) - 0.5);
             half e = R7Step(nv, _CxD.x, _CxD.y);
-            float2 nV = mul((float3x3)UNITY_MATRIX_V, Nw).xy;
+            float2 nV = float2(Nw.x, Nw.z), s = mul((float3x3)UNITY_MATRIX_V, Vw).xy;
             float2 q = R7ViewDelta(i, us) * _CxA.xy * 0.001 + nV * _CxC.z + _CxA.zw;
             half4 M = CM_VdG(CM_FIRE_TEX(_MainTex, q));
             half3 c = lerp(M.rgb, _SwColor.rgb, e);
-            half3 S = CM_VdG(CM_FIRE_TEX(_VdTex, g0 * _CxB.xy + t * _CxB.zw + _CxC.w * nV)).rgb;
+            half3 S = CM_VdG(CM_FIRE_TEX(_VdTex, s * _CxB.xy + t * _CxB.zw + _CxC.w * nV)).rgb;
             c = lerp(S, c, saturate(M.a - pow(abs(S.r), 1.5)));
             return R7Fog(i, half4(CM_VdL(c), 1), true);
         }
         if (m < 719.5)
         {
             // 719: 2666793 (batch 46 e985, B46-PIXSCROLL; no fog): pixel-quantised scroll layers t0 / t1 (_SwB) / t2 (_VdTex) with near-black
-            // keyed through, the edge colours by t3.b (_MaskTex), an alpha step on t3.r against the vertex alpha (v1.w read as i.color.a,
-            // UNPROVEN). _CxA ascroll, _CxB bscroll, _CxC (tiling, numpixl, smthstp), _CxD (alprngl, alprngh), _CxE blackbk, _CxF aedge,
+            // keyed through, the edge colours by t3.b (_MaskTex), an alpha step on t3.r against the vertex alpha (v1.w = i.color.a)
+            // _CxA ascroll, _CxB bscroll, _CxC (tiling, numpixl, smthstp), _CxD (alprngl, alprngh), _CxE blackbk, _CxF aedge,
             // _CxG bedge
             float np = max(_CxC.y, 1);
             float2 g = g0 * _CxC.x;
@@ -412,7 +414,7 @@ half4 CensusR7Mesh(v2f i, float t, float us, float sceneD, float dGap, float3 Pw
         }
         if (m < 720.5)
         {
-            // 720: B46-FLOWRAMP (fog to black; blend UNPROVEN): _VdSub 0 = 2247103 (9b8e), 1 = 2242293 (b97b: the mask x its alpha stepped
+            // 720: B46-FLOWRAMP (fog to black; stored blend One / InvSrcAlpha): _VdSub 0 = 2247103 (9b8e), 1 = 2242293 (b97b: the mask x its alpha stepped
             // by stepmax against the vertex alpha; add on the alpha only). Two chained flow maps (t2 _FlowTex, t3 _FrPerturb) push an
             // intensity (t0 at uv1) into a 3-colour ramp x 2 vc; the mask t1 (_MaskTex) x soft(depfade) x vc.a x diffade.
             // _CxA (ascale, ascrolu, ascrolv, bflow), _CxB (bscale, bscrolu, bscrolv, dflow), _CxC (dscale, dscrolu, dscrolv, diffpow),
@@ -513,14 +515,14 @@ half4 CensusR7Decal(v2f i, float3 scenePos, half inside, float2 uvd, float2 uv)
         if (vm < 702.5)
         {
             // 702: 54720 (mode 7) variants (fog to black): _VdSub 0 = 2332198 (batch 46 2b91): rgb x volfade, pulse amplitude pulsint (the
-            // Time.zw pulse read as sin / cos t, as mode 7); 1 = 1761480 (684b): no pulse, c = lerp(T, glwcol, t1.r glwamnt^2) (_VdTex),
+            // Time.zw pulse of mode 7); 1 = 1761480 (684b): no pulse, c = lerp(T, glwcol, t1.r glwamnt^2) (_VdTex),
             // premultiplied (rgb x a). _VdAdmult (pulsint, volfade, glwamnt), _SwColor glwcol
             half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, uv));
             half a = T.a * _VdVolcolo.w * inside;
             half3 rgb;
             if (_VdSub < 0.5)
             {
-                half pulse = saturate(1 - _VdAdmult.x * ((sin(t) + 1) * 0.5) * ((cos(t) + 1) * 0.5));
+                half pulse = CM_GW2Breath(_VdAdmult.x);
                 rgb = 2 * T.rgb * _VdAdmult.y * _VdVolcolo.rgb * pulse * inside;
             }
             else rgb = 2 * lerp(T.rgb, _SwColor.rgb, CM_TEX(_VdTex, uv).r * _VdAdmult.z * _VdAdmult.z) * _VdVolcolo.rgb * a;
@@ -549,7 +551,8 @@ half4 CensusR7Decal(v2f i, float3 scenePos, half inside, float2 uvd, float2 uv)
             half4 c10 = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(uc.x, 1 - uc.y))) * _VdVolcolo;
             half a10 = c10.a * inside;
             clip(a10 - _Cutoff);
-            half pulse = CM_Smooth01(saturate((sin(t) + 1) * 0.5));
+            float4 clk = CM_GW2Time();
+            half pulse = CM_Smooth01(saturate((clk.y * clk.z + 3) / 6));
             return R7Fog(i, half4(CM_VdL(4 * pulse * c10.rgb), a10), true);
         }
     }
@@ -604,7 +607,7 @@ half4 CensusR7Decal(v2f i, float3 scenePos, half inside, float2 uvd, float2 uv)
         }
         if (vm < 708.5)
         {
-            // 708: 757183 (batch 46 e877; a dual-scroll 2x multiply, DstColor / SrcColor UNPROVEN): two scrolled, perturbed mod layers (t0
+            // 708: 757183 (batch 46 e877; a dual-scroll 2x multiply, DstColor / SrcColor as stored): two scrolled, perturbed mod layers (t0
             // _MainTex, t1 _SwB) weighted by the perturbed mask t2 (_MaskTex .g / .r), perturb t3 (_VdTex); fog toward grey.
             // _PxScroll modxscr, _PxPar modxsp, _PxAdd (ptrbscr.xy, ptrbscl, masptrb), _SwColor modxcol, _VdUvscale modbcol
             float2 p = CM_FIRE_TEX(_VdTex, g * _PxAdd.z + frac(t * _PxAdd.xy)).rg * 2 - 1;

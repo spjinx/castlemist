@@ -64,7 +64,8 @@ public:
     /// maps without a file of their own share is not called after any of them.
     const std::string& file_name(uint32_t file_id) const;
     /// The name as a list shows it: "Queensdale", or "Fractals of the Mists · map 1177"
-    /// where another file has the same name.
+    /// where another file has the same name. The stand-in file gets the name of its first named
+    /// map: whoever shows it says how many more there are (by_file()).
     std::string file_label(uint32_t file_id) const;
     /// The developers' word for the file ("ValleyHill"), of the map file_name() names.
     const std::string& file_codename(uint32_t file_id) const;
@@ -86,6 +87,10 @@ private:
     std::unordered_map<uint32_t, std::vector<const MapName*>> by_file_;
     std::unordered_map<std::string, size_t> files_called_;   ///< file_name() -> how many files
 };
+
+/// Which of a file's maps it is called after: 0 for the places players walk into first,
+/// up to 6 for the rest.
+int map_type_rank(uint32_t type);
 
 /// "map 15, Public"; "map 40, type 0".
 std::string map_id_and_type(const MapName& m);

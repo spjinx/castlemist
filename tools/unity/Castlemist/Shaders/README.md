@@ -126,8 +126,8 @@ yet read from the game. Screen-distortion particles (709206, 959502) get `Castle
 The renderer needs the custom vertex streams Position, Color, UV, UV2, AnimBlend,
 StableRandomXYZ (`CastlemistMaterials.ApplyParticleStreams`): UV2 and AnimBlend blend flipbook
 frames as GW2's flipbook variants do (uv1 = the next frame, uv2.x the blend), and the stable
-randoms stand in for GW2's per-particle uv1-uv3 phases in the fire and flow shaders (UNPROVEN:
-GrCloud's vertex fill is not read). Colour space: GW2 shades in gamma; the families multiply
+randoms stand in for GW2's per-particle uv1-uv3 phases in the fire and flow shaders (read:
+the game only does so for emitters with flag 0x100000 and uses uv0 again for most others). Colour space: GW2 shades in gamma; the families multiply
 colours in the project's space, use `unity_ColorSpaceDouble` for GW2's x 2, raise a coverage
 folded into a colour to 2.2 in linear projects, and take the vertex colour back to gamma where
 GW2 reads it as parameters (flow thresholds, step fades). Data maps (noise, mask, flow, add)
@@ -221,7 +221,7 @@ All GW2 -> Unity mappings below are **UNPROVEN readings** of raw data (`Environm
   48318) are not transcribed: they draw as the family their constants suggest, with a warning.
   1764372's flow map (fileId 1764337) does not decode (not ATEX; probably a plain DDS) and is
   missing from the export. 965703's `fadedif` and 27304's `stepmin` are 0 as stored
-  (runtime-driven, UNPROVEN), so those are invisible until animated.
+  (set at run time), so those are invisible until animated.
 - 630598 (armour glass) has no diffuse in the MODL (a runtime character composite): grey stands in.
 - Still unsupported: armor-silk (2507831, 3252849) and jade-interior (2472137), character shaders.
 - fx-flow (2591650, 2759298), 709501 and 2434562 are ported from the DXBC but not seen drawn: on

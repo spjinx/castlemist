@@ -19,8 +19,9 @@ includes MicroSplat's terrain component. The fix:
 
 ## Who needs it
 
-Only people who use MicroSplat on terrain in a VRChat world. It has nothing
-to do with Castlemist's own import.
+Only people who put MicroSplat on a terrain by hand, in a VRChat world.
+The ground Castlemist makes with [MicroSplat](microsplat.md) has its own fix
+built in. Having both is fine.
 
 ## Set it up
 

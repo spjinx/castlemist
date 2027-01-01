@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
@@ -98,6 +99,9 @@ int rest_clip_index(const std::vector<castlemist::granny::Anim>& clips);
 ///        what makes the value hold at the end. Components past the curve's dim keep @p initial.
 void sample_clip_track(bool hasTrack, const castlemist::granny::Curve& curve, const float initial[4], float seconds,
                        float out[4]);
+
+/// @brief The entry of a clip's @p consts that moves constant @p name of material @p materialId; null: none does.
+const ModelMatConstAnimCPU* clip_constant(const std::vector<ModelMatConstAnimCPU>& consts, uint32_t materialId, std::string_view name);
 
 /// @brief What the clips animate on one material, resolved once at model load
 ///        (build_clip_material_plan): the rest frame and, per clip, which of its entries

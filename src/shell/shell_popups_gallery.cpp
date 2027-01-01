@@ -2,6 +2,7 @@
 /// @brief The shell's Texture Gallery (ui/gallery.slint) over the classic gallery
 ///        (shell_popups.h): the cells on show, and their thumbnails as Slint images.
 
+#include "drawn_side.h"
 #include "shell_popups.h"
 
 #include "shell_popups_util.h"
@@ -37,6 +38,12 @@ void Popups::create_gallery() {
             refresh();
         });
     });
+    ui->global<Theme>().on_rescaled([this] {
+        later([this] {
+            gallery_dirty_ = true;
+            if (shown_[static_cast<size_t>(P::Gallery)] && cm::popup_open(P::Gallery)) refresh_gallery();
+        });
+    });
     ui->on_view_changed([this] {
         gallery_dirty_ = true;
         if (shown_[static_cast<size_t>(P::Gallery)] && cm::popup_open(P::Gallery)) refresh_gallery();
@@ -57,7 +64,12 @@ void Popups::gallery_click(int pos, bool ctrl, bool shift) {
 }
 
 slint::Image Popups::gallery_thumb(const cm::GalleryCell& c) {
+    const int side = drawn_side(*gallery_, (*gallery_)->get_box());
     auto it = gallery_thumbs_.find(c.base_id);
+    if (it != gallery_thumbs_.end() && it->second.side != side) {
+        gallery_thumbs_.erase(it);
+        it = gallery_thumbs_.end();
+    }
     if (it == gallery_thumbs_.end()) {
         if (gallery_thumbs_.size() >= kThumbsKept) {
             // Drop the quarter used longest ago.
@@ -69,7 +81,9 @@ slint::Image Popups::gallery_thumb(const cm::GalleryCell& c) {
             for (auto e = gallery_thumbs_.begin(); e != gallery_thumbs_.end();)
                 e = e->second.used < limit ? gallery_thumbs_.erase(e) : std::next(e);
         }
-        it = gallery_thumbs_.emplace(c.base_id, Thumb{image_of(c.bgra, c.width, c.height, true), 0}).first;
+        const size_t bytes = static_cast<size_t>(std::max(0, c.width)) * static_cast<size_t>(std::max(0, c.height)) * 4;
+        const auto fits = castlemist::ui::fit_picture(c.width, c.height, std::vector<uint8_t>(c.bgra, c.bgra + bytes), side, side);
+        it = gallery_thumbs_.emplace(c.base_id, Thumb{image_of(fits.px.data(), fits.w, fits.h, true), 0, side}).first;
     }
     it->second.used = ++gallery_clock_;
     return it->second.image;

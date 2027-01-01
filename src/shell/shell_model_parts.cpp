@@ -5,6 +5,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_catalog.h"
 
@@ -17,7 +18,7 @@ namespace {
 
 constexpr size_t kFirstParts = 12;   // the panel stays short
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 } // namespace
 
@@ -77,8 +78,7 @@ void ModelPartsPanel::push() {
         rows_->set_vector(std::move(items));
     }
     const size_t shown = static_cast<size_t>(std::count_if(parts_.begin(), parts_.end(), [](const auto& p) { return p.shown; }));
-    v.set_title(ss(parts_.empty() ? std::string()
-                                  : "Parts: " + cm::format_count(shown) + " of " + cm::format_count(parts_.size()) + " shown"));
+    v.set_title(ss(cm::model_parts_title(parts_)));
     v.set_more(ss(listed < parts_.size() ? "Show all " + cm::format_count(parts_.size()) + " parts" : std::string()));
     v.set_any_shown(shown > 0);
     v.set_any_picked(std::any_of(parts_.begin(), parts_.end(), [](const auto& p) { return p.picked; }));

@@ -3,8 +3,11 @@
 
 #include "shell_similar.h"
 
+#include "drawn_side.h"
+
 #include "shell_app.h"
 #include "shell_model_facts.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
@@ -21,11 +24,11 @@ namespace {
 
 constexpr size_t kFirst = 6;       // the panel stays short
 constexpr size_t kMore = 30;       // each click on "Show more"
-constexpr int kPicture = 120;      // drawn at half that size
+constexpr int kPicture = 120;      // drawn at half that size, times the scale of the screen
 constexpr size_t kKept = 512;      // pictures, 58 KB each; more than a list can hold
 constexpr int kNameTicks = 300;    // names that were still being read come within this
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 } // namespace
 
@@ -104,7 +107,18 @@ struct SimilarPanel::Impl {
         waiting = b != 0;
         const auto& v = app.ui->global<SimilarView>();
         v.set_title(ss(b ? "Looking for similar models\u2026" : std::string()));
+        v.set_can_update(false);
         v.set_more({});
+    }
+
+    void show_title() {
+        using State = castlemist::extract::SimilarAnswer::State;
+        const auto& v = app.ui->global<SimilarView>();
+        const bool lacks = base && !waiting && (answer.state == State::OldIndex || answer.state == State::NoIndex);
+        const bool running = app.index_build.running;
+        v.set_can_update(lacks && !running);
+        if (lacks && running) v.set_title("The index is being updated. Similar models come when it is done.");
+        else if (base && !waiting) v.set_title(ss(cm::similar_title(answer)));
     }
 
     void take_pictures() {
@@ -114,13 +128,9 @@ struct SimilarPanel::Impl {
             for (size_t i = 0; i < shown; ++i) {
                 if (answer.models[i].file_id != p.model) continue;
                 Picture kept;
-                const size_t bytes = static_cast<size_t>(p.size) * static_cast<size_t>(p.size) * 4;
-                kept.ok = p.size > 0 && p.rgba.size() == bytes;
-                if (kept.ok) {
-                    slint::SharedPixelBuffer<slint::Rgba8Pixel> buf(static_cast<uint32_t>(p.size), static_cast<uint32_t>(p.size));
-                    std::memcpy(buf.begin(), p.rgba.data(), bytes);
-                    kept.image = slint::Image(buf);
-                }
+                const float side = app.ui->global<SimilarView>().get_picture_side();
+                kept.ok = p.size > 0 && p.rgba.size() == static_cast<size_t>(p.size) * static_cast<size_t>(p.size) * 4;
+                if (kept.ok) kept.image = fitted_image(app.ui, side, side, p.size, p.size, p.rgba);
                 pictures.put(answer.models[i].base_id, std::move(kept));
                 any = true;
             }
@@ -132,6 +142,7 @@ struct SimilarPanel::Impl {
 SimilarPanel::SimilarPanel(App& app) : i_(std::make_unique<Impl>(app)) {
     const auto& v = app.ui->global<SimilarView>();
     v.set_rows(i_->rows);
+    v.on_update_index([&app] { slint::invoke_from_event_loop([&app] { app.run_command("file.update-index"); }); });
     v.on_more_rows([i = i_.get()] {
         i->shown = std::min(i->answer.models.size(), i->shown + kMore);
         i->push();
@@ -163,7 +174,7 @@ void SimilarPanel::refresh() {
         i.answer = std::move(f->answer);
         i.shown = std::min(i.answer.models.size(), kFirst);
         i.ticks = i.rows_ticks = 0;
-        v.set_title(ss(cm::similar_title(i.answer)));
+        i.show_title();
         i.push();
     } else {
         i.take_pictures();
@@ -171,6 +182,11 @@ void SimilarPanel::refresh() {
     }
     // A tick after the rows: the panel has its new height by then.
     if (!i.waiting && ++i.rows_ticks >= 2 && i.jump.arrived(i.base)) v.set_jump(v.get_jump() + 1);
+}
+
+void SimilarPanel::rescaled() {
+    i_->pictures.clear();
+    if (i_->shown) i_->push();
 }
 
 void SimilarPanel::show(uint32_t base) {
@@ -184,6 +200,8 @@ void SimilarPanel::show(uint32_t base) {
     // animation's host is on show without being the entry. A loose file selects nothing.
     if (i.jump.ask(base, cm::loose_file_path().empty() ? i.app.selected_base : 0)) i.app.open_base(base);
 }
+
+void SimilarPanel::index_build_changed() { i_->show_title(); }
 
 void SimilarPanel::entry_opened(uint32_t base) { i_->jump.entry_opened(base); }
 

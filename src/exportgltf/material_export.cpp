@@ -84,14 +84,10 @@ std::vector<uint8_t> metal_rough_pixels(const ModelTextureCPU& packed) {
     return mr;
 }
 
-// Same priority spjinx/t3d's own glTF exporter uses (RenderUtils.ts:
-// `finalMaterial.name = rawMesh.materialName || (mat ? String(mat.filename)
-// : finalMaterial.name)`): the artist-authored materialName first (real GW2
-// material names, e.g. "MetalBladeMat" -- verified against 1768614), falling
-// back to materialFile (the .amat/GRMT fileId, a stable unique-per-material
-// identifier) when a mesh didn't name it, and only then the local,
-// model-specific `index` (meaningless outside the file it came from) when
-// even materialFile is 0.
+// The best name the game's file has for a material. Its mesh record carries one the
+// artist wrote (field materialName, e.g. "MetalBladeMat" in 1768614). Many meshes leave
+// it empty: then the material's file number, which is the same in every model that uses
+// it. Without either, its place in this model.
 std::string material_name(const ModelMaterialCPU& mat) {
     return !mat.materialName.empty() ? mat.materialName
            : mat.materialFile != 0   ? "Mat_" + std::to_string(mat.materialFile)
@@ -229,7 +225,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         const ModelMaterialCPU::ExtraTexture* colourLayer = colour_layer(mat, colourRole);
         if (surface) {
             json baseColorTex{{"index", texIndices[static_cast<size_t>(mat.surfaceTex)]}};
-            if (mat.surfaceUv != 0) baseColorTex["texCoord"] = mat.surfaceUv;
+            if (const uint8_t set = vertex_uv_set(mat.surfaceUv)) baseColorTex["texCoord"] = set;
             pbr["baseColorTexture"] = std::move(baseColorTex);
             from["baseColor"] = "surface";
         } else if (colourLayer) {
@@ -237,7 +233,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 colourLayer->texIndex < static_cast<int>(texIndices.size()) &&
                 texIndices[static_cast<size_t>(colourLayer->texIndex)] >= 0) {
                 json baseColorTex{{"index", texIndices[static_cast<size_t>(colourLayer->texIndex)]}};
-                if (colourLayer->uvIndex != 0) baseColorTex["texCoord"] = colourLayer->uvIndex;
+                if (const uint8_t set = vertex_uv_set(colourLayer->uvIndex)) baseColorTex["texCoord"] = set;
                 pbr["baseColorTexture"] = std::move(baseColorTex);
                 from["baseColor"] = extra(colourLayer);
             }
@@ -249,7 +245,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             // writing when this texture actually samples a different UV set
             // (see ModelMaterialCPU::diffuseUv) -- an accessor for that set
             // must exist too; write_meshes() emits it for exactly this case.
-            if (mat.diffuseUv != 0) baseColorTex["texCoord"] = mat.diffuseUv;
+            if (const uint8_t set = vertex_uv_set(mat.diffuseUv)) baseColorTex["texCoord"] = set;
             pbr["baseColorTexture"] = std::move(baseColorTex);
             from["baseColor"] = "diffuse";
         }
@@ -266,7 +262,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         if (mat.normalTex >= 0 && mat.normalTex < static_cast<int>(texIndices.size()) &&
             texIndices[static_cast<size_t>(mat.normalTex)] >= 0) {
             json normalTex{{"index", texIndices[static_cast<size_t>(mat.normalTex)]}};
-            if (mat.normalUv != 0) normalTex["texCoord"] = mat.normalUv;
+            if (const uint8_t set = vertex_uv_set(mat.normalUv)) normalTex["texCoord"] = set;
             material["normalTexture"] = std::move(normalTex);
             from["normal"] = "normal";
         }
@@ -288,7 +284,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 texIndices[static_cast<size_t>(ex.texIndex)] < 0)
                 return json();
             json ref{{"index", texIndices[static_cast<size_t>(ex.texIndex)]}};
-            if (ex.uvIndex != 0) ref["texCoord"] = ex.uvIndex;
+            if (const uint8_t set = vertex_uv_set(ex.uvIndex)) ref["texCoord"] = set;
             return ref;
         };
         // GW2 draws a material's glow as its "glow" texture (a tiling colour
@@ -310,7 +306,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             if (ex0.texIndex >= 0 && ex0.texIndex < static_cast<int>(texIndices.size()) &&
                 texIndices[static_cast<size_t>(ex0.texIndex)] >= 0) {
                 json occTex{{"index", texIndices[static_cast<size_t>(ex0.texIndex)]}};
-                if (ex0.uvIndex != 0) occTex["texCoord"] = ex0.uvIndex;
+                if (const uint8_t set = vertex_uv_set(ex0.uvIndex)) occTex["texCoord"] = set;
                 material["occlusionTexture"] = std::move(occTex);
                 from["occlusion"] = extra(occLayer);
             }
@@ -335,11 +331,11 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         if (mat.tint[3] < 1.0f && (mat.isEffect || !mat.hasRenderState) && mat.namedConstantVectors.size() == 1 &&
             castlemist::extract::is_fade_constant(mat.namedConstantVectors[0].first))
             alphaMode = GltfAlphaMode::Blend;
-        if (surface) alphaMode = GltfAlphaMode::Blend;
+        if (surface || mat.paintsNothing) alphaMode = GltfAlphaMode::Blend;
         if (ready.blended && !ready.blended->empty()) {   // paint: the game's opacity, not a cut
             // fileId 0: generated per material, never shared.
             json ref{{"index", w.add_or_reuse_texture(0, *ready.blended, name + "_opacity")}};
-            if (mat.diffuseUv != 0) ref["texCoord"] = mat.diffuseUv;
+            if (const uint8_t set = vertex_uv_set(mat.diffuseUv)) ref["texCoord"] = set;
             material["pbrMetallicRoughness"]["baseColorTexture"] = std::move(ref);
             from["baseColor"] = "generated";
             alphaMode = GltfAlphaMode::Blend;
@@ -352,7 +348,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 break;
             case GltfAlphaMode::Blend: material["alphaMode"] = "BLEND"; break;
         }
-        material["doubleSided"] = mat.isEffect || surface; // effect quads (foliage/particle-like) are commonly single-sided planes
+        material["doubleSided"] = mat.isEffect || (surface && !mat.overlay); // effect quads (foliage/particle-like) are commonly single-sided planes
 
         // Additive/glow effect materials get a real emissive texture baked
         // from the diffuse texture's own bright regions -- see
@@ -368,7 +364,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                                                   mat.tint, *ready.multiply);
             if (card >= 0) {
                 json ref{{"index", card}};
-                if (bakeUv != 0) ref["texCoord"] = bakeUv;
+                if (const uint8_t set = vertex_uv_set(bakeUv)) ref["texCoord"] = set;
                 material["pbrMetallicRoughness"]["baseColorTexture"] = std::move(ref);
                 material["pbrMetallicRoughness"]["baseColorFactor"] = {1.0, 1.0, 1.0, 1.0};
                 from["baseColor"] = "generated";
@@ -378,7 +374,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             int emissiveTexIdx = add_effect_emissive_texture(w, model.textures[static_cast<size_t>(bakeTex)], *ready.glow);
             if (emissiveTexIdx >= 0) {
                 json ref{{"index", emissiveTexIdx}};
-                if (bakeUv != 0) ref["texCoord"] = bakeUv;
+                if (const uint8_t set = vertex_uv_set(bakeUv)) ref["texCoord"] = set;
                 material["emissiveTexture"] = std::move(ref);
                 material["emissiveFactor"] = {1.0, 1.0, 1.0};
                 from["emissive"] = "generated";
@@ -417,7 +413,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         if (ready.metalRough && !ready.metalRough->empty()) {
             // fileId 0: generated per material, never shared.
             json ref{{"index", w.add_or_reuse_texture(0, *ready.metalRough, name + "_metalRough")}};
-            if (ready.metalRoughUv != 0) ref["texCoord"] = ready.metalRoughUv;
+            if (const uint8_t set = vertex_uv_set(ready.metalRoughUv)) ref["texCoord"] = set;
             material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = std::move(ref);
             from["metallicRoughness"] = "generated";
             material["pbrMetallicRoughness"]["metallicFactor"] = 1.0;

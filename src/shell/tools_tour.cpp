@@ -26,6 +26,7 @@
 #include "shell_app.h"
 #include "shell_win32.h"
 
+#include "castlemist/ui/model_sounds.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_armor.h"
 #include "castlemist/character/dress_store.h"
@@ -354,6 +355,7 @@ private:
                 t->set_filter(npc_filter);
                 log << "  filter \"" << npc_filter << "\": " << t->groups().size() << " creatures in " << ms_since(started) << " ms\n";
             }
+            npc_tool()->set_by_family(false);   // the stops go by body
             npc_stop(true, "npc-model.png", then);
         });
         // What a search finds and what the NPC uses; then what the first named one that speaks says.
@@ -365,7 +367,7 @@ private:
             t->set_filter(word);
             log << "  search \"" << word << "\": " << t->npc_count() << " NPCs in " << ms_since(started) << " ms\n";
             npc_search_box(word);
-            npc_tab(1);
+            npc_tab(3);
             t->select_npc(0, true);
             wait_until([] {
                 const cm::NpcTool* t = npc_tool();
@@ -388,7 +390,7 @@ private:
             const std::string id = std::to_string(t->npc_row(row).id);   // its number picks it
             npc_search_box(id);
             t->set_filter(id);
-            npc_tab(2);
+            npc_tab(4);
             t->select_npc(0, true);
             const auto started = Clock::now();
             wait_until([] {
@@ -487,6 +489,38 @@ private:
                 }, 600000);
             }, 60000);
         });
+        // CASTLEMIST_SHELL_TOUR_SET=sounds: the View page with the sounds on, at volume 0 while the idle plays.
+        if (const char* set = std::getenv("CASTLEMIST_SHELL_TOUR_SET"); set && std::string(set) == "sounds") {
+            steps.push_back([this](std::function<void()> then) {
+                cm::RipperTool* t = ripper_tool();
+                if (!t || !t->has_character()) return then();
+                ripper_show_page(3);
+                cm::set_model_sound_volume(0);
+                cm::set_model_sounds(true);
+                const unsigned before = t->previews_done();
+                t->idle_pose();
+                wait_until([before] {
+                    const cm::RipperTool* t = ripper_tool();
+                    return !t || (!t->preview_busy() && t->previews_done() > before && t->sound_note().find("clip") != std::string::npos);
+                }, [this, then] {
+                    cm::RipperTool* t = ripper_tool();
+                    if (!t) return then();
+                    log << "  sounds: " << t->sound_note() << "\n";
+                    t->pause_on_frame(3);
+                    cm::set_model_sound_volume(50);   // paused: nothing plays
+                    shot(ripper_top(), t->surface(), "ripper-sounds.png", [this, then] {
+                        castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // never saved
+                        if (cm::RipperTool* t = ripper_tool()) t->pause_on_frame(4);
+                        shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-sounds-light.png", [this, then] {
+                            castlemist::ui::load_theme_preference();   // the saved one, with its own colour
+                            cm::set_model_sounds(false);
+                            then();
+                        });
+                    });
+                }, 120000);
+            });
+            return;
+        }
         steps.push_back([this](std::function<void()> then) {
             cm::RipperTool* t = ripper_tool();
             if (!t || !t->has_character()) return then();
@@ -554,15 +588,14 @@ private:
         steps.push_back([this](std::function<void()> then) {
             cm::RipperTool* t = ripper_tool();
             if (!t || !t->has_character()) return then();
-            const auto mode = castlemist::ui::g_theme_mode;
             castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // never saved
             t->dress().load_look("Look 1");
             t->dress().select_slot(2);
-            wait_ms(4000, [this, then, mode] {
-                shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light.png", [this, then, mode] {
+            wait_ms(4000, [this, then] {
+                shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light.png", [this, then] {
                     fit(ripper_top(), 1000, 760);
-                    shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light-narrow.png", [this, then, mode] {
-                        castlemist::ui::apply_theme(mode, castlemist::ui::g_theme_custom_accent);
+                    shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-dress-light-narrow.png", [this, then] {
+                        castlemist::ui::load_theme_preference();
                         fit(ripper_top(), 1500, 900);
                         if (cm::RipperTool* t = ripper_tool()) t->dress().reset_all();
                         wait_until([] { return !ripper_tool() || !ripper_tool()->preview_busy(); }, then, 60000);
@@ -637,7 +670,14 @@ private:
                 wait_ms(300, [this, then] {
                     cm::RipperTool* t = ripper_tool();
                     if (!t) return then();
-                    shot(ripper_top(), t->surface(), "ripper-look-back.png", then);
+                    shot(ripper_top(), t->surface(), "ripper-look-back.png", [this, then] {
+                        const auto mode = castlemist::ui::g_theme_mode;
+                        castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // never saved
+                        shot(ripper_top(), ripper_tool() ? ripper_tool()->surface() : nullptr, "ripper-look-light.png", [then, mode] {
+                            castlemist::ui::apply_theme(mode, castlemist::ui::g_theme_custom_accent);
+                            then();
+                        });
+                    });
                 });
             }, 600000);
         });

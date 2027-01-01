@@ -4,6 +4,9 @@
 #include "shell_content_tree.h"
 
 #include "shell_app.h"
+#include "shown_text.h"
+#include "tooltip_card.h"
+#include "wiki_hook.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_portal.h"
@@ -22,7 +25,7 @@ constexpr uint32_t kNone = cm::ContentObjectStore::kNone;
 constexpr int kViewKind = 68;
 constexpr size_t kFilesListed = 200;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 std::string number(size_t n) { return cm::portal_number(static_cast<int64_t>(n)); }
 
@@ -108,9 +111,10 @@ void ContentTreeViewer::archive_changed() {
     retire();
     rows_.clear();
     model_->changed();
-    view_seen_ = nullptr;
+    view_seen_ = fields_seen_ = nullptr;
     picked_ = wanted_ = {};
     pick_first_ = false;
+    object_.reset();
     filter_.files.clear();   // the old archive's
     const auto& v = app_.ui->global<ObjectTree>();
     v.set_file_note("");
@@ -143,8 +147,12 @@ void ContentTreeViewer::ensure() {
 }
 
 void ContentTreeViewer::entry_applied(int kind) {
-    if (kind != kViewKind) return;
+    if (kind != kViewKind) {
+        if (app_.tooltip) app_.tooltip->hide(this);
+        return;
+    }
     ensure();
+    show_tooltip();
     if (const int row = app_.ui->global<ObjectTree>().get_current(); row >= 0) scroll_to_row(row);
 }
 
@@ -188,8 +196,22 @@ void ContentTreeViewer::show_file() {
     v.set_name_text("");
     v.set_show_mode(0);
     pick_first_ = true;
+    object_.reset();
     wanted_ = {};
     push_filter();
+    show();
+}
+
+void ContentTreeViewer::show_object(const cschema::ContentObjectId& id) {
+    if (archive_ != cm::archive_generation()) {
+        archive_changed();
+        archive_ = cm::archive_generation();
+    }
+    object_ = id;
+    pick_first_ = false;
+    wanted_ = {};
+    filter_.files.clear();
+    set_filter("", "", cm::TreeShow::All);
     show();
 }
 
@@ -213,7 +235,7 @@ void ContentTreeViewer::push_filter() {
     session_->set_filter(filter_);
     // The view on show is this filter's already: no new one comes to pick a row in.
     const cm::ContentTreeState& s = session_->state();
-    if ((pick_first_ || wanted_.id != kNone) && s.view && !s.filtering && s.view->filter == filter_) show_rows();
+    if ((pick_first_ || object_ || wanted_.id != kNone) && s.view && !s.filtering && s.view->filter == filter_) show_rows();
 }
 
 bool ContentTreeViewer::settled() const {
@@ -235,6 +257,10 @@ void ContentTreeViewer::sync() {
     v.set_progress_text(ss(step));
     const bool first = !view_seen_;
     if (s.view && s.view.get() != view_seen_) show_rows();
+    if (s.fields.get() != fields_seen_) {
+        fields_seen_ = s.fields.get();
+        if (s.fields && s.fields->object == picked_.id && picked_.kind != cm::TreeRow::Folder) show_detail();
+    }
     v.set_ready(s.view != nullptr && s.error.empty());
     if (s.view) {
         std::string summary = s.filtering ? "Looking..." : cm::content_tree_summary(*s.store, *s.view);
@@ -252,6 +278,11 @@ void ContentTreeViewer::show_rows() {
     view_seen_ = s.view.get();
     rows_.show(s.store, s.view);
     int row = -1;
+    if (object_ && s.view->filter == filter_) {
+        if (const uint32_t id = s.store->find(*object_); id != kNone)
+            wanted_ = {id, 0, s.store->top(id) == kNone ? cm::TreeRow::Object : cm::TreeRow::Part};
+        object_.reset();
+    }
     if (pick_first_) {
         pick_first_ = false;
         const auto hit = std::find_if(s.view->state.begin(), s.view->state.end(),
@@ -342,10 +373,16 @@ void ContentTreeViewer::show_detail() {
     const cm::ContentObjectStore* store = rows_.store();
     const bool has = store && picked_.id != kNone;
     detail_ = has ? cm::content_tree_detail(*store, picked_, cm::content_object_game_name) : cm::TreeDetail{};
+    if (has && picked_.kind != cm::TreeRow::Folder && session_) {
+        const auto& f = session_->state().fields;
+        if (f && f->object == picked_.id) detail_.fields.insert(detail_.fields.end(), f->fields.begin(), f->fields.end());
+        else session_->read_fields(picked_.id);
+    }
     v.set_has_detail(has);
     v.set_detail_type(ss(detail_.type));
     v.set_detail_name(ss(detail_.name));
     v.set_detail_proven(detail_.proven);
+    show_tooltip();
     std::vector<ObjectTreeField> fields;
     for (const cm::TreeField& f : detail_.fields) {
         ObjectTreeField it{};
@@ -371,6 +408,23 @@ void ContentTreeViewer::show_detail() {
         title = detail_.files.empty() ? "It uses no files" : "Files it uses (" + number(detail_.files.size()) + ")";
     v.set_files_title(ss(title));
     v.set_files_note(ss(detail_.files.size() > kFilesListed ? "The first " + number(kFilesListed) + " are listed." : std::string()));
+}
+
+/// The card is the page's own while the page is on show; Game content has it else.
+void ContentTreeViewer::show_tooltip() {
+    if (!app_.tooltip || app_.view_kind != kViewKind) return;
+    const cm::ContentObjectStore* store = rows_.store();
+    if (store && picked_.id != kNone && picked_.kind != cm::TreeRow::Folder) app_.tooltip->show(this, store->type(picked_.id), store->id(picked_.id));
+    else app_.tooltip->hide(this, true);
+    if (!app_.wiki) return;
+    cm::WikiThing thing;
+    if (store && picked_.id != kNone && picked_.kind != cm::TreeRow::Folder)
+        if (const auto id = store->data_id(picked_.id)) {
+            const uint32_t type = store->type(picked_.id);
+            if (const cm::WikiKind kind = cm::wiki_kind_of(type); kind != cm::WikiKind::None)
+                thing = {kind, *id, cm::content_object_game_name(type, *id)};
+        }
+    app_.wiki->pick(thing);
 }
 
 void ContentTreeViewer::go_to(cm::TreeRow::Kind kind, uint32_t id) {

@@ -10,7 +10,8 @@
 ///     (tests/test_ui_shell_content.cpp).
 ///   - ContentHistory: the place in the viewer (type, search, object, scroll) for each
 ///     step of the window's Back and Forward, and for the links followed inside it.
-///   - ContentSession: two workers. One reads the packs, the other searches and lists.
+///   - ContentSession: three workers. One reads the packs, one searches and lists, one reads
+///     the game's texts.
 ///
 /// A file slot holds an index into the one fileRefs table the root pack carries, never a
 /// file id (format/content_map.cpp measured it), so nothing here shows a file before that
@@ -28,9 +29,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "castlemist/format/cntc_pack.h"
+#include "castlemist/format/content_text_names.h"
 #include "castlemist/format/content_schema.h"
 
 namespace castlemist::ui::shell {
@@ -76,8 +79,8 @@ ContentTarget content_target(const ContentDb& db, const ContentKey& from, const 
 
 // ----------------------------------------------------------------- names --
 
-/// A type's readable name. @c proven false: the name comes from another tool's list and
-/// was not checked against the game.
+/// A type's readable name, from the one list (format/content_type_names.h). @c proven
+/// false: our best reading, not shown to be right.
 struct ContentTypeName {
     std::string text;     ///< "Skin"; "Type 301" when not known
     bool known = false;
@@ -142,11 +145,18 @@ struct ContentFieldRow {
     bool link = false;      ///< a click goes there
     uint32_t file_id = 0;   ///< File
     ContentKey target;      ///< Object
+    uint32_t text = 0;      ///< the value is this text of the game (put_content_texts)
+    uint32_t label_text = 0;   ///< so is the label
 };
-/// One object as rows: what it is, its files, its links to other objects, its text, and
+/// One object as rows: what it is, its known fields (format/content_fields.h), its files, its links to other objects, its text, and
 /// last every part of it nothing is known about. Runs of zeros are one row. Never more
 /// than @p max_unknown unknown rows; a last row then says how many are left out.
 std::vector<ContentFieldRow> content_field_rows(const ContentDb& db, const ContentKey& k, size_t max_unknown = 4000);
+
+/// Texts of the game by number, as far as they were read.
+using ContentTexts = std::unordered_map<uint32_t, castlemist::cmap::GameText>;
+/// Puts @p texts in the rows that wait for one, and returns the numbers still missing.
+std::vector<uint32_t> put_content_texts(std::vector<ContentFieldRow>& rows, const ContentTexts& texts);
 
 // --------------------------------------------------------------- history --
 
@@ -201,6 +211,7 @@ struct ContentSource {
     /// Every content pack in file id order.
     std::vector<Slot> slots;
     bool all_listed = false;    ///< slots came from the index, so none is missing
+    castlemist::cmap::TextSource texts;   ///< the game's texts; its read is empty when there are none
     /// The decompressed pack, empty when it did not read. Worker thread.
     virtual std::vector<uint8_t> read(size_t slot) = 0;
 };
@@ -217,6 +228,8 @@ struct ContentState {
     std::shared_ptr<const std::vector<ContentKey>> objects;
     uint64_t list_serial = 0;               ///< moves on with objects
     bool listing = false;                   ///< a list is being made
+    std::shared_ptr<const ContentTexts> texts;   ///< all that were asked for; null before the first
+    uint64_t text_serial = 0;               ///< moves on with texts
 };
 
 class ContentSession {
@@ -239,9 +252,12 @@ public:
     /// earlier one stops and its result is dropped.
     void list(const ContentQuery& q);
 
-    void cancel();          ///< stops both workers without waiting; nothing is posted after
-    bool finished() const;  ///< both workers ended (after cancel())
-    void drain();           ///< waits until both are idle (tests)
+    /// Reads the texts @p ids into state().texts. A later call replaces one not begun yet.
+    void texts(std::vector<uint32_t> ids);
+
+    void cancel();          ///< stops the workers without waiting; nothing is posted after
+    bool finished() const;  ///< the workers ended (after cancel())
+    void drain();           ///< waits until all are idle (tests)
     bool idle() const;
 
 private:

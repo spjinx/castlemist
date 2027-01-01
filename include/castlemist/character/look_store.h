@@ -21,14 +21,15 @@ struct CharacterLook {
     int hair = 0;               // index into the race's hair styles
     uint32_t skin_color = 0;    // colour id in the race's skin palette
     uint32_t hair_color = 0;    // colour id in the race's hair palette
-    uint32_t hair_color2 = 0;   // the hair's second dye channel (not sylvari); 0 = same as hair_color
+    uint32_t hair_color2 = 0;   // the hair's second dye channel (not sylvari): colour id in the accessory palette; 0 = none
     int ears = 0;               // index into the race's ears
     uint32_t eye_color = 0;     // colour id in the race's eye palette
     int pattern = -1;           // index into the race's skin patterns; -1 = none
     uint32_t pattern_color = 0; // colour id in the race's pattern palette
     uint32_t glow_color = 0;    // sylvari: colour id in the glow palette; 0 = no glow
-    float glow_intensity = 1;   // 0..1
+    float glow_intensity = 1;   // 0..2
     int physique = -1;          // index into the race's physiques (body types); -1 = not set
+    int skin_style = -1;        // for a body type the game has with two skins: which; -1 = the body type's first
     /// The game's face sliders by name (format/face_sliders.h, e.g. "Jaw Width") ->
     /// 0..1, 0.5 = the middle; missing = 0.5. A file of an older Castlemist has other
     /// names: face::match_sliders.

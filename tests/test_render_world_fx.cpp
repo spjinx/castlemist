@@ -9,7 +9,7 @@
 #include "test_framework.h"
 
 #include "castlemist/extract/entry_extractor.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/render/world_view.h"
 #include "castlemist/world/load_world.h"
@@ -25,6 +25,7 @@
 #include <vector>
 
 using namespace castlemist::render;
+namespace fxsim = castlemist::fxsim;
 
 namespace {
 
@@ -241,6 +242,133 @@ CM_TEST(world_fx, effects_follow_a_moving_prop) {
     CHECK(prepare_world_effects(m, 1, {77}) == nullptr);
 }
 
+// Sand that flies only in the wind: a map without any does not load it. In the wind of the picture it comes and goes.
+CM_TEST(world_fx, the_wind_of_the_map_feeds_effects) {
+    ModelPreview m = steady_model();
+    m.emitters[0].emitterFlags = 0x2;
+    m.emitters[0].spawnWindSpeed[1] = 200, m.emitters[0].spawnWindEmit[1] = 2;
+    CHECK(prepare_world_effects(m, 1) == nullptr);
+    const auto fx = prepare_world_effects(m, 1, {}, false, {200, 100});
+    CHECK(fx && fx->runs.size() == 1);
+    if (!fx || fx->runs.empty()) return;
+    FxRun& r = fx->runs[0];
+    const size_t usual = r.live(1);
+    CHECK(usual > 0);
+    const auto in_wind = [&](float wind) {
+        for (int i = 0; i < 240; ++i) r.step(1.0f / 60, {wind, 0, 0});
+        return r.live(1);
+    };
+    CHECK_NEAR(float(in_wind(100)), float(usual), 3.0f);   // it has settled already
+    CHECK_EQ(in_wind(0), size_t(0));   // the switch is off
+    CHECK_NEAR(float(in_wind(200)), float(usual) * 2, 3.0f);
+}
+
+// Two placements of one model, one a quarter turned: what the wind carries drifts the same way on the map, the sphere goes
+// along, and with the switch off it is as if it had never blown.
+CM_TEST(world_fx, the_wind_carries_effects_one_way) {
+    ModelPreview m = steady_model();
+    m.emitters[0].windInfluence = 255;
+    m.emitters[0].lifetime[0] = m.emitters[0].lifetime[1] = 2;
+    const auto still = prepare_world_effects(m, 1), fx = prepare_world_effects(m, 1, {}, false, {300, 200, {0, 1, 0}});
+    CHECK(still && fx && still->runs.size() == 1 && fx->runs.size() == 1);
+    if (!still || !fx || still->runs.empty() || fx->runs.empty()) return;
+    CHECK_NEAR(fx->sphere.radius, still->sphere.radius, 1.0f);   // measured without it
+    FxRun& r = fx->runs[0];
+    CHECK_NEAR(r.sim->blown().hi.y, 400.0f, 15.0f);               // two seconds in the usual wind, already before it is seen
+    const auto middle = [&](const FxRun& run, float c, float s) {   // of its sprites on the map, turned about the upright axis
+        const float turn[9] = {c, -s, 0, s, c, 0, 0, 0, 1};
+        Mat4 at = identity();
+        at.m[0] = c, at.m[1] = s, at.m[4] = -s, at.m[5] = c;
+        const auto turned = run.sim->turned(turn);
+        std::vector<PartVtx> out;
+        append_sprites(build_sprites(&*run.sim, {}, {0, 1, 0}, {0, 0, 1}, [](int) { return SpriteInk(); }, {}, 1, 0, &turned), at, 1, out);
+        Vec3 sum{0, 0, 0};
+        for (const PartVtx& v : out) sum.x += v.x / float(out.size()), sum.y += v.y / float(out.size());
+        return sum;
+    };
+    const Vec3 calm = middle(still->runs[0], 1, 0), a = middle(r, 1, 0), b = middle(r, 0, 1);
+    CHECK_NEAR(a.y - calm.y, 200.0f / 3 * 2, 15.0f);
+    CHECK_NEAR(a.x - calm.x, 0.0f, 5.0f);
+    CHECK_NEAR(b.y, a.y, 10.0f);
+    CHECK_NEAR(b.x, a.x, 10.0f);
+    // In view only for what was blown there.
+    FxPlace p = place(400, 5000, 0, 50);
+    CHECK_EQ(pick({p}, {10}).size(), size_t(0));
+    p.drift[1] = -2500, p.spread = 2500;
+    CHECK_EQ(pick({p}, {10}).size(), size_t(1));
+    r.sim->calm();
+    CHECK_NEAR(middle(r, 1, 0).y, calm.y, 5.0f);
+}
+
+// Whether a burst shows at all is seen without its chance. After that the clip throws for it each time round.
+CM_TEST(world_fx, bursts_go_by_their_chance) {
+    ModelPreview m = steady_model();
+    m.joints.resize(1);
+    m.joints[0].name = "arm";
+    m.emitters[0].boneJoint = 0;
+    m.emitters[0].emitterFlags = 0x8;
+    m.emitters[0].spawnProbability = 40;
+    castlemist::granny::Anim clip;
+    clip.name = "blink";
+    clip.duration = 1;
+    m.animClips = {clip};
+    m.animClipTokens = {77};
+    m.animClipVis = {{{castlemist::model::tokenizeBoneName("arm"), {0.0f, 0.2f, 0.9f}}}};
+    const auto fx = prepare_world_effects(m, 1, {77});
+    CHECK(fx && fx->motions.size() == 1 && fx->motions[0]->run.sim);
+    if (!fx || fx->motions.empty() || !fx->motions[0]->run.sim) return;
+    FxMotion& moving = *fx->motions[0];
+    int came = 0;
+    for (int round = 0; round < 60; ++round) {
+        bool any = false;
+        for (int i = 0; i < 30; ++i) {
+            moving.pose(100 + round + i / 30.0), moving.run.step(1.0f / 30);
+            for (const auto& p : moving.run.sim->frame().particles) any = any || p.age == 0;
+        }
+        came += any;
+    }
+    CHECK(came > 10 && came < 40);   // 24 of 60
+}
+
+// What waits for its own speed never shows on a prop that stands, and does on one that a clip moves, though it halts in between.
+CM_TEST(world_fx, a_moving_prop_leaves_a_trail) {
+    ModelPreview m = steady_model();
+    m.joints.resize(1);
+    m.joints[0].name = "arm";
+    m.emitters[0].boneJoint = 0;
+    m.emitters[0].emitterFlags = 0x4;
+    m.emitters[0].spawnWindSpeed[1] = 50, m.emitters[0].spawnWindEmit[1] = 1;
+    CHECK(prepare_world_effects(m, 2) == nullptr);
+    castlemist::granny::Anim clip;
+    clip.name = "swing";
+    clip.duration = 4;
+    castlemist::granny::Track t;
+    t.name = "arm";
+    t.pos.fmt = 1;
+    t.pos.degree = 1;
+    t.pos.dim = 3;
+    t.pos.knots = {0, 2, 4};
+    t.pos.controls = {0, 0, 0, 200, 0, 0, 200, 0, 0};
+    clip.tracks = {t};
+    m.animClips = {clip};
+    m.animClipTokens = {77};
+    m.animClipVis.resize(1);
+    const auto fx = prepare_world_effects(m, 1, {77});
+    CHECK(fx && fx->motions.size() == 1 && fx->motions[0]->run.sim);
+    if (!fx || fx->motions.empty() || !fx->motions[0]->run.sim) return;
+    FxMotion& moving = *fx->motions[0];
+    const auto made_until = [&](double from, double to) {
+        size_t n = 0;
+        for (double at = from; at < to; at += 1.0 / 60) {
+            moving.pose(at), moving.run.step(1.0f / 60);
+            for (const auto& p : moving.run.sim->frame().particles) n += p.age == 0;
+        }
+        return n;
+    };
+    CHECK(made_until(8.1, 9.9) > 20);
+    CHECK_EQ(made_until(10.5, 11.9), size_t(0));
+}
+
 // A plant's effects go when the plant does, and with its layer.
 CM_TEST(world_fx, plants_show_theirs_no_farther_than_themselves) {
     std::vector<FxPlace> at = {place(600), place(600), place(1600)};
@@ -256,6 +384,251 @@ CM_TEST(world_fx, plants_show_theirs_no_farther_than_themselves) {
     CHECK_EQ(n({true, true, false, 2}), size_t(2));
     CHECK_EQ(n({true, false, true, 2}), size_t(1));
     CHECK_EQ(n({false, true, true, 0.4f}), size_t(0));
+}
+
+// An emitter of one time of day: its particles are there at its hour and not at the other.
+CM_TEST(world_fx, emitters_keep_their_hour) {
+    ModelPreview m = steady_model();
+    m.emitters.push_back(m.emitters[0]);
+    m.clouds[0].emitterIndices = {0, 1};
+    m.emitters[0].emitterFlags = 0x800;
+    auto fx = prepare_world_effects(m, 1);
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    const FxRun& mixed = fx->runs.at(0);
+    CHECK(mixed.byHour && mixed.shows_at(0) && mixed.shows_at(1));
+    CHECK(mixed.emitters_at(0) == std::vector<bool>({true, true}));
+    CHECK(mixed.emitters_at(0.5f) == std::vector<bool>({false, true}));   // dusk is not night
+    CHECK(mixed.emitters_at(1) == std::vector<bool>({false, true}));
+    CHECK(mixed.live(0) > 60 && mixed.live(1) < mixed.live(0) && mixed.live(1) > 30);
+    m.clouds[0].emitterIndices = {0};
+    m.emitters.pop_back();
+    fx = prepare_world_effects(m, 1);
+    CHECK(fx != nullptr);   // made at any hour, so a click on Night has it at once
+    if (!fx) return;
+    CHECK(fx->runs.at(0).shows_at(0) && !fx->runs.at(0).shows_at(1) && !fx->runs.at(0).shows_at(0.5f));
+    CHECK_EQ(fx->runs.at(0).live(1), size_t(0));
+    m.emitters[0].emitterFlags = 0xC00;
+    CHECK_FALSE(prepare_world_effects(m, 1)->runs.at(0).byHour);
+    // One that shows nothing takes no other's place.
+    std::vector<FxPlace> at = {place(400), place(1000)};
+    at[0].asleep = true;
+    const auto got = pick(at, {10, 10});
+    CHECK_EQ(got.size(), size_t(1));
+    if (!got.empty()) CHECK_EQ(got[0].place, 1u);
+}
+
+// An emitter that belongs only over the water or only under it goes by where its placement has it: the sea, a pool
+// above it, a dry room in it.
+CM_TEST(world_fx, emitters_keep_to_their_side_of_the_water) {
+    ModelPreview m = steady_model();
+    m.emitters.push_back(m.emitters[0]);
+    m.emitters.push_back(m.emitters[0]);
+    m.clouds[0].emitterIndices = {0, 1, 2};
+    m.emitters[0].emitterFlags = 0x40;
+    m.emitters[1].emitterFlags = 0x80;
+    const auto fx = prepare_world_effects(m, 1);
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    castlemist::world::Water w;
+    w.hasHavkSurfaceZ = true;
+    w.havkFlags = 1;   // the sea, at 0
+    const auto body = [&](float top, float bottom, float x, uint32_t flags) {
+        castlemist::model::Extractor::MapWaterVolume v;
+        v.vertices = {x - 100, -100, x + 100, -100, x + 100, 100, x - 100, 100};
+        v.verticalRange[0] = top;
+        v.verticalRange[1] = bottom;
+        v.flags = flags;
+        w.volumes.push_back(v);
+    };
+    body(-500, -300, 1000, 0);   // a pool, 300 to 500 over the sea
+    body(100, 400, 2000, 1);     // a dry room under it
+    castlemist::world::WaterBody water;
+    water.set(w);
+    const auto off = [&](float x, float z) {
+        Mat4 at = identity();
+        at.m[12] = x, at.m[14] = z;
+        return fx->runs.at(0).misplaced(at, water);
+    };
+    const std::vector<bool> air = {false, true, false}, wet = {true, false, false};
+    CHECK(off(0, -50) == air);
+    CHECK(off(0, 50) == wet);
+    CHECK(off(1000, -400) == wet);
+    CHECK(off(1000, -600) == air);
+    CHECK(off(2000, 200) == air);
+    const FxRun& run = fx->runs.at(0);
+    CHECK(run.emitters_at(1, air) == std::vector<bool>({true, false, true}));
+    CHECK(run.live(1, air) < run.live(1) && run.live(1, air) > 60);
+    CHECK(run.shows_at(1, air));
+    CHECK_FALSE(run.shows_at(1, {true, true, true}));
+    CHECK_EQ(run.live(1, {true, true, true}), size_t(0));
+    // Those that do not ask have no list.
+    m.emitters[0].emitterFlags = m.emitters[1].emitterFlags = 0;
+    CHECK(prepare_world_effects(m, 1)->runs.at(0).misplaced(identity(), water).empty());
+}
+
+// Smoke that a cloud lifts goes up where the placement lies on its side too: its sphere holds that, and its sprites are there.
+CM_TEST(world_fx, smoke_rises_from_a_placement_on_its_side) {
+    ModelPreview m = steady_model();
+    m.clouds[0].velocity[2] = -200;
+    const std::shared_ptr<PreparedEffects> fx = prepare_world_effects(m, 1);
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    Mat4 side = identity();   // the model's up is east
+    side.m[0] = 0, side.m[2] = 1, side.m[8] = -1, side.m[10] = 0;
+    const auto radius = [&](const Mat4& at) {
+        WorldFx w;
+        w.add(0, fx, {{at, 0, FxPlace::On::Prop, 0}});
+        const float here[3] = {0, 0, 0};
+        float centre[3], r = 0;
+        CHECK(w.nearest(here, 0, centre, r));
+        return r;
+    };
+    CHECK_NEAR(radius(identity()), fx->sphere.radius, 1e-3f);
+    CHECK(radius(side) > fx->sphere.radius + 60);
+    const auto& sim = *fx->runs.at(0).sim;
+    const float turn[9] = {0, 0, -1, 0, 1, 0, 1, 0, 0};
+    const auto turned = sim.turned(turn);
+    CHECK_EQ(turned.size(), m.emitters.size());
+    const auto ink = [](int) { return SpriteInk(); };
+    std::vector<PartVtx> out;
+    append_sprites(build_sprites(&sim, {}, {0, 1, 0}, {1, 0, 0}, ink, {}, 1, 0, &turned), side, 1, out);
+    CHECK(out.size() > 60);
+    float top = 0, east = 0;
+    for (const PartVtx& v : out) top = std::min(top, v.z), east = std::max(east, std::fabs(v.x));
+    CHECK(top < -80);
+    CHECK(east < 30);
+}
+
+// A placement that lies on its side has its sprites sized by the way it lies, where they are stretched unevenly.
+CM_TEST(world_fx, a_placement_on_its_side_has_its_own_sizes) {
+    ModelPreview m = steady_model();
+    m.emitters[0].hasTransform = true;
+    m.emitters[0].transform[10] = 4;   // four times as high
+    const std::shared_ptr<PreparedEffects> fx = prepare_world_effects(m, 1);
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    const float turn[9] = {0, 0, -1, 0, 1, 0, 1, 0, 0};
+    const auto turned = fx->runs.at(0).sim->turned(turn);
+    CHECK_EQ(turned.size(), size_t(1));
+    if (turned.size() != 1) return;
+    CHECK_NEAR(turned[0].size, 4.0f, 1e-4f);
+    const auto ink = [](int) { return SpriteInk(); };
+    const auto wide = [&](const std::vector<fxsim::Sim::Turned>* by) {
+        const SpriteSet s = build_sprites(&*fx->runs.at(0).sim, {}, {0, 1, 0}, {1, 0, 0}, ink, {}, 1, 0, by);
+        return std::fabs(s.vtx.at(0).y - s.vtx.at(1).y);
+    };
+    CHECK_NEAR(wide(&turned), 4 * wide(nullptr), 1e-2f);
+    Mat4 side = identity();
+    side.m[0] = 0, side.m[2] = 1, side.m[8] = -1, side.m[10] = 0;
+    WorldFx w;
+    w.add(0, fx, {{side, 0, FxPlace::On::Prop, 0}});
+    const float here[3] = {0, 0, 0};
+    float centre[3], r = 0;
+    CHECK(w.nearest(here, 0, centre, r));
+    CHECK(r > fx->sphere.radius + 30);   // it holds the larger ones
+}
+
+// A prop whose clip carries its smoke along gives it that speed, at any picture rate, and not more where the clip begins anew.
+CM_TEST(world_fx, a_clip_gives_its_speed_on) {
+    ModelPreview m = steady_model();
+    m.joints.resize(1);
+    m.joints[0].name = "arm";
+    m.emitters[0].boneJoint = 0;
+    m.emitters[0].extra.velocityInherit[0] = m.emitters[0].extra.velocityInherit[1] = 0.5f;
+    castlemist::granny::Anim clip;
+    clip.name = "zeropose";
+    clip.duration = 2;
+    castlemist::granny::Track t;
+    t.name = "arm";
+    t.pos.fmt = 1, t.pos.degree = 1, t.pos.dim = 3;
+    t.pos.knots = {0, 2};
+    t.pos.controls = {0, 0, 0, 400, 0, 0};
+    clip.tracks = {t};
+    m.animClips = {clip};
+    const uint64_t rest = castlemist::world::rest_clip_token();
+    m.animClipTokens = {rest};
+    for (const int rate : {30, 144}) {
+        const auto fx = prepare_world_effects(m, 1, {rest});
+        CHECK(fx != nullptr && fx->motions.size() == 1);
+        if (!fx || fx->motions.size() != 1) return;
+        FxMotion& moving = *fx->motions[0];
+        for (int i = 0; i < 5 * rate; ++i) {
+            moving.pose(100 + double(i) / rate);
+            moving.run.step(1.0f / float(rate));
+            if (i < rate) continue;
+            for (const fxsim::Particle& p : moving.run.sim->frame().particles) CHECK_NEAR(p.vel.x, 100.0f, 1.0f);
+        }
+    }
+}
+
+// A model that nobody gave a clip has its effects on its rest clip, where that moves them; one of an array stands still.
+CM_TEST(world_fx, effects_follow_the_rest_clip) {
+    ModelPreview m = steady_model();
+    m.joints.resize(2);
+    m.joints[0].name = "arm";
+    m.joints[1].name = "tip";
+    m.joints[1].parent = 0;
+    m.joints[1].localPos[2] = 20;
+    m.emitters[0].boneJoint = 0;
+    castlemist::granny::Anim clip;
+    clip.name = "zeropose";
+    clip.duration = 4;
+    castlemist::granny::Track t;
+    t.name = "arm";
+    t.pos.fmt = 1;
+    t.pos.degree = 1;
+    t.pos.dim = 3;
+    t.pos.knots = {0, 2, 4};
+    t.pos.controls = {0, 0, 0, 400, 0, 0, 0, 0, 0};
+    clip.tracks = {t};
+    m.animClips = {clip};
+    const uint64_t rest = castlemist::world::rest_clip_token();
+    m.animClipTokens = {rest};
+    auto fx = prepare_world_effects(m, 2, {rest, 0});
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    CHECK_EQ(fx->motions.size(), size_t(1));
+    CHECK_EQ(fx->runs.size(), size_t(1));
+    CHECK(fx->motions.at(0)->sphere.radius > 150 && fx->sphere.radius < 60);
+    // The streak between its two joints is there with the clip, and in the pictures to load.
+    m.clouds.clear();
+    m.emitters.clear();
+    m.materials.resize(2);
+    m.materials[1].diffuseTex = 0;
+    m.textures.resize(1);
+    m.textures[0].fileId = 4321;
+    StreakAnchorCPU a;
+    a.lifetime = 0.5f;
+    a.falloff = 1;
+    a.colorStart = a.colorEnd = 0xffffffff;
+    a.boneJoint = 0;
+    m.streakAnchors = {a, a};
+    m.streakAnchors[1].boneJoint = 1;
+    StreakCPU s;
+    s.anchorIndices = {0, 1};
+    s.materialIndex = 1;
+    s.spawnDist = 5, s.texScale = 100;
+    m.streaks = {s};
+    CHECK(world_effect_texture_ids(m) == std::vector<uint32_t>({4321}));
+    CHECK(prepare_world_effects(m, 1, {0}) == nullptr);   // standing still it leaves none
+    fx = prepare_world_effects(m, 2, {rest, 0});
+    CHECK(fx != nullptr);
+    if (!fx) return;
+    CHECK(fx->runs.empty());
+    FxMotion& moving = *fx->motions.at(0);
+    CHECK(moving.sphere.radius > 150);
+    for (int i = 0; i < 100; ++i) { moving.pose(i * 0.02); moving.run.step(0.02f); }
+    CHECK(moving.run.live(1) > 10);
+    SpriteSet out;
+    append_streaks(moving.run.streaks, {0, -1, 0}, [](uint32_t) { return 1.0f; }, out);
+    CHECK(out.vtx.size() >= 60 && out.spans.size() == 1 && out.spans[0].material == 1);
+    // A rest clip that moves none of them: they share the resting runs.
+    m = steady_model();
+    m.animClips = {castlemist::granny::Anim{}};
+    m.animClipTokens = {rest};
+    fx = prepare_world_effects(m, 3, {rest, rest, 0});
+    CHECK(fx && fx->motions.empty() && fx->runs.size() == 3);
 }
 
 // Lightning is drawn with the particles: its quads, its material's gain, and no soft rim.
@@ -279,11 +652,11 @@ CM_TEST(world_fx, a_beam_is_drawn_with_the_particles) {
     CHECK(fx != nullptr);
     if (!fx) return;
     CHECK_EQ(fx->runs.size(), size_t(1));
-    CHECK(!fx->runs[0].sim && fx->runs[0].live() >= 15);
+    CHECK(!fx->runs[0].sim && fx->runs[0].live(1) >= 15);
     CHECK(fx->sphere.radius > 80);
     SpriteSet s;
     append_bolts(fx->runs[0].bolts, {1, 0, 0}, [](uint32_t) { return 2.0f; }, s);
-    CHECK_EQ(s.vtx.size(), fx->runs[0].live() * 6);
+    CHECK_EQ(s.vtx.size(), fx->runs[0].live(1) * 6);
     CHECK_EQ(s.spans.size(), size_t(1));
     CHECK(!s.vtx.empty() && s.vtx[0].lu == 0 && s.vtx[0].lv == 0 && s.vtx[0].r == 2);
     s = {};
@@ -338,6 +711,19 @@ CM_TEST(world_fx, effects_draw_only_while_on) {
     v.add_effects({l});
     v.render(cam);
     CHECK(v.stats().particles > 60);
+
+    // A model that burns only at night, by day and at night.
+    ModelPreview lantern = steady_model();
+    lantern.emitters[0].emitterFlags = 0x800;
+    l.fx = prepare_world_effects(lantern, 2);
+    v.add_effects({l});
+    v.set_sky_time(WorldSkyTime::Night);
+    v.render(cam);
+    CHECK_EQ(v.stats().effectsShown, 2);
+    v.set_sky_time(WorldSkyTime::Day);
+    v.render(cam);
+    CHECK_EQ(v.stats().effectsShown, 0);
+    CHECK_EQ(v.stats().particles, 0);
 
     v.set_effects(false);
     v.render(cam);

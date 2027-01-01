@@ -12,10 +12,10 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `scananim` | how models and animations are linked |
 | `animevents` | what clips trigger, and when |
 | `matcensus` | how materials pick their shaders |
-| `amat-census`, `amat-hashes`, `amat-recipe-audit` | material shaders |
+| `amat-census`, `amat-hashes`, `amat-recipe-audit` | all shader files (AMAT) |
 | `profile-audit --map-dir C:\cm\sv` | the materials of a world export |
 | `fvf-census` | every model's vertex format |
-| `morph-census` | every model with blend shapes, and the animations that move them |
+| `morph-census` | every model with blend shapes, the animations that move them, and how far |
 | `cloth-census` | every cloth piece's own bone weights; with `--parts 1` also its size, material and which mesh it lies on |
 | `humanoid-census` | which skeletons are a human body |
 | `clip-census` | which animations the basic choice keeps, for each skeleton |
@@ -24,7 +24,14 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `map-layers` | the colour layers of the materials on those objects |
 | `audio-bank-census` | every audio bank |
 | `sniff-census --stride 10` | whether `sniff` and the app agree on every file |
+| `check-decoders --sample 2000` | whether all decoders unpack a file the same way |
+| `aimik` | which bones turn a head or a spine, and how far |
+| `npc-anim-scan` | the skeletons and clips of every NPC body |
 | `cntc-dump --out-dir packs` | every content pack, unpacked |
+| `check-decoders --sample 2000` | whether our fast unpackers and a slow, simple one give the same bytes |
+| `aimik --scan` | which models can turn a head or a spine toward something |
+| `npc-anim-scan` | the animation files and bones of every NPC body |
+| `composite-colors --race human --gender female` | every color choice of a race, as raw numbers |
 
 Example:
 

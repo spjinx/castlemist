@@ -10,16 +10,16 @@ status: active
 # WP04 re-export diff: materials only, Lowland Shore and Janthir Syntri (2026-11-19)
 
 The materials of both maps were re-exported with WP04's `world-export --materials-only` into side folders and
-compared with the live stage exports (read only; nothing under `E:/cm_stage/map_*` was written except the
+compared with the live stage exports (read only; nothing under `STAGE/map_*` was written except the
 two `_wp04` folders).
 
 ```
 gw2dat_cli world-export --dat "<Guild Wars 2>/Gw2.dat" --file-id 3414888 \
     --template dumps/packfile/gw2_packfile.json --cmap build/debug/bin/content_map.bin --texels-per-chunk 1024 \
-    --materials-only --materials-target E:/cm_stage/map_3414888_LowlandShore \
-    --out-dir E:/cm_stage/map_3414888_LowlandShore_wp04
+    --materials-only --materials-target STAGE/map_3414888_LowlandShore \
+    --out-dir STAGE/map_3414888_LowlandShore_wp04
 gw2dat_cli world-export ... --file-id 3415804 --materials-only \
-    --materials-target E:/cm_stage/map_3415804_JanthirSyntri --out-dir E:/cm_stage/map_3415804_JanthirSyntri_wp04
+    --materials-target STAGE/map_3415804_JanthirSyntri --out-dir STAGE/map_3415804_JanthirSyntri_wp04
 ```
 
 - Lowland Shore: 2555 models, 4834 materials, 310 s. Janthir Syntri: 864 models, 1355 materials, 99 s

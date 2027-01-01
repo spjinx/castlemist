@@ -5,24 +5,26 @@ game's own data. That needs no download. It names about 49,000 files: items,
 skills, traits, skins, maps and more. Another 4,500 files show what a chest, a
 creature, a map marker or something like that is called.
 
-![Skin names in the content browser](../assets/v060/content-names.png)
+![Names in the file list: real names, names with a diamond, and guesses in gray](../assets/v064/file-names.webp)
 
 ## Get even more names
 
 About half of the item and skill names in the game's data are locked. The public
 GW2 API has those. It is optional: run
-**Tools > Download all game names** once. The setup window can do it
+**Help > Download all game names** once. The setup window can do it
 too.
 
-- It gets about 169,000 names. It takes about 15 minutes. Pets, minis and
-  finishers are in it too.
+- It gets about 169,000 names. It takes about 15 minutes. Pets, minis,
+  finishers, quests and stories are in it too.
 - It needs no API key or account.
 - It never starts by itself, also not after you build the index.
 - You can keep browsing. If it stops, run it again. It picks up where it
   stopped.
 - Names are saved in `content_names.tsv` beside the exe.
 
-Without it, the locked names still appear, but slowly, as you scroll.
+Without it, the locked names still appear, but slowly, as you scroll. Castlemist
+asks the game's website for the ones on your screen. You can
+[switch that off](tools/settings.md#missing-names).
 
 When both have a name, you see the one from the API. It can say more:
 "Trident of Force" where the game's data only says "Trident".
@@ -35,9 +37,10 @@ When both have a name, you see the one from the API. It can say more:
 | `Astralaria (+3)` | 3 more things use the same file |
 | `Hard to Catch [Thief]` | a skill or trait of that profession |
 | `Dueling [Mesmer], background` | a specialization's picture, and which one: its icon or its background |
+| `Tyria (Surface), floor 1, explored, zoom 1` | a picture of the world map. See [Textures](viewers/textures.md#what-a-picture-is). |
 | `Fractals of the Mists · map 1177` | another map file has the same name. The map's number tells them apart. |
 | `◇ Crab` | no game name, but the game's own files name it. Click it to see more. |
-| `~ like: Verdant Bow` (grey) | a guess. See below. |
+| `~ like: Verdant Bow` (gray) | a guess. See below. |
 | `◇ Nightspeaker` | no name and no guess, but we know the game folder of something that uses it. Click it to see the full folder. |
 
 ## Find what a profession has
@@ -48,7 +51,7 @@ This needs no download.
 
 ## Guessed names
 
-Most models have no game name. Castlemist then guesses one, in grey with a
+Most models have no game name. Castlemist then guesses one, in gray with a
 `~`. A guess comes from:
 
 - a label inside the file, like `~ bow`;
@@ -78,7 +81,7 @@ A folder shows while a guess is being made. The guess then takes its place.
 Search by name finds the rows that show a folder.
 
 Folder names need the content map. If you see none, open
-[Decode Chat Link](tools/chat-links.md) and press **Rebuild map**.
+[Decode a chat link](tools/chat-links.md) and press **Rebuild content map**.
 
 ## No names at all?
 
@@ -91,6 +94,6 @@ wrong ones.
 
 Run **Download all game names** again. It only gets what is new. If new items
 still have no name, rebuild the content map first in
-[Decode Chat Link](tools/chat-links.md) (**Rebuild map**).
+[Decode a chat link](tools/chat-links.md) (**Rebuild content map**).
 
 **See also:** [Search and commands](search.md), [Data status](tools/data-status.md).

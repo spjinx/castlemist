@@ -172,6 +172,28 @@ inline std::vector<uint8_t> bank_file() {
     return make_packfile("MODL", {{"ANIM", 1, p.b}});
 }
 
+/// The names of a clip in parts carry the part in their top bits.
+inline uint64_t part_of(const char* name, uint64_t copy) { return tok(name) | (copy << 60); }
+
+/// A model of its own with "spin": a start, a loop and an end clip, each the blob's.
+inline std::vector<uint8_t> parts_file() {
+    Payload p;
+    const size_t root = p.alloc(20), bank = p.alloc(32), ptrs = p.alloc(12), comp = p.alloc(32);
+    p.ptr(root, bank);
+    p.arr(bank, 3, ptrs);
+    for (int i = 0; i < 3; ++i) {
+        const size_t clip = p.alloc(72);
+        p.ptr(ptrs + size_t(i) * 4, clip);
+        p.u64(clip, part_of("spin", uint64_t(i + 1) * 4));
+        const size_t g = p.bytes(blob());
+        p.arr(clip + 8, uint32_t(blob().size()), g);
+        p.u64(comp + 8 + size_t(i) * 8, part_of("spin", uint64_t(i + 1) * 4));
+    }
+    p.arr(bank + 8, 1, comp);
+    p.u64(comp, tok("spin"));
+    return make_packfile("MODL", {{"ANIM", 1, p.b}});
+}
+
 /// The entry: a bank with "idle" (inline blob, triggers, properties, a visibility key,
 /// additive, 2 variants) and "walk" (streamed from kClipFile), one compound, two
 /// fallbacks, and an import of kBankFile that declares "jump" and a shadowed "idle".

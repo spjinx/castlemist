@@ -13,7 +13,7 @@
 // over the window that asked.
 
 import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, ProgressBar } from "widgets.slint";
+import { ScrollThumb, ProgressBar, TabStop } from "widgets.slint";
 
 // One control of a classic dialog, as read off it.
 export struct DlgControl {
@@ -138,6 +138,7 @@ component DlgButton inherits Rectangle {
         enabled: root.on;
         clicked => { root.clicked(root.ctl.id); }
     }
+    TabStop { enabled: root.on; pressed => { root.clicked(root.ctl.id); } }
 }
 
 // A check box.
@@ -186,6 +187,7 @@ component DlgCheck inherits Rectangle {
         enabled: root.ctl.enabled;
         clicked => { root.clicked(root.ctl.id); }
     }
+    TabStop { enabled: root.ctl.enabled; pressed => { root.clicked(root.ctl.id); } }
 }
 
 // A state word on its colour ("Done", "Out of date", "Missing").
@@ -555,7 +557,7 @@ export component SetupDialog inherits Window {
                 }
             }
         }
-        setup-note := Text {
+        if root.note.text != "" : setup-note := Text {
             text: root.note.text;
             color: Theme.text;
             font-size: Theme.body;
@@ -919,7 +921,7 @@ export component ChatLinkDialog inherits Window {
     callback answer(int);
     public function focus-link() { chat-input.focus(); }
 
-    title: "Decode Chat Link";
+    title: "Decode a chat link";
     background: Theme.bg;
     default-font-family: Theme.font;
     default-font-size: Theme.body;
@@ -1099,7 +1101,8 @@ export component ChatLinkDialog inherits Window {
                 ctl: root.open-texture;
                 clicked(id) => { root.clicked(id); }
             }
-            chat-search-base := DlgButton {
+            // The shell's search looks for both kinds of number at once: one button does.
+            if root.search-base.shown : chat-search-base := DlgButton {
                 ctl: root.search-base;
                 clicked(id) => { root.clicked(id); }
             }

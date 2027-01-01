@@ -4,12 +4,14 @@
 ///        prop pass and its fallbacks.
 
 #include "gw2_fixture.h"
+#include "mirror_fixture.h"
 #include "test_framework.h"
 #include "render_view_device.h"
 
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/render/cine_view.h"
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/render/world_sky.h"
@@ -21,6 +23,8 @@
 
 #include "detail/game_uniforms.h"
 #include "detail/light_calib.h"
+#include "../src/extract/dxbc_run.h"
+#include "dxbc_patch.h"
 #include "world_game.h"
 #include "world_ingame.h"
 
@@ -178,7 +182,7 @@ CM_TEST(world_game, base_uniforms_reach_tex_transform4) {
     CHECK_NEAR(f[5], 1.0f, 0.0f);   // B.y
 }
 
-// WorldView keeps a scroll plan per register and writes only .z each frame.
+// WorldView keeps a scroll plan per register and writes .xyz each frame.
 CM_TEST(world_game, uv_scrolls_plan_the_registers_by_axis) {
     std::vector<GameShaderUniform> u = {{"TexTransform1A", 2, 0, 32, 1}, {"TexTransform1B", 2, 0, 48, 1}};
     std::vector<GameUvScroll> s;
@@ -221,7 +225,9 @@ CM_TEST(world_game, dynamic_uniform_names) {
     CHECK(game_dyn_of("World") == GameDyn::World);
     CHECK(game_dyn_of("WorldViewProjection") == GameDyn::WorldViewProjection);
     CHECK(game_dyn_of("ScreenDims") == GameDyn::ScreenDims);
-    CHECK(game_dyn_of("shSun") == GameDyn::Count);   // static: the env rig
+    CHECK(game_dyn_of("SunColor") == GameDyn::Count);   // static
+    CHECK(game_dyn_of("shSun") == GameDyn::ShSun);   // the env rig: written at dusk and night only
+    CHECK(game_dyn_of("TimeOfDay") == GameDyn::TimeOfDay);
     CHECK(game_dyn_of("FogParam0") == GameDyn::FogParam0);   // per frame: In-game's haze
     CHECK(game_dyn_of("FogColorFar") == GameDyn::FogColorFar);
 }
@@ -395,6 +401,149 @@ CM_TEST(world_game, a_game_shader_reads_the_vertex_colour) {
     CHECK_NEAR(px[0], 50, 2);
     CHECK_NEAR(px[1], 100, 2);
     CHECK_NEAR(px[2], 200, 2);
+}
+
+/// The map's pictures reach the game's shaders, and the right way round: the file's sides are +x, -x, +y, -y, down, up of
+/// the map, and a shader that looks along such a direction gets that side.
+CM_TEST(world_game, shiny_materials_mirror_the_maps_pictures) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = one_prop(400);
+    castlemist::model::Extractor::MapCubeMaps::Sample at;
+    at.dayDefault = 11, at.nightDefault = 12;
+    castlemist::model::Extractor::MapCubeMaps::Sample other = at;
+    other.position[1] = 5000, other.dayDefault = other.nightDefault = 13;
+    s.environment.cubemaps.samples = {at, other};
+    const std::array<std::array<uint8_t, 3>, 6> sides = {{{250, 0, 0}, {0, 250, 0}, {0, 0, 250}, {250, 250, 0}, {0, 250, 250}, {250, 0, 250}}};
+
+    const float dirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (size_t k = 0; k < 6; ++k) {
+        auto g = std::make_shared<ModelPreview>(*game_cube());
+        GameMaterial& m = g->gameMaterials[0];
+        m.psDXBC = compile("cbuffer U : register(b0) { float4 tintc; };\n"
+                           "TextureCube t0 : register(t0);\n"
+                           "SamplerState s0 : register(s0);\n"
+                           "float4 PSMain(float4 pos : SV_Position) : SV_Target { return float4(t0.SampleLevel(s0, tintc.xyz, 0).rgb, 1); }\n", "PSMain", "ps_5_0");
+        for (int c = 0; c < 3; ++c) m.psConsts[0].value[c] = dirs[k][c];
+        m.samplers[0].gameTex = -1;
+        m.samplers[0].global = 2;
+        v.set_world(s);
+        v.set_mirror_files([&](uint32_t file) {
+            return file == 11 ? castlemist::test::mirror_file(sides) : file == 12 ? castlemist::test::mirror_file(30, 60, 90) : castlemist::test::mirror_file(10, 20, 30);
+        });
+        v.add_models({{0u, plain_cube()}});
+        v.set_shading(WorldShading::Shader);
+        v.add_game_materials({{0u, g}});
+        WorldCamera cam;
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.settle_mirror(cam);
+        v.render(cam);
+        CHECK_EQ(v.stats().mirrorPoint, 0);
+        CHECK_EQ(v.stats().mirrorPoints, 2);
+        CHECK_EQ(v.stats().mirrorMaterials, 1);
+        CHECK_FALSE(v.fading());
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        for (int c = 0; c < 3; ++c) CHECK_NEAR(px[c], int(sides[k][static_cast<size_t>(c)]), 1);
+        if (k > 0) continue;
+
+        v.set_sky_time(WorldSkyTime::Night);
+        v.render(cam);
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[2], 90, 1);
+        v.set_sky_time(WorldSkyTime::Dusk);
+        v.render(cam);
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[0], 140, 1);
+        v.set_sky_time(WorldSkyTime::Day);
+
+        v.show_mirror(false);
+        v.render(cam);
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[0], 64, 1);   // the plain grey
+        v.show_mirror(true);
+
+        // Next to the other point: its picture is read beside the frames, then it fades in.
+        cam.pos[1] = 3000;
+        v.render(cam);
+        CHECK(v.fading());
+        for (int i = 0; i < 500 && v.stats().mirrorPoint != 1; ++i) Sleep(5), v.render(cam);
+        CHECK_EQ(v.stats().mirrorPoint, 1);
+        CHECK(v.fading());
+        v.set_shading(WorldShading::Materials);
+        CHECK_FALSE(v.fading());
+    }
+}
+
+/// A cutscene on a map mirrors the same pictures: from its first frame on, and after a cut those of the new place at once.
+CM_TEST(world_game, a_cutscene_mirrors_the_place_it_is_in) {
+    CineView v;
+    if (!v.create()) SKIP_NO_DEVICE("no Direct3D 11 device");
+    castlemist::world::WorldScene s = one_prop(400);
+    castlemist::model::Extractor::MapCubeMaps::Sample at;
+    at.dayDefault = at.nightDefault = 11;
+    castlemist::model::Extractor::MapCubeMaps::Sample other = at;
+    other.position[1] = 1000, other.dayDefault = other.nightDefault = 13;
+    s.environment.cubemaps.samples = {at, other};
+    v.set_world(s);
+    const auto cube = plain_cube();
+    v.add_models({WorldModelLoad(0u, cube, prepare_world_model_shared(*cube, false))});
+    WorldView* game = v.open_game(s);
+    if (!game) SKIP_NO_DATA("the game look needs a hardware feature this device lacks");
+    game->set_mirror_files([&](uint32_t file) {
+        return file == 11 ? castlemist::test::mirror_file(200, 20, 40) : castlemist::test::mirror_file(10, 20, 240);
+    });
+    auto g = std::make_shared<ModelPreview>(*game_cube());
+    GameMaterial& m = g->gameMaterials[0];
+    m.psDXBC = compile("TextureCube t0 : register(t0);\n"
+                       "SamplerState s0 : register(s0);\n"
+                       "float4 PSMain(float4 pos : SV_Position) : SV_Target { return float4(t0.SampleLevel(s0, float3(1, 0, 0), 0).rgb, 1); }\n", "PSMain", "ps_5_0");
+    m.samplers[0].gameTex = -1;
+    m.samplers[0].global = 2;
+    game->add_models({{0u, plain_cube()}});
+    game->add_game_materials({{0u, g}});
+    v.set_look(WorldShading::Shader);
+    game->set_shading(WorldShading::Shader);
+    CineFrame f;
+    f.camera.farDist = 5000;
+    CHECK_EQ(game->prepare_shader(f.camera, 0), 0);
+    const auto red_blue = [&] {
+        std::vector<uint8_t> px;
+        CHECK(v.render(f, 64, 48, px));
+        const size_t mid = (24 * 64 + 32) * 4;
+        return px.size() > mid + 2 ? std::pair<int, int>{px[mid], px[mid + 2]} : std::pair<int, int>{-1, -1};
+    };
+    const auto first = red_blue();
+    CHECK_NEAR(first.first, 200, 2);
+    CHECK_NEAR(first.second, 40, 2);
+    CHECK_FALSE(v.changing());
+
+    // It flies on to the other point: that picture is read beside the frames and fades in slowly.
+    f.camera.pos[1] = 600;
+    f.camera.fwd[0] = 400, f.camera.fwd[1] = -600;
+    const auto flown = red_blue();
+    CHECK_NEAR(flown.first, 200, 2);
+    CHECK(v.changing());
+    for (int i = 0; i < 500 && game->stats().mirrorPoint != 1; ++i) Sleep(5), red_blue();
+    CHECK_EQ(game->stats().mirrorPoint, 1);
+    CHECK(red_blue().first > 150);
+    CHECK(v.changing());
+
+    // A cut there, 600 units away: at once.
+    f.jump = true;
+    const auto cut = red_blue();
+    CHECK_NEAR(cut.first, 10, 2);
+    CHECK_NEAR(cut.second, 240, 2);
+    CHECK_FALSE(v.changing());
+    f.jump = false;
+    CHECK_NEAR(red_blue().second, 240, 2);
+    v.set_look(WorldShading::Materials);
+    CHECK_FALSE(v.changing());
 }
 
 CM_TEST(world_game, near_prop_draws_with_its_game_shader) {
@@ -700,6 +849,47 @@ CM_TEST(world_game, a_still_copy_beside_a_clip_copy_hides_its_parts) {
     }
 }
 
+// A torch's heat haze is a mesh round its flame that only bends the picture behind it: it hid the flame as a white box.
+CM_TEST(world_game, heat_haze_round_a_flame_is_not_drawn) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    for (const bool haze : {false, true}) {
+        auto cube = std::make_shared<ModelPreview>(*plain_cube());
+        ModelMeshCPU round = cube->meshes[0];
+        for (GVertex& p : round.vertices) { p.px *= 1.5f; p.py *= 1.5f; p.pz *= 1.5f; }
+        round.materialIndex = 1;
+        round.sourceIndex = 1;
+        cube->meshes.push_back(round);
+        cube->materials.resize(2);
+        cube->materials[1].diffuseTex = haze ? -1 : 0;
+        auto game = std::make_shared<ModelPreview>(*game_cube());
+        game->materials = {cube->materials[1]};   // as the map's loader: only the ones it needs, not by position
+        game->materials[0].index = 1;
+        game->materials[0].isEffect = game->materials[0].sceneDistortion = haze;
+        game->gameMaterials.push_back(game->gameMaterials[0]);
+        game->gameMaterials[1].index = 1;
+        game->gameMaterials[1].psConsts[0].value[2] = 1.0f;
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(one_prop(400));
+        v.add_models({{0u, cube}});
+        v.add_textures({white_701()});
+        v.add_game_materials({{0u, game}});
+        v.set_shading(WorldShading::Shader);
+        WorldCamera cam;
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderInstances, 1);
+        CHECK_EQ(v.stats().shaderDraws, haze ? 1 : 2);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[2], haze ? 64 : 255, 2);
+    }
+}
+
 CM_TEST(world_game, unusable_game_material_falls_back) {
     HWND wnd = game_window(160, 120);
     if (!wnd) SKIP_NO_DEVICE("no window");
@@ -904,21 +1094,24 @@ CM_TEST(world_game, ingame_terrain_pages_clamp_and_ground_wraps) {
     HWND wnd = game_window(W, H);
     if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
-    WorldView v;
-    CREATE_VIEW_OR_SKIP(v, wnd);
-    v.set_world(s);
-    v.add_textures(tex);
-    v.set_shading(WorldShading::InGame);
-    v.add_terrain_game_materials({{187795u, m}});
-    const WorldCamera cam = v.frame_all(nullptr);
-    CHECK_EQ(v.prepare_shader(cam, 0), 0);
-    v.render(cam);
-    CHECK_EQ(v.stats().terrainGame, 1);
-    int px[3];
-    CHECK(centre_pixel(v, W, H, px));
-    CHECK_NEAR(px[0], 128, 2);   // the ground tiles
-    CHECK_EQ(px[1], 255);        // blend page
-    CHECK_EQ(px[2], 255);        // modx page
+    for (const uint8_t wrap : {uint8_t{0}, uint8_t{0xA}}) {
+        m->samplers[0].wrap = wrap;   // the AMAT's own word: 0 repeats, 0xA clamps both ways
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(s);
+        v.add_textures(tex);
+        v.set_shading(WorldShading::InGame);
+        v.add_terrain_game_materials({{187795u, m}});
+        const WorldCamera cam = v.frame_all(nullptr);
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().terrainGame, 1);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[0], wrap ? 255 : 128, 2);   // the ground tiles unless its file says otherwise
+        CHECK_EQ(px[1], 255);        // blend page
+        CHECK_EQ(px[2], 255);        // modx page
+    }
 }
 
 CM_TEST(world_game, ingame_terrain_draws_with_its_amat) {
@@ -955,7 +1148,7 @@ CM_TEST(world_game, ingame_terrain_draws_with_its_amat) {
     CHECK_EQ(px[1], 255);
     CHECK_NEAR(px[2], 64, 2);
     bool named = false;
-    for (const std::string& w : v.warnings()) named = named || w.find("lo-res AMAT") != std::string::npos;
+    for (const std::string& w : v.warnings()) named = named || w.find("lo-res shader") != std::string::npos;
     CHECK(named);
 
     // Materials and Shader shading keep the Materials terrain.
@@ -1169,6 +1362,18 @@ CM_TEST(world_game, ingame_foliage_draws_with_its_game_shader) {
     CHECK_NEAR(px[0], 128, 2);
     CHECK_EQ(px[1], 255);
     CHECK_NEAR(px[2], 64, 2);
+
+    // At the edge of its reach it is whole or gone, never dithered: at 400 units with a reach of 700, then 600.
+    const float q = v.foliage_fade_quality_scale() * 60000;
+    v.set_foliage_distance_scale(700 / q);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderFoliageGame, 1);
+    CHECK_EQ(v.stats().shaderFoliageFading, 0);
+    v.set_foliage_distance_scale(600 / q);
+    v.render(cam);
+    CHECK_EQ(v.stats().foliageVisible, 0);
+    CHECK_EQ(v.stats().shaderFoliageFading, 1);
+    v.set_foliage_distance_scale(1);
 
     v.set_shading(WorldShading::Shader);
     v.render(cam);
@@ -2038,6 +2243,70 @@ CM_TEST(world_game, ingame_real_animated_props_carry_their_skinned_vs) {
     }
 }
 
+namespace {
+/// Everything @p run gives out for a vertex whose normal, tangent and bitangent are @p frame.
+std::vector<float> run_vertex(const castlemist::extract::ShaderRun& run, const std::vector<float>& cb, const std::array<std::array<float, 3>, 3>& frame) {
+    auto s = run.make_state();
+    for (const auto& e : run.program().isgn) {
+        const int k = e.semantic == "NORMAL" ? 0 : e.semantic == "TANGENT" ? 1 : e.semantic == "BITANGENT" ? 2 : -1;
+        castlemist::extract::Reg4& r = s.in[e.reg];
+        for (size_t c = 0; c < 4; ++c) r.f[c] = k >= 0 ? (c < 3 ? frame[static_cast<size_t>(k)][c] : 0) : 0.25f * static_cast<float>(c + 1);
+        if (e.semantic == "BLENDINDICES") for (size_t c = 0; c < 4; ++c) r.u[c] = static_cast<uint32_t>(c);
+    }
+    std::vector<float> out;
+    if (!run.run(s, cb, [](uint32_t, const float*, float* t) { std::fill_n(t, 4, 0.5f); })) return out;
+    for (const auto& e : run.program().osgn) out.insert(out.end(), s.out[e.reg].f, s.out[e.reg].f + 4);
+    return out;
+}
+}  // namespace
+
+// The game's own shaders for things a bone moves, fed with our floats, give what they give the game for its bytes. Those
+// for still things take the numbers as they are and stay as they are. A gate, a salmon, four shiny things and a plant.
+CM_TEST(world_game, ingame_real_skinned_shaders_read_our_normals) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    const std::array<std::array<float, 3>, 3> frame = {{{0.6f, 0, 0.8f}, {0.8f, 0, -0.6f}, {0, 1, 0}}};
+    std::array<std::array<float, 3>, 3> packed;
+    for (size_t k = 0; k < 3; ++k)
+        for (size_t c = 0; c < 3; ++c) packed[k][c] = frame[k][2 - c] * 0.5f + 0.5f;
+    int skinned = 0, still = 0;
+    for (const uint32_t fid : {81068u, 70828u, 74566u, 235506u, 3123934u, 1011509u}) {
+        const std::shared_ptr<ModelPreview> pv = load_model_by_fileid(dat, fid, true);
+        CHECK(pv != nullptr);
+        if (!pv) continue;
+        for (const GameMaterial& g : pv->gameMaterials) {
+            if (!g.ok || g.vsSkinDXBC.empty()) continue;
+            CHECK(dxbc_patch::with_float_frame(g.vsDXBC).empty());
+            ++still;
+            const std::vector<uint8_t> edited = dxbc_patch::with_float_frame(g.vsSkinDXBC);
+            const castlemist::extract::ShaderRun own(castlemist::dxbc::decode(g.vsSkinDXBC)), ours(castlemist::dxbc::decode(edited));
+            const auto& in = own.program().isgn;
+            if (std::none_of(in.begin(), in.end(), [](const auto& e) { return e.semantic == "NORMAL" && e.rwMask; })) {
+                CHECK(edited.empty());   // it has no use for a normal
+                continue;
+            }
+            CHECK_EQ(edited.size(), g.vsSkinDXBC.size());
+            CHECK(own.ok());
+            CHECK(ours.ok());
+            std::vector<float> cb(game_cb_size(g.vsSkinUniforms, g.vsSkinConstBuf) / sizeof(float));
+            for (size_t i = 0; i < cb.size(); ++i) cb[i] = 0.1f + 0.07f * static_cast<float>(i * 7 % 13);
+            const std::vector<float> want = run_vertex(own, cb, packed), got = run_vertex(ours, cb, frame), wrong = run_vertex(own, cb, frame);
+            CHECK(!want.empty());
+            CHECK_EQ(got.size(), want.size());
+            float off = 0, before = 0;
+            for (size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+                off = std::max(off, std::abs(got[i] - want[i]) / (1 + std::abs(want[i])));
+                before = std::max(before, std::abs(wrong[i] - want[i]) / (1 + std::abs(want[i])));
+            }
+            std::printf("    model %u, AMAT %u: off by %g, unedited by %g\n", fid, g.amatFile, off, before);
+            CHECK(off < 1e-4f);
+            CHECK(before > 1e-5f);   // little where only a leaf in the wind asks for it
+            ++skinned;
+        }
+    }
+    std::printf("    %d skinned, %d still\n", skinned, still);
+    CHECK(skinned >= 6);
+}
+
 // Game shaders multiply a layer by ModelColor * 2, by its rgb (AMAT 57714, leaves) or its alpha
 // (57715, bark; 75863's base layer), so all four channels must be the neutral 0.5: half grey
 // comes out half grey. An alpha of 1 drew the layers that use it twice as bright.
@@ -2183,6 +2452,41 @@ CM_TEST(world_game, unmasked_back_light_is_held_down) {
         int px[3];
         CHECK(centre_pixel(v, W, H, px));
         CHECK_NEAR(px[1], white ? 13 : 128, 2);
+    }
+}
+
+// The place for a guild's emblem is clear, not the grey of other empty places.
+// Any other empty place gets the light of the picture, or grey when there is none.
+CM_TEST(world_game, no_guild_emblem_is_a_clear_texture) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    for (const bool emblem : {true, false}) {
+        auto game = std::make_shared<ModelPreview>(*game_cube());
+        GameMaterial& m = game->gameMaterials[0];
+        m.psDXBC = compile("Texture2D t : register(t4);\n"
+                           "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+                           "  return float4(any(t.Load(int3(0, 0, 0)) + t.Load(int3(pos.xy, 0))) ? 0.5.xxx : 0, 1); }\n",
+                           "PSMain", "ps_5_0");
+        m.samplers[0].slot = 4;
+        m.samplers[0].gameTex = -1;
+        m.samplers[0].global = 1;
+        m.samplers[0].role = emblem ? "emblemtex" : "mask";
+        WorldView v;
+        if (emblem) { CREATE_VIEW_OR_SKIP(v, wnd); }
+        else { RECREATE_VIEW(v, wnd); }
+        v.set_world(one_prop(400));
+        v.add_models({{0u, plain_cube()}});
+        v.add_game_materials({{0u, game}});
+        v.set_shading(WorldShading::Shader);
+        WorldCamera cam;
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[1], emblem ? 0 : 128, 2);
     }
 }
 

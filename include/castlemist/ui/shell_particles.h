@@ -64,7 +64,7 @@ enum class ParticleControl : int {
     // Actions
     Export, CopyId, SaveStats, Status,
     // The shell's own: the preview and its view
-    Preview, Loop, Grid, Markers, ResetView, ShowInBrowser,
+    Preview, Loop, Grid, Markers, ResetView, ShowInBrowser, Shake,
     Count,
     None = -1
 };
@@ -91,6 +91,9 @@ bool particles_begin();
 /// Ends it: stops the scan (saving how far it got), the loader and the preview.
 void particles_end();
 bool particles_running();
+/// Another archive is open, or its index came or went, since the session began: it is over. Begin
+/// another one when particles_begin() can.
+bool particles_outdated();
 
 // ------------------------------------------------------------------ list --
 
@@ -101,7 +104,7 @@ struct ParticleColumn {
     int width;   ///< logical pixels; the last column takes what is left
 };
 /// Models: fileId, clouds, emitters, streaks, bolts, lights, mesh, bursts, tracks.
-/// Effects: uid, class, kind, model, sound, children, codename.
+/// Effects: uid, class, kind, model, size, sound, children, codename.
 const std::vector<ParticleColumn>& particle_columns(ParticleTab tab);
 /// "any alignment", "0: faces alignmentDir", ... (the classic combo box's items).
 const std::vector<const char*>& particle_alignment_items();
@@ -123,7 +126,7 @@ void particles_set_query(const ParticleQuery& q);
 const ParticleQuery& particles_query();
 size_t particles_row_count();
 std::string particles_cell(size_t row, int column);
-/// The model a row plays: a Models row's own fileId, an Effects row's model (0: it has none).
+/// The model a row plays: a Models row's own fileId, an Effects row's model, a group's first one (0: it has none).
 uint32_t particles_row_model(size_t row);
 
 // ------------------------------------------------------------- selection --
@@ -198,6 +201,8 @@ struct ParticleTransport {
     bool loop = true;         ///< replay a burst-only effect when it has run out
     bool replays = false;     ///< this model is one the loop replays
     bool grid = true, markers = true;
+    bool shakes = false;      ///< the picked effect shakes the view in the game
+    bool shaking = false;     ///< and here too
     std::string cost;         ///< the preview's cost line (particle_preview.h, cost_line)
     int live = 0, drawn = 0;
 };
@@ -211,6 +216,7 @@ void particles_set_seed(uint32_t seed);
 void particles_set_speed_item(int item);
 void particles_set_loop(bool on);
 void particles_set_view_options(bool grid, bool markers);
+void particles_set_shaking(bool on);   ///< the picked effect shakes the view (off at first)
 
 // --------------------------------------------------------------- actions --
 

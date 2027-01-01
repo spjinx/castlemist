@@ -12,10 +12,10 @@ also rip your own character as a 3D model for Blender, Unity or VRChat.
 
 It only reads your own game. It ships none of the game's files.
 
-![Castlemist with game names in the file list](assets/v060/main-window.png)
+![Castlemist with game names in the file list](assets/v064/main-window.webp)
 
-**New in 0.6.3:** dress up your character, infusions, photo mode, better maps and
-faster loading. [Read the release notes](release-notes/v0.6.3.md).
+**New in 0.7:** maps that look and sound like the game, mounts, skills, builds, a
+closet for your looks, and many new lists. [Read the release notes](release-notes/v0.7.0.md).
 
 ## Where to go
 
@@ -95,7 +95,10 @@ faster loading. [Read the release notes](release-notes/v0.6.3.md).
 | Install Castlemist | [Install](get-started/install.md) |
 | Find an item by its name | [Search and commands](using/search.md) |
 | Rip my character | [Character Ripper](using/tools/character-ripper.md) |
+| Make a character and dress it up | [Character Creation](using/tools/character-creation.md) |
+| See all about one thing | [All about it](using/tools/one-page.md) |
 | Walk around a map | [Map Window](using/tools/map-window.md) |
+| See every window | [All tools](using/tools/index.md) |
 | Put a map in Unity or VRChat | [Maps and worlds](unity/worlds.md) |
 | Open an export in Blender | [Open exports in Blender](blender/import.md) |
 | Fix a problem | [Troubleshooting](help/troubleshooting.md) |

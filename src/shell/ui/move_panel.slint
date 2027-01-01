@@ -1,0 +1,401 @@
+// The "Move" panel beside a model: it starts, runs, jumps and lands as the game picks it,
+// and a mount turns, brakes and leans. What plays stands under the controls.
+//
+// "Round pad" shows the same model on the movement tree of the Unity export (move_pad.slint).
+//
+// Everything shown comes from the MoveView global, which C++ fills (src/shell/shell_move.cpp
+// over castlemist/ripper/move_state.h). The keys work while the panel has the focus: any
+// click in it gives it that.
+
+import { Theme } from "theme.slint";
+import { PanelScroll } from "scrolling.slint";
+import { VGlyph, ToolButton, ChoiceButton, Slider, SoundRow, SoundExtras, ModelPlayView } from "viewer.slint";
+import { MovePadView, RoundPad } from "move_pad.slint";
+
+export struct MoveMark {
+    at: float,          // 0..1 along the slider
+    text: string,
+}
+
+export struct MoveClipItem {
+    name: string,
+    detail: string,     // a line under it; "" = none
+    share: float,       // 0..1, for the bar
+    text: string,       // "62 %"
+    added: bool,        // laid over the others (a lean)
+}
+
+export global MoveView {
+    in property <bool> busy;
+    in property <string> message;           // why nothing moves; "" = it can
+    in property <bool> message-is-error;
+    in property <bool> mount;
+    in property <string> about;             // what is the game's here and what is ours
+
+    in property <bool> going;               // it is told to move
+    in property <int> direction;            // 0..7 as MoveDir, -1 = none
+    in property <bool> turn-left;
+    in property <bool> turn-right;
+    in property <bool> walk;                // a mount: walk is on
+    in property <bool> combat;
+    in property <bool> in-air;
+
+    // Sliders in thousandths.
+    in property <int> speed;
+    in property <string> speed-text;
+    in property <[MoveMark]> speed-marks;
+    in property <int> turning;
+    in property <string> turning-text;
+    in property <int> slope;
+    in property <string> slope-text;
+    in property <int> fall;
+    in property <string> fall-text;
+    in property <[MoveMark]> fall-marks;
+
+    // What plays.
+    in property <string> state;
+    in property <string> transition;
+    in property <string> blends;
+    in property <string> trees;
+    in property <[MoveClipItem]> clips;
+    in property <[string]> notes;
+
+    callback run();
+    callback direction-picked(int);
+    callback key(int, bool);                // a key's bit; -1 = let go of all
+    callback turn-toggled(int);             // 0 left, 1 right
+    callback walk-toggled();
+    callback combat-toggled();
+    callback jump();
+    callback speed-moved(int);
+    callback turning-moved(int);
+    callback slope-moved(int);
+    callback fall-moved(int);
+}
+
+component Label inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    wrap: word-wrap;
+}
+
+// A line over a part of the panel.
+component Head inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    font-weight: 600;
+}
+
+// One way to go. The arrow of the way it goes now is lit.
+component Way inherits Rectangle {
+    in property <string> arrow;
+    in property <int> way;
+    in property <string> tip;
+    property <bool> lit: root.way >= 0 ? MoveView.direction == root.way : MoveView.direction < 0;
+    callback clicked();
+    width: 32px;
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.lit ? Theme.accent : Theme.hairline;
+    background: root.lit ? Theme.selected : touch.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-checked: root.lit;
+    accessible-action-default => { root.clicked(); }
+    if root.way >= 0 : Text {
+        width: 100%;
+        height: 100%;
+        text: root.arrow;
+        font-family: "Segoe UI Symbol";
+        font-size: 14px;
+        color: root.lit ? Theme.accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.way < 0 : Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+        background: root.lit ? Theme.accent : Theme.muted;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A slider with its name, its value and the marks of its limits under it.
+component MarkedSlider inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value-text;
+    in property <int> value;
+    in property <[MoveMark]> marks;
+    callback moved(int);
+    HorizontalLayout {
+        Text { text: root.label; color: Theme.muted; font-size: Theme.small; horizontal-stretch: 1; }
+        Text { text: root.value-text; color: Theme.text; font-size: Theme.small; overflow: elide; }
+    }
+    Slider {
+        value: root.value;
+        max: 1000;
+        tip: root.label;
+        moved(v, done) => { root.moved(v); }
+    }
+    if root.marks.length > 0 : line := Rectangle {
+        height: 17px;
+        for m in root.marks : Rectangle {
+            x: clamp(m.at * line.width, 0px, line.width - self.width);
+            width: t.preferred-width + 4px;
+            Rectangle { x: 0px; y: 0px; width: 1px; height: 4px; background: Theme.muted; }
+            t := Text { x: 0px; y: 3px; text: m.text; color: Theme.muted; font-size: 11px; }
+        }
+    }
+}
+
+// The clips that play, each with a bar.
+component Playing inherits VerticalLayout {
+    spacing: 4px;
+    for c in MoveView.clips : VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text { horizontal-stretch: 1; text: c.name; color: Theme.text; font-size: Theme.small; overflow: elide; }
+            Text { text: c.added ? "added " + c.text : c.text; color: Theme.muted; font-size: Theme.small; }
+        }
+        if c.detail != "" : Text { text: c.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.hairline;
+            Rectangle {
+                x: 0px;
+                width: parent.width * clamp(c.share, 0, 1);
+                border-radius: 2px;
+                background: c.added ? Theme.warning : Theme.accent;
+            }
+        }
+    }
+}
+
+export component MovePanel inherits Rectangle {
+    // The game's own keys: W S A D to go, Q and E to turn, Space to jump.
+    function bit(t: string) -> int {
+        if t == "w" || t == "W" { return 1; }
+        if t == "s" || t == "S" { return 2; }
+        if t == "a" || t == "A" { return 4; }
+        if t == "d" || t == "D" { return 8; }
+        if t == "q" || t == "Q" { return 16; }
+        if t == "e" || t == "E" { return 32; }
+        return 0;
+    }
+    if MoveView.message != "" : Text {
+        x: 14px;
+        y: 20px;
+        width: parent.width - 28px;
+        text: MoveView.message;
+        color: MoveView.message-is-error ? Theme.warning : Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if MoveView.message == "" : PanelScroll {
+        width: 100%;
+        height: 100%;
+        content-height: col.preferred-height;
+        keys := FocusScope {
+            width: parent.width;
+            height: col.preferred-height;
+            key-pressed(e) => {
+                if e.modifiers.control || e.modifiers.alt { return reject; }
+                if MovePadView.on { return MovePadView.key(e.text) ? accept : reject; }
+                if e.text == " " {
+                    if !e.repeat { MoveView.jump(); }
+                    return accept;
+                }
+                if root.bit(e.text) != 0 { MoveView.key(root.bit(e.text), true); return accept; }
+                reject
+            }
+            key-released(e) => {
+                if root.bit(e.text) != 0 { MoveView.key(root.bit(e.text), false); return accept; }
+                reject
+            }
+            changed has-focus => { if !self.has-focus { MoveView.key(-1, false); } }
+            col := VerticalLayout {
+                width: parent.width;
+                padding-left: 12px;
+                padding-right: 14px;
+                padding-top: 10px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                if MovePadView.shown : HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        width: modes.preferred-width;
+                        height: 28px;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        modes := HorizontalLayout {
+                            ToolButton {
+                                text: "As in the game";
+                                checked: !MovePadView.on;
+                                clicked => { keys.focus(); MovePadView.mode-picked(false); }
+                            }
+                            ToolButton {
+                                text: "Round pad";
+                                tip: "Round pad: how the Unity export mixes the clips";
+                                checked: MovePadView.on;
+                                clicked => { keys.focus(); MovePadView.mode-picked(true); }
+                            }
+                        }
+                    }
+                }
+                if MovePadView.has-stances : HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Stance"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: MovePadView.stance;
+                        tip: "Stance: what it holds";
+                        open(x, y) => { MovePadView.stance-open(x, y); }
+                    }
+                }
+                if MovePadView.on : RoundPad { }
+
+                if !MovePadView.on : HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+                    ToolButton {
+                        glyph: MoveView.going ? VGlyph.stop : VGlyph.play;
+                        text: MoveView.going ? "Stop" : "Run";
+                        tip: MoveView.going ? "Stop moving" : "Start moving";
+                        checked: MoveView.going;
+                        clicked => { keys.focus(); MoveView.run(); }
+                    }
+                    ToolButton {
+                        text: "Jump";
+                        tip: "Jump, fall and land (Space)";
+                        enabled: !MoveView.in-air;
+                        clicked => { keys.focus(); MoveView.jump(); }
+                    }
+                    if MoveView.mount : ToolButton {
+                        text: "Walk";
+                        tip: "Walk instead of run";
+                        checked: MoveView.walk;
+                        clicked => { keys.focus(); MoveView.walk-toggled(); }
+                    }
+                    if !MoveView.mount : ToolButton {
+                        text: "In combat";
+                        tip: "Stand ready, as in a fight";
+                        checked: MoveView.combat;
+                        clicked => { keys.focus(); MoveView.combat-toggled(); }
+                    }
+                }
+
+                if !MovePadView.on : HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        width: 102px;           // three arrows and their gaps
+                        spacing: 3px;
+                        for line in [
+                            [{ way: 1, arrow: "\u{2196}", tip: "Forward left" }, { way: 0, arrow: "\u{2191}", tip: "Forward (W)" }, { way: 7, arrow: "\u{2197}", tip: "Forward right" }],
+                            [{ way: 2, arrow: "\u{2190}", tip: "Left (A)" }, { way: -1, arrow: "", tip: "Stand still" }, { way: 6, arrow: "\u{2192}", tip: "Right (D)" }],
+                            [{ way: 3, arrow: "\u{2199}", tip: "Backward left" }, { way: 4, arrow: "\u{2193}", tip: "Backward (S)" }, { way: 5, arrow: "\u{2198}", tip: "Backward right" }],
+                        ] : HorizontalLayout {
+                            spacing: 3px;
+                            alignment: start;
+                            for w in line : Way {
+                                way: w.way;
+                                arrow: w.arrow;
+                                tip: w.tip;
+                                clicked => { keys.focus(); MoveView.direction-picked(w.way); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        alignment: start;
+                        HorizontalLayout {
+                            alignment: start;
+                            ToolButton {
+                                text: "Turn left";
+                                tip: "Turn left (Q)";
+                                checked: MoveView.turn-left;
+                                clicked => { keys.focus(); MoveView.turn-toggled(0); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ToolButton {
+                                text: "Turn right";
+                                tip: "Turn right (E)";
+                                checked: MoveView.turn-right;
+                                clicked => { keys.focus(); MoveView.turn-toggled(1); }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 9px;      // under the words of the buttons
+                            Label { text: "Keys: W A S D, Q, E and Space."; }
+                        }
+                    }
+                }
+
+                if !MovePadView.on : MarkedSlider {
+                    label: "Speed";
+                    value: MoveView.speed;
+                    value-text: MoveView.speed-text;
+                    marks: MoveView.speed-marks;
+                    moved(v) => { keys.focus(); MoveView.speed-moved(v); }
+                }
+                if MoveView.mount : MarkedSlider {
+                    label: "Turning";
+                    value: MoveView.turning;
+                    value-text: MoveView.turning-text;
+                    moved(v) => { keys.focus(); MoveView.turning-moved(v); }
+                }
+                if MoveView.mount : MarkedSlider {
+                    label: "Slope";
+                    value: MoveView.slope;
+                    value-text: MoveView.slope-text;
+                    marks: [{ at: 0.5, text: "Level" }];
+                    moved(v) => { keys.focus(); MoveView.slope-moved(v); }
+                }
+                if !MovePadView.on : MarkedSlider {
+                    label: "Fall height";
+                    value: MoveView.fall;
+                    value-text: MoveView.fall-text;
+                    marks: MoveView.fall-marks;
+                    moved(v) => { keys.focus(); MoveView.fall-moved(v); }
+                }
+                if ModelPlayView.has-sounds : SoundRow {
+                    on: ModelPlayView.sounds-on;
+                    volume: ModelPlayView.volume;
+                    ground: ModelPlayView.ground;
+                    toggled => { keys.focus(); ModelPlayView.sounds-toggled(); }
+                    volume-moved(v) => { keys.focus(); ModelPlayView.volume-moved(v); }
+                    ground-open(x, y) => { keys.focus(); ModelPlayView.ground-open(x, y); }
+                }
+                if ModelPlayView.has-sounds && ModelPlayView.sounds-on && ModelPlayView.steps : SoundExtras {
+                    used => { keys.focus(); }
+                }
+
+                Rectangle { height: 1px; background: Theme.hairline; }
+                if !MovePadView.on : VerticalLayout {
+                    spacing: 2px;
+                    Head { text: MoveView.state; wrap: word-wrap; }
+                    // Two lines are kept for it, so nothing below jumps when it changes.
+                    Label { min-height: 28px; text: MoveView.transition; }
+                    Label { text: MoveView.blends; }
+                    if MoveView.trees != "" : Label { text: MoveView.trees; }
+                }
+                Playing { }
+                for n in MoveView.notes : Label { text: n; color: Theme.warning; }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                Label {
+                    text: MovePadView.on ? MovePadView.about : MoveView.about;
+                }
+            }
+        }
+    }
+}

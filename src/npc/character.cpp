@@ -3,6 +3,7 @@
 #include "castlemist/npc/tokens.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string_view>
 
 namespace castlemist::npc::detail {
@@ -30,6 +31,21 @@ bool is_race(const std::string& t) {
 
 }  // namespace
 
+void read_looks(std::span<const uint8_t> object, std::string& race, std::vector<std::pair<std::string, uint64_t>>& looks) {
+    const auto u64 = [&](size_t at) {
+        uint64_t v = 0;
+        std::memcpy(&v, object.data() + at, sizeof v);
+        return v;
+    };
+    for (size_t off = 0; off + 8 <= object.size(); off += 8) {
+        std::string t = decode_token(u64(off));
+        if (!is_race(t)) continue;
+        if (off + 16 <= object.size())
+            if (const uint64_t look = u64(off + 8)) looks.emplace_back(t, look);
+        if (race.empty()) race = std::move(t);
+    }
+}
+
 CharacterFields read_character(const PackSet& set, size_t pack_index, const Object& obj) {
     CharacterFields f;
     f.id = obj.data_id;
@@ -52,15 +68,7 @@ CharacterFields read_character(const PackSet& set, size_t pack_index, const Obje
         if (tp && to && to->type == 64) f.skills.push_back(to->data_id);
     }
 
-    for (uint32_t off = 0; obj.end - obj.begin >= 8 && off <= obj.end - obj.begin - 8; off += 8) {
-        std::string t = decode_token(pack.u64(obj, off));
-        if (!is_race(t)) continue;
-        if (off + 16 <= obj.end - obj.begin) {
-            uint64_t look = pack.u64(obj, off + 8);
-            if (look != 0) f.looks.emplace_back(t, look);
-        }
-        if (f.race.empty()) f.race = std::move(t);
-    }
+    read_looks(std::span(pack.content).subspan(obj.begin, obj.end - obj.begin), f.race, f.looks);
 
     std::string m = decode_token(pack.u64(obj, 88));
     if (m == "undead" || m == "ghost") f.modifier = std::move(m);

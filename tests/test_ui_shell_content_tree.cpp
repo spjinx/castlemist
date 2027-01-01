@@ -73,10 +73,10 @@ CM_TEST(shell_content_tree, folders_hold_counts_and_open_one_by_one) {
     rows.toggle(2);
     CHECK_EQ(text(rows), std::string("-Gw2 7\n  +Skills 2\n  -World 5\n    +Tyria 2\n    +~Zz9+/ 3\n+(no folder) 1\n"));
     rows.toggle(3);
-    CHECK_EQ(text(rows), std::string("-Gw2 7\n  +Skills 2\n  -World 5\n    -Tyria 2\n      Type 106 Cave 9\n"
-                                     "      +Type 106 Cave 10\n    +~Zz9+/ 3\n+(no folder) 1\n"));
+    CHECK_EQ(text(rows), std::string("-Gw2 7\n  +Skills 2\n  -World 5\n    -Tyria 2\n      Type 87 Cave 9\n"
+                                     "      +Type 87 Cave 10\n    +~Zz9+/ 3\n+(no folder) 1\n"));
     rows.toggle(5);  // the object's part comes under it
-    CHECK(text(rows).find("      -Type 106 Cave 10\n        Skill #3\n") != std::string::npos);
+    CHECK(text(rows).find("      -Type 87 Cave 10\n        Skill #3\n") != std::string::npos);
     rows.toggle(0);
     CHECK_EQ(text(rows), std::string("+Gw2 7\n+(no folder) 1\n"));
     rows.toggle(0);  // what was open inside still is
@@ -88,7 +88,7 @@ CM_TEST(shell_content_tree, folders_hold_counts_and_open_one_by_one) {
 CM_TEST(shell_content_tree, a_blank_name_says_so) {
     const auto v = view();
     const auto blank = sh::content_tree_row_text(*store(), *v, {7, 0, TreeRow::Object});
-    CHECK_EQ(blank.type, std::string("Type 107"));
+    CHECK_EQ(blank.type, std::string("Type 88"));
     CHECK_EQ(blank.name, std::string("no name"));
     CHECK_FALSE(blank.proven);
     CHECK_FALSE(sh::content_tree_row_text(*store(), *v, {4, 0, TreeRow::Object}).proven);
@@ -98,46 +98,46 @@ CM_TEST(shell_content_tree, a_blank_name_says_so) {
 CM_TEST(shell_content_tree, both_filters_work_together_and_keep_the_folders) {
     // The part of a hit stays under it, closed.
     CHECK_EQ(shown(filter("", "cave")),
-             std::string("-Gw2 2\n  -World 2\n    -Tyria 2\n      Type 106 Cave 9\n      +Type 106 Cave 10\n"));
+             std::string("-Gw2 2\n  -World 2\n    -Tyria 2\n      Type 87 Cave 9\n      +Type 87 Cave 10\n"));
     // A type by part of its name in any case. A part that passes keeps its object, dim.
     CHECK_EQ(shown(filter(" SKIL ")),
              "-Gw2 4\n  -Skills 2\n    Skill Fireball\n    Skill ~" + code_text(u"Secret") +
-                 "\n  -World 2\n    -Tyria 1\n      -Type 106 Cave 10 (dim)\n        Skill #3\n    -~Zz9+/ 1\n      Skill ~" +
+                 "\n  -World 2\n    -Tyria 1\n      -Type 87 Cave 10 (dim)\n        Skill #3\n    -~Zz9+/ 1\n      Skill ~" +
                  code_text(u"Hidden") + "\n-(no folder) 1\n  Skill #9\n");
     CHECK_EQ(shown(filter("skill", "FIRE")), std::string("-Gw2 1\n  -Skills 1\n    Skill Fireball\n"));
-    CHECK_EQ(shown(filter("106", "9")), std::string("-Gw2 1\n  -World 1\n    -Tyria 1\n      Type 106 Cave 9\n"));
-    CHECK_EQ(view(filter("type 106"))->hits, 2u);
+    CHECK_EQ(shown(filter("87", "9")), std::string("-Gw2 1\n  -World 1\n    -Tyria 1\n      Type 87 Cave 9\n"));
+    CHECK_EQ(view(filter("type 87"))->hits, 2u);
     CHECK_EQ(view(filter("type 10"))->hits, 0u);  // the number is the whole number
     // By code, and never across two names.
     CHECK_EQ(view(filter("", code_text(u"Secret")))->hits, 1u);
     CHECK_EQ(view(filter("", "10\ncave"))->hits, 0u);
 
-    const auto none = view(filter("106", "fire"));
+    const auto none = view(filter("87", "fire"));
     CHECK_EQ(none->hits, 0u);
-    CHECK_EQ(shown(filter("106", "fire")), std::string());
+    CHECK_EQ(shown(filter("87", "fire")), std::string());
     CHECK_EQ(sh::content_tree_empty_note(*none), std::string("Nothing matches."));
     CHECK_EQ(sh::content_tree_empty_note(*view(filter("banana"))).find("No type is called"), 0u);
     CHECK(sh::content_tree_empty_note(*view()).empty());
-    CHECK_EQ(sh::content_tree_summary(*store(), *view(filter("106"))), std::string("2 of 9 objects"));
+    CHECK_EQ(sh::content_tree_summary(*store(), *view(filter("87"))), std::string("2 of 9 objects"));
     CHECK(sh::filter_content_tree(*store(), {}, [] { return true; }) == nullptr);
 }
 
 CM_TEST(shell_content_tree, a_folder_is_found_by_its_name) {
     // All that is in it comes along, folders below it too.
     CHECK_EQ(shown(filter("", " TYRIA ")),
-             std::string("-Gw2 2\n  -World 2\n    -Tyria 2\n      Type 106 Cave 9\n      +Type 106 Cave 10\n"));
+             std::string("-Gw2 2\n  -World 2\n    -Tyria 2\n      Type 87 Cave 9\n      +Type 87 Cave 10\n"));
     CHECK_EQ(view(filter("", "world"))->shown, 5u);
     CHECK_EQ(view(filter("", "zz9+"))->shown, 3u);           // a folder's code
-    CHECK_EQ(view(filter("106", "world"))->hits, 2u);        // the type still counts
+    CHECK_EQ(view(filter("87", "world"))->hits, 2u);        // the type still counts
     CHECK_EQ(view(filter("", "empty"))->shown, 0u);
     CHECK_EQ(view(filter("", "world.tyria"))->shown, 0u);    // one folder's name, not the path
 }
 
 CM_TEST(shell_content_tree, the_word_type_is_not_a_name) {
     sh::TreeFilter f;
-    f.type = "ty";   // "Type 106" is a stand-in, not what the type is called
+    f.type = "ty";   // "Type 87" is a stand-in, not what the type is called
     CHECK_EQ(view(f)->types, size_t(0));
-    f.type = "type 106";
+    f.type = "type 87";
     CHECK_EQ(view(f)->types, size_t(1));
     f.type = "skil";
     CHECK_EQ(view(f)->types, size_t(1));
@@ -151,13 +151,13 @@ CM_TEST(shell_content_tree, code_only_folders_and_names_can_be_hidden) {
     CHECK_EQ(folders->folder_count[6], 0u);
     // Known names: a part without a name is left out too.
     CHECK_EQ(shown(filter("", "a", TreeShow::NamedObjects)),
-             std::string("-Gw2 4\n  -Skills 1\n    Skill Fireball\n  -World 3\n    -Tyria 2\n      Type 106 Cave 9\n"
-                         "      Type 106 Cave 10\n    -~Zz9+/ 1\n      Map Harbor\n"));
+             std::string("-Gw2 4\n  -Skills 1\n    Skill Fireball\n  -World 3\n    -Tyria 2\n      Type 87 Cave 9\n"
+                         "      Type 87 Cave 10\n    -~Zz9+/ 1\n      Map Harbor\n"));
 }
 
 CM_TEST(shell_content_tree, a_file_finds_the_objects_that_use_it) {
     CHECK_EQ(shown(filter("", "", TreeShow::All, {300})),
-             std::string("-Gw2 2\n  -Skills 1\n    Skill Fireball\n  -World 1\n    -Tyria 1\n      -Type 106 Cave 10 (dim)\n"
+             std::string("-Gw2 2\n  -Skills 1\n    Skill Fireball\n  -World 1\n    -Tyria 1\n      -Type 87 Cave 10 (dim)\n"
                          "        Skill #3\n"));
     CHECK_EQ(view(filter("skill", "fire", TreeShow::All, {300}))->hits, 1u);
     CHECK_EQ(sh::content_tree_empty_note(*view(filter("", "", TreeShow::All, {12}))), std::string("No object uses this file."));
@@ -247,7 +247,7 @@ CM_TEST(shell_content_tree, the_detail_tells_a_known_name_from_a_code) {
         CHECK_EQ(d.files[2].note, std::string("in its part Skill #3"));
     }
     d = sh::content_tree_detail(*store(), {2, 0, TreeRow::Part});
-    CHECK_EQ(value(d, "Part of"), std::string("Type 106 Cave 10"));
+    CHECK_EQ(value(d, "Part of"), std::string("Type 87 Cave 10"));
     d = sh::content_tree_detail(*store(), {7, 0, TreeRow::Object});
     CHECK_EQ(value(d, "Name"), std::string("The game stores no name for it."));
     d = sh::content_tree_detail(*store(), {1, 0, TreeRow::Folder});
@@ -341,6 +341,12 @@ CM_TEST(shell_content_tree, session_loads_once_and_the_newest_filter_wins) {
     CHECK(session.state().filtering);
     CHECK(loop.until([&] { return !session.state().filtering; }));
     CHECK(session.state().view->filter == filter("map"));
+
+    // The fields of the object picked last.
+    session.read_fields(0);
+    session.read_fields(1);
+    CHECK(loop.until([&] { return session.state().fields != nullptr; }));
+    CHECK(session.state().fields->object == 1);
 }
 
 CM_TEST(shell_content_tree, session_says_what_went_wrong_and_can_try_again) {

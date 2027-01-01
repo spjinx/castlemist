@@ -4,6 +4,7 @@
 #include "shell_model_collision.h"
 
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 
@@ -14,7 +15,7 @@
 namespace castlemist::shell {
 namespace {
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 std::wstring wide(const std::string& s) {
     if (s.empty()) return {};
@@ -24,7 +25,7 @@ std::wstring wide(const std::string& s) {
     return w;
 }
 
-const char kColourNote[] = "Each part has its own colour. Red lines are blockers. Grey is the model.";
+const char kColourNote[] = "Each part has its own color. Red lines are blockers. Gray is the model.";
 
 } // namespace
 

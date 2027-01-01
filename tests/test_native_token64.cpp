@@ -9,8 +9,9 @@
 
 #include "test_framework.h"
 
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -169,4 +170,65 @@ CM_TEST(token64, null_binding_of_a_rigid_detail_takes_its_parents_bone) {
     // Two pieces that both fit but name different bones: null, as stored.
     const uint64_t shorter = tokenizeBoneName("Tra");
     CHECK_EQ(bone(food, {parent, make(shorter, shorter, 10)}), uint64_t(0));
+}
+
+// A far copy the file does not mark: "lod" in the name or the bone, a far copy's material, and
+// another ordinary mesh. Every condition alone is not enough.
+CM_TEST(token64, far_copies_without_a_mark_are_known_by_name_material_and_company) {
+    using castlemist::model::GeosetRaw;
+    using castlemist::model::Material;
+    using castlemist::model::Mesh;
+    using castlemist::model::kFarCopyByName;
+    using castlemist::model::nameSaysLod;
+    CHECK(nameSaysLod(tokenizeBoneName("lod")));
+    CHECK(nameSaysLod(tokenizeBoneName("LOD01")));
+    CHECK(nameSaysLod(tokenizeBoneName("baselod")));
+    CHECK(nameSaysLod(tokenizeBoneName("lodgood")));
+    CHECK(nameSaysLod(tokenizeBoneName("lodgelod")));
+    CHECK_FALSE(nameSaysLod(tokenizeBoneName("lodge")));
+    CHECK_FALSE(nameSaysLod(tokenizeBoneName("huntlodge")));
+    CHECK_FALSE(nameSaysLod(tokenizeBoneName("airshiplow")));
+    CHECK_FALSE(nameSaysLod(0));
+
+    std::vector<Material> mats(3);
+    mats[0].index = 0, mats[0].materialFile = 4711;
+    mats[1].index = 2, mats[1].materialFile = 27352;   // slot 2: the list skips slot 1
+    mats[2].index = 5, mats[2].materialFile = 2597500;
+    const auto flags = [&](auto kind, std::vector<std::array<uint64_t, 4>> rows) {   // name, bone, slot, flags
+        using M = decltype(kind);
+        std::vector<M> meshes;
+        for (const auto& r : rows) {
+            M m;
+            m.meshToken = r[0], m.visBone = r[1], m.materialIndex = uint32_t(r[2]), m.flags = uint32_t(r[3]);
+            m.indices = {0, 1, 2};
+            meshes.push_back(m);
+        }
+        castlemist::model::markNamedFarCopies(meshes, mats);
+        std::vector<uint32_t> out;
+        for (const M& m : meshes) out.push_back(m.flags);
+        return out;
+    };
+    using Flags = std::vector<uint32_t>;
+    constexpr uint32_t kFour = kFarCopyByName | 0x4u, kOne = kFarCopyByName | 0x1u;
+    const uint64_t lod = tokenizeBoneName("lod"), lodge = tokenizeBoneName("lodge"), body = tokenizeBoneName("body");
+    const std::array<uint64_t, 4> plain{body, 0, 0, 0};
+    const auto both = [&](std::vector<std::array<uint64_t, 4>> rows, const Flags& want) {
+        CHECK(flags(Mesh{}, rows) == want);
+        CHECK(flags(GeosetRaw{}, rows) == want);   // what Game 1:1 reads
+    };
+    both({plain, {lod, 0, 2, 0}}, {0, kFour});
+    both({plain, {body, lod, 5, 0}}, {0, kFour});                  // the bone says it
+    both({plain, {lod, 0, 2, 0x80}}, {0, kFour | 0x80});           // other flags stay
+    both({plain, {lodge, lodge, 2, 0}}, {0, 0});                   // a house
+    both({plain, {lod, 0, 0, 0}}, {0, 0});                         // an ordinary material
+    both({plain, {lod, 0, 1, 0}}, {0, 0});                         // no material
+    both({plain, {body, 0, 2, 0}}, {0, 0});                        // the material alone
+    both({{lod, lod, 2, 0}}, {0});                                 // the only mesh of the model
+    both({{lod, 0, 2, 0}, {lod, 0, 5, 0}}, {0, 0});                // only copies
+    both({{body, 0, 1, 0}, {lod, 0, 2, 0}}, {0, 0});               // beside an editor's helper without a material
+    both({{body, 0, 0, 4}, {lod, 0, 2, 0}}, {4, 0});               // beside a marked copy only
+    both({plain, {lod, 0, 2, 4}, {lod, 0, 2, 0}}, {0, 4, kFour});
+    both({plain, {lod, 0, 2, 1}, {lod, 0, 2, 0}}, {0, 1, kOne});   // one level with the marked one
+    both({plain, {lod, 0, 2, 1}, {lod, 0, 2, 4}, {lod, 0, 2, 0}}, {0, 1, 4, kFour});
+    both({}, {});
 }

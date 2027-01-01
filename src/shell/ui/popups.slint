@@ -18,7 +18,7 @@ import { PCtl, PButton, PCheck, PRadio, PField, PCombo, PScroll, PLabel, PFooter
 // ------------------------------------------------------------ token decoder --
 
 export component TokenDecoderPopup inherits Window {
-    in property <string> caption: "Decode Token / Filename Bytes";
+    in property <string> caption: "Decode a token";
     in property <[PCtl]> ctl;          // popup_controls(TokenDecoder)
     callback clicked(int);             // a control's key
     callback edited(int, string);      // a box's key and its text
@@ -34,7 +34,7 @@ export component TokenDecoderPopup inherits Window {
     preferred-width: 720px;
     preferred-height: 540px;
     min-width: 480px;
-    min-height: 400px;
+    min-height: 440px;
     background: Theme.bg;
     default-font-family: Theme.font;
     default-font-size: Theme.body;

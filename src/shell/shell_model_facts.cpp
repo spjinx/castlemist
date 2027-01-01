@@ -5,6 +5,7 @@
 
 #include "shell_anim.h"
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_anim.h"
 #include "castlemist/ui/shell_bridge.h"
@@ -20,7 +21,7 @@ namespace {
 constexpr size_t kFirstShares = 8;   // the panel stays short
 constexpr size_t kMoreShares = 50;   // each click on "Show more"
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 } // namespace
 

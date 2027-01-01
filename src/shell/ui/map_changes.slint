@@ -1,0 +1,108 @@
+// "Changes" of the Map window's Tools (shell_map_changes.cpp; castlemist/ui/shell_map_changes.h): what a game update
+// changed on this map, the biggest first. While it is open the same is painted over the map, in the colors of the list.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { ChoiceButton, ToolButton } from "viewer.slint";
+
+export struct ChangeRow {
+    name: string,        // "Oak tree"
+    words: string,       // "Moved 12 m"
+    colour: color,
+}
+
+export global MapChangesUi {
+    in property <string> version;         // "The game of 2026-12-15"
+    in property <bool> ready;             // the map's world is in
+    in property <string> words;           // "41 props new, 3 gone", or why there is no list
+    in property <string> rest;            // what is not in the list
+    in property <[ChangeRow]> rows;
+    in property <int> chosen: -1;
+    in property <bool> before-there;      // the old map itself can be shown
+    in property <bool> before-shown;
+    in-out property <length> scroll;
+
+    callback pick-version(length, length);   // a native menu there
+    callback show-before(bool);
+    callback go(int);
+}
+
+export component ChangesTab inherits VerticalLayout {
+    VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        spacing: 7px;
+        ChoiceButton {
+            text: MapChangesUi.version;
+            placeholder: "Compare with...";
+            tip: "What to compare this map with";
+            open(x, y) => { MapChangesUi.pick-version(x, y); }
+        }
+        if MapChangesUi.before-there || MapChangesUi.before-shown : HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ToolButton {
+                text: "As it is now";
+                checked: !MapChangesUi.before-shown;
+                clicked => { MapChangesUi.show-before(false); }
+            }
+            ToolButton {
+                text: "As it was before";
+                checked: MapChangesUi.before-shown;
+                clicked => { MapChangesUi.show-before(true); }
+            }
+        }
+        Text { text: MapChangesUi.words; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+    }
+    Rectangle { height: 1px; background: Theme.hairline; }
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "What changed on this map";
+            content-y <=> MapChangesUi.scroll;
+            for r[i] in MapChangesUi.rows : Rectangle {
+                height: 38px;
+                background: i == MapChangesUi.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.words;
+                accessible-item-selected: i == MapChangesUi.chosen;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { MapChangesUi.go(i); } }
+                if i == MapChangesUi.chosen : Rectangle { x: 0; width: 3px; background: Theme.accent; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 9px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 12px; height: 12px; border-radius: 3px; background: r.colour; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: r.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                        Text { text: r.words; color: Theme.muted; font-size: 11px; overflow: elide; }
+                    }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 1px;
+            height: parent.height;
+            content-y <=> list.content-y;
+            content-height: list.content-height;
+            visible-height: list.height;
+        }
+    }
+    if MapChangesUi.rest != "" : VerticalLayout {
+        vertical-stretch: 0;
+        padding: 10px;
+        padding-top: 6px;
+        Text { text: MapChangesUi.rest; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+    }
+}

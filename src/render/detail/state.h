@@ -19,6 +19,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -26,11 +27,19 @@
 #include <vector>
 #include <wrl/client.h>
 
+#include "castlemist/extract/aim_pose.h"
+#include "castlemist/extract/billboard_pose.h"
+#include "castlemist/extract/spring_bones.h"
 #include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/clip_shapes.h"
 #include "castlemist/extract/clip_visibility.h"
+#include "castlemist/extract/ground_pass.h"
+#include "castlemist/extract/grounded_rig.h"
 #include "castlemist/extract/model_lod_view.h"
+#include "castlemist/extract/portrait_camera.h"
 #include "castlemist/extract/skeleton_nodes.h"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/render/model_view.h"
 #include "castlemist/render/photo.h"
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
@@ -42,6 +51,7 @@
 #include "detail/game_uniforms.h"
 #include "detail/math.h"
 #include "detail/particle_sprites.h"
+#include "detail/pose_handles.h"
 
 namespace castlemist::render {
 
@@ -69,8 +79,9 @@ struct ColVtx {
 };
 
 /// Where a glass material's opacity comes from (GlassCB::opacity).
-/// Gate is no glass: a coloured glow made of two textures (build_gate).
-enum class GlassOpacity { Full = 0, Mask = 1, Cover = 2, Rim = 3, Gate = 4 };
+/// Gate is no glass: a coloured glow made of two textures (build_gate). Nor is Window: a solid surface that
+/// shows its own cube texture (build_cube_window), nor Layer: a second picture over a solid surface (build_layer).
+enum class GlassOpacity { Full = 0, Mask = 1, Cover = 2, Rim = 3, Gate = 4, Window = 5, Layer = 6 };
 
 /// kGlass's own constant buffer (register b1). The eye is filled per draw, the rest by build_glass.
 struct GlassCB {
@@ -82,16 +93,21 @@ struct GlassCB {
     uint32_t coverUv = 0, maskUv = 0, paneUv = 0, pad1 = 0;
     float gateHi[3] = {0, 0, 0}, gateMult = 1;
     float gateLo[3] = {0, 0, 0}, pad2 = 0;
+    /// Layer: how much of the picture covers the surface, by[0] + by[1] x its alpha + by[2] x the mask's green. Its light
+    /// is `tint` x the picture, x that cover when by[3] is set, else x the mask when there is one.
+    float layerBy[4] = {0, 0, 0, 0};
 };
-static_assert(sizeof(GlassCB) == 128);
+static_assert(sizeof(GlassCB) == 144);
 
 /// A material whose own shader draws a tinted copy of the scene: glass, water, heat haze
 /// (glass_material.cpp). Full draws it see-through.
 struct GlassGPU {
     bool on = false;
     bool blended = false;   // the game blends it too: drawn among the sorted effects, no depth
+    bool depth = true;      // it hides what is drawn after it behind it; heat haze does not (effect flag 0x40)
     GlassCB cb;
-    ComPtr<ID3D11ShaderResourceView> cover, mask, glow, pane;
+    ComPtr<ID3D11ShaderResourceView> cover, mask, glow, pane, cube;
+    bool see_through() const { return on && !cube; }
 };
 
 // A material whose constants a clip animates: what update_clip_materials works its look out from.
@@ -102,6 +118,7 @@ struct WatchedMaterial {
 
 struct MaterialGPU {
     GlassGPU glass;
+    GlassGPU layer;   ///< a second picture, drawn over the solid surface (build_layer)
     ComPtr<ID3D11ShaderResourceView> srv;              // diffuse (full res)
     ComPtr<ID3D11ShaderResourceView> srvNormal;        // normal map (full res)
     ComPtr<ID3D11ShaderResourceView> srvReduced;       // diffuse, half res ("reduced sibling"); made when first shown
@@ -131,8 +148,12 @@ struct MaterialGPU {
     // Particle sprites on this material: the blend's source factor is SrcAlpha (so the pixel
     // shader must not multiply by alpha too), and the game's shader writes 2 x texture x colour.
     bool partStraight = false;
-    float partGain = 1;   // particle sprites: x colour; -1 a screen distortion, not drawn
+    SpriteInk partInk;    // particle sprites: how they are coloured
+    float partSoft = 0;   // particle sprites: fade out over so many units before a solid part (softFade)
+    uint8_t plant = 0;    // ModelMaterialCPU::plant and plantSway; never of a flat colour
+    float sway[4] = {0, 0, 0, 0};
 };
+bool overlays_shown();   ///< the look draws ModelMaterialCPU::overlay: Full alone (geometry.cpp)
 struct SubMesh {
     UINT indexStart = 0, indexCount = 0;   // ACTIVE range (the currently selected LOD)
     // Per-LOD index ranges into the shared index buffer: lodRanges[0] = LOD0 (full
@@ -147,12 +168,15 @@ struct SubMesh {
     // draw loop, the selection highlight included: a stand-in mesh at LOD 0, an ordinary
     // one at the stand-in level. Its index in g_subs never changes.
     bool visible = true;
-    bool discarded = false;      // ModelMeshCPU::uvDiscarded: never visible, whatever the level
+    bool discarded = false;      // never visible, whatever the level: ModelMeshCPU::uvDiscarded, or no material
     // Shown by the clip and the user's picks (part_view.cpp).
     bool partShown = true;
     // The moving cloth lies on this very mesh (set_cloth_enabled): not drawn beside it.
     bool underCloth = false;
-    bool drawn() const { return visible && partShown; }
+    // A far copy known by its name only, ticked on in the Parts list: drawn at every level.
+    bool tickedOn = false;
+    bool overlay = false;        // its material is one (ModelMaterialCPU::overlay)
+    bool drawn() const { return (visible || (tickedOn && !discarded)) && partShown && (!overlay || overlays_shown()); }
     // What the LOD view knows of it: its index-set count and ModelMeshDataV66.flags.
     castlemist::extract::LodViewMesh view;
     bool texReduced = false;     // per-submesh: bind the half-res ("reduced") texture
@@ -181,6 +205,7 @@ struct GameMatGPU {
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11Buffer> vcb, pcb;
     ComPtr<ID3D11ShaderResourceView> srv[16];
+    ComPtr<ID3D11SamplerState> samp[16];   // a slot the file does not tile (GameSamplerCPU::wrap); else null: g_samp
     std::vector<GameShaderUniform> vsU, psU;
     std::vector<GameConstOverride> vsConsts, psConsts; // per-material MatConstant values
     float heldBlint = 0.0f;   // the file's `blint` when nothing masks the back light (hold_blint), else 0
@@ -221,6 +246,11 @@ struct GameMatGPU {
     // render_game draws these materials after the solid ones and binds a copy of the picture so
     // far. The light buffer used to be bound here too, and the glass came out solid white.
     uint16_t sceneSlots = 0;
+    // The slots that read the scene's depth for a soft edge (AMAT role 35, reads_scene_depth):
+    // render_game binds the depth of the solid parts. Not a stipple's.
+    uint16_t depthSlots = 0;
+    // The slots that read how far two eyes are apart (AMAT role 38): nothing, on a ground (ground_shown).
+    uint16_t eyeSlots = 0;
     bool ok = false;
     // The Shader view's debug tools (normal_view.cpp), for the single model only.
     // psBytes: the game's pixel shader, which they edit. cutBytes: the same shader with its
@@ -317,7 +347,16 @@ inline ComPtr<ID3D11ShaderResourceView> g_sceneSRV;
 inline ComPtr<ID3D11Texture2D> g_behindTex;
 inline ComPtr<ID3D11RenderTargetView> g_behindRTV;
 inline ComPtr<ID3D11ShaderResourceView> g_behindSRV;
-inline ComPtr<ID3D11PixelShader> g_behindPS;
+inline ComPtr<ID3D11PixelShader> g_behindPS, g_standsPS;   // PSBehind, PSStands
+inline ComPtr<ID3D11BlendState> g_blendAlphaOnly;          // writes nothing but the alpha: for g_standsPS
+inline ComPtr<ID3D11DepthStencilState> g_dssBehind;        // what is farther than the picture has it, no write
+// The depth of the solid parts as the game's shaders read it, made when a model first needs it
+// (GameMatGPU::depthSlots), and the sampler for it: no blending of a near texel with a far one.
+inline ComPtr<ID3D11Texture2D> g_sceneDepthTex;
+inline ComPtr<ID3D11RenderTargetView> g_sceneDepthRTV;
+inline ComPtr<ID3D11ShaderResourceView> g_sceneDepthSRV;
+inline ComPtr<ID3D11PixelShader> g_sceneDepthPS;
+inline ComPtr<ID3D11SamplerState> g_sampPoint;
 inline ComPtr<ID3D11VertexShader> g_postVS;
 inline ComPtr<ID3D11PixelShader> g_postPS;
 inline ComPtr<ID3D11Buffer> g_postCB;
@@ -351,8 +390,8 @@ inline ComPtr<ID3D11Buffer> g_postCB;
 // clamped on write.
 inline constexpr float kLightBufferDecode = 1.0f;   // the "LightBuffer" uniform
 inline constexpr float kLightBufferEncode = 1.0f;   // light-pass output scale
-/// Scene depth the role-35 stand-in reports: far enough that `d * ScreenDims.w -
-/// ScreenDims.z` clears any model's own depth, so soft-particle fades read 1.
+/// Scene depth where nothing solid is drawn, and the role-35 stand-in's: far enough that `d *
+/// ScreenDims.w - ScreenDims.z` clears any model's own depth, so soft-particle fades read 1.
 inline constexpr float kFarSceneDepth = 1.0e6f;
 /// Where the game parks its Equipment Preview model in world space (gw2-preview-
 /// render.md): 10 000 units down Z, clear of the map and of sea level at z = 0.
@@ -438,8 +477,8 @@ inline std::vector<std::vector<int>> g_island_lookup;
 inline bool g_islands_tried = false;    // built, or failed, for this model
 inline ComPtr<ID3D11ShaderResourceView> g_island_srv;
 // The normal views and the movable alpha cutoff (normal_view.cpp). g_nv*: this renderer's own
-// shaders for both, compiled on first use; g_nvDepth: a copy of the depth the normal maps were
-// drawn with, which tells the world-normal pass what was cut away. g_alpha_cutoff < 0: every
+// shaders for both, compiled on first use; g_nvDepth: a copy of the depth buffer (copy_depth), which
+// tells the world-normal pass what was cut away and the soft edges where the solid parts are. g_alpha_cutoff < 0: every
 // material's own.
 inline ComPtr<ID3D11VertexShader> g_nvVs;
 inline ComPtr<ID3D11PixelShader> g_nvMapPs, g_nvWorldPs;
@@ -491,6 +530,7 @@ inline std::vector<uint32_t> g_cloth_lod0;      // LOD0-only global index buffer
 inline std::vector<GVertex>  g_cloth_work;      // per-frame deformed verts
 inline ComPtr<ID3D11Buffer>  g_vb_cloth;        // DYNAMIC vb the sim writes into
 inline float                 g_cloth_wind[3] = {0, 0, 0};
+inline LONGLONG              g_cloth_last = 0;   // QPC of the frame before
 // File-driven cloth (authored ModelClothData pieces): each piece is a submesh of
 // the model already, at rest (extract/cloth_mesh.h). The sim moves those submeshes'
 // own vertices in g_vb_cloth, so all else about them (material, part, clip) stays.
@@ -533,6 +573,25 @@ struct LodSaved {
 inline std::vector<LodSaved> g_lod_saved;
 // One part per g_subs entry, in its order: what the clip and the user show (part_view.cpp).
 inline castlemist::extract::PartVisibility g_parts;
+// What lies on the ground under the model (ground_picture.cpp); gone with the model.
+struct GroundPicture {
+    int side = 0;
+    std::vector<uint8_t> rgba;   // for a new device
+    ComPtr<ID3D11ShaderResourceView> srv;
+};
+inline GroundPicture g_ground_picture;
+void draw_ground_picture(const Mat4& mvp);
+// The model's blend shapes as the clip moves them (shape_view.cpp); empty for a model without.
+struct ShapeView {
+    struct Mesh {
+        size_t first = 0;            // its first vertex among the model's
+        std::vector<GVertex> rest;   // one per FileShapes::vertices, without a shape
+    };
+    castlemist::extract::ModelShapes model;
+    std::vector<Mesh> meshes;
+    castlemist::extract::ClipShapeWeights weights;
+};
+inline ShapeView g_shapes;
 // How fast this view plays its clip and its effects; 1 = as authored.
 inline float g_playback_speed = 1.0f;
 
@@ -572,6 +631,32 @@ inline bool g_show_skeleton = false;
 inline std::vector<castlemist::extract::RigNodeKind> g_joint_kinds;   // one per g_joints entry
 inline bool g_show_skel_helpers = false;   // the overlay's nodes that are neither bone nor attach point
 
+// The model looks at the camera (castlemist/render/aim_view.h, aim_view.cpp).
+inline castlemist::extract::AimPose g_aim;
+inline std::vector<uint64_t> g_clip_aims;   // the setting each clip asks for, one per g_clips entry
+inline LARGE_INTEGER g_aim_last{};          // the last frame that turned it; 0: none
+inline bool g_aim_at_once = false;          // the next frame shows it turned all the way
+inline castlemist::extract::GroundedRig g_stand;                 // the feet on a sloping ground (castlemist/render/ground_view.h)
+inline LARGE_INTEGER g_stand_last{};        // the last frame that moved them; 0: none
+inline castlemist::extract::BillboardRig g_billboards;   // the bones that turn to the camera (billboard_view.cpp)
+// The bones that swing (castlemist/render/spring_view.h, spring_view.cpp).
+inline castlemist::extract::SpringRig g_springs;
+inline castlemist::extract::SpringState g_spring_state;
+inline LARGE_INTEGER g_spring_last{};       // the last frame that swung them; 0: none
+
+// Plants in a light wind (castlemist/render/plant_view.h, plant_view.cpp).
+struct PlantClock { double seconds = 0; LONGLONG last = 0; };   // last: the last frame that moved them; 0: none
+struct PlantPipe {
+    ComPtr<ID3D11VertexShader> vs[3];        // by PlantPass (world_plants.h)
+    ComPtr<ID3D11InputLayout> layout[8];     // by MaterialGPU::uvSet
+    ComPtr<ID3D11Buffer> cb;                 // PlantCB; null: they stand still
+    bool tried = false;
+};
+inline PlantClock g_plant_clock;
+inline PlantPipe g_plant_pipe;               // made when the first plant is drawn
+
+inline ByHand g_by_hand;                    // bent by the user (castlemist/render/pose_view.h, pose_view.cpp)
+
 // --- interactive gizmo (colored line pipeline + object transform) ----------
 inline ComPtr<ID3D11VertexShader> g_gizVs;
 inline ComPtr<ID3D11PixelShader> g_gizPs;
@@ -584,9 +669,18 @@ inline bool g_show_grid = true;
 // The grid as the floor of a model stood upright (model_view.h, set_grid_under_feet): the
 // XY plane at the model's largest z, instead of the XZ plane a radius under its centre.
 inline bool g_grid_under_feet = false;
+inline float g_ground_offset[2] = {0.0f, 0.0f};   // set_ground_offset
+inline castlemist::extract::GroundPass g_ground_pass;   // the same and what a clip alone adds, for what effects leave behind
+void pass_ground_by_clip(double seconds);         // skeleton.cpp: the clip on show plays on
+void drift_worn(float x, float y);                // worn_view.cpp
 inline int  g_gizmo_hover = -1;     // hovered axis for highlight (-1 none)
 inline int  g_gizmo_axis = -1;      // axis being dragged (-1 idle)
 inline bool g_gizmo_dragging = false;
+
+// What changed of the uploaded model since set_model() (photo.h, model_edits).
+inline uint32_t g_edited_materials = 0;
+inline uint32_t g_edited_clips = 0;
+inline uint32_t g_edited_vertices = 0;
 
 // Editable object transform (pivot = model center). Euler degrees.
 inline float g_obj_pos[3] = {0, 0, 0};
@@ -612,6 +706,9 @@ inline std::vector<std::vector<ModelMatConstAnimCPU>> g_clip_consts;
 inline int g_clip_index = -1;         // -1 = bind pose
 inline float g_anim_time = 0.0f;
 inline bool g_anim_playing = false;
+inline ClipRun g_clip_run;           // clips in a row (play_clip_run); empty = g_clip_index goes round
+// Several clips at once in place of g_clip_index (begin_pose_mix); its pose is the rig's while on.
+inline castlemist::granny::PoseMixer g_mix;
 inline LARGE_INTEGER g_qpc_freq{}, g_qpc_last{};
 
 // --- map scene (multiple models placed at world transforms) ---
@@ -705,11 +802,34 @@ inline ComPtr<ID3D11PixelShader> g_backPS;     // its gradient and checkerboard,
 inline ComPtr<ID3D11Buffer> g_backCB;
 inline float g_focus[3] = {0, 0, 0};           // where the camera looks, off g_center: screen axes, in radii
 inline float g_jitter[2] = {0, 0};             // the frame shifted by a part of a pixel, in clip space
+inline PortraitLight g_portrait{};             // place_portrait() put the view there (portrait_view.cpp)
+inline Camera g_portrait_at{};                 // and this is where
+bool refit_portrait(float aspect);             // the lens for a frame of a new shape, while the view is still there
+bool draw_still();                             // photo_still.cpp; false: there is none
 void clear_to_backdrop(ID3D11RenderTargetView* target);   // leaves target bound, without depth
 
-inline constexpr float kMainFovY = 0.9f;   // vertical field of view of main_camera, radians
+// The people on the model (castlemist/render/riders.h, riders.cpp). While one of them is drawn its
+// model stands in for the view's: where it is, how it is posed, and whether the view's own materials
+// ask for the near plane of soft edges (one depth for all).
+struct RiderGuest;
+inline std::shared_ptr<RiderGuest> g_riders;
+// The armor that lives on the character (castlemist/render/worn_view.h, worn_view.cpp), and whether it fights.
+struct WornView;
+inline std::shared_ptr<WornView> g_worn;
+inline bool g_in_combat = false;
+inline const Mat4* g_guest_place = nullptr;
+inline const std::vector<castlemist::granny::PoseXform>* g_guest_pose = nullptr;
+inline bool g_guest_soft = false;
 
-inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj) {
+inline constexpr float kMainFovY = 0.9f;   // vertical field of view of main_camera, radians
+// The lens on show: another one, and off the middle, only where place_character() put the view.
+inline float g_fov_y = kMainFovY;
+inline ComPtr<ID3D11ShaderResourceView> g_stillSRV;   // set_still (photo.h): shown in place of the model
+inline ComPtr<ID3D11PixelShader> g_stillPS;
+inline float g_shift_y = 0.0f;   // where the point looked at lies in the frame, in clip space
+
+/// @param planes when given, its near and far planes.
+inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj, float* planes = nullptr) {
     const float aspect = static_cast<float>(g_w) / static_cast<float>(std::max(1, g_h));
     float camDist = g_radius * g_dist;
     float zn = std::max(camDist - g_radius * 1.5f, g_radius * 0.05f);
@@ -718,12 +838,19 @@ inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj) {
     const float ahead = g_focus[2] * g_radius;   // the camera follows the point it looks at
     zn = std::max(zn - ahead, g_radius * 0.05f);
     zf -= ahead;
+    // A soft edge is measured in clip z, which runs far / (far - near) faster than the distance:
+    // the game's near plane is close by, so its edges are as wide as their materials say.
+    if (g_mode == RenderMode::GameShader && (g_guest_soft ||
+        std::any_of(g_game_mats.begin(), g_game_mats.end(), [](const GameMatGPU& g) { return g.ok && g.depthSlots; })))
+        zn = std::min(zn, zf * 0.02f);
+    if (g_portrait.on) zn = std::min(zn, castlemist::extract::kPortraitNear);
+    if (planes) { planes[0] = zn; planes[1] = zf; }
     const Vec3 at{g_center.x + g_focus[0] * g_radius, g_center.y + g_focus[1] * g_radius, g_center.z + ahead};
     eye = Vec3{at.x, at.y, at.z - camDist};
     view = lookAt(eye, at, {0, 1, 0});
-    proj = perspective(kMainFovY, aspect, zn, zf);
+    proj = perspective(g_fov_y, aspect, zn, zf);
     proj.m[8] += g_jitter[0];
-    proj.m[9] += g_jitter[1];
+    proj.m[9] += g_jitter[1] + g_shift_y;
 }
 
 // Baked effects: the model's clouds/emitters/lights, and the reference sim that runs them
@@ -746,13 +873,16 @@ inline bool                            g_fxPaused = false;
 inline std::vector<bool>               g_fxSolo;   // per SimInput emitter; empty or mismatched = all drawn
 inline std::vector<int>                g_fxBones;  // per SimInput emitter: its bone in g_joints, -1 none (by token, once per model)
 inline bool                            g_fxPosed = false;   // a clip has moved the emitters off their bind-pose joints
+inline bool                            g_fxLate = true;     // the simulation stood still while the bones went on
+inline castlemist::fxsim::ClipWay      g_clip_way;
+inline castlemist::fxsim::Came         g_came = castlemist::fxsim::Came::Put;   // how the bones came to where this frame has them
 
 inline ComPtr<ID3D11VertexShader>      g_partVs;
 inline ComPtr<ID3D11PixelShader>       g_partPs;
 inline ComPtr<ID3D11PixelShader>       g_partPsStraight;   // SrcAlpha source blends (shaders.h)
 inline ComPtr<ID3D11InputLayout>       g_partIl;
 inline ComPtr<ID3D11Buffer>            g_partVb;          // dynamic, rebuilt each frame
-inline ComPtr<ID3D11Buffer>            g_partCb;          // mvp
+inline ComPtr<ID3D11Buffer>            g_partCb;          // mvp, soft edge
 inline UINT                            g_partVbCap = 0;   // capacity in vertices
 inline ComPtr<ID3D11BlendState>        g_blendAdd;        // additive (glow)
 inline ComPtr<ID3D11ShaderResourceView> g_softDisc;       // procedural soft radial sprite
@@ -772,6 +902,8 @@ ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w,
 ComPtr<ID3D11ShaderResourceView> make_srv_half(ID3D11ShaderResourceView* full);
 ComPtr<ID3D11ShaderResourceView> make_solid(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 ComPtr<ID3D11ShaderResourceView> make_solid_cube(uint8_t level);
+/// The cubemap of a "DDS " file (GameSamplerCPU::cube) on @p dev; null when it is none.
+ComPtr<ID3D11ShaderResourceView> make_cube(ID3D11Device* dev, const std::vector<uint8_t>& dds);
 ComPtr<ID3D11ShaderResourceView> make_solid_float(float v);
 LONGLONG now_qpc();
 
@@ -781,6 +913,16 @@ void init_glass_pipeline();
 void release_glass_pipeline();
 /// The glass of @p m, or one with `on` false when its shader does not draw the scene.
 GlassGPU build_glass(const GameMaterial& m, const ModelPreview& model);
+/// A solid surface that is a window onto its own cube texture (kCubeWindowShader), drawn by the glass pass; off for
+/// any other shader.
+GlassGPU build_cube_window(const GameMaterial& m, const ModelPreview& model);
+
+/// The second picture of a solid material that has one (kGlowShader and the four beside it): it goes over the surface
+/// drawn as always. Off for any other shader.
+GlassGPU build_layer(const GameMaterial& m, const ModelPreview& model);
+/// Draws it on the pixels of @p s that show.
+void draw_layer(const SubMesh& s, const MaterialGPU& mat, Vec3 eye);
+
 /// A two-texture coloured glow (kGateShader), drawn by the glass pass; off for any other shader.
 GlassGPU build_gate(const GameMaterial& m, const ModelMaterialCPU& mat, const ModelPreview& model);
 /// Its colours at rest, or with the constants a clip sets (@p now). Nothing on real glass.
@@ -788,11 +930,17 @@ void set_gate_colours(GlassCB& cb, const ModelMaterialCPU& m, const LiveConstant
 /// Draws @p s with @p mat's glass over what is on the target, then binds the Full pipeline back.
 /// g_cb, the vertex and index buffers must already be set for @p s.
 void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye);
+/// Only the depth of a solid pane.
+void draw_glass_depth(const SubMesh& s, const MaterialGPU& mat, Vec3 eye);
 
 // game_material.cpp
 UINT8 game_write_mask(uint32_t passFlags);
 ComPtr<ID3D11BlendState> make_blend_state_from_bgfx(uint64_t state, uint32_t passFlags = 0x4000u);
 ComPtr<ID3D11BlendState> make_opaque_blend_state(uint32_t passFlags);
+/// How much of the effect that is drawn now is there, 1: all. for_each_worn() sets it.
+inline float g_guest_strength = 1;
+/// Sets the blend state @p own of something solid, or one that mixes it with what is behind it by g_guest_strength.
+void set_solid_blend(ID3D11BlendState* own);
 UINT game_cb_size(const std::vector<GameShaderUniform>& u, uint32_t constBuf);
 void game_fill_cb(std::vector<uint8_t>& buf, const std::vector<GameShaderUniform>& u,
                   uint32_t constBuf, const std::map<std::string, std::vector<float>>& vals,
@@ -813,6 +961,8 @@ void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<
 /// True when @p g scrolls a UV set its shaders transform (it needs repainting to move).
 bool game_mat_scrolls(const GameMatGPU& g);
 UINT game_sem_off(const char* semantic, UINT index);
+/// The samplers @p g reads its textures with, on slots 0-15; the shared one everywhere for null.
+void bind_game_samplers(const GameMatGPU* g);
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g,
                         const std::vector<ComPtr<ID3D11ShaderResourceView>>& srvs);
 /// As above with the material's own textures; albLumSum/albWSum (may be null) accumulate albedo luminance.
@@ -820,6 +970,7 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g, double* albLumSum,
                         double* albWSum, std::vector<ComPtr<ID3D11ShaderResourceView>>* uploaded = nullptr);
 /// @p uploaded: the model's textures already on the GPU, by position (empty where not).
+std::vector<ComPtr<ID3D11ShaderResourceView>> build_materials(const ModelPreview& model);
 void build_game_materials(const ModelPreview& model, std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded);
 void setup_game_uniforms();
 void apply_env_uniforms();
@@ -828,6 +979,18 @@ void apply_env_uniforms();
 void init_parts(const ModelPreview& model);   ///< one part per g_subs entry; needs their `ordinal`
 void set_part_clips(const ModelPreview& model);
 void update_parts();                          ///< SubMesh::partShown for the selected clip and playhead
+
+// shape_view.cpp
+void init_shapes(const ModelPreview& model);
+void update_shapes();   ///< the vertices for the selected clip (or the mix) at the playhead
+/// g_cloth_rest got new vertices from outside: they are the shapes' new rest.
+void shapes_given_vertices(size_t first, size_t count);
+/// g_cloth_rest without what the shapes add.
+std::vector<GVertex> vertices_without_shapes();
+
+// geometry.cpp
+/// Copies @p count vertices of g_cloth_rest from @p first on to every buffer that has them.
+bool upload_vertices(size_t first, size_t count);
 
 // material_preview.cpp
 /// Frees the thumbnail targets and sphere when they were made on the current view's device.
@@ -839,8 +1002,39 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out);
 // skeleton.cpp
 void build_skeleton(const ModelPreview& model);
 void rebuild_skel_lines();
+void compute_clip_world(std::vector<castlemist::granny::PoseXform>& out);   // the clip's pose, without the turn to the camera
+void compute_world(std::vector<castlemist::granny::PoseXform>& out);        // the pose as drawn
+std::vector<GVertex> posed_vertices();          // the shared buffer's vertices as they are drawn now
+bool rig_posed();                               // a clip, a mix, the user or a turn to the camera moves the skin
+void turn_billboards(std::vector<castlemist::granny::PoseXform>& pose);     // billboard_view.cpp: last of all
+void set_aim_rig(const ModelPreview& model);
+void set_stand_rig(const ModelPreview& model);  // ground_view.cpp
+void step_stand();                              // once a frame, before step_aim()
+void set_spring_rig(const ModelPreview& model); // spring_view.cpp
+void springs_beside_cloth();                    // the same, after the cloth was turned on or off
+bool springs_shown();                           // the model has swinging bones, and they are on
+void step_springs();                            // once a frame, after step_aim
+void step_aim();                                // once a frame, after the clip's time moved on
 void update_bone_palette();
 bool cpu_skin_into(ID3D11Buffer* dst);
+/// What cpu_skin_into() does to vertex @p i, when one bone alone moves it; else nothing (skeleton.cpp).
+Mat4 posed_by_bone(size_t i);
+
+// plant_view.cpp
+struct PlantCB;
+enum class PlantPass : int;
+bool plants_sway();                             // the picture being drawn has plants in the wind
+bool plants_moving();                           // and one of them is on show, with nothing paused
+void step_plants();                             // once a frame
+PlantCB plant_now();                            // the wind of this moment, in the space the model is drawn in
+/// Binds the shader, corners and values that draw a part of @p material in the wind; false, with nothing bound:
+/// it stands still. The caller binds its own again after the draw.
+bool bind_plant(PlantPass pass, size_t material);
+
+// pose_view.cpp
+bool by_hand(std::vector<castlemist::granny::PoseXform>& out);   // the pose the user made; false: none is on show
+void forget_hand_pose();                        // another model
+void draw_pose_handles();                       // the dots and rings, over the finished frame
 
 // model_renderer.cpp: draws s with the bound shaders as the client does: a triangle with a
 // reversed copy is culled by its material (passFlags), or both copies tie on depth and the
@@ -875,6 +1069,14 @@ bool cutoff_moved(const GameMatGPU& g);
 void bind_cutoff();
 /// lighting.cpp: the picture so far into g_behindSRV, for GameMatGPU::sceneSlots.
 bool copy_scene_behind();
+/// lighting.cpp: the depth of what is drawn so far into g_sceneDepthSRV, for GameMatGPU::depthSlots.
+bool capture_scene_depth(float near_plane, float far_plane);
+/// worn_view.cpp: the ground under the character as PSDepth wants it. False: there is none, @p out is zero.
+bool ground_shown(float out[4]);
+/// normal_view.cpp: the depth buffer (g_dsv) into g_nvDepth, which shaders can read.
+bool copy_depth();
+/// The depth buffer as copy_depth() found it.
+void restore_depth();
 bool normal_view_drawable();
 void render_normal_view(const Mat4& view, const Mat4& proj);
 /// One copy's normal maps, called by render_game_copy with every game constant set.
@@ -890,6 +1092,8 @@ void capture_effects(const ModelPreview& model);
 void clear_effects();
 void update_particles(float dt);
 void render_particles(const Mat4& mvp);
+/// Sprites with the materials of the model on show. @p solid: something solid may be behind them (soft edges).
+void draw_sprites(const SpriteSet& sprites, const Mat4& mvp, bool solid);
 bool effects_present();
 
 // lod_view.cpp
@@ -979,5 +1183,27 @@ void render_scene_game();
 
 // model_renderer.cpp
 void render_game(ID3D11Buffer* vbUse);
+
+// riders.cpp
+/// Poses the riders for this frame, after the model's own clip has moved on.
+void step_riders();
+/// Runs @p draw once per rider, whose model stands in for the view's meanwhile. It is given the
+/// posed vertices the game's shaders take.
+void for_each_rider(const std::function<void(ID3D11Buffer*)>& draw);
+
+// worn_view.cpp
+/// Takes on ModelPreview::live after the model's rig is up. What ran on the last model and is on this one too goes on.
+void set_worn(const ModelPreview& model);
+/// The last model is gone: nothing of it stays on the device.
+void drop_worn_model();
+void step_worn();                               // once a frame, before the body is posed
+void place_worn();                              // and after: the effects go where its bones are
+bool worn_moves_bones();                        // pieces with bones that move by themselves are on show
+bool worn_moving();
+void pose_worn(std::vector<castlemist::granny::PoseXform>& pose);
+/// Runs @p draw once per effect with meshes, after the model: what they are made of is see-through.
+void for_each_worn(const std::function<void(ID3D11Buffer*)>& draw);
+bool worn_has_sprites();
+void draw_worn_sprites(const Mat4& mvp);
 
 } // namespace castlemist::render

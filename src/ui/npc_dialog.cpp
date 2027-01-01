@@ -308,6 +308,7 @@ void export_selected() {
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     npc::ExportOptions options;
     options.hide_covered_body = !keep_body();
+    options.keep_far_copies = model_export_far_copies();
     npc::ExportResult r = npc::export_npc(g_app->data_gw2, *n, std::filesystem::path(folder), options);
     SetCursor(old);
     set_status((r.ok ? L"Exported to " : L"Export failed: ") + r.folder.wstring() + L" (" + std::to_wstring(r.files.size()) +

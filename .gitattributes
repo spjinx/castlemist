@@ -21,6 +21,7 @@
 *.db     binary
 *.rdc    binary
 *.png    binary
+*.webp   binary
 *.dds    binary
 *.bin    binary
 *.fbx    binary

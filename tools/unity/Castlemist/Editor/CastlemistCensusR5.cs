@@ -132,12 +132,13 @@ namespace Castlemist
             switch (m)
             {
                 case 500:
-                    // t0 noise (.g, the baseColor), t1 ramp by |N.V|, t2 the dye mask (deferred)
+                    // t0 noise (.g, the baseColor), t1 ramp by |N.V|, t2 the dye mask
                     L(X("ramp") ?? CensusR5Slot(e, 1), "_FrRamp");
                     SetVec(mat, "_R5A", new Vector4(CX(e, "pscale", 1), CX(e, "fscollu", 0), CX(e, "fscollv", 0), CX(e, "perturb", 0)));
                     SetVec(mat, "_R5B", new Vector4(CX(e, "pulse", 0), CX(e, "esize", 1), 0, 0));
                     SetVec(mat, "_R5C", e.Amat == 1875309 ? new Vector4(1, 0, 0, 1) : CV(e, "difcol", Vector4.one));   // 9c2d: difcol folded to (1, 0, 0)
-                    ctx.Warnings.Add(tag + ": the pulse band's sequential dye is not drawn (census r5; shared:dye-forms, owner r4)");
+                    L(DyeMaskMap(e) ?? CensusR5Slot(e, 2), "_DyeMask");
+                    CensusDyeRows(mat, e, "hsmnt", 4);
                     break;
                 case 501:
                     // t0 the palette (white stand-in), t1 the glow colour, t2 perturb
@@ -161,24 +162,26 @@ namespace Castlemist
                     break;
                 case 503:
                 {
-                    // t0 the ramp (the baseColor slot), t1 the dye mask (deferred); colours raw GW2 gamma
+                    // t0 the ramp (the baseColor slot), t1 the dye mask; colours raw GW2 gamma
                     Vector4 d = CV(e, "diffuse", Vector4.one);
                     float op = CX(e, "opacity", 1);
                     SetVec(mat, "_R5A", CV(e, "rimcol", Vector4.zero));
                     SetVec(mat, "_R5B", new Vector4(d.x * op, d.y * op, d.z * op, op));
                     SetVec(mat, "_R5C", new Vector4(CX(e, "depth", 0), 0, 0, 0));
-                    ctx.Warnings.Add(tag + ": 2508322's weighted dye is not drawn (census r5; shared:dye-forms, owner r4)");
+                    L(DyeMaskMap(e) ?? CensusR5Slot(e, 1), "_DyeMask");
+                    CensusDyeRows(mat, e, "hsmnt", 4);
                     break;
                 }
                 case 504:
-                    // t0 layer A (uv2), t1 layer B (uv1), t2 layer C (uv0), t3 the ramp, t4 the dye mask (deferred)
+                    // t0 layer A (uv0), t1 layer B (uv1), t2 layer C (uv2), t3 the ramp, t4 the dye mask
                     L(CensusR5Slot(e, 1), "_VdTex");
                     L(CensusR5Slot(e, 2), "_MaskTex");
                     L(X("ramp") ?? CensusR5Slot(e, 3), "_FrRamp");
                     SetVec(mat, "_R5A", CV(e, "difacol", Vector4.one));
                     SetVec(mat, "_R5B", CV(e, "difbcol", Vector4.one));
                     SetVec(mat, "_R5C", CV(e, "difccol", Vector4.one));
-                    ctx.Warnings.Add(tag + ": 2660326's weighted dye is not drawn (census r5; shared:dye-forms, owner r4)");
+                    L(DyeMaskMap(e) ?? CensusR5Slot(e, 4), "_DyeMask");
+                    CensusDyeRows(mat, e, "hsmnt", 4);
                     break;
             }
         }

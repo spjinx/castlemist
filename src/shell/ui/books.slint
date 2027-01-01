@@ -1,0 +1,395 @@
+// Tools > Books: the game's in-game books, letters and notes (castlemist/ui/shell_books.h).
+//
+// Left the list, right the book as the game shows it: its text on the game's paper, page by page.
+// C++ (src/shell/books_window.cpp) draws the text of the page for the size the paper has.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, TabStop } from "widgets.slint";
+import { PButton, PCheck } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { Star, TitleStar } from "star.slint";
+import { TipCheck, SwitchTip, SwitchTipBox } from "switch_tip.slint";
+
+export { Theme, Wiki, Star }
+
+export struct BoRow {
+    title: string,
+    faint: bool,       // no open title
+    pages: string,
+}
+
+// A picture on the page, in parts of the paper.
+export struct BoPicture {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    url: string,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Turn inherits Rectangle {
+    in property <string> glyph;
+    in property <string> tip;
+    in property <bool> enabled;
+    callback clicked;
+    callback pressed;                   // with a key: the keys stay here
+    width: 40px;
+    height: 96px;
+    border-radius: Theme.radius;
+    background: !root.enabled ? transparent : touch.pressed ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    Text {
+        text: root.glyph;
+        font-family: Theme.icons;
+        font-size: 20px;
+        color: root.enabled ? Theme.text : Theme.edge(25%);
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    TabStop { enabled: root.enabled; pressed => { root.pressed(); } }
+}
+
+export component BooksWindow inherits Window {
+    title: "Books";
+    preferred-width: 1100px;
+    preferred-height: 820px;
+    min-width: 820px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[BoRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <bool> readable;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-line;
+    in property <string> no-text;
+    in property <string> achievement;
+    in property <string> item;
+    in property <string> link;
+    in property <int> pages;
+    in property <int> page;
+    in property <image> paper;
+    in property <bool> has-paper;
+    in property <image> ink;
+    in property <string> page-words;         // for a screen reader
+    in property <[BoPicture]> pictures;
+    in property <string> copied;             // for a moment: "text" or "link"
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    out property <length> paper-w: sheet.width;
+
+    callback search-edited(string);
+    callback readable-toggled();
+    in property <bool> page-sound: true;
+    callback page-sound-toggled();
+    callback row-picked(int);
+    callback turned(int);
+    callback paper-resized();
+    callback copy-text();
+    callback copy-link();
+    callback show-object();
+    callback open-picture(string);
+    changed paper-w => { root.paper-resized(); }
+
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.row-picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    property <int> list-page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    init => { box.focus-input(); }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: max(300px, root.width * 0.34);
+                Rectangle {
+                    height: 88px;
+                    background: Theme.panel;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        box := SearchBox {
+                            text <=> root.search-text;
+                            placeholder: "Title, number or words in the text";
+                            name: "Search the books";
+                            edited(t) => { root.search-edited(t); }
+                            key(e) => {
+                                if e.text == Key.DownArrow { keys.focus(); root.move-to(root.current + 1); return accept; }
+                                if e.text == Key.UpArrow { keys.focus(); root.move-to(max(0, root.current - 1)); return accept; }
+                                if e.text == Key.Return { keys.focus(); return accept; }
+                                if root.search-text == "" && e.text == Key.LeftArrow { root.turned(-1); return accept; }
+                                if root.search-text == "" && e.text == Key.RightArrow { root.turned(1); return accept; }
+                                reject
+                            }
+                        }
+                        HorizontalLayout {
+                            PCheck { text: "Readable"; checked: root.readable; toggled => { root.readable-toggled(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text { text: "Pages"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.LeftArrow { root.turned(-1); return accept; }
+                            if e.text == Key.RightArrow { root.turned(1); return accept; }
+                            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                            if e.text == Key.PageUp { root.move-to(root.current - root.list-page); return accept; }
+                            if e.text == Key.PageDown { root.move-to(root.current + root.list-page); return accept; }
+                            if e.text == Key.Home { root.move-to(0); return accept; }
+                            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                            if e.modifiers.control && e.text == "c" { root.copy-text(); return accept; }
+                            reject
+                        }
+                        list := ListView {
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "Books";
+                            for row[i] in root.rows : Rectangle {
+                                height: Theme.row-h;
+                                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: row.title + ", " + (row.pages == "" ? "no pages" : row.pages + (row.pages == "1" ? " page" : " pages"));
+                                accessible-item-selected: i == root.current;
+                                accessible-item-index: i;
+                                accessible-action-default => { touch.clicked(); }
+                                touch := TouchArea { clicked => { keys.focus(); root.row-picked(i); } }
+                                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 72px;
+                                    height: parent.height;
+                                    text: row.title;
+                                    color: row.faint ? Theme.muted : Theme.text;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: parent.width - 60px;
+                                    width: 46px;
+                                    height: parent.height;
+                                    text: row.pages;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if root.rows.length == 0 : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> list.content-y;
+                        content-height: list.content-height;
+                        visible-height: list.visible-height;
+                    }
+                }
+            }
+            Line { width: 1px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 62px;
+                    if root.picked : VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        alignment: center;
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            TitleStar { }
+                            Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: 17px; font-weight: 600; overflow: elide; }
+                        }
+                        Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                    }
+                }
+                // The page.
+                desk := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 300px;
+                    background: Theme.panel;
+                    clip: true;
+                    // A notch of the wheel turns the page, too.
+                    property <length> wheel;
+                    TouchArea {
+                        clicked => { keys.focus(); }
+                        scroll-event(e) => {
+                            desk.wheel += e.delta-y;
+                            if abs(desk.wheel / 1px) >= 50 {
+                                root.turned(desk.wheel > 0 ? -1 : 1);
+                                desk.wheel = 0;
+                            }
+                            accept
+                        }
+                    }
+                    sheet := Rectangle {
+                        x: (parent.width - self.width) / 2;   // written out: else the page's size asks for its own
+                        y: (parent.height - self.height) / 2;
+                        height: max(1px, min(desk.height - 24px, (desk.width - 112px) * 4 / 3));
+                        width: self.height * 3 / 4;
+                        visible: root.pages > 0;
+                        background: root.has-paper ? transparent : #e9dfc6;
+                        accessible-role: text;
+                        accessible-label: root.page-words;
+                        if root.has-paper : Image { width: 100%; height: 100%; source: root.paper; image-fit: fill; }
+                        Image { width: 100%; height: 100%; source: root.ink; image-fit: fill; }
+                        for p in root.pictures : Rectangle {
+                            x: p.x * sheet.width;
+                            y: p.y * sheet.height;
+                            width: p.w * sheet.width;
+                            height: p.h * sheet.height;
+                            border-width: 1px;
+                            border-color: #00000060;
+                            background: #00000012;
+                            VerticalLayout {
+                                alignment: center;
+                                padding: 10px;
+                                spacing: 10px;
+                                Text {
+                                    text: "A picture. It is on the game's web server, not in the game files.";
+                                    color: #1a1208;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    PButton { text: "Open in your browser"; clicked => { root.open-picture(p.url); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.pages > 0 : Turn {
+                        x: sheet.x - self.width - 8px;
+                        glyph: Glyph.chevron-left;
+                        tip: "The page before";
+                        enabled: root.page > 0;
+                        clicked => { keys.focus(); root.turned(-1); }
+                        pressed => { root.turned(-1); }
+                    }
+                    if root.pages > 0 : Turn {
+                        x: sheet.x + sheet.width + 8px;
+                        glyph: Glyph.chevron-right;
+                        tip: "The next page";
+                        enabled: root.page + 1 < root.pages;
+                        clicked => { keys.focus(); root.turned(1); }
+                        pressed => { root.turned(1); }
+                    }
+                    if root.pages == 0 : Text {
+                        x: 24px;
+                        width: parent.width - 48px;
+                        text: root.picked ? root.no-text : "";
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Line { height: 1px; }
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 6px;
+                    Rectangle {
+                        height: 24px;
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: root.pages > 0 ? "Page " + (root.page + 1) + " of " + root.pages : " ";
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TipCheck {
+                            x: parent.width - self.width;
+                            text: "Page sound";
+                            checked: root.page-sound;
+                            tip: "Plays the game's sound of a page when you turn one.";
+                            toggled => { root.page-sound-toggled(); }
+                        }
+                    }
+                    // Always one line: the page keeps its size from book to book.
+                    Text {
+                        text: root.achievement + (root.achievement != "" && root.item != "" ? "  " : "") + root.item + " ";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        PButton { text: root.copied == "text" ? "Copied" : "Copy text"; primary: true; enabled: root.pages > 0; clicked => { root.copy-text(); } }
+                        PButton { text: "Show in object tree"; enabled: root.picked; clicked => { root.show-object(); } }
+                        PButton { text: root.copied == "link" ? "Copied" : "Copy item link"; enabled: root.link != ""; clicked => { root.copy-link(); } }
+                        WikiButton { }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.busy : VerticalLayout {
+                    alignment: center;
+                    ProgressBar { progress: root.progress; }
+                }
+            }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+    if SwitchTip.text != "" : SwitchTipBox { room: root.width; }
+}

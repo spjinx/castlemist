@@ -26,6 +26,10 @@ struct ThumbnailView {
     /// leave out a few far-away stray vertices or scraps (the material viewer). A lone
     /// point more than twice the model's size away counts as stray, a real needle too.
     bool frame_drawn = false;
+    /// Seen by an eye in the model's own space instead, through a lens of this half opening
+    /// (its tangent): nothing is framed then, the lens says what is in the picture.
+    std::array<float, 3> eye{0, 0, 0};
+    float half_tan = 0;
 };
 
 /// A camera looking along `forward` (model space), kept upright (`world_up`; GW2
@@ -41,6 +45,18 @@ ThumbnailView three_quarter_top_view();
 
 /// Renders every mesh of `model` into a `size` x `size` RGBA image.
 ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailView& view = {});
+
+/// The model as the game draws its portrait (extract/portrait_camera.h): from its own portrait
+/// points, in the pose they are made for. An empty picture (w = 0) for a model without points.
+/// @p index: 0 = seen from its left, 1 = from its right.
+ImageRgba render_portrait(const ModelPreview& model, int size, int index = 0, ThumbnailView view = {});
+
+/// Which models a list shows by their head. NotMounts: a model with a seat (may_have_seat()) is drawn whole.
+enum class ListHead { None, NotMounts, All };
+
+/// The picture of a model file for a list: its portrait when @p head lets it and the file has portrait
+/// points and something where the head is (a glove has the points too), else all of it, three-quarter from above.
+ImageRgba render_list_picture(const ModelPreview& model, int size, ListHead head = ListHead::NotMounts);
 
 /// The tile for a choice the dat has no model for: the thumbnail background
 /// with a dim diagonal cross, `size` x `size`.

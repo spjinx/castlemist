@@ -372,6 +372,61 @@ CM_TEST(skybake, missing_base_is_not_ok) {
     }
 }
 
+// The six-sided sky of newer maps: every texel lands where the client's cube has it (gw2-sky.md §6). The
+// pictures hold their own direction as colour, written with the vertex table, so any turn or flip shows.
+CM_TEST(skybake, cube_texel_maps_to_its_direction) {
+    MapSky sky;
+    sky.present = true;
+    sky.params.dayBrightness = 1;
+    MapSkyMode m;
+    TextureMap tex;
+    constexpr int N = 128;
+    for (uint32_t side = 0; side < 6; ++side) {   // E, W, N, S, B, T
+        m.cube[side] = 100 + side;
+        Image img = solid(N, 0, 0, 0, 255);
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                const float X = 2 * (x + 0.5f) / N - 1, Y = 2 * (y + 0.5f) / N - 1;
+                const float at[6][3] = {{1, -X, Y}, {-1, X, Y}, {X, 1, Y}, {-X, -1, Y}, {X, -Y, 1}, {X, Y, -1}};
+                float d[3] = {at[side][0], at[side][1], at[side][2]};
+                normalize3(d);
+                for (int i = 0; i < 3; ++i)
+                    img.rgba[(static_cast<size_t>(y) * N + x) * 4 + i] =
+                        static_cast<uint8_t>(std::lround((d[i] + 1) * 0.5f * 255));
+            }
+        tex[100 + side] = img;
+    }
+    sky.modes.push_back(m);
+    const BakeResult r = make_sky_sampler(sky, 0, tex);
+    CHECK(r.ok);
+    CHECK(r.layers == std::vector<std::string>{"base"});
+    CHECK(r.warnings.empty());
+    float worst = 0;
+    for (int az = 0; az < 360; az += 7)
+        for (int el = -90; el <= 90; el += 5) {
+            float u[3], g[3];
+            unity_dir(static_cast<float>(az), static_cast<float>(el), u);
+            to_gw2(u, g);
+            const Rgb c = r.radiance(u);
+            worst = std::max({worst, std::fabs(c.r - (g[0] + 1) / 2), std::fabs(c.g - (g[1] + 1) / 2),
+                              std::fabs(c.b - (g[2] + 1) / 2)});
+        }
+    CHECK(worst < 0.01f);
+    // Brightness and the horizon haze work as on the older skies.
+    sky.params.dayBrightness = 0.5f;
+    float up[3] = {0, 1, 0};
+    CHECK_NEAR(make_sky_sampler(sky, 0, tex).radiance(up).r, 0.25f, 5e-3f);
+    sky.params.dayHazeDensity = 1;
+    sky.params.dayHazeFalloff = 0.2f;
+    ApproxInputs ai;
+    ai.haveFog = true;
+    ai.fogFar[1] = 1;
+    float level[3] = {1, 0, 0};
+    const Rgb h = make_sky_sampler(sky, 0, tex, nullptr, &ai).radiance(level);
+    CHECK_NEAR(h.r, 0.0f, 1e-3f);
+    CHECK_NEAR(h.g, 1.0f, 1e-3f);
+}
+
 CM_TEST(skybake, brightness_follows_mode) {
     // gw2-sky.md §5: radiance = clamp(tex.rgb * tex.a * Brightness, 0, 1);
     // Brightness = dayBrightness for modes 0/2, nightBrightness for 1/3.
@@ -1293,10 +1348,14 @@ const char* const kFaceFiles[] = {"px", "nx", "py", "ny", "pz", "nz"};
 } // namespace
 
 CM_TEST(skyexport, mode_names) {
-    CHECK_EQ(mode_name(0), std::string("day"));
-    CHECK_EQ(mode_name(1), std::string("night"));
-    CHECK_EQ(mode_name(2), std::string("mode2"));
-    CHECK_EQ(mode_name(3), std::string("mode3"));
+    MapSky s = one_mode_sky();
+    s.modes.resize(4, s.modes[0]);
+    const auto names = [&] { return mode_name(s, 0) + " " + mode_name(s, 1) + " " + mode_name(s, 2) + " " + mode_name(s, 3); };
+    CHECK_EQ(names(), std::string("day night mode2 mode3"));
+    s.params.flags = 1;   // the map shows sets 2 and 3
+    CHECK_EQ(names(), std::string("mode0 mode1 day night"));
+    s.modes[3] = {};      // no night picture there: set 1 stays the night
+    CHECK_EQ(names(), std::string("mode0 night day mode3"));
 }
 
 CM_TEST(skyexport, no_sky_writes_nothing) {
@@ -1391,10 +1450,50 @@ CM_TEST(skyexport, day_mode_carries_the_env_sun) {
     fs::remove_all(parent);
 }
 
-CM_TEST(skyexport, cube_mode_writes_raw_faces) {
+// A flagged map's "day" and "night" folders hold sets 2 and 3, first in sky.json; the sets it never shows follow.
+CM_TEST(skyexport, flagged_map_exports_the_pictures_it_shows) {
+    const castlemist::test::FsSandbox sb("skyexport", "flag", true);
+    fs::path parent = sb.dir;
+    SkyInputs in = panorama_inputs();
+    in.sky.modes.resize(4, in.sky.modes[0]);
+    in.sky.modes[2].top = in.sky.modes[2].ne = in.sky.modes[2].sw = kNE;
+    in.sky.modes[3].top = in.sky.modes[3].ne = in.sky.modes[3].sw = kSW;
+    in.sky.params.flags = 1;
+    in.daySun.present = true;
+    SkyExportReport r = write_skybox(in, parent.string(), "Sky", SkyExportOptions{8, 16});
+    CHECK(r.ok);
+    const nlohmann::json j = read_json(parent / "Sky" / "sky.json");
+    CHECK_EQ(j["modes"].size(), size_t(4));
+    const std::pair<const char*, int> want[] = {{"day", 2}, {"night", 3}, {"mode0", 0}, {"mode1", 1}};
+    for (size_t i = 0; i < 4 && i < j["modes"].size(); ++i) {
+        CHECK_EQ(j["modes"][i]["name"].get<std::string>(), std::string(want[i].first));
+        CHECK_EQ(j["modes"][i]["set"].get<int>(), want[i].second);
+    }
+    CHECK(j["modes"][0]["sun"].is_object());
+    CHECK(j["modes"][2]["sun"].is_null());
+    CHECK_EQ(j["modes"][3]["aliasOf"].get<std::string>(), std::string("mode0"));
+    const auto red = [&](const char* mode) {
+        int w = 0, h = 0, comp = 0, out = -1;
+        const std::string path = (parent / "Sky" / mode / "baked" / "py.png").string();
+        if (unsigned char* px = stbi_load(path.c_str(), &w, &h, &comp, 4)) {
+            out = px[(static_cast<size_t>(h / 2) * w + w / 2) * 4];
+            stbi_image_free(px);
+        }
+        return out;
+    };
+    CHECK_EQ(red("day"), 200);
+    CHECK_EQ(red("night"), 50);
+    CHECK_EQ(red("mode0"), 255);
+    CHECK(sb.intact());
+    fs::remove_all(parent);
+}
+
+CM_TEST(skyexport, cube_mode_writes_raw_and_baked_faces) {
     const castlemist::test::FsSandbox sb("skyexport", "cube", true);
     fs::path parent = sb.dir;
-    SkyExportReport r = write_skybox(cube_inputs(), parent.string(), "Sky", SkyExportOptions{16, 32});
+    SkyInputs in = cube_inputs();
+    in.sky.params.dayBrightness = 1;
+    SkyExportReport r = write_skybox(in, parent.string(), "Sky", SkyExportOptions{16, 32});
     CHECK(r.ok);
     CHECK_EQ(r.rawSkyboxes, 1);
     CHECK_EQ(r.modesWritten, 1);
@@ -1417,13 +1516,21 @@ CM_TEST(skyexport, cube_mode_writes_raw_faces) {
         CHECK_EQ(int(px[0]), 40 * stored);
         stbi_image_free(px);
     }
-    CHECK_FALSE(fs::exists(day / "baked"));   // cube-only: nothing to bake
+    // The baked pictures come from the same six sides: the top one is overhead.
+    CHECK(fs::exists(day / "baked" / "equirect.png"));
+    {
+        int w = 0, h = 0, comp = 0;
+        unsigned char* px = stbi_load((day / "baked" / "py.png").string().c_str(), &w, &h, &comp, 4);
+        CHECK(px != nullptr);
+        if (px) CHECK_EQ(int(px[(static_cast<size_t>(h / 2) * w + w / 2) * 4]), 40 * 5);
+        stbi_image_free(px);
+    }
     nlohmann::json j = read_json(parent / "Sky" / "sky.json");
     CHECK(j["modes"][0]["skybox"].get<bool>());
-    CHECK_FALSE(j["modes"][0]["baked"].get<bool>());
+    CHECK(j["modes"][0]["baked"].get<bool>());
     CHECK_EQ(j["modes"][0]["sources"]["cube"]["E"].get<int>(), int(kCube));
     CHECK_EQ(j["modes"][0]["sources"]["cube"]["T"].get<int>(), int(kCube + 5));
-    CHECK_EQ(j["modes"][0]["warnings"].size(), size_t(1));   // one note, no bake flood
+    CHECK_EQ(j["modes"][0]["warnings"].size(), size_t(1));   // one note: the ground fill
     CHECK(sb.intact());
     fs::remove_all(parent);
 }
@@ -1445,7 +1552,6 @@ CM_TEST(skyexport, duplicate_modes_alias) {
     CHECK_EQ(j["modes"].size(), size_t(4));
     CHECK_EQ(j["modes"][3]["aliasOf"].get<std::string>(), std::string("day"));
     CHECK(j["modes"][2]["aliasOf"].is_null());
-    CHECK(any_contains(j["warnings"], "mode2/mode3"));
 
     // Same textures but a different Brightness (mode 3 uses night*): no alias.
     in.sky.params.nightBrightness = 0.5f;
@@ -2461,7 +2567,7 @@ CM_TEST(skyexport, user_file_appearing_after_the_check_is_kept) {
     const fs::path px = sky / "day" / "skybox" / "px.png";
     SkyInputs in = cube_and_panorama_inputs();
     in.sky.modes.resize(2, in.sky.modes[0]);
-    in.sky.modes[0].ne = in.sky.modes[0].sw = in.sky.modes[0].top = 0;   // day: the cube only
+    in.sky.modes[0].ne = in.sky.modes[0].sw = in.sky.modes[0].top = 0;   // day: from the cube
     for (auto& f : in.sky.modes[1].cube) f = 0;                          // night: the bake only
     SkyExportReport r;
     {
@@ -2475,7 +2581,7 @@ CM_TEST(skyexport, user_file_appearing_after_the_check_is_kept) {
     }
     if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
     CHECK(r.ok);
-    CHECK_EQ(r.modesWritten, 1);
+    CHECK_EQ(r.modesWritten, 2);   // the day's cube is baked too
     CHECK_EQ(r.rawSkyboxes, 0);
     CHECK(any_contains(json(r.warnings), "skybox/px.png not written"));
     CHECK(any_contains(json(r.warnings), "already exists and is not from a previous export"));
@@ -3110,6 +3216,9 @@ CM_TEST(skyexport, approx_inputs_take_haze_slots_and_label_them) {
     CHECK_NEAR(day.sunColor[0], 1.0f, 1e-6f);   // unchanged from parseMapEnv's R, G, B
     CHECK_NEAR(day.sunColor[2], 0.25f, 1e-6f);
     CHECK_NEAR(day.sunDir[2], 1.0f, 1e-6f);     // normalized
+    in.sky.lighting[0].sunIntensity = in.sky.lighting[1].sunIntensity = 0.5f;
+    CHECK_NEAR(approx_inputs(in, 0).sunColor[0], 0.5f, 1e-6f);   // colour times intensity, by day too
+    CHECK_NEAR(approx_inputs(in, 1).sunColor[0], 0.5f, 1e-6f);
     CHECK_EQ(day.cameraZ, -7000.0f);
     const InputLabel* fog = find_label(day, "FogColorFar");
     CHECK(fog != nullptr);

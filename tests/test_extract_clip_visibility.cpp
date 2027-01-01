@@ -5,6 +5,7 @@
 
 #include "castlemist/extract/clip_visibility.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,4 +100,53 @@ CM_TEST(clip_visibility, picks_win_over_the_clip) {
     CHECK_EQ(shown(p, 1, 0.0f), std::string("011"));
     p.pick(99, true);   // out of range: nothing
     CHECK(!p.shown(99));
+}
+
+CM_TEST(clip_visibility, a_far_copy_stands_beside_ordinary_parts) {
+    ex::PartVisibility v;
+    v.add(0, 0, true);
+    CHECK(!v.far_copy(0));   // alone it is the model
+    v.add(1, 0, false);
+    CHECK(v.far_copy(0));
+    CHECK(!v.far_copy(1));
+    CHECK(!v.far_copy(2));
+}
+
+// Two clips at once: a part goes when the clips that hide it have more than half, not before.
+CM_TEST(clip_visibility, a_blend_switches_a_part_past_the_half) {
+    ex::PartVisibility p = door();
+    const auto both = [&p](float first, float second) {
+        p.update(std::vector<ex::ClipShare>{{1, 0.5f, first}, {2, 0.0f, second}});   // clip 1 hides the door here
+        return std::string(p.shown(0) ? "1" : "0") + (p.shown(1) ? "1" : "0");
+    };
+    CHECK_EQ(both(0.6f, 0.4f), std::string("01"));
+    CHECK_EQ(both(0.5f, 0.5f), std::string("11"));
+    CHECK(p.bone_visible(99) && p.bone_visible(kDoor));
+    CHECK_EQ(both(0.4f, 0.6f), std::string("11"));
+    CHECK_EQ(both(3.0f, 1.0f), std::string("01"));   // shares of all, whatever they add up to
+    CHECK(!p.bone_visible(kDoor));
+    CHECK(!p.update(std::vector<ex::ClipShare>{{1, 0.5f, 3.0f}, {2, 0.0f, 1.0f}}));   // nothing new
+    CHECK(p.update(std::vector<ex::ClipShare>{{1, 1.6f, 1.0f}}));                     // one clip: as ever
+    CHECK(p.shown(0) && !p.shown(1));
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("101"));
+}
+
+// A mix brings clips of its own and holds until it ends, whatever clip is selected.
+CM_TEST(clip_visibility, a_mix_has_clips_of_its_own) {
+    struct Layer { int clip; float time, weight; bool additive; };
+    ex::PartVisibility p = door();
+    p.begin_mix(std::make_shared<std::vector<ex::ClipVisTracks>>(std::vector<ex::ClipVisTracks>{{{kFade, {0.0f}}}, {{kDoor, {1.0f}}}}));
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("101"));   // nothing plays yet: at rest
+    p.set_mix(ex::clip_shares(std::vector<Layer>{{0, 0, 0.7f, false}, {1, 2, 0.3f, false}}));
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("101"));
+    CHECK(!p.update(1, 1.0f));
+    p.set_mix(ex::clip_shares(std::vector<Layer>{{0, 0, 0.3f, false}, {1, 2, 0.7f, false}}));
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("011"));
+    p.set_mix(ex::clip_shares(std::vector<Layer>{{0, 0, 0.3f, false}, {1, 2, 0.7f, true}}));   // an additive clip hides nothing
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("101"));
+    p.pick(1, true);
+    CHECK_EQ(shown(p, -1, 0.0f), std::string("111"));
+    p.clear_picks();
+    p.begin_mix(nullptr);
+    CHECK_EQ(shown(p, 1, 0.0f), std::string("011"));
 }

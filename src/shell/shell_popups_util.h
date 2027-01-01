@@ -10,6 +10,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include <algorithm>
 #include <cstring>
@@ -17,7 +18,7 @@
 
 namespace castlemist::shell::popup_util {
 
-inline slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+inline slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 /// A control's text as Slint shows it: UTF-8, with an edit control's CR LF as LF.
 inline slint::SharedString text_of(const std::wstring& w) {

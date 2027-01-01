@@ -57,7 +57,9 @@ private:
 inline constexpr size_t kMaxNpcSceneLines = 500;
 std::vector<NpcSceneLine> npc_scene_lines(const extract::CinematicView& scene, uint32_t file, uint32_t language);
 
-/// Every text of @p facts in the language @p pack shows, and the scenes'. Cut short when cancelled.
-NpcWords read_npc_words(PackBrowser& pack, const NpcFacts& facts, const NpcVoices& voices, const PackCancel& cancel);
+/// Every text of @p facts in the language @p pack shows, the scenes', and the texts @p more (those of
+/// the families and skills). Cut short when cancelled.
+NpcWords read_npc_words(PackBrowser& pack, const NpcFacts& facts, const NpcVoices& voices, const PackCancel& cancel,
+                        const std::vector<uint32_t>& more = {});
 
 } // namespace castlemist::ui::shell

@@ -60,28 +60,10 @@ ModelMeshCPU cloth_mesh(const ClothPieceCPU& piece, size_t k) {
     mesh.hasSkin = piece.hasWeights;
     mesh.hasTangents = true;   // parseCloth gives every vertex a frame
     mesh.indices.reserve(piece.indices.size());
-    // The winding is right (it faces out, as in game). The normals often point the other way: turned
-    // to match, they light correctly, and an engine that culls back faces (Unity) shows them. The
-    // tangents stay: they follow +u and +v whichever way the surface faces.
-    long agree = 0;
     for (size_t i = 0; i + 2 < piece.indices.size(); i += 3) {
-        const GVertex* t[3];
-        bool ok = true;
-        for (size_t c = 0; c < 3 && ok; ++c) {
-            ok = piece.indices[i + c] < mesh.vertices.size();
-            if (ok) t[c] = &mesh.vertices[piece.indices[i + c]];
-        }
-        if (!ok) continue;
+        if (std::max({piece.indices[i], piece.indices[i + 1], piece.indices[i + 2]}) >= mesh.vertices.size()) continue;
         mesh.indices.insert(mesh.indices.end(), &piece.indices[i], &piece.indices[i] + 3);
-        const float ax = t[1]->px - t[0]->px, ay = t[1]->py - t[0]->py, az = t[1]->pz - t[0]->pz;
-        const float bx = t[2]->px - t[0]->px, by = t[2]->py - t[0]->py, bz = t[2]->pz - t[0]->pz;
-        const float gx = ay * bz - az * by, gy = az * bx - ax * bz, gz = ax * by - ay * bx;
-        const float nx = t[0]->nx + t[1]->nx + t[2]->nx, ny = t[0]->ny + t[1]->ny + t[2]->ny,
-                    nz = t[0]->nz + t[1]->nz + t[2]->nz;
-        agree += (gx * nx + gy * ny + gz * nz) >= 0 ? 1 : -1;
     }
-    if (agree < 0)
-        for (GVertex& v : mesh.vertices) v.nx = -v.nx, v.ny = -v.ny, v.nz = -v.nz;
     if (mesh.indices.empty()) mesh.vertices.clear(), mesh.vertexCount = 0;
     return mesh;
 }

@@ -6,12 +6,14 @@
 #include <set>
 #include <vector>
 
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/see_through.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/dye.h"
+#include "castlemist/ripper/look.h"
 #include "castlemist/ripper/shader_dye.h"
 #include "internal.h"
 
@@ -116,7 +118,7 @@ PieceExportResult export_armor(const PieceContext& ctx, const character::Manifes
     std::optional<ModelPreview> model = load_model(dat, fd.mesh_base);
     if (!model) return skipped("model failed to load");
 
-    std::optional<BakedTextures> baked = bake_part(dat, fd, piece.dyes);
+    std::optional<BakedTextures> baked = bake_part(dat, fd, detail::piece_dyes(fd, piece.dyes, first_skin_colour(ctx.race_key)));
     if (!baked) return skipped("texture failed to decode");
     const ModelTextureCPU& base = baked->base;
     const std::optional<ModelTextureCPU>& normal = baked->normal;
@@ -222,7 +224,7 @@ PieceExportResult export_undergarment(const PieceContext& ctx, uint64_t token, c
     auto it = race->file_data.find(token);
     if (it == race->file_data.end()) return skipped("none for " + ctx.race_key);
     character::ManifestPiece undergarment;
-    undergarment.dyes = detail::undergarment_dyes();
+    undergarment.dyes = underwear_dyes(ctx.race_key, first_skin_colour(ctx.race_key));
     PieceExportResult r = export_armor(ctx, undergarment, it->second, glb_path);
     if (r.ok) r.status = "undergarment";
     return r;
@@ -256,6 +258,7 @@ PieceExportResult export_piece(const PieceContext& ctx, const character::Manifes
     PieceExportResult r;
     r.status = "model";
     r.mesh = file;
+    if (!ctx.keep_far_copies) r.far_copies = exportgltf::leave_out_far_copies(*model).meshes;
     return write(*model, glb_path, r);
 }
 

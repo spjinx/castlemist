@@ -9,6 +9,7 @@
 //       "outfit_helm": false, "infusion": 81761}}}}
 // Skin ids, outfit ids, dye ids and an infusion's item id only: nothing of the account, no key.
 // "infusion" is left out when the look does not change it, and 0 when it takes the worn one off.
+// "guild_emblem" (manifest_json.h) the same: left out, or all 0.
 
 #include <array>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "castlemist/character/manifest.h"
 
 namespace castlemist::character {
 
@@ -38,11 +41,12 @@ struct DressLook {
     std::map<std::string, DressChange> slots;
     bool outfit_helm = true;          ///< the outfit's headgear is on
     std::optional<uint32_t> infusion; ///< an infusion that shows (format/infusions.h), by item id; none: as worn; 0: none on
+    std::optional<GuildEmblem> emblem;   ///< on guild gear; none: as the character has it; an empty one: plain
     /// The change in @p slot; an empty one when there is none.
     DressChange change(const std::string& slot) const;
     /// Puts @p change in @p slot; an empty one takes the slot out.
     void set(const std::string& slot, const DressChange& change);
-    bool empty() const { return slots.empty() && !infusion; }
+    bool empty() const { return slots.empty() && !infusion && !emblem; }
     bool operator==(const DressLook&) const = default;
 };
 

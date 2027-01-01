@@ -7,6 +7,7 @@
 
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_text_names.h"
+#include "castlemist/ui/char_npc_look.h"
 #include "castlemist/ui/shell_npc.h"
 #include "castlemist/ui/shell_npc_facts.h"
 #include "castlemist/ui/shell_npc_find.h"
@@ -359,6 +360,152 @@ CM_TEST(ui_shell_npc, one_search_takes_names_numbers_and_words) {
     CHECK(f.named_by(2, "zebra") && !f.named_by(2, "close") && !f.named_by(99, "zebra"));
 }
 
+// ---- the creature book -------------------------------------------------------------------
+
+namespace {
+
+/// 10: a champion Moa of family 0 with a skill, a locked one, one without a name and an effect;
+/// 20: normal, of a family whose word is still to come; 30: one without a word; 40: only an effect.
+npc::CreatureBook book() {
+    npc::CreatureBook b;
+    b.families = {{601, "Some Birds"}, {602, "Undead Dragon"}, {0, "None"}};
+    b.folders = {"Gw2.Common.Living World.Season 04"};
+    b.skill_facts = {{71, 611, 12500, 1200, 300}, {72, 612, 0, 0, 0}, {73, 0, 0, 130, 0}, {74, 614, 0, 0, 0}};
+    b.skills = {{71, npc::SkillFrom::List, false, true, 74, 1}, {72, npc::SkillFrom::Weapon}, {73, npc::SkillFrom::Own}, {74, npc::SkillFrom::Buff}, {74, npc::SkillFrom::Buff}};
+    npc::Creature c;
+    c.id = 10, c.rank = npc::Rank::Champion, c.uses = npc::kUsedAsMini | npc::kUsedAsPet, c.break_bar = true, c.size = 1.5f, c.walk = 90, c.run = 300;
+    c.family = 0, c.folder = 0, c.skills = 4, c.buffs = 1;
+    b.creatures.push_back(c);
+    c = {};
+    c.id = 20, c.family = 1, c.first_skill = 4;
+    b.creatures.push_back(c);
+    c.id = 30, c.family = 2;
+    b.creatures.push_back(c);
+    c.id = 40, c.family = -1, c.skills = c.buffs = 1;
+    b.creatures.push_back(c);
+    return b;
+}
+
+shell::NpcWords book_words() {
+    shell::NpcWords w = words();
+    w.texts[601] = reads(L"Moa Bird");
+    w.texts[602] = reads(L"(new string)");
+    w.texts[611] = reads(L"Frenzied Peck");
+    w.texts[612] = locked();
+    w.texts[614] = reads(L"Quickness");
+    return w;
+}
+
+} // namespace
+
+CM_TEST(ui_shell_npc, the_finder_knows_ranks_families_and_skills) {
+    shell::NpcFinder::Source s = source();
+    s.book = std::make_shared<npc::CreatureBook>(book());
+    s.words = std::make_shared<shell::NpcWords>(book_words());
+    const shell::NpcFinder f(s);
+    const auto ask = [&](shell::NpcQuery q) {
+        Ids ids;
+        for (uint32_t row : f.find(q)) ids.push_back(f.rows()[row].npc->id);
+        return ids;
+    };
+    const auto& r = f.rows();   // 40, 30, 10, 20, 50
+    CHECK(r[2].family == "Moa Bird" && r[3].family == "Undead Dragon" && r[1].family.empty() && r[4].family.empty());
+    CHECK(r[2].skills() == 3 && r[0].skills() == 0 && !r[4].creature);
+    CHECK((ask({"moa bird"}) == Ids{10}));
+    CHECK((ask({"undead"}) == Ids{20}));
+    CHECK((ask({"frenzied"}) == Ids{10}));
+    CHECK((ask({"quickness"}) == Ids{40, 10}));
+    CHECK(ask({"new string"}).empty());
+    CHECK(ask({"locked"}).empty());
+    CHECK((ask({"", false, true}) == Ids{10}));
+    CHECK((ask({"", false, false, true}) == Ids{40, 30, 10, 20}));   // 50 has no body
+    CHECK((ask({"", false, false, false, int(npc::Rank::Champion)}) == Ids{10}));
+    CHECK((ask({"", false, false, false, int(npc::Rank::Normal)}) == Ids{40, 30, 20}));   // 50 is not in the book
+    CHECK((ask({"zebra", true, true, true, int(npc::Rank::Champion)}) == Ids{10}));
+    CHECK(ask({"zebra", false, false, false, int(npc::Rank::Elite)}).empty());
+}
+
+CM_TEST(ui_shell_npc, a_creature_has_a_page_and_its_skills) {
+    shell::NpcTool t(nullptr);
+    unsigned seen = 0;
+    uint32_t shown = 0;
+    t.on_change = [&](unsigned c) { seen |= c; };
+    t.show_skill = [&](uint32_t skill) { shown = skill; };
+    t.set_by_family(true);
+    t.set_catalogue(catalogue());
+    CHECK(!t.families_shown());   // bodies until the families are read
+    t.set_filter("10");
+    t.select_npc(0, true);
+    CHECK(t.skills().size() == 1 && t.skills()[0].skill == 77);   // the catalogue's own until then
+    t.set_filter("");
+    t.set_facts(facts(), {}, book_words(), {"English"});
+    t.set_book(book());
+    CHECK(t.families_shown());
+    std::vector<std::string> labels;
+    for (const auto& g : t.groups()) labels.push_back(g.label + " " + std::to_string(g.npcs));
+    CHECK((labels == std::vector<std::string>{"All creatures 5", "Moa Bird 1", "Undead Dragon 1", "Family not known 3"}));
+
+    const auto about = [&](const std::string& what) {
+        for (const auto& r : t.about())
+            if (r.what == what) return r.value;
+        return std::string();
+    };
+    t.select_npc(2, true);
+    CHECK((seen & shell::NpcTool::About) && (seen & shell::NpcTool::Skills));
+    CHECK(t.current() && t.current()->id == 10);
+    CHECK_EQ(about("Name"), std::string("Zebra"));
+    CHECK_EQ(about("Number"), std::string("10"));
+    CHECK_EQ(about("Rank"), std::string("Champion"));
+    CHECK_EQ(about("Family"), std::string("Moa Bird"));
+    CHECK_EQ(about("Size"), std::string("1.5 times its model"));
+    CHECK_EQ(about("Skills"), std::string("3 skills, 1 effect always on it"));
+    CHECK_EQ(about("Break bar"), std::string("Yes"));
+    CHECK_EQ(about("Also used as"), std::string("a minipet, a ranger pet"));
+    CHECK_EQ(about("Kept under"), std::string("Living World, Season 04"));
+    CHECK_EQ(about("Runs"), std::string("300 units a second (likely)"));
+    for (const auto& r : t.about()) CHECK(r.unsure == (r.value.find("(likely)") != std::string::npos || r.value.find("guess") != std::string::npos));
+    CHECK_EQ(t.npc_row(2).rank, std::string("Champion"));
+    CHECK(t.npc_row(2).family == "Moa Bird" && t.npc_row(2).skills == 3);
+
+    const auto& s = t.skills();
+    CHECK_EQ(s.size(), size_t(4));
+    if (s.size() != 4) return;
+    CHECK(s[0].named && s[0].name == "Frenzied Peck" && !s[0].buff);
+    CHECK_EQ(s[0].detail, std::string("from its skill list \xC2\xB7 range 300 to 1200 \xC2\xB7 recharge 12.5 s \xC2\xB7 likely only with Quickness \xC2\xB7 skill 71"));
+    CHECK(!s[1].named && s[1].name == "Locked (text 612)" && s[1].detail.find("from its weapon") == 0);
+    CHECK(!s[2].named && s[2].name == "Skill 73" && s[2].detail.find("likely used when it dies") != std::string::npos);
+    CHECK(s[3].buff && s[3].name == "Quickness" && s[3].detail.find("always on it") == 0);
+    CHECK(t.skill_icon(0) == nullptr && t.skill_icon(99) == nullptr);   // no archive to read one from
+    t.open_skill(0);
+    CHECK_EQ(shown, uint32_t(71));
+    t.open_skill(99);
+    CHECK_EQ(shown, uint32_t(71));
+
+    // Next to nothing known: still a page, and no skills says so.
+    t.select_npc(4, true);
+    CHECK(t.current() && t.current()->id == 50);
+    CHECK_EQ(about("Name"), std::string("No name"));
+    CHECK_EQ(about("Model"), std::string("None"));
+    CHECK(about("Rank").empty() && about("Family").empty() && about("Size").empty() && t.skills().empty());
+    CHECK_EQ(t.skills_note(), std::string("The game file names no skill for this NPC"));
+
+    // The filters go together with the search, and the counts follow.
+    t.set_rank(int(npc::Rank::Champion));
+    CHECK_EQ(t.npc_count(), size_t(1));
+    CHECK_EQ(t.status(), std::string("1 of 5 NPCs found"));
+    t.set_rank(npc::kRanks);   // there is no such one
+    CHECK_EQ(t.rank(), int(npc::Rank::Champion));
+    t.set_rank(-1);
+    t.set_has_skills(true);
+    CHECK_EQ(t.npc_count(), size_t(1));
+    t.set_has_skills(false);
+    t.set_has_model(true);
+    CHECK_EQ(t.npc_count(), size_t(4));
+    t.set_has_model(false);
+    t.set_by_family(false);
+    CHECK(!t.families_shown() && t.groups()[0].label == "All bodies");
+}
+
 // ---- the window's state ------------------------------------------------------------------
 
 CM_TEST(ui_shell_npc, the_picked_npc_shows_what_it_uses_and_says) {
@@ -370,8 +517,8 @@ CM_TEST(ui_shell_npc, the_picked_npc_shows_what_it_uses_and_says) {
     t.set_catalogue(catalogue());
     CHECK_EQ(t.npc_row(0).id, uint32_t(30));   // the one name known so far
     t.set_facts(facts(), shell::NpcVoices(voice_table({{501, 9001}}), {}), words(), {"English", "Deutsch"});
-    CHECK(t.status().find("5 NPCs") == 0 && t.status().find("3 named") != std::string::npos &&
-          t.status().find("1 with a locked name") != std::string::npos && t.status().find("2 with voice lines") != std::string::npos);
+    CHECK(t.status().find("5 NPCs") == 0 && t.status().find("3 with a name") != std::string::npos &&
+          t.status().find("2 with voice lines") != std::string::npos);
     CHECK_EQ(t.languages().size(), size_t(2));
     CHECK_EQ(t.npc_count(), size_t(5));
     CHECK_EQ(t.groups()[1].label, std::string("model 100 \xC2\xB7 has Zebra"));   // the other one there is not a Zebra
@@ -414,6 +561,32 @@ CM_TEST(ui_shell_npc, the_picked_npc_shows_what_it_uses_and_says) {
     CHECK_EQ(t.lines_note(), std::string("The game file links no voice line to this NPC"));
 }
 
+CM_TEST(ui_shell_npc, only_an_npc_with_a_players_body_has_a_look_to_wear) {
+    namespace ce = castlemist::ui::char_editor;
+    npc::NpcRecord n;
+    n.id = 5, n.race = "humanfemale";
+    const std::string nothing = ce::npc_look_blocker(n);
+    n.looks = {{"humanfemale", 0x101738aa}};
+    CHECK_EQ(ce::npc_look_blocker(n), std::string());
+    n.model = 77;   // a model of its own is what it looks like
+    const std::string own = ce::npc_look_blocker(n);
+    n.model = 0;
+    n.looks[0].race = "creaturecm";
+    const std::string creature = ce::npc_look_blocker(n);
+    CHECK(!nothing.empty() && !own.empty() && !creature.empty());
+    CHECK(nothing != own && own != creature && creature != nothing);
+    for (const std::string& why : {nothing, own, creature}) CHECK(why.size() < 80 && why.ends_with("."));
+
+    shell::NpcTool t(nullptr);
+    CHECK_FALSE(t.wear_blocker().empty());   // none picked
+    npc::Catalogue c;
+    n.looks[0].race = "humanfemale";
+    c.npcs = {n};
+    t.set_catalogue(std::move(c));
+    t.select_npc(0, true);
+    CHECK_EQ(t.wear_blocker(), std::string());
+}
+
 CM_TEST(ui_shell_npc, a_search_brings_the_line_it_found_to_the_top) {
     shell::NpcTool t(nullptr);
     t.set_catalogue(catalogue());
@@ -443,4 +616,25 @@ CM_TEST(ui_shell_npc, a_search_brings_the_line_it_found_to_the_top) {
     CHECK(t.groups().empty() && !t.current());
     t.set_language(5);   // there is no such one
     CHECK_EQ(t.language(), 0);
+}
+
+CM_TEST(ui_shell_npc, a_star_brings_its_npc_back) {
+    shell::NpcTool t(nullptr);
+    int shown = -1;
+    t.on_shown = [&](int row) { shown = row; };
+    t.show_favorite("npc", 30);   // asked for before the list is there
+    t.set_catalogue(catalogue());
+    CHECK(shown >= 0);
+    CHECK_EQ(t.npc_row(static_cast<size_t>(shown)).id, uint32_t(30));
+    const auto npc = t.picked_thing();
+    CHECK(npc && npc->kind == "npc" && npc->id == 30);
+    t.set_facts(facts(), {}, words(), {"English"});
+    t.set_filter("dragon");
+    t.select_npc(0, true);
+    shown = -1;
+    t.show_favorite("npc", 30);
+    CHECK(shown >= 0);
+    CHECK_EQ(t.picked_thing()->id, int64_t(30));
+    t.show_favorite("npc", 4444);
+    CHECK_EQ(t.status(), std::string("NPC 4444 is not in your game files any more."));
 }

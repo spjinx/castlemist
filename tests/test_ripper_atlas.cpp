@@ -638,3 +638,18 @@ CM_TEST(atlas, a_trim_with_one_dye_dot_takes_the_colour_of_its_swatch) {
     mat.namedConstantVectors.push_back({"dyedotb", {0.1f, 0.1f, 0.0f, 0.0f}});
     CHECK(!castlemist::ripper::detail::bake_dyedot(m, mat, atlas));
 }
+
+// The game joins the hideFlags piece by piece: coat, leggings, boots, gloves, helm, shoulders, other headgear. A piece
+// that an earlier one hides adds nothing.
+CM_TEST(atlas, hide_flags_are_joined_in_the_games_order) {
+    constexpr uint32_t kHands = kHideFlagChest << 2, kFeet = kHideFlagChest << 1;
+    const WornFlags bracelet{10, 0}, gloves{10, kHands}, boots{8, kFeet}, helm{11, kHideFlagHair};
+    CHECK_EQ(joined_hide_flags({}), 0u);
+    CHECK_EQ(joined_hide_flags({bracelet}), 0u);                       // the hands stay in view
+    CHECK_EQ(joined_hide_flags({gloves, boots}), kHands | kFeet);
+    const WornFlags long_coat{9, own_hide_flag(10) | kHideFlagChest};  // over the gloves, no word about the hands
+    CHECK_EQ(joined_hide_flags({gloves, long_coat}), own_hide_flag(10) | kHideFlagChest);
+    CHECK(hiding_order({gloves, long_coat}) == std::vector<size_t>{1});
+    CHECK(hiding_order({helm, gloves, boots}) == (std::vector<size_t>{2, 1, 0}));
+    CHECK_EQ(joined_hide_flags({WornFlags{9, kHands}, bracelet}), kHands);   // a long coat over a bracelet
+}

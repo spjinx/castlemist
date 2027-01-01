@@ -1,0 +1,154 @@
+// A new version of Castlemist: the line in the status bar and the Settings card with
+// its switch. It only tells: nothing here downloads or installs anything. C++
+// (src/shell/shell_new_version.cpp) fills the global and hears the clicks.
+
+import { Theme, Glyph } from "theme.slint";
+import { PButton, PCheck } from "popup_widgets.slint";
+import { Wiki } from "wiki.slint";
+
+export global NewVersion {
+    in-out property <bool> settings-open;
+    in property <string> version;       // "0.6.4" while the line shows, else ""
+    in property <bool> on: true;        // the switch
+    in property <bool> checking;
+    in property <string> answer;        // what Check now found
+    in property <bool> answer-newer;    // it has a page to open
+    callback see-it();
+    callback dismiss();
+    callback switch-asked();
+    callback check-now();
+    // The card's switch for names asked for while browsing.
+    in property <bool> names-on: true;
+    callback names-asked();
+}
+
+// Text that opens the release's page in the browser.
+component PageLink inherits Rectangle {
+    width: label.preferred-width;
+    accessible-role: button;
+    accessible-label: "See what's new";
+    accessible-action-default => { NewVersion.see-it(); }
+    label := Text {
+        text: "See what's new";
+        color: touch.has-hover ? Theme.text : Theme.accent;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    Rectangle { y: (parent.height + label.preferred-height) / 2 - 1px; height: 1px; background: label.color; visible: touch.has-hover; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { NewVersion.see-it(); } }
+}
+
+// The line itself, for the status bar.
+export component NewVersionLine inherits HorizontalLayout {
+    in property <bool> short;   // a narrow window: without the name
+    spacing: 8px;
+    Text {
+        text: (root.short ? "" : "Castlemist ") + NewVersion.version + " is out.";
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    PageLink { }
+    Rectangle {
+        width: 18px;
+        accessible-role: button;
+        accessible-label: "Do not mention this version again";
+        accessible-action-default => { NewVersion.dismiss(); }
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 4px;
+            background: close.has-hover ? Theme.raised : transparent;
+            Text {
+                text: Glyph.dismiss;
+                font-family: Theme.icons;
+                font-size: 9px;
+                color: close.has-hover ? Theme.text : Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        close := TouchArea { clicked => { NewVersion.dismiss(); } }
+    }
+}
+
+// Help > Settings.
+export component SettingsCard inherits Rectangle {
+    callback closed();
+    width: 460px;
+    height: col.preferred-height;
+    border-radius: Theme.radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #0009;
+    TouchArea { }   // clicks inside do not close
+    col := VerticalLayout {
+        padding: 18px;
+        spacing: 8px;
+        Text { text: "Settings"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+        HorizontalLayout {
+            alignment: start;
+            PCheck {
+                text: "Tell me when a new version is out";
+                checked: NewVersion.on;
+                toggled => { NewVersion.switch-asked(); }
+            }
+        }
+        Text {
+            text: "Castlemist asks GitHub once a day. It sends nothing about you, and it never downloads anything.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 30px;
+            spacing: 12px;
+            PButton {
+                text: "Check now";
+                enabled: NewVersion.on && !NewVersion.checking;
+                clicked => { NewVersion.check-now(); }
+            }
+            Text { text: NewVersion.answer; color: Theme.text; vertical-alignment: center; }
+            if NewVersion.answer-newer : PageLink { }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            alignment: start;
+            PCheck {
+                text: "Look for wiki pages";
+                checked: Wiki.on;
+                toggled => { Wiki.switch-asked(); }
+            }
+        }
+        Text {
+            text: "When you pick a thing, Castlemist asks wiki.guildwars2.com if it has a page. It sends only the thing's number or name.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: start;
+            PCheck {
+                text: "Look up missing names";
+                checked: NewVersion.names-on;
+                toggled => { NewVersion.names-asked(); }
+            }
+        }
+        Text {
+            text: "Some names are locked in the game's files. When such a thing is on screen, Castlemist asks api.guildwars2.com for its name. It sends only the thing's number.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 30px;
+            spacing: 12px;
+            Text {
+                horizontal-stretch: 1;
+                text: "Light or dark colors: see Theme in the View menu.";
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+            PButton { text: "Close"; clicked => { root.closed(); } }
+        }
+    }
+}

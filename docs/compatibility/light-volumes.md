@@ -22,7 +22,7 @@ Unity.
 
 ## Known problems
 
-- Some shaders can't take Light Volumes lights (Unity Standard, MicroSplat,
+- Some shaders can't take Light Volumes lights (Unity Standard,
   most particles). Things drawn with them stay unlit by those lights. The
   import report counts them.
 - After upgrading a tarball install, delete `Packages/Castlemist` and click
@@ -30,8 +30,7 @@ Unity.
 
 ## Weather
 
-`GW2Weather` can drive RED_SIM's GPU rain and snow (Particle Volumes) and
-the Light Volumes volumetric fog, from the
-[GM Menu](gm-menu.md). It only does this when those are in your scene.
+Castlemist can place RedSim's rain, snow and Light Volumes fog and connect
+them to its weather controls. See [RedSim weather](redsim-weather.md).
 
 **See also:** [Bakery](bakery.md), [Compatibility](index.md).

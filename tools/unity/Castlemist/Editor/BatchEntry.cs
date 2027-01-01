@@ -10,7 +10,7 @@
 // FrameProbe.Check's PROBE line and exits with 0 (OK) or 1.
 //
 //   ... -executeMethod Castlemist.BatchEntry.ImportWorld -castlemistWorld Assets/<export>
-//     [-castlemistScale <s>] [-castlemistTerrain mesh|terrain]
+//     [-castlemistScale <s>] [-castlemistTerrain mesh|terrain|microsplat] [-castlemistWater castlemist|mochie] [-castlemistWeather]
 //     [-castlemistFoliage off|colliders|trees|all] [-castlemistDensity f] [-castlemistShader poiyomi|castlemist]
 //     [-castlemistSkipModels <fileId,fileId,...>]
 //     [-castlemistDistance f] [-castlemistQuest]
@@ -155,13 +155,15 @@ namespace Castlemist
         {
             ImportOptions o = HasArg("-castlemistQuest") ? ImportOptions.Quest() : new ImportOptions();
             string a;
-            if ((a = Arg("-castlemistTerrain")) != null) o.terrain = ImportOptions.ParseTerrain(a);
+            if ((a = Arg("-castlemistTerrain")) != null) o.SetTerrain(a);
+            if ((a = Arg("-castlemistWater")) != null) o.water = ImportOptions.ParseWater(a);
             if ((a = Arg("-castlemistFoliage")) != null) o.foliage = ImportOptions.ParseFoliage(a);
             if ((a = Arg("-castlemistDensity")) != null) o.density = float.Parse(a, CultureInfo.InvariantCulture);
             if ((a = Arg("-castlemistDistance")) != null) o.distance = float.Parse(a, CultureInfo.InvariantCulture);
             if ((a = Arg("-castlemistShader")) != null) o.shader = ImportOptions.ParseShader(a);
             if ((a = Arg("-castlemistSkipModels")) != null) o.skipModels = a;
             if ((a = Arg("-castlemistNoEnv")) != null) o.DisableEnv(a);
+            if (HasArg("-castlemistWeather")) o.weather = true;
             if (HasArg("-castlemistNoPropSounds")) o.propSounds = false;
             o.Validate();
             return o;
@@ -405,6 +407,9 @@ namespace Castlemist
             return look;
         }
 
+        /// A material that WorldTools made for another tool's shader (its .mat path).
+        static bool OtherTool(string path) { return path.Contains("/Materials/terrain/MicroSplat/") || path.Contains("/Materials/water/Mochie_"); }
+
         /// The names of the shaders a .mat at @p rel (its path under Materials/) may have.
         internal static HashSet<string> FolderShaders(MaterialContext ctx, string rel)
         {
@@ -429,6 +434,7 @@ namespace Castlemist
                     else ok.Add(ctx.Shader.name);
                     return ok;
                 case "water":
+                    if (file.StartsWith("GW2_WaterHaze", StringComparison.Ordinal)) { ok.Add("Castlemist/GW2 Water Haze"); return ok; }
                     ok.Add(file.StartsWith("GW2_", StringComparison.Ordinal) || file.EndsWith("_gw2", StringComparison.Ordinal) ? "Castlemist/GW2 Water" : ctx.Shader.name);
                     return ok;
                 case "":
@@ -469,6 +475,7 @@ namespace Castlemist
                 var mat = AssetDatabase.LoadAssetAtPath<Material>(mp);
                 if (mat == null) continue;
                 all.Add(mat);
+                if (OtherTool(mp)) continue;   // on the shader of the tool the user chose
                 if (!FolderShaders(ctx, mp.Substring(folder.Length + "/Materials/".Length)).Contains(mat.shader.name)) fails.Add(mat.name + ": shader " + mat.shader.name);
             }
             var shaders = new HashSet<Shader>(all.Select(x => x.shader));

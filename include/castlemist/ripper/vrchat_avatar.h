@@ -29,7 +29,7 @@ struct AvatarExportReport {
     std::string animator;         ///< the .animator.json written (UTF-8), or empty
     std::string animator_error;   ///< why there is none (the avatar is still exported)
     size_t animator_clips = 0;    ///< the clips the plan selected
-    nlohmann::json animator_stances = nlohmann::json::array();   ///< per stance: states, clips, missing, extras
+    nlohmann::json animator_stances = nlohmann::json::array();   ///< per stance: states, clips, missing, extras, stand-ins (animator_stance_report)
 };
 
 /// export_vrchat(@p manifest, @p dat_path, @p out_dir, @p options, @p vrc) with, when

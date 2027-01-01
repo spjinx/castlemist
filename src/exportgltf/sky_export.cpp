@@ -147,10 +147,10 @@ bool image_ok(const Image& img) {
 
 } // namespace
 
-std::string mode_name(size_t index) {
-    // gw2-sky.md §3: mode 0 is day, mode 1 night; 2 and 3 are UNPROVEN.
-    if (index == 0) return "day";
-    if (index == 1) return "night";
+std::string mode_name(const Extractor::MapSky& s, size_t index) {
+    // gw2-sky.md §3: the sky's flag says which two of the four picture sets the map shows.
+    if (index == s.setFor(false)) return "day";
+    if (index == s.setFor(true)) return "night";
     return "mode" + std::to_string(index);
 }
 
@@ -220,6 +220,31 @@ EnvBlockChoice choose_env_block(const Extractor::MapSky& s) {
     return c;
 }
 
+void approx_haze(ApproxInputs& a, const Extractor::MapHaze& haze) {
+    a.haveFog = true;
+    for (int k = 0; k < 4; ++k) a.fogFar[k] = haze.farColor[k];
+    a.haveFogDist = true;
+    a.fogNearW = haze.nearColor[3];
+    a.fogDist[0] = haze.distRange[0];
+    a.fogDist[1] = haze.distRange[1];
+}
+
+void approx_light(ApproxInputs& a, const Extractor::MapEnvLight& light) {
+    a.haveSun = true;
+    // The sky's sun colour is the first light's colour times its intensity (docs/research/gw2-day-night.md).
+    // parseMapEnv already gives R, G, B (the file's B, G, R reordered at the source).
+    const float strength = std::max(0.0f, light.sunIntensity);
+    float len = std::sqrt(light.sunDir[0] * light.sunDir[0] + light.sunDir[1] * light.sunDir[1] +
+                          light.sunDir[2] * light.sunDir[2]);
+    if (!(len > 0)) len = 1;
+    const float amb = std::clamp(light.fillIntensity * 0.30f, 0.12f, 0.55f);
+    for (int k = 0; k < 3; ++k) {
+        a.sunColor[k] = light.sunColor[k] * strength;
+        a.sunDir[k] = light.sunDir[k] / len;
+        a.sh[k][3] = light.fillColor[k] * amb;
+    }
+}
+
 ApproxInputs approx_inputs(const SkyInputs& in, size_t mode) {
     const Extractor::MapSky& s = in.sky;
     ApproxInputs a;
@@ -239,12 +264,7 @@ ApproxInputs approx_inputs(const SkyInputs& in, size_t mode) {
         haze = &s.haze[slot];
     }
     if (haze) {
-        a.haveFog = true;
-        for (int k = 0; k < 4; ++k) a.fogFar[k] = haze->farColor[k];
-        a.haveFogDist = true;
-        a.fogNearW = haze->nearColor[3];
-        a.fogDist[0] = haze->distRange[0];
-        a.fogDist[1] = haze->distRange[1];
+        approx_haze(a, *haze);
         a.labels.push_back({"FogColorFar", InputSource::Derived, fmt3(a.fogFar, 4),
                             block_name(hazeBlock) + " haze[" + std::to_string(slot) + "] (" + slotName +
                                 ").farColor, bytes B,G,R,A: haze import 0x140c889e0 -> env slot 0x140c619f0 -> "
@@ -264,24 +284,12 @@ ApproxInputs approx_inputs(const SkyInputs& in, size_t mode) {
     const Extractor::MapEnvLight* light =
         s.lighting.size() > slot && s.lighting[slot].present ? &s.lighting[slot] : nullptr;
     if (light) {
-        a.haveSun = true;
-        // parseMapEnv already gives R, G, B (the file's B, G, R reordered at the source).
-        const float* clr = light->sunColor;
-        const float* fill = light->fillColor;
-        float len = std::sqrt(light->sunDir[0] * light->sunDir[0] + light->sunDir[1] * light->sunDir[1] +
-                              light->sunDir[2] * light->sunDir[2]);
-        if (!(len > 0)) len = 1;
-        for (int k = 0; k < 3; ++k) {
-            a.sunColor[k] = clr[k];
-            a.sunDir[k] = light->sunDir[k] / len;
-        }
-        const float amb = std::clamp(light->fillIntensity * 0.30f, 0.12f, 0.55f);
-        for (int k = 0; k < 3; ++k) a.sh[k][3] = fill[k] * amb;
+        approx_light(a, *light);
         a.labels.push_back({"sunClr.rgb", InputSource::Guess, fmt3(a.sunColor, 3),
                             std::string("dataGlobal lighting[") + std::to_string(slot) +
-                                "] dominant light colour as parseMapEnv reads it (bytes B, G, R: the lighting import "
-                                "puts byte 2 in red, Gw2-64.exe 2026-10-14 0x140c8f60e); the writer of "
-                                "EnvContext+0x4e4 is not traced"});
+                                "] first light's colour as parseMapEnv reads it, times its intensity (bytes B, G, R: the lighting import "
+                                "puts byte 2 in red, Gw2-64.exe 2026-10-14 0x140c8f60e). The client's "
+                                "EnvContext+0x4e4 is this light's colour times its intensity (gw2-day-night.md)"});
         a.labels.push_back({"sunDir", InputSource::Guess, fmt3(a.sunDir, 3),
                             "the same light's direction (the way it travels), as stored"});
         const float shw[3] = {a.sh[0][3], a.sh[1][3], a.sh[2][3]};
@@ -338,7 +346,7 @@ SkyInputs load_sky_inputs(Gw2Dat& dat, const std::vector<uint8_t>& mapBytes, con
     return in;
 }
 
-void load_sky_textures(Gw2Dat& dat, const json& tpl, SkyInputs& in, bool approx) {
+void load_sky_textures(Gw2Dat& dat, const json& tpl, SkyInputs& in, bool approx, bool live) {
     if (!in.sky.present) return;
 
     // Every distinct fileId the sky names, in a stable order.
@@ -353,14 +361,22 @@ void load_sky_textures(Gw2Dat& dat, const json& tpl, SkyInputs& in, bool approx)
         add(m.top);
         for (uint32_t f : m.cube) add(f);
     }
-    for (const auto& l : in.sky.clouds) add(l.texture);
-    for (const auto& c : in.sky.cards) {
-        add(c.day.texture);
-        add(c.night.texture);
-        // The approximate sky's flow-fire material card samples these.
-        if (approx && c.materialFile == kFlowFireMaterial)
-            for (const auto& t : c.materialTextures) add(t.fileId);
-    }
+    const auto take = [&](const std::vector<Extractor::MapSkyCloudLayer>& clouds, const std::vector<Extractor::MapSkyCard>& cards) {
+        for (const auto& l : clouds) add(l.texture);
+        for (const auto& c : cards) {
+            add(c.day.texture);
+            add(c.night.texture);
+            // The approximate sky's flow-fire material card samples these.
+            if ((approx && c.materialFile == kFlowFireMaterial) || (live && c.materialFile))
+                for (const auto& t : c.materialTextures) add(t.fileId);
+            if (live)
+                for (const auto* half : {&c.day, &c.night})
+                    if (!half->flare.textures.empty()) add(half->flare.textures[0]);
+        }
+    };
+    take(in.sky.clouds, in.sky.cards);
+    if (live)   // a view goes from zone to zone; an export shows the map's own
+        for (const auto* z : in.sky.shownZones()) take(z->clouds, z->cards);
 
     for (uint32_t id : ids) {
         ModelTextureCPU t;
@@ -1023,7 +1039,6 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
 
     std::vector<std::string> top;   // sky.json top-level warnings
     for (const std::string& w : in.decodeWarnings) push_unique(top, w);
-    bool wroteMode23 = false;
 
     const int eqW = std::max(2, opt.equirectWidth), eqH = std::max(1, eqW / 2);
     const int faceSize = std::max(1, opt.faceSize);
@@ -1034,24 +1049,34 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
     // missing input and not a name taken by the user's own file): each fails
     // the export (fs-transient, 2026-12-06), so a mode is never dropped silently.
     std::vector<std::string> failedFiles;
-    for (size_t j = 0; j < s.modes.size(); ++j) {
+    // The two sets the map shows first, so that a set with the same pictures is an alias of "day" or "night".
+    const size_t daySet = s.setFor(false), nightSet = s.setFor(true);
+    std::vector<size_t> order;
+    for (size_t j : {daySet, nightSet})
+        if (j < s.modes.size()) order.push_back(j);
+    for (size_t j = 0; j < s.modes.size(); ++j)
+        if (j != daySet && j != nightSet) order.push_back(j);
+    for (size_t at = 0; at < order.size(); ++at) {
+        const size_t j = order[at];
         if (folder.cancelled()) return cancelled();
         const Extractor::MapSkyMode& m = s.modes[j];
-        const std::string mname = mode_name(j);
-        json mj = {{"name", mname}, {"aliasOf", nullptr}, {"sources", mode_sources(s, m)},
+        const std::string mname = mode_name(s, j);
+        json mj = {{"name", mname}, {"set", j}, {"aliasOf", nullptr}, {"sources", mode_sources(s, m)},
                    {"skyDistance", s.skyDistance}};
         // "sun" is the env lighting rig's sun light (parseMapEnv), not the sun sky card:
         // the game places cards by their own azimuth/latitude (gw2-sky.md §9.2), so the two need not coincide.
-        mj["sun"] = (j == 0 && in.daySun.present) ? sun_json(in.daySun) : json(nullptr);
+        mj["sun"] = (j == daySet && in.daySun.present) ? sun_json(in.daySun) : json(nullptr);
 
         if (has_content(m)) {
             size_t alias = j;
-            for (size_t i = 0; i < j && alias == j; ++i)
+            for (size_t b = 0; b < at && alias == j; ++b) {
+                const size_t i = order[b];
                 if (has_content(s.modes[i]) && same_mode(s, i, j) &&
                     (!opt.approximate || same_approx_slots(in, i, j)))
                     alias = i;
+            }
             if (alias != j) {
-                mj["aliasOf"] = mode_name(alias);
+                mj["aliasOf"] = mode_name(s, alias);
                 modes.push_back(std::move(mj));
                 continue;
             }
@@ -1106,8 +1131,8 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
             push_unique(warns, mname + ": cube sky incomplete (a face is null); skybox not written");
         }
 
-        // Bake: hemicube (gw2-sky.md §2, §5), stars (§8), texture cards (§9).
-        if (m.hasPanorama()) {
+        // Bake: hemicube or cube (gw2-sky.md §2, §5, §6), stars (§8), texture cards (§9).
+        if (has_content(m)) {
             ApproxInputs ai;
             if (opt.approximate) ai = approx_inputs(in, j);
             if (opt.noHaze && ai.haveFog) {
@@ -1137,8 +1162,6 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
                                   "baked/" + std::string(face_file(f)) + ".png") && baked;
                 if (baked) layers = b.layers;
             }
-        } else if (m.hasCube()) {
-            push_unique(warns, mname + ": cube sky only (no NE/SW/T hemicube); nothing baked");
         } else if (m.ne || m.sw || m.top) {
             push_unique(warns, mname + ": hemicube incomplete (NE/SW/T has a null); nothing baked");
         }
@@ -1146,13 +1169,13 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
         if (skybox || baked) {
             ++rep.modesWritten;
             if (skybox) ++rep.rawSkyboxes;
-            if (j >= 2) wroteMode23 = true;
         }
         mj["baked"] = baked;
         if (baked) {
             mj["ground"] = {{"fill", ground_fill_name(opt.ground.fill)}, {"fadeDegrees", opt.ground.fadeDegrees}};
             if (opt.ground.fill != GroundFill::Skirt)
-                push_unique(warns, mname + ": below the horizon the game repeats the horizon row (gw2-sky.md §2); " +
+                push_unique(warns, mname + (m.hasPanorama() ? ": below the horizon the game repeats the horizon row (gw2-sky.md §2); "
+                                                           : ": below the horizon the game shows the cube's lower half (gw2-sky.md §6); ") +
                                            (opt.ground.fill == GroundFill::Mirror ? std::string("baked mirrored instead")
                                             : "baked fading to " + std::string(ground_fill_name(opt.ground.fill)) + " instead"));
         }
@@ -1170,9 +1193,6 @@ SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir, 
             return rep;
         }
     }
-
-    if (wroteMode23)
-        push_unique(top, "mode2/mode3: the second factor that selects them is UNPROVEN (gw2-sky.md §3)");
 
     if (!failedFiles.empty())
         push_unique(top, std::to_string(failedFiles.size()) +

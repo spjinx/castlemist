@@ -239,3 +239,18 @@ file(READ "${_xatlas_root}/xatlas.h" _l LIMIT 8192)
 string(FIND "${_l}" "#pragma once" _end)
 string(SUBSTRING "${_l}" 0 ${_end} _l)
 file(WRITE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/xatlas/LICENSE" "${_l}")
+# bimg has the ASTC codec in it (cmake/Bgfx.cmake).
+if (EXISTS "${_ext}/bimg/3rdparty/astc-encoder/LICENSE.txt")
+    configure_file("${_ext}/bimg/3rdparty/astc-encoder/LICENSE.txt"
+                   "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/astc-encoder/LICENSE.txt" COPYONLY)
+endif()
+# The compiler's own runtime is linked into the exes (cmake/Layers.cmake) and into slint_cpp.dll.
+get_filename_component(_l "${CMAKE_CXX_COMPILER}" DIRECTORY)
+foreach(_n "crt/COPYING.MinGW-w64-runtime.txt" "winpthreads/COPYING")
+    if (EXISTS "${_l}/../share/licenses/${_n}")
+        string(REPLACE "crt/" "mingw-w64/" _to "${_n}")
+        configure_file("${_l}/../share/licenses/${_n}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/${_to}" COPYONLY)
+    else()
+        message(WARNING "No licence text for the compiler's runtime (${_n}); the release needs it.")
+    endif()
+endforeach()

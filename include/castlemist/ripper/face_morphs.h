@@ -45,6 +45,12 @@ FaceRig make_face_rig(face::SliderSet set, const composite::CompositeRace& race,
 /// The slider sets of the archive, read once and kept. Empty when it has none this can read.
 std::shared_ptr<const std::vector<face::SliderSet>> face_slider_sets(Gw2Dat& dat);
 
+/// The bare-body style (CompositeRace::skin_styles) of a body: @p chosen when there is one, else what the
+/// game's list of body types has for @p physique, else the first. The list has some sizes twice, once with
+/// each skin: the first of them counts.
+int skin_style_of(Gw2Dat& dat, const composite::CompositeRace& race, int physique, int chosen);
+int skin_style_of(const face::SliderSet* set, const composite::CompositeRace& race, int physique, int chosen);
+
 /// make_face_rig from the archive; null when the race has no sliders there.
 std::shared_ptr<const FaceRig> load_face_rig(Gw2Dat& dat, const composite::CompositeRace& race, int face_index);
 

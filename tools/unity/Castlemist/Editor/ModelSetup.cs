@@ -246,7 +246,7 @@ namespace Castlemist
             if (mf != null)
             {
                 var ctx = MaterialContext.Create(res.Warnings, ShaderMode.Castlemist);
-                ctx.UnityScale = res.Scale;
+                ctx.UnityScale = InchesToMetres;   // metres per GW2 unit: an avatar file is already in metres, its scale factor is 1
                 res.Shader = ctx.Shader != null ? ctx.Shader.name : "none";
                 string matFolder = folder + "/Materials";
                 if (!AssetDatabase.IsValidFolder(matFolder)) AssetDatabase.CreateFolder(folder, "Materials");

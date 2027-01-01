@@ -84,6 +84,29 @@ def check(exe, repo, folder):
     # An output that cannot be written (a folder has its name) is an error, not a success.
     (folder / 'taken').mkdir()
     refused('cannot write', 'compress', '--in', dat, '--out', folder / 'taken')
+    refused('cannot find the path', 'compress', '--in', dat, '--out', folder / 'nowhere' / 'packed')
+    # A file somebody else has open: it stays as it was, and nothing is left beside it.
+    open_dir = folder / 'open'
+    open_dir.mkdir()
+    (open_dir / 'packed').write_bytes(b'old')
+    with open(open_dir / 'packed', 'rb'):
+        refused('open in another program', 'compress', '--in', dat, '--out', open_dir / 'packed')
+    assert [p.name for p in open_dir.iterdir()] == ['packed'] and (open_dir / 'packed').read_bytes() == b'old'
+    # A path past 260 letters, and a drive that is not there.
+    deep = Path('\\\\?\\' + str(folder.joinpath(*['d' * 60] * 5)))
+    deep.mkdir(parents=True)
+    run('compress', '--in', dat, '--out', str(deep / 'packed')[4:])
+    assert (deep / 'packed').is_file()
+    run('audio-extract', '--dat', dat, '--file-ids', 7003, '--out-dir', str(deep / 'sounds')[4:])
+    assert len(list((deep / 'sounds').iterdir())) == 1
+    gone = next((f'{c}:/x' for c in 'QXYWVU' if not os.path.exists(f'{c}:/')), None)
+    if gone:
+        refused('drive', 'audio-extract', '--dat', dat, '--file-ids', 7003, '--out-dir', gone)
+    refused('has to end in .stl', 'print-stl', '--dat', dat, '--file-id', 7003, '--out', folder / 'thing.3mf')
+    # An option the command does not have.
+    for args, noted in ((('--limit', 1), False), (('--limt', 1), True)):
+        r, err = run('list', '--dat', dat, *args)
+        assert r['ok'] and ('has no option --limt' in err) is noted, err
     out = folder / 'audio'
     r, _ = run('audio-extract', '--dat', dat, '--file-ids', 7003, '--out-dir', out)
     made = Path(r['files'][0]['path'])

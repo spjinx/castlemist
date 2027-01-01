@@ -6,13 +6,15 @@
 /// a crash or a hang costs one id. tools/sweep/sweep.py picks the ids, runs many workers,
 /// restarts them after a crash and adds the results up. The archive is only read.
 ///
-///   gw2sweep --mode read|glb|npc|armor|list-npc|list-armor --dat D --index DB --template T
+///   gw2sweep --mode read|glb|cut|npc|armor|list-npc|list-armor --dat D --index DB --template T
 ///            --ids FILE --out FILE [--cmap FILE] [--tmp DIR] [--limit SECONDS] [--limit-mb MB] [--lods 1]
 ///
 /// A line: id, type, outcome codes ("ok" or "CODE,CODE"), milliseconds, peak MB, detail; for a
 /// model also how it stores its levels of detail (say_lods). --lods 1 writes only that, quickly.
+/// cut: each model exported as it is and without its far copies, compared (far_copies.h).
 
 #include "glb_check.h"
+#include "glb_parts.h"
 #include "lod_copies.h"
 
 #include "castlemist/armor/set_assembly.h"
@@ -22,11 +24,14 @@
 #include "castlemist/db/asset_age.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/db/sniff.h"
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/exportgltf/gltf_export.h"
+#include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/extract/anim_docs.h"
 #include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/audio_view.h"
 #include "castlemist/extract/cinematic_view.h"
+#include "castlemist/extract/cloth_mesh.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_view.h"
 #include "castlemist/extract/name_guess.h"
@@ -43,6 +48,7 @@
 #include "castlemist/format/text_variants.h"
 #include "castlemist/format/text_voices.h"
 #include "castlemist/format/web_icu.h"
+#include "../../src/exportgltf/long_path.h"
 #include "castlemist/format/web_pak.h"
 #include "castlemist/format/web_swf.h"
 #include "castlemist/format/web_v8.h"
@@ -840,6 +846,83 @@ void export_model(Findings& f, Env& env, uint32_t base) {
     for (size_t k = 0; k < 3; ++k)
         if (std::fabs(a[k] - b[k]) > 1e-3f * std::max(1.0f, a[2])) f.bad("EXPORT_BOX", num(a[2]) + " vs " + num(b[2]));
 }
+/// The files of a VRChat folder, name -> bytes.
+std::map<std::string, Bytes> vrchat_files(const ModelPreview& m, const fs::path& dir) {
+    namespace eg = castlemist::exportgltf;   // names of pictures can go past MAX_PATH, where remove_all never ends
+    std::error_code ec;
+    eg::remove_tree(dir, ec);
+    eg::VrchatFolderOptions vo;
+    vo.gltf.unmirror = true;
+    const auto r = castlemist::exportgltf::write_vrchat_folder(m, dir.string(), "model", 1, vo);
+    std::map<std::string, Bytes> files;
+    const size_t root = eg::long_path(dir, true).generic_u8string().size() + 1;
+    if (r.ok)
+        eg::walk_files(dir, ec, [&](const fs::path& p, uint64_t) {
+            const std::u8string name = p.generic_u8string();
+            files[std::string(name.begin() + root, name.end())] = file_bytes(p);
+        });
+    eg::remove_tree(dir, ec);
+    return files;
+}
+/// Exports the model as it is and without its far copies. Without any to leave out the two are
+/// the same bytes. Else the far copies are gone, each other mesh is the same (shape, material,
+/// pictures), and no material or picture is left that only they used.
+void compare_cut(Findings& f, Env& env, uint32_t base) {
+    namespace eg = castlemist::exportgltf;
+    std::snprintf(g_type, sizeof g_type, "cut");
+    const std::vector<uint32_t> ids = get_by_file_id(env.dat, base);
+    if (ids.empty()) return f.bad("NO_FILE_ID");
+    ModelLoadOptions o;
+    o.blendShapes = o.clothMeshes = true;
+    o.wantGame = o.decodeTextures = o.resolveAnimImports = o.bakeSurfaces = false;
+    auto whole = load_model_by_fileid(env.dat, ids[0], o);
+    if (!whole) return f.bad("NO_MODEL");
+    size_t plain = 0, copies = 0, cloth = 0;
+    for (const ModelMeshCPU& m : whole->meshes) {
+        if (m.indices.size() < 3) continue;
+        ++(ex::is_cloth_mesh(m) ? cloth : ex::mesh_is_lod_proxy(m) ? copies : plain);
+    }
+    auto tried = std::make_shared<ModelPreview>(*whole);
+    const bool cuts = eg::leave_out_far_copies(*tried).meshes > 0;
+    if (cuts) {   // the few with something to leave out: with their shaders and pictures
+        o.wantGame = o.decodeTextures = o.bakeSurfaces = true;
+        whole = load_model_by_fileid(env.dat, ids[0], o);
+        if (!whole) return f.bad("NO_MODEL");
+        tried = std::make_shared<ModelPreview>(*whole);
+    } else {   // one pixel stands for each picture: thousands of times faster
+        for (ModelTextureCPU& t : whole->textures) {
+            t.width = t.height = 1;
+            t.rgba = {uint8_t(t.fileId), uint8_t(t.fileId >> 8), uint8_t(t.fileId >> 16), uint8_t(t.fileId >> 24)};
+        }
+        *tried = *whole;
+    }
+    const eg::FarCopiesOut out = eg::leave_out_far_copies(*tried);
+    f.note("plain " + str(plain) + " far " + str(copies) + " cloth " + str(cloth) + " out " + str(out.meshes) + " materials " + str(out.materials) +
+           " textures " + str(out.textures));
+    auto glb = [&](const ModelPreview& m) {
+        eg::GltfExportOptions go;
+        Bytes bytes;
+        go.glbBytes = &bytes;
+        go.unmirror = true;
+        const auto r = eg::export_model_gltf(m, (fs::path(env.tmp) / "sweep.glb").string(), go);
+        if (!r.ok) bytes.clear();
+        return bytes;
+    };
+    const Bytes a = glb(*whole), b = glb(*tried);
+    if (a.empty() != b.empty()) return f.bad("CUT_FAILED");
+    const fs::path dir = fs::path(env.tmp) / "folder";
+    if (!cuts) {
+        if (a != b) f.bad("CUT_BYTES");
+        if (base % 50 == 0 && !a.empty() && vrchat_files(*whole, dir) != vrchat_files(*tried, dir)) f.bad("CUT_FOLDER");
+        return;
+    }
+    castlemist::sweep::compare_glb_parts(a, b, out.meshes, [&](const std::string& code, const std::string& s) { f.bad("CUT_" + code, s); });
+    if (castlemist::sweep::check_glb(b).faults.size() > castlemist::sweep::check_glb(a).faults.size()) f.bad("GLB_FAULT");
+    // The folder: materials.json lists the .glb's materials, in its order, and its pictures are there.
+    const auto files = vrchat_files(*tried, dir);
+    const auto was = vrchat_files(*whole, dir);
+    for (const std::string& s : castlemist::sweep::compare_folders(was, files)) f.bad("CUT_FOLDER", s);
+}
 void check_folder(Findings& f, const fs::path& dir) {
     size_t n = 0;
     for (const auto& e : fs::recursive_directory_iterator(dir))
@@ -990,7 +1073,7 @@ int main(int argc, char** argv) {
     });
     auto clean = [&] {
         std::error_code ec;
-        if (!env.tmp.empty()) fs::remove_all(env.tmp, ec);
+        if (!env.tmp.empty()) castlemist::exportgltf::remove_tree(env.tmp, ec);
     };
     std::ifstream ids(a["--ids"]);
     for (uint32_t id; ids >> id;) {
@@ -1003,6 +1086,7 @@ int main(int argc, char** argv) {
         g_started = now_ms();
         try {
             if (mode == "glb") export_model(f, env, id);
+            else if (mode == "cut") compare_cut(f, env, id);
             else if (mode == "npc") export_npc(f, env, id);
             else if (mode == "armor") export_armor(f, env, id);
             else read_entry(f, env, id);

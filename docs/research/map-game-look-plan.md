@@ -59,7 +59,7 @@ In-game mode keeps that order:
 3. light accumulation (`kLightAccum`, SH rig; no SSAO: labelled);
 4. material pass: terrain, opaque props, opaque foliage, then the Materials
    fallbacks, water, then blended submeshes back to front;
-5. no post-process (`effect[]` tint/saturation/CLUT are not applied: labelled).
+5. the colour filter (`effect[]`: glow, tint, saturation, colour table; gw2-colour-filter.md, added later).
 
 ## 3. Removing the caps without stalls
 
@@ -99,7 +99,6 @@ status line ("to Materials: …") and in `warnings()`:
 - animated props whose model cannot skin on its game shaders (the skinned VS
   failed to build, or a vertex indexes a bone past the pose or the palette):
   the Materials skinned pass (§8);
-- foliage in its distance fade band (castlemist's dither): Materials look;
 - fog: dataGlobal's haze slot for the sky time; zone-blended hazes UNPROVEN.
   The map window's Fog toggle (on by default) turns every look's fog off for
   inspection: game-shader fog uniforms zeroed, no Materials distance fog;
@@ -128,17 +127,31 @@ draw budget is removed (§3) and the map window has a Fog toggle.
 | static props | their AMAT's DXBC, LOD by screen size, no range, cap or draw budget | PROVEN (as Shader) | ModelColor 0.5 |
 | animated props | their AMAT's DXBC: smooth-skinned meshes on the skinned VS (variant 1) with the pose as `grbones`, rigid attaches on the plain VS with the bone folded into `World` (§8) | `grbones` layout and BLENDINDICES / BLENDWEIGHT maths PROVEN from the DXBC; variant choice and rigid rule from the client (§8) | the pose is castlemist's clip playback (every placement at phase 0, looping: UNPROVEN); a model that cannot skin falls back to the Materials skinned pass, counted |
 | terrain | each chunk's lo-res AMAT (187795 on both test maps), positional textures, TEXCOORD0 page UV / TEXCOORD1-2 ground UV | UV routing and page rect PROVEN | lo-res everywhere (hi-res switch UNPROVEN); binding by position UNPROVEN in client code; TexTransform identity; ground repeats = `tiling[1]`; normals read back at 8 bits per axis |
-| foliage | the zone model's AMAT, same pass as props | as props | only instances fully faded in; the fade band keeps castlemist's dither (the game's stipple fade is not traced); no wind |
+| foliage | the zone model's AMAT, same pass as props | as props | up to the middle of the fade band, none beyond (the game's stipple fade is not traced); no wind |
 | fog | `FogParam0`, `FogColor*`, `FogDepthCue` per frame from the env haze (slot 0 day, 1 night) | derived (gw2-sky.md §A.2) | the block covering most of the map (§A.7, UNPROVEN per camera); the Materials fallbacks fog to the same `FogColorFar` on a linear ramp through the game's half-way distance; the Fog toggle (castlemist's, for inspection; the game always fogs) zeroes the uniforms and the ramp |
 | lighting | light pre-pass over every game-drawn surface (terrain, props, foliage), then `kLightAccum` | frame order PROVEN | no SSAO, no local lights, no shadows (white shadow map) |
 | water | the light preset's water preset AMAT (187551 on both test maps, VS 0 / PS 3) over a grid at the plane, after the opaque passes and before the blended ones, with a scene colour copy (role 36), the depth resolved to view depth / far (role 35) and a planar reflection (role 46) | shader inputs, sampler roles, frame position, the reflection's upside-down sampling and ScreenDims = (1/w, 1/h, near, far) from the DXBC; shore and specular constants through the AMAT's constant tokens | the client-filled `wtrprm*` / `wtrclr*` / `BlurryWater` and the vertex depth weight (UNPROVEN readings of the preset, §7); reflection without foliage, animated props or game shaders; no shadow map, env cube unused, shore-churn stencil id 0 |
 | sky | castlemist's baked sky, drawn first | as before | — |
-| post | none | — | `effect[]` tint, saturation, CLUT not applied |
+| post | the env chunk's `effect[]`: glow, tint, saturation, colour table (gw2-colour-filter.md) | formulas read in the client's shaders | no blur by distance, light rays, corner shadow or edge smoothing |
 
 Fog seen from far away: the default overview camera of a whole map sits
 tens of thousands of units out, past `distRange`, so the game's formula
 hazes the whole map. That is the formula, not a bug; fly in. Use the Fog
 toggle to look at the map without it.
+
+### How a picture is drawn (2026-12-31)
+
+The card does its part of an In-game picture in 3 to 6 ms; the rest was the
+processor's. So the work is split like this:
+- `GameList` (`world_game.h`) holds what to draw as plain data: the draw calls
+  in their order and all their constants. It never touches Direct3D.
+- `FrameWorkers` keeps up to five more threads. They choose the props, work out
+  the poses and fill the lists while the main thread draws what comes first.
+- `FrameConsts` sends the constants of a whole pass in one buffer. Each draw
+  only says where its own begin (Direct3D 11.1; without it, small buffers).
+- Only what differs from the draw before is set.
+- The order of the draws is the same as one by one, so the picture is too.
+- The picture in the water is only drawn when some water is in view.
 
 ### Frame times without the draw budget (2026-12-17)
 

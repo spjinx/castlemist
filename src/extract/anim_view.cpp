@@ -5,10 +5,12 @@
 #include "castlemist/extract/anim_view.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
@@ -43,11 +45,22 @@ std::string fmt(const char* f, double v) {
     return b;
 }
 
-/// A property's value as text. The format per type is inferred from the data
-/// (anim_view.h's file comment), so every property event is marked unproven.
+/// The value types by number, as the game's program names them.
+const char* property_type_name(uint32_t type) {
+    static const char* const names[] = {"bool", "float", "token64", "int", "string"};
+    return type < std::size(names) ? names[type] : nullptr;
+}
+
+/// A property's value as text, by its type.
 std::string property_value(const cm::AnimClipProperty& p) {
     std::string s;
     switch (p.type) {
+    case 0:
+        s = (p.val & 0xFFFFFFFFull) ? "on" : "off";
+        break;
+    case 3:
+        s = std::to_string(static_cast<int32_t>(p.val & 0xFFFFFFFFull));
+        break;
     case 1: {
         const uint32_t bits = static_cast<uint32_t>(p.val & 0xFFFFFFFFull);
         float f;
@@ -62,7 +75,9 @@ std::string property_value(const cm::AnimClipProperty& p) {
         s = std::to_string(p.val);
         break;
     }
-    s += "  (type " + std::to_string(p.type) + ", stored " + hex64(p.val) + ")";
+    const char* type = property_type_name(p.type);
+    s += "  (" + (type ? std::string(type) : "type " + std::to_string(p.type)) + ", stored " + hex64(p.val) + ")";
+    if (const std::string does = clip_property_text(p.id); !does.empty()) s += "  " + does;
     if (p.strFile) s += "  file " + std::to_string(p.strFile);
     return s;
 }
@@ -102,7 +117,7 @@ void add_clip_events(const cm::AnimClip& clip, const cm::AnimClipExtras* x, Anim
             e.name = token_label(p.id);
             e.payload = property_value(p);
             e.fileId = p.strFile;
-            e.proven = false;
+            e.proven = property_type_name(p.type) && !clip_property_text(p.id).empty();
             out.events.push_back(std::move(e));
         }
     }
@@ -265,7 +280,36 @@ std::optional<AnimClipLoad> fetch_anim_clip(const std::vector<uint8_t>& modl, co
                                          : std::string("the clip holds no animation data"));
             return std::nullopt;
         }
-        return AnimClipLoad{std::move(c), std::move(info.events)};
+        AnimClipLoad load;
+        load.clip = std::move(c);
+        load.events = std::move(info.events);
+        return load;
+    };
+    // The three clips a name plays in a row; a bank may leave out the start or the end.
+    const auto compound = [&](std::vector<cm::AnimClip>& clips, const cm::AnimBankExtras& x, uint32_t bank) -> std::optional<AnimClipLoad> {
+        constexpr uint64_t kName = 0x0FFFFFFFFFFFFFFFull;
+        if (!what.parts || !what.token) return std::nullopt;
+        const auto it = std::find_if(x.compounds.begin(), x.compounds.end(),
+                                     [&](const cm::AnimCompound& k) { return (k.token & kName) == (what.token & kName); });
+        if (it == x.compounds.end()) return std::nullopt;
+        std::vector<AnimClipLoad> found;
+        const uint64_t names[3] = {it->start, it->loop, it->end};
+        for (int part = 0; part < 3; ++part) {
+            if (!names[part]) continue;
+            for (size_t i = 0; i < clips.size(); ++i) {
+                if (clips[i].token != names[part]) continue;
+                clips[i].bankFileId = bank;
+                if (auto load = finish(clips[i], x, i)) {
+                    load->part = part;
+                    found.push_back(std::move(*load));
+                }
+                break;
+            }
+        }
+        if (found.empty()) return std::nullopt;
+        AnimClipLoad out = std::move(found.front());
+        out.next.assign(std::make_move_iterator(found.begin() + 1), std::make_move_iterator(found.end()));
+        return out;
     };
     std::vector<cm::AnimClip>& own = model.anim.clips;
     if (what.ownIndex >= 0) {
@@ -279,6 +323,8 @@ std::optional<AnimClipLoad> fetch_anim_clip(const std::vector<uint8_t>& modl, co
     if (what.token && !what.bankFileId)
         for (size_t i = 0; i < own.size(); ++i)
             if (own[i].token == what.token) return finish(std::move(own[i]), extras, i);
+    if (!what.bankFileId)
+        if (auto load = compound(own, extras, 0)) return load;
 
     // The imports: the named bank first, then the ones that declare the clip, then
     // the ones that declare nothing (<= V24 lists may be empty).
@@ -316,6 +362,7 @@ std::optional<AnimClipLoad> fetch_anim_clip(const std::vector<uint8_t>& modl, co
             bank.anim.clips[i].bankFileId = imp->fileId;
             return finish(std::move(bank.anim.clips[i]), bankExtras, i);
         }
+        if (auto load = compound(bank.anim.clips, bankExtras, imp->fileId)) return load;
     }
     // A named bank that is not among the imports (the entry itself is the bank).
     if (what.token && what.bankFileId)
@@ -362,6 +409,69 @@ std::atomic<bool> g_light_entries{false};
 void set_animation_entries_light(bool on) { g_light_entries.store(on); }
 bool animation_entries_light() { return g_light_entries.load(); }
 
+AnimClipBatch fetch_anim_clips(const std::vector<uint8_t>& modl, const nlohmann::json& tpl, const AnimReadFile& read,
+                               const std::vector<uint64_t>& tokens, const std::function<bool()>& stop) {
+    struct Found {
+        cm::AnimClip clip;
+        bool additive = false;
+    };
+    std::unordered_map<uint64_t, Found> found;
+    std::unordered_set<uint64_t> wanted(tokens.begin(), tokens.end());
+    std::vector<uint64_t> order = tokens;
+    AnimClipBatch out;
+    std::vector<cm::AnimImport> imports;
+    const auto stopped = [&] { return stop && stop(); };
+    const auto take = [&](const std::vector<uint8_t>& bytes, uint32_t bank, bool first) {
+        try {
+            cm::Extractor ex(bytes, tpl);
+            cm::Model model = ex.extractEffects();
+            const cm::AnimBankExtras extras = ex.parseAnimBankExtras();
+            if (first) imports = model.anim.imports;
+            // A name can stand for a start, a loop and an end: those are wanted in its place.
+            for (const cm::AnimCompound& k : extras.compounds) {
+                if (!k.token || found.count(k.token) || !wanted.erase(k.token)) continue;
+                out.compounds.push_back(k);
+                for (const uint64_t part : {k.start, k.loop, k.end})
+                    if (part && wanted.insert(part).second) order.push_back(part);
+            }
+            for (size_t i = 0; i < model.anim.clips.size() && !stopped(); ++i) {
+                cm::AnimClip& c = model.anim.clips[i];
+                if (!c.token || !wanted.count(c.token) || found.count(c.token)) continue;
+                c.bankFileId = bank;
+                load_full(c, tpl, read);
+                if (c.rawGranny.empty()) continue;
+                const bool additive = extras.hasBank && i < extras.clips.size() && extras.clips[i].isAdditive != 0;
+                found.emplace(c.token, Found{std::move(c), additive});
+            }
+        } catch (const std::exception&) {
+            // A bank that does not parse has none of them.
+        }
+    };
+    take(modl, 0, true);
+    for (const cm::AnimImport& imp : imports) {
+        if (!read || stopped() || found.size() == wanted.size()) break;
+        // An old bank's import declares nothing: it may have any of them.
+        if (!imp.sequences.empty() && std::none_of(imp.sequences.begin(), imp.sequences.end(), [&](const cm::AnimImportSequence& s) {
+                return wanted.count(s.token) && !found.count(s.token);
+            }))
+            continue;
+        std::vector<uint8_t> bytes;
+        try {
+            bytes = read(imp.fileId);
+        } catch (const std::exception&) {
+        }
+        if (!bytes.empty()) take(bytes, imp.fileId, false);
+    }
+    for (const uint64_t t : order) {
+        const auto it = found.find(t);
+        if (it == found.end()) continue;
+        out.clips.push_back(std::move(it->second.clip));
+        out.additive.push_back(it->second.additive ? 1 : 0);
+        found.erase(it);
+    }
+    return out;
+}
+
 void set_preview_clips(ModelPreview& model, const std::vector<cm::AnimClip>& clips) {
     model.animationTokens.clear();
     model.animClips.clear();
@@ -369,7 +479,9 @@ void set_preview_clips(ModelPreview& model, const std::vector<cm::AnimClip>& cli
     model.animClipTokens.clear();
     model.animClipErrors.clear();
     model.animClipMoveSpeed.clear();
+    model.clipFootDowns.clear();
     model.animClipVis.clear();
+    model.animClipAims.clear();
     model.animClipConsts.clear();
     model.animClipUvs.clear();
     model.animClipEffectTracks.clear();
@@ -447,7 +559,56 @@ float sequence_length(const cm::AnimSequenceData& data) {
     return static_cast<float>(ms / 1000.0);
 }
 
-std::vector<AnimEvent> sequence_events(const cm::AnimSequenceData& data) {
+double sequence_clip_time(const cm::AnimSequenceData& data, double ms) {
+    double at = 0, clip = 0, speed = 1;
+    for (const cm::AnimSequenceStep& s : data.steps) {
+        const double dur = s.hasMove && !s.hasAction ? s.moveDuration : s.actionDuration;
+        speed = std::isfinite(s.animationSpeed) ? std::max(0.0f, s.animationSpeed) : 1.0f;
+        if (ms <= at + dur) break;
+        at += dur;
+        clip += dur * speed;
+    }
+    return (clip + (ms - at) * speed) / 1000.0;  // past the last step the clip keeps its speed
+}
+
+namespace {
+constexpr uint32_t kRepeatStarts = 0x10, kRepeatEnds = 0x20;
+}
+
+std::string sequence_flags_text(uint32_t flags) {
+    if ((flags & kRepeatStarts) && (flags & kRepeatEnds)) return "this step repeats";
+    if (flags & kRepeatStarts) return "the repeat starts here";
+    if (flags & kRepeatEnds) return "the repeat ends after this step";
+    return {};
+}
+
+bool sequence_flags_known(uint32_t flags) { return (flags & ~(kRepeatStarts | kRepeatEnds)) == 0; }
+
+std::string sequence_trigger_text(uint32_t number) { return number == 0 ? "the cast ends" : ""; }
+
+std::string clip_property_text(uint64_t id) {
+    // The list in the game's program. A name's top bits number its copies (footikax 1..4).
+    static const std::unordered_map<uint64_t, const char*> known = {
+        {0x50b32ca0b4b521ull, "picks the aiming setup"},                // aimikpreset
+        {0x11eca4ea36a5c1ull, "own detail levels for this clip"},       // animcustlod
+        {0x18fa11ec6a5c1ull, "detail tolerance of far clips"},          // animlodtol
+        {0x169a3de6ull, "feet reach for the ground"},                   // footik
+        {0xc0569a3de6ull, "the way a knee hinges"},                     // footikax 1..4
+        {0x29569a3de6ull, "a leg's end bone"},                          // footikee 1..4
+        {0x855f23b92140d69ull, "picks the bone chain group"},           // ikchaingroup
+        {0x42b04171569ull, "bones reach for their goals"},              // ikenabled
+        {0x195c984d69ull, "the spine follows the tilt"},                // ikspinec, and its bones 1..3
+        {0x51c54c9f4ull, "the body tilts with the ground"},             // torient
+        {0x17351c54c9f4ull, "most tilt forward, degrees"},              // torientfw
+        {0xb151c54c9f4ull, "most tilt back, degrees"},                  // torientbk
+        {0x49d1c54c9f4ull, "most tilt sideways, degrees"},              // torientsd
+        {0x28e28e45811ecull, "part of the detail kept far away"},       // lodpercent 1..2
+    };
+    const auto it = known.find(id & 0x0FFFFFFFFFFFFFFFull);
+    return it == known.end() ? std::string() : it->second;
+}
+
+std::vector<AnimEvent> sequence_events_plain(const cm::AnimSequenceData& data) {
     std::vector<AnimEvent> out;
     double at = 0;
     for (size_t i = 0; i < data.steps.size(); ++i) {
@@ -456,12 +617,13 @@ std::vector<AnimEvent> sequence_events(const cm::AnimSequenceData& data) {
         AnimEvent e;
         e.kind = AnimEventKind::Step;
         e.time = static_cast<float>(at / 1000.0);
-        e.length = static_cast<float>(dur / 1000.0);
+        e.length = dur / 1000.0f;
         e.name = "step " + std::to_string(i + 1);
-        e.payload = std::string(s.hasMove ? "move" : "action") + " " + std::to_string(dur) + " ms, speed " +
-                    fmt("%g", s.animationSpeed) + ", type " + std::to_string(s.type) + ", flags " + std::to_string(s.flags);
+        e.payload = std::string(s.hasMove ? "move" : "action") + " " + std::to_string(dur) + " ms, speed " + fmt("%g", s.animationSpeed);
+        if (s.flags) e.payload += ", flags " + std::to_string(s.flags);
+        if (const std::string says = sequence_flags_text(s.flags); !says.empty()) e.payload += " (" + says + ")";
         if (s.hasMove) e.payload += ", velocity " + fmt("%g", s.velocity[0]) + ", " + fmt("%g", s.velocity[1]);
-        e.proven = false;
+        e.proven = sequence_flags_known(s.flags);
         out.push_back(std::move(e));
         at += dur;
     }
@@ -471,7 +633,7 @@ std::vector<AnimEvent> sequence_events(const cm::AnimSequenceData& data) {
         AnimEvent e;
         e.kind = AnimEventKind::ChargeStage;
         e.time = static_cast<float>(charge / 1000.0);
-        e.length = static_cast<float>(c.duration / 1000.0);
+        e.length = c.duration / 1000.0f;
         e.name = "charge " + std::to_string(i + 1);
         e.payload = std::to_string(c.duration) + " ms, ends at charge level " + std::to_string(c.endingChargeLevel);
         e.proven = false;
@@ -485,8 +647,22 @@ std::vector<AnimEvent> sequence_events(const cm::AnimSequenceData& data) {
         e.name = "trigger " + std::to_string(t.trigger);
         e.payload = "trigger number " + std::to_string(t.trigger) + " at " + std::to_string(t.time) + " ms, flags " +
                     std::to_string(t.flags);
-        e.proven = false;
+        if (const std::string says = sequence_trigger_text(t.trigger); !says.empty()) e.payload += " (" + says + ")";
+        else if (t.trigger >= 3 && t.trigger <= 5) e.payload += " (probably a hit)";
+        e.proven = !sequence_trigger_text(t.trigger).empty();
         out.push_back(std::move(e));
+    }
+    sort_events(out);
+    return out;
+}
+
+std::vector<AnimEvent> sequence_events(const cm::AnimSequenceData& data) {
+    std::vector<AnimEvent> out = sequence_events_plain(data);
+    for (AnimEvent& e : out) {
+        const double from = e.time * 1000.0, to = (e.time + e.length) * 1000.0;
+        const double clip = sequence_clip_time(data, from);
+        if (e.length > 0) e.length = static_cast<float>(sequence_clip_time(data, to) - clip);
+        e.time = static_cast<float>(clip);
     }
     sort_events(out);
     return out;

@@ -4,12 +4,14 @@
 #include "castlemist/exportgltf/sound_export.h"
 
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/sound_code.h"
 #include "castlemist/native/gw2_audio.hpp"
 #include "castlemist/world/anim.h"
 
 #include "internal.h"
 #include "long_path.h"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -187,6 +189,32 @@ json sound_sidecar_json(const ModelPreview& model, const cm::SoundScript& script
     return {{"script", scriptId}, {"volume", script.volume}, {"sounds", sounds}, {"triggers", triggers}, {"handlers", handlers}};
 }
 
+void add_sound_plays(json& j, const castlemist::extract::SoundScriptView& script, const castlemist::extract::SoundRunSet& programs) {
+    namespace ex = castlemist::extract;
+    ex::SoundRunOptions o;
+    o.maxSeconds = 10.0f;
+    // An exported model stands in someone else's world: the sounds others hear.
+    o.properties = ex::merge_sound_settings(ex::sound_run_defaults(programs), {ex::SoundRunSetting{"chartype", "monster", 0.0f}});
+    json& triggers = j["triggers"];
+    for (size_t t = 0; t < script.triggers.size() && t < triggers.size(); ++t) {
+        json& markers = triggers[t]["markers"];
+        for (size_t m = 0; m < script.triggers[t].markers.size() && m < markers.size(); ++m) {
+            const ex::ScriptMarker& mk = script.triggers[t].markers[m];
+            if (mk.handler < 0 && mk.sound >= 0) continue;
+            ++o.seed;
+            const ex::SoundRunResult run = ex::run_sound_cue(programs, mk.cue, o);
+            if (!run.found) continue;
+            json plays = json::array();
+            for (const ex::SoundRunPlay& p : run.plays) {
+                plays.push_back({{"sound", tok(p.name)}, {"name", ex::script_token_label(p.name)}, {"time", mk.time + p.delay},
+                                 {"volume", p.volumeDb}, {"pitch", p.pitch}});
+                if (p.script > 0) plays.back()["script"] = programs.scripts[static_cast<size_t>(p.script)].fileId;
+            }
+            markers[m]["plays"] = std::move(plays);
+        }
+    }
+}
+
 json sound_footsteps_json(const cm::SoundScript& script, const std::vector<std::vector<uint8_t>>& handlerCode) {
     namespace ex = castlemist::extract;
     std::vector<std::string> names;
@@ -236,8 +264,9 @@ std::string write_model_sounds(const ModelPreview& model, const std::function<st
         const castlemist::extract::ScriptReference* from;
         cm::SoundScript script;
     };
+    const castlemist::extract::SoundScriptView own = castlemist::extract::read_sound_script(bytes, tpl);
     const std::vector<castlemist::extract::SharedSoundScript> reached =
-        castlemist::extract::read_shared_scripts(castlemist::extract::read_sound_script(bytes, tpl), bytes, readFile, tpl);
+        castlemist::extract::read_shared_scripts(own, bytes, readFile, tpl);
     std::vector<Shared> shared;
     for (const castlemist::extract::SharedSoundScript& s : reached) {
         try {
@@ -265,6 +294,15 @@ std::string write_model_sounds(const ModelPreview& model, const std::function<st
     for (const Shared& s : shared) write_files(s.script);
     const std::string name = stem + "_sounds.json";
     json root = sound_sidecar_json(model, script, model.soundScript, paths, &warnings);
+    // What the handlers start: with every script they reach, also those whose sounds are not written.
+    if (own.ok && std::any_of(own.triggers.begin(), own.triggers.end(), [](const auto& t) {
+            return std::any_of(t.markers.begin(), t.markers.end(), [](const auto& m) { return m.handler >= 0 || m.sound < 0; });
+        })) {
+        const auto uses = castlemist::extract::read_shared_scripts(own, bytes, readFile, tpl, true);
+        std::vector<std::pair<uint32_t, const castlemist::extract::SoundScriptView*>> others;
+        for (const auto& s : uses) others.emplace_back(s.from.fileId, &s.view);
+        add_sound_plays(root, own, castlemist::extract::sound_run_set(own, others));
+    }
     // Footsteps by ground: only a script with step sounds gets the key.
     if (json steps = sound_footsteps_json(script, handlerCode); !steps.is_null()) root["footsteps"] = std::move(steps);
     // Apart from the script's own sounds: a reader that plays every loop must not start a library's.

@@ -27,7 +27,9 @@ description: "How a zone layer's hue, saturation and value ranges give each plan
 A zone layer has a hue, a saturation and a value range (`hslRanges[0..2]`) and an alpha (`[3]`). For each
 plant the client (`0x140cc53b0`) takes a random number per range, makes a colour of them (HSV to RGB,
 `0x140cc54f0`) and hands it to the shader as `ModelColor`. The shader draws texture x `ModelColor` x 2, so
-0.5 grey changes nothing.
+0.5 grey changes nothing. A hue range may run past 1, over the red: a hue above 1 is turned back by 1
+(`0x140cc5432`; PROVEN, 2026-12-30). Castlemist cut such a range off at 1 before, which made those plants pink and
+orange where the game's are yellow and green.
 
 | bit | where | meaning |
 | --- | --- | --- |

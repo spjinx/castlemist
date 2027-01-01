@@ -1,0 +1,333 @@
+// The "Tooltip" card: the game's own tooltip of the skill, buff, trait or item on show, with a
+// choice of game mode and the reader's own numbers. Game content, the object tree and All chat
+// links have it. C++ fills TipView (src/shell/tooltip_card.h over castlemist/ui/shell_tooltip.h).
+//
+// The card is as high as what it says; who shows it gives the width and the scrolling.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, TextButton, TabStop } from "widgets.slint";
+import { PField } from "popup_widgets.slint";
+
+export struct TipLine {
+    title: bool,        // over the lines that follow
+    text: string,
+    note: string,       // "with Weaver", ""
+    stacks: string,     // the number on the picture, ""
+    icon: image,
+    has-icon: bool,
+    pve: string,        // "In PvE: Damage: 372", "" when it is the same there
+}
+
+export global TipView {
+    // How large the pictures are drawn; they are read as large (../drawn_side.h).
+    out property <length> icon-side: 40px;
+    out property <length> line-side: 24px;
+    in property <int> state;            // 0 none, 1 folded, 2 reading, 3 there, 4 not there
+    in property <string> title;
+    in property <bool> buff;
+    in property <string> about;         // "Exotic · Axe"
+    in property <string> text;
+    in property <bool> text-dim;        // it is locked: only its number is known
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <[TipLine]> corner;     // cost, recharge
+    in property <[TipLine]> lines;
+    in property <bool> pictures;        // some of the lines have one
+    in property <bool> numbers;         // a line follows the reader's own numbers
+    in property <string> below;         // what it needs, one line each
+    in property <int> mode;             // 0 PvE, 1 PvP, 2 WvW
+    in property <bool> copied;          // for a moment, after Copy text
+    in-out property <string> power;
+    in-out property <string> healing;
+    in-out property <string> condition;
+    callback folded();
+    callback mode-picked(int);
+    callback numbers-edited();
+    callback copy();
+}
+
+component ModeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback clicked;
+    height: 24px;
+    min-width: 46px;
+    border-radius: Theme.badge-radius;
+    background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: tab;
+    accessible-label: "Game mode " + root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    TabStop { pressed => { root.clicked(); } }
+    Text {
+        text: root.text;
+        color: root.current ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component NumberBox inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> value <=> field.text;
+    callback edited;
+    horizontal-stretch: 1;
+    spacing: 2px;
+    Text { text: root.label; color: Theme.muted; font-size: 11px; overflow: elide; }
+    field := PField {
+        height: 26px;
+        numeric: true;
+        label: "Your " + root.label;
+        edited(t) => { root.edited(); }
+    }
+}
+
+component Words inherits Rectangle {
+    in property <string> text;
+    in property <color> ink: Theme.text;
+    in property <length> size: Theme.small;
+    height: words.preferred-height;
+    words := Text { width: parent.width; text: root.text; color: root.ink; font-size: root.size; wrap: word-wrap; }
+}
+
+component TipRow inherits Rectangle {
+    in property <TipLine> line;
+    in property <bool> pictures;        // leave room for one
+    in property <string> mode;
+    callback over(bool);
+    property <length> text-x: root.pictures && !root.line.title ? 30px : 0px;
+    property <length> mark-w: root.line.pve == "" ? 0px : mark.preferred-width + 10px;
+    height: root.line.title ? words.preferred-height + 8px
+          : max(root.pictures ? 26px : 18px, words.preferred-height + (note.visible ? note.preferred-height : 0px) + 4px);
+    accessible-role: list-item;
+    accessible-label: (root.line.stacks == "" ? "" : root.line.stacks + " times ") + root.line.text + (root.line.note == "" ? "" : ", " + root.line.note) + (root.line.pve == "" ? "" : ", " + root.line.pve);
+    if root.pictures && root.line.has-icon : Image {
+        x: 0;
+        y: 1px;
+        width: TipView.line-side;
+        height: TipView.line-side;
+        source: root.line.icon;
+        image-fit: contain;
+    }
+    if root.line.stacks != "" : Rectangle {
+        x: 24px - self.width;
+        y: 13px;
+        width: count.preferred-width + 4px;
+        height: 12px;
+        border-radius: 2px;
+        background: #000000b0;
+        count := Text { text: root.line.stacks; color: white; font-size: 10px; font-weight: 600; }
+    }
+    words := Text {
+        x: root.text-x;
+        y: root.line.title ? 6px : note.visible ? 2px : (parent.height - self.height) / 2;
+        width: parent.width - self.x - root.mark-w;
+        height: self.preferred-height;
+        text: root.line.text;
+        color: Theme.text;
+        font-size: Theme.small;
+        font-weight: root.line.title ? 600 : 400;
+        wrap: word-wrap;
+    }
+    note := Text {
+        visible: root.line.note != "";
+        x: root.text-x;
+        y: words.y + words.height;
+        width: words.width;
+        height: self.preferred-height;
+        text: root.line.note;
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+    if root.line.pve != "" : Rectangle {
+        x: parent.width - self.width;
+        y: words.y;
+        width: mark.preferred-width + 6px;
+        height: 16px;
+        border-radius: 3px;
+        background: Theme.accent.with-alpha(0.2);
+    }
+    mark := Text {
+        visible: root.line.pve != "";
+        x: parent.width - self.width - 3px;
+        y: words.y;
+        width: self.preferred-width;
+        height: 16px;
+        text: root.mode;
+        color: Theme.accent;
+        font-size: 10px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.line.pve != "";
+        changed has-hover => { root.over(self.has-hover); }
+    }
+}
+
+export component TipCard inherits Rectangle {
+    in property <length> pad: 0px;
+    property <string> mode-name: TipView.mode == 1 ? "PvP" : TipView.mode == 2 ? "WvW" : "PvE";
+    property <string> bubble-text;
+    property <length> bubble-y;
+    property <length> inner: root.width - 2 * root.pad;
+    height: col.preferred-height;
+
+    col := VerticalLayout {
+        width: parent.width;
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: 6px;
+        alignment: start;
+        HorizontalLayout {
+            height: 28px;
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: button;
+                accessible-label: TipView.state == 1 ? "Show the tooltip" : "Hide the tooltip";
+                accessible-action-default => { TipView.folded(); }
+                TabStop { pressed => { TipView.folded(); } }
+                fold := TouchArea { mouse-cursor: pointer; clicked => { TipView.folded(); } }
+                Text {
+                    x: 0;
+                    width: 16px;
+                    height: parent.height;
+                    text: TipView.state == 1 ? Glyph.chevron-right : Glyph.chevron-down;
+                    font-family: Theme.icons;
+                    font-size: 9px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 16px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: "Tooltip";
+                    color: fold.has-hover ? Theme.accent : Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if TipView.state == 3 : TextButton {
+                text: TipView.copied ? "Copied" : "Copy text";
+                tip: "Copy the tooltip as text";
+                clicked => { TipView.copy(); }
+            }
+        }
+        if TipView.state == 2 : Words { text: "Reading the game files..."; ink: Theme.muted; }
+        if TipView.state == 4 : Words { text: "No tooltip could be read for this one."; ink: Theme.muted; }
+        if TipView.state == 3 : Rectangle {
+            height: box.preferred-height;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            background: Theme.bg;
+            box := VerticalLayout {
+                width: parent.width;
+                padding: 10px;
+                spacing: 5px;
+                alignment: start;
+                Rectangle {
+                    height: max(TipView.has-icon ? TipView.icon-side : 0px, names.preferred-height);
+                    if TipView.has-icon : Image { x: 0; y: 0; width: TipView.icon-side; height: TipView.icon-side; source: TipView.icon; image-fit: contain; }
+                    names := VerticalLayout {
+                        x: TipView.has-icon ? 50px : 0px;
+                        y: 0;
+                        width: parent.width - self.x;
+                        alignment: start;
+                        spacing: 1px;
+                        Text { text: TipView.title; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                        if TipView.about != "" : Text { text: TipView.about; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                }
+                for l in TipView.corner : row := TipRow {
+                    line: l;
+                    mode: root.mode-name;
+                    over(on) => { root.hint(on, l.pve, row.absolute-position.y - root.absolute-position.y, row.height); }
+                }
+                if TipView.text != "" : Words { text: TipView.text; ink: TipView.text-dim ? Theme.muted : Theme.text; }
+                for l in TipView.lines : each := TipRow {
+                    line: l;
+                    pictures: TipView.pictures;
+                    mode: root.mode-name;
+                    over(on) => { root.hint(on, l.pve, each.absolute-position.y - root.absolute-position.y, each.height); }
+                }
+                if TipView.below != "" : Words { text: TipView.below; ink: Theme.muted; }
+            }
+        }
+        if TipView.state == 3 : HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            ModeButton { text: "PvE"; current: TipView.mode == 0; clicked => { TipView.mode-picked(0); } }
+            ModeButton { text: "PvP"; current: TipView.mode == 1; clicked => { TipView.mode-picked(1); } }
+            ModeButton { text: "WvW"; current: TipView.mode == 2; clicked => { TipView.mode-picked(2); } }
+        }
+        if TipView.state == 3 && !TipView.numbers : Rectangle { height: 2px; }
+        if TipView.state == 3 && TipView.numbers : VerticalLayout {
+            spacing: 4px;
+            padding-bottom: 8px;
+            Text { text: "Your numbers"; color: Theme.text; font-size: Theme.small; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                max-width: 420px;
+                NumberBox { label: "Power"; value <=> TipView.power; edited => { TipView.numbers-edited(); } }
+                NumberBox { label: "Healing Power"; value <=> TipView.healing; edited => { TipView.numbers-edited(); } }
+                NumberBox { label: "Condition Damage"; value <=> TipView.condition; edited => { TipView.numbers-edited(); } }
+            }
+        }
+    }
+    function hint(on: bool, text: string, y: length, h: length) {
+        root.bubble-text = on ? text : "";
+        root.bubble-y = y > bubble.height + 4px ? y - bubble.height - 2px : y + h + 2px;
+    }
+    bubble := Rectangle {
+        visible: root.bubble-text != "";
+        x: root.pad + 8px;
+        y: root.bubble-y;
+        width: min(root.inner - 16px, said.preferred-width + 16px);
+        height: 24px;
+        border-radius: Theme.badge-radius;
+        border-width: 1px;
+        border-color: Theme.edge(25%);
+        background: Theme.raised;
+        said := Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: root.bubble-text;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+/// The card in a box of its own, for a layout: it takes less than it wants when the room is short, and scrolls.
+export component TipPanel inherits Rectangle {
+    in property <length> pad: 16px;
+    min-height: min(90px, card.height);
+    preferred-height: card.height;
+    max-height: card.height;
+    vertical-stretch: 0;
+    clip: true;
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: card.height;
+        card := TipCard { width: flick.width; pad: root.pad; }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}

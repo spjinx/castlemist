@@ -12,6 +12,7 @@
 
 #include <d3d11.h>
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -34,6 +35,18 @@ using GameVals = std::map<std::string, std::vector<float>>;
 /// constant at 0x1C11E60). A map may set another through its character lighting (RVA 0xC71693;
 /// (0.5, 0.65, 1) and (0.62, 0.76, 1) are its stock ones); all of them end at 1.
 inline constexpr float kCharLightCurve[4] = {0.0f, 0.5f, 1.0f, 0.0f};
+
+/// @brief `Time` at @p seconds, as the client fills it: the seconds in x, and sines of 1, 3 and 10 seconds in y, z, w.
+///
+/// Read in the client (docs/research/gw2-engine-uniform-values.md). The shaders scroll by x and pulse by the others: a
+/// glow dims by (w + 1), which bare seconds hold at black. The seconds start again every 8 hours, as the client's; all
+/// three sines go on over it.
+inline std::vector<float> game_time(double seconds) {
+    constexpr double turn = 6.283185307179586;
+    const double s = std::fmod(seconds, 28800.0);
+    return {static_cast<float>(s), static_cast<float>(std::sin(s * turn)), static_cast<float>(std::sin(s * turn / 3)),
+            static_cast<float>(std::sin(s * turn / 10))};
+}
 
 /// @brief The engine uniforms that do not come from the light rig or the
 ///        camera: TexTransforms, LightBuffer, fxclr, AlphaRef, fog / shadow /
@@ -92,6 +105,7 @@ struct GameUvScroll {
     int axis = 0;
     float rate = 0;
     int uvSet = -1;   ///< The n of TexTransform<n>.
+    ModelTexTransformCPU motion;   ///< The whole entry (world/surface_rules.h tex_transform_rows).
 };
 /// @brief The scrolling registers of a cbuffer: for the first animating @p tts entry
 ///        of each uvIndex, its TexTransform<uvIndex>A/B if @p u declares them.

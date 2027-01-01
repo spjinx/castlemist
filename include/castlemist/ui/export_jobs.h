@@ -19,7 +19,7 @@
 
 namespace castlemist::ui {
 
-enum class ExportOwner { Main, Character, Npc, Armor };
+enum class ExportOwner { Main, Character, Creation, Npc, Armor, Music, Lines, Mounts, Emotes };
 
 using ExportJob = std::shared_ptr<core::JobProgress>;
 

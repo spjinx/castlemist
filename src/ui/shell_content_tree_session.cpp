@@ -43,6 +43,21 @@ struct ContentTreeSession::Impl : std::enable_shared_from_this<ContentTreeSessio
     std::deque<std::function<void()>> jobs;
     bool stop = false;
 
+    // The worker's: what read_fields() reads from, and the packs it read last.
+    std::shared_ptr<ContentTreeSource> source;
+    std::unique_ptr<castlemist::cmap::GameTexts> texts;
+    std::deque<std::pair<uint32_t, std::shared_ptr<const castlemist::cntc::Pack>>> packs;
+    std::atomic<uint64_t> fields_gen{0};
+    std::shared_ptr<const castlemist::cntc::Pack> pack(uint32_t file_id) {
+        for (const auto& [id, p] : packs)
+            if (id == file_id) return p;
+        auto got = castlemist::cntc::parse_pack(source->read_pack(file_id), 0, file_id);
+        auto p = got ? std::make_shared<const castlemist::cntc::Pack>(std::move(*got)) : nullptr;
+        packs.emplace_front(file_id, p);
+        if (packs.size() > 2) packs.pop_back();   // the object's own and the one with the tooltips' words
+        return p;
+    }
+
     void loop() {
         for (;;) {
             std::function<void()> job;
@@ -149,6 +164,9 @@ void ContentTreeSession::load(std::unique_ptr<ContentTreeSource> source) {
     impl_->queue([raw, src = std::shared_ptr<ContentTreeSource>(std::move(source))] {
         const auto t0 = std::chrono::steady_clock::now();
         cs::ContentStoreLoad got;
+        raw->source = src;
+        raw->texts = std::make_unique<castlemist::cmap::GameTexts>(src->texts);
+        raw->packs.clear();
         try {
             got = cs::load_content_objects([&](uint32_t file_id) { return src->read_pack(file_id); },
                                            [raw](size_t done) { raw->post([done](Impl& i) { i.state.packs_done = done; }); },
@@ -175,6 +193,25 @@ void ContentTreeSession::set_filter(const TreeFilter& filter) {
     impl_->filter = filter;
     if (impl_->state.store) impl_->run_filter();
     impl_->tell();
+}
+
+void ContentTreeSession::read_fields(uint32_t object) {
+    const uint64_t g = ++impl_->fields_gen;
+    if (!impl_->state.store) return;
+    Impl* raw = impl_.get();
+    impl_->queue([raw, g, object, store = impl_->state.store] {
+        if (raw->canceled || raw->fields_gen != g || !raw->source) return;
+        auto out = std::make_shared<TreeFields>();
+        out->object = object;
+        try {
+            out->fields = content_tree_fields(*store, object, [raw](uint32_t f) { return raw->pack(f); }, *raw->texts);
+        } catch (const std::exception&) {
+            return;   // the archive is busy: the card stays as it is
+        }
+        raw->post([g, out](Impl& i) {
+            if (i.fields_gen == g) i.state.fields = out;
+        });
+    });
 }
 
 // -------------------------------------------------------------- bridge --
@@ -212,7 +249,9 @@ std::unique_ptr<ContentTreeSource> content_tree_dat_source() {
             packs.emplace(file_id, g_app->data_gw2.mft_data_list[base - 1]);
     }
     const size_t count = g_app->index_loaded ? castlemist::db::query_base_ids("", "cntc", 0, false, false, 1000).size() : 0;
-    return std::make_unique<DatSource>(g_app->data_gw2.file_info.file_path, std::move(packs), count);
+    auto source = std::make_unique<DatSource>(g_app->data_gw2.file_info.file_path, std::move(packs), count);
+    source->texts = castlemist::cmap::text_source_of(g_app->data_gw2);
+    return source;
 }
 
 bool content_tree_view() { return g_tree_view; }

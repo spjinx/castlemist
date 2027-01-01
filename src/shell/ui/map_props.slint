@@ -6,9 +6,9 @@
 // (focus-wanted): Slint's own focus does not reach across native windows.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Glyph, MapDrawn } from "theme.slint";
 import { ScrollThumb, SearchBox, IconButton } from "widgets.slint";
-import { ToolButton, VGlyph } from "viewer.slint";
+import { ToolButton, ChoiceButton, VGlyph } from "viewer.slint";
 
 export struct PropRow {
     folder: bool,
@@ -17,6 +17,7 @@ export struct PropRow {
     detail: string,      // "41 placed, file 12345", or "12 models, 340 placed"
     open: bool,          // folders
     chosen: bool,        // models
+    away: bool,          // models: none of them is on the map now
     picture: image,
     picture-state: int,  // 0: still to come, 1: ready, 2: there is none
 }
@@ -29,6 +30,9 @@ export component MapPropsPanel inherits Rectangle {
     in property <string> chosen-name;
     in property <string> chosen-detail;
     in property <string> chosen-textures;   // the placement's own textures; empty: none
+    in property <string> chosen-holds;      // what a homestead decoration says or holds, in lines; empty: none
+    in property <bool> chosen-figure;       // ... and it is a figure
+    in property <string> chosen-state;      // what a decoration that can be switched shows: "On"; empty: it cannot
     in property <string> chosen-position;   // "3 of 41"
     in property <image> chosen-picture;
     in property <bool> can-step;
@@ -45,6 +49,11 @@ export component MapPropsPanel inherits Rectangle {
     callback step(int);
     callback take-off;
     callback open-model;
+    callback find-elsewhere;
+    callback open-figure;
+    callback switch-state;
+    callback states-open(length, length);
+    property <length> choice-h: 162px + (root.chosen-textures == "" ? 0px : 20px) + (root.chosen-state == "" ? 0px : 34px);
     public function focus-filter() { search.focus-input(); }
 
     property <color> chosen-green: Theme.dark ? #4fd86a : #1c8a36;
@@ -109,9 +118,10 @@ export component MapPropsPanel inherits Rectangle {
                         if !r.folder : VerticalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 36px;
-                                height: 36px;
+                                width: MapDrawn.prop;
+                                height: MapDrawn.prop;
                                 border-radius: 4px;
+                                opacity: r.away ? 0.4 : 1;
                                 background: r.picture-state == 1 ? Theme.raised : Theme.raised.with-alpha(0.5);
                                 if r.picture-state == 1 : Image {
                                     width: 100%;
@@ -133,7 +143,7 @@ export component MapPropsPanel inherits Rectangle {
                             spacing: 1px;
                             Text {
                                 text: r.name;
-                                color: r.chosen ? root.chosen-green : Theme.text;
+                                color: r.chosen ? root.chosen-green : r.away ? Theme.muted : Theme.text;
                                 font-size: Theme.body;
                                 font-weight: r.folder ? 600 : 400;
                                 overflow: elide;
@@ -162,9 +172,27 @@ export component MapPropsPanel inherits Rectangle {
         }
         // The chosen prop.
         if root.has-choice : Rectangle {
-            height: root.chosen-textures == "" ? 128px : 148px;
+            height: root.choice-h + (root.chosen-holds == "" ? 0px : min(holds.preferred-height, 190px) + 6px);
             Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            // Under the buttons: a long list of skins scrolls there.
+            Flickable {
+                visible: root.chosen-holds != "";
+                x: 8px;
+                width: parent.width - 16px;
+                y: root.choice-h - 6px;
+                height: max(0px, parent.height - self.y - 6px);
+                viewport-height: holds.preferred-height;
+                holds := Text {
+                    width: 100%;
+                    text: root.chosen-holds;
+                    color: Theme.text;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
             VerticalLayout {
+                y: 0;
+                height: root.choice-h;
                 padding: 8px;
                 spacing: 6px;
                 HorizontalLayout {
@@ -176,7 +204,7 @@ export component MapPropsPanel inherits Rectangle {
                         border-width: 1px;
                         border-color: root.chosen-green;
                         background: Theme.raised;
-                        Image { width: 42px; height: 42px; source: root.chosen-picture; image-fit: contain; }
+                        Image { width: MapDrawn.chosen-prop; height: MapDrawn.chosen-prop; source: root.chosen-picture; image-fit: contain; }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1;
@@ -210,10 +238,27 @@ export component MapPropsPanel inherits Rectangle {
                     }
                     ToolButton { glyph: Glyph.forward; text: "Next"; enabled: root.can-step; tip: "The next one (N)"; clicked => { root.step(1); } }
                 }
+                if root.chosen-state != "" : HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: root.chosen-state;
+                        tip: "Its state";
+                        open(x, y) => { root.states-open(x, y); }
+                    }
+                    ToolButton { text: "Switch"; tip: "Show its next state. A click on it in the view does the same"; clicked => { root.switch-state(); } }
+                }
                 HorizontalLayout {
                     height: 28px;
                     alignment: start;
-                    ToolButton { glyph: VGlyph.open; text: "Open in main window"; clicked => { root.open-model(); } }
+                    ToolButton { glyph: VGlyph.open; text: root.chosen-figure ? "Main window" : "Open in main window"; tip: "Open the model in the main window"; clicked => { root.open-model(); } }
+                    if root.chosen-figure : ToolButton { text: "Character Creation"; tip: "Build this figure in Character Creation"; clicked => { root.open-figure(); } }
+                }
+                HorizontalLayout {
+                    height: 28px;
+                    alignment: start;
+                    ToolButton { glyph: Glyph.map; text: "Find it on other maps"; tip: "Every map this prop stands on"; clicked => { root.find-elsewhere(); } }
                 }
             }
         }

@@ -62,6 +62,7 @@ struct Source final : sh::ContentSource {
             entries.push_back(dat.mft_data_list[base - 1]);
         }
         all_listed = slots.size() == kLastPack - kFirstPack + 1;
+        texts = castlemist::cmap::text_source_of(dat);
     }
     std::vector<uint8_t> read(size_t i) override {
         return cntc::decompress_cntc(read_entry_bytes(path, entries[i]), entries[i].compression_flag != 0);
@@ -159,12 +160,42 @@ CM_TEST(shell_content_dat, every_pack_reads_and_lists_quickly) {
     CHECK_EQ(n, types[0].count);
 }
 
+// The biggest skills are read as they are clicked, and their texts come in after.
+CM_TEST(shell_content_dat, a_skill_reads_with_its_texts) {
+    World& w = world();
+    auto rows = sh::content_field_rows(w.db(), w.find(64, 5491));   // Fireball
+    CHECK(row(rows, "Range") && row(rows, "Range")->value == "1200 units");
+    auto missing = sh::put_content_texts(rows, {});
+    CHECK(!missing.empty());
+    w.session->texts(missing);
+    w.session->drain();
+    w.loop.run();
+    CHECK(w.session->state().texts != nullptr);
+    if (!w.session->state().texts) return;
+    CHECK(sh::put_content_texts(rows, *w.session->state().texts).empty());
+    CHECK(row(rows, "Name") && row(rows, "Name")->value == "Fireball");
+    CHECK(row(rows, "Radius") && row(rows, "Radius")->value == "180 units");
+    CHECK(row(rows, "Effect") && row(rows, "Effect")->link);
+
+    double worst = 0;
+    size_t n = 0;
+    for (size_t p = 0; p < w.db().packs.size(); ++p)
+        for (const cntc::Object& o : w.db().packs[p]->objects) {
+            if (o.type != 64 || ++n % 40) continue;
+            const auto t = Clock::now();
+            (void)sh::content_field_rows(w.db(), {static_cast<int>(p), o.begin});
+            worst = std::max(worst, std::chrono::duration<double, std::milli>(Clock::now() - t).count());
+        }
+    std::fprintf(stderr, "  the slowest of %zu skills took %.1f ms\n", n / 40, worst);
+    CHECK(worst < 250);   // a click must not be felt; far more than it takes, for a busy PC
+}
+
 // Astralaria (item 76158): its icon, and its skin with the model.
 CM_TEST(shell_content_dat, an_item_leads_to_its_skin_model_and_icon) {
     World& w = world();
     const auto rows = sh::content_field_rows(w.db(), w.find(35, 76158));
-    CHECK(row(rows, "Item type") && row(rows, "Item type")->note == "Weapon");
-    CHECK(row(rows, "Rarity") && row(rows, "Rarity")->note == "Legendary");
+    CHECK(row(rows, "Item type") && row(rows, "Item type")->value == "Weapon (24)");
+    CHECK(row(rows, "Rarity") && row(rows, "Rarity")->value == "Legendary (7)");
     CHECK(row(rows, "Level") && row(rows, "Level")->value == "80");
     const auto* skin = row(rows, "Skin");
     CHECK(skin && skin->link);

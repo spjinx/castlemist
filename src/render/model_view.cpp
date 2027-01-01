@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "castlemist/render/portrait_view.h"
 #include "detail/view_state.h"
 
 namespace castlemist::render {
@@ -121,21 +122,37 @@ View* current_view() { return g_current; }
 
 Camera camera() {
     Camera c{};
+    c.portrait = g_portrait;
+    c.portrait.still = at_portrait() ? 1 : 0;
     std::copy(std::begin(g_rot.m), std::end(g_rot.m), c.rotation);
     c.distance = g_dist;
     std::copy(std::begin(g_focus), std::end(g_focus), c.focus);
+    c.fov_y = g_fov_y;
+    c.shift = g_shift_y;
     return c;
 }
 
-float camera_fov_y() { return kMainFovY; }
+float camera_fov_y() { return g_fov_y; }
 
 void set_grid_under_feet(bool on) { g_grid_under_feet = on; }
 bool grid_under_feet() { return g_grid_under_feet; }
+void set_ground_offset(float x, float y) {
+    g_ground_offset[0] = x;
+    g_ground_offset[1] = y;
+    g_ground_pass.come(x, y);
+}
 
 void set_camera(const Camera& camera) {
+    g_portrait = camera.portrait;
+    g_portrait.still = 0;
+    g_portrait_at = camera;
     std::copy(std::begin(camera.rotation), std::end(camera.rotation), g_rot.m);
-    g_dist = std::clamp(camera.distance, 0.2f, 20.0f);   // zoom()'s own range
+    g_fov_y = camera.fov_y > 0.0f ? camera.fov_y : kMainFovY;
+    g_shift_y = camera.shift;
+    g_dist = g_fov_y == kMainFovY ? std::clamp(camera.distance, 0.2f, 20.0f) : camera.distance;   // zoom()'s own range
     std::copy(std::begin(camera.focus), std::end(camera.focus), g_focus);
+    if (camera.portrait.still) refit_portrait(static_cast<float>(g_w) / static_cast<float>(std::max(1, g_h)));   // this frame's shape
+    else g_portrait_at = {};
 }
 
 } // namespace castlemist::render

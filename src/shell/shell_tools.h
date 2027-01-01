@@ -39,8 +39,25 @@ void install_map_tool(App& app);
 /// uses its controls, writes a PNG of each step into <dir> with tour.txt, and closes the application
 /// (shell_homestead_tour.cpp).
 std::shared_ptr<void> make_homestead_tour(App& app, const std::string& dir);
-/// @brief The Map window's own controls as a BMP at @p path, for a tour's picture: painted here, as
-///        Windows keeps only what is on a screen. @p screen: their place. False without the window.
+/// CASTLEMIST_SHELL_TOUR_COMPARE=<dir>: compares a picture of the Map Window's own with the view, with a made-up
+/// game that stands still at the same place, writes a PNG of each step into <dir> with tour.txt, and closes the
+/// application (shell_map_compare_tour.cpp).
+std::shared_ptr<void> make_compare_tour(App& app, const std::string& dir);
+/// CASTLEMIST_SHELL_TOUR_TRAVEL=<dir>: walks, glides and rides in the Map Window on Queensdale with a user's keys,
+/// writes a PNG of each step into <dir> with tour.txt, and closes the application (map_travel_tour.cpp).
+std::shared_ptr<void> make_travel_tour(App& app, const std::string& dir);
+class MapComparePanel;
+/// @brief The Map window's comparison, for its tour; null before install_map_tool.
+MapComparePanel* map_compare_panel();
+class MapPropsList;
+/// @brief The Map window's prop list, for a tour; null before install_map_tool.
+MapPropsList* map_props_list();
+/// @brief What Slint draws of the window @p hwnd as a BMP at @p path, for a tour's picture: painted here, as
+///        Windows keeps only what is on a screen. @p screen: its place.
+bool save_window_controls(const slint::Window& window, HWND hwnd, const std::string& path, RECT& screen);
+/// @brief The Map window while it is open, else null.
+HWND map_tool_window();
+/// @brief save_window_controls() of the Map window. False without the window.
 bool save_map_controls(const std::string& path, RECT& screen);
 void close_map_tool();
 /// Map names came (castlemist/ui/shell_map_names.h): the Map window's heading and its picker show them.
@@ -88,5 +105,13 @@ POINT tool_to_screen(HWND window, float scale, float x, float y);
 /// Shows @p items as a native popup menu at screen point @p at, owned by @p owner,
 /// with @p current checked. The pick, or -1.
 int pick_from_menu(HWND owner, const std::vector<const char*>& items, int current, POINT at);
+/// One switch of a menu of switches.
+struct MenuSwitch {
+    std::string text;
+    bool on = false;
+    bool enabled = true;
+};
+/// The same for switches, each with its own check mark; a greyed one cannot be picked.
+int pick_from_menu(HWND owner, const std::vector<MenuSwitch>& items, POINT at);
 
 } // namespace castlemist::shell

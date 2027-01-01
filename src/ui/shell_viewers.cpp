@@ -61,8 +61,8 @@ std::vector<ViewerSpec> build() {
          ViewerHost::SlintCard, kRaw},
         {"font.glyphs", "Bitmap font glyphs", 69, [](const EntryFacts& f) { return f.loaded && f.font_doc == 3; },
          ViewerHost::SlintCard, kRaw},
-        // The material viewer (shell_material.h): a Slint card with its techniques and shaders.
-        {"material.amat", "Material", 70, [](const EntryFacts& f) { return f.loaded && f.material_doc == 1; },
+        // The shader viewer (shell_material.h): a Slint card with its techniques and programs.
+        {"material.amat", "Shader", 70, [](const EntryFacts& f) { return f.loaded && f.material_doc == 1; },
          ViewerHost::SlintCard, kRaw},
         // A model's collision file (shell_model_collision.h): the classic 3D pane draws it
         // (the entry arrives as a model), under the shell's own bar. Above the model viewers.
@@ -70,10 +70,10 @@ std::vector<ViewerSpec> build() {
          ViewerHost::LegacyPane, with_raw({"export.gltf"})},
         {"model.game11", "Model (Game 1:1)", 95,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model && f.has_model && f.game_view; },
-         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.unity"})},
+         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.print3d", "export.simple-obj", "export.unity"})},
         {"model.d3d11", "Model", 90,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model && f.has_model; },
-         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.unity"})},
+         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.print3d", "export.simple-obj", "export.unity"})},
         {"video.bink", "Video", 85,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Video && f.video_open; },
          ViewerHost::LegacyPane, kRaw},

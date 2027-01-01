@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <unordered_set>
 #include <string>
 #include <tuple>
@@ -21,75 +22,87 @@
 namespace castlemist::world {
 
 TerrainLayout terrain_layout(uint32_t dimX, uint32_t dimY, uint32_t vertsPerChunkSide, size_t heightCount) {
+    // The rule of the game's own map loader (program of 2026-12-20: 0x140c480e0 and 0x140c42440 for the
+    // sides, 0x140c473c0 for the stored row, 0x140c476a0 for the count; the note's section 3.2):
+    //   a chunk is `verticesPerChunkSide` quads a side, 32 when the map leaves the field at 0;
+    //   dims are quads, so the chunk grid is dims / side, and a rest is refused;
+    //   a chunk stores side + 3 samples a side;
+    //   the samples must be exactly those of all chunks;
+    //   more than 0x1000000 quads are refused.
+    constexpr uint32_t kDefaultSide = 32, kExtraSamples = 3;
+    constexpr uint64_t kMostQuads = 0x1000000;
     TerrainLayout l;
-    if (dimX == 0 || dimY == 0 || heightCount == 0) {
-        l.why = "empty trn (dims " + std::to_string(dimX) + "x" + std::to_string(dimY) + ", " +
-                std::to_string(heightCount) + " samples)";
+    const auto num = [](uint64_t v) { return std::to_string(v); };
+    const std::string dims = "dims " + num(dimX) + "x" + num(dimY);
+    if (!dimX || !dimY || !heightCount) {
+        l.why = "empty trn (" + dims + ", " + num(heightCount) + " samples)";
         return l;
     }
-
-    // §3.2. With the field, segments = verticesPerChunkSide and each chunk
-    // stores (segments + 3)^2 samples (after spjinx/t3d TerrainRenderer.ts
-    // getChunkResolution). Without it, solve for the one segment count the
-    // dims and the sample count agree on (dims = chunks * segments, proven on
-    // every map that has the field) -- T3D instead assumes 32 there.
-    int segments = 0;
-    if (vertsPerChunkSide > 0) {
-        segments = (int)vertsPerChunkSide;
-    } else {
-        int found = 0;
-        for (uint32_t s = 1; s <= dimX && s <= dimY; ++s) {
-            if (dimX % s || dimY % s) continue;
-            if ((size_t)(dimX / s) * (dimY / s) * (s + 3) * (s + 3) != heightCount) continue;
-            if (!found) segments = (int)s;
-            ++found;
-        }
-        if (found != 1) {
-            l.why = "no verticesPerChunkSide and " + std::to_string(found) + " segment counts fit dims " +
-                    std::to_string(dimX) + "x" + std::to_string(dimY) + " and " + std::to_string(heightCount) +
-                    " samples";
-            return l;
-        }
-    }
-    const size_t stored = (size_t)segments + 3, perChunk = stored * stored;
-    if (heightCount % perChunk) {
-        l.why = std::to_string(heightCount) + " samples are not a whole number of " + std::to_string(stored) + "x" +
-                std::to_string(stored) + " chunks";
+    const uint32_t side = vertsPerChunkSide ? vertsPerChunkSide : kDefaultSide;
+    if (uint64_t{dimX} * dimY > kMostQuads) {
+        l.why = dims + " are more quads than the game takes (" + num(kMostQuads) + ")";
         return l;
     }
-    const size_t count = heightCount / perChunk;
-
-    // Chunk grid: chunksX = sqrt(dims[0] * count / dims[1]), chunksY = count / chunksX
-    // (after spjinx/t3d TerrainRenderer.ts parseNumChunks), required to be whole.
-    // Checked exactly in integers: chunksX^2 * dimY == dimX * count.
-    const uint64_t want = (uint64_t)dimX * (uint64_t)count;
-    const long guess = std::lround(std::sqrt((double)want / (double)dimY));
-    long cx = 0;
-    for (long c = guess > 1 ? guess - 1 : 1; c <= guess + 1; ++c)
-        if ((uint64_t)c * (uint64_t)c * (uint64_t)dimY == want) cx = c;
-    if (cx <= 0 || count % (size_t)cx) {
-        l.why = std::to_string(count) + " chunks do not form a grid with aspect " + std::to_string(dimX) + ":" +
-                std::to_string(dimY);
+    if (dimX % side || dimY % side) {
+        l.why = dims + " are not whole chunks of " + num(side) + "x" + num(side) + " quads";
         return l;
     }
-    const size_t cy = count / (size_t)cx;
-    // §3.2: dims = chunks * segments holds on every test map. With the field
-    // present it is checked, not assumed; a map that breaks it has a layout
-    // nothing proves, so its terrain is left out.
-    if (vertsPerChunkSide > 0 &&
-        ((size_t)cx * (size_t)segments != dimX || cy * (size_t)segments != dimY)) {
-        l.why = "dims " + std::to_string(dimX) + "x" + std::to_string(dimY) + " are not chunks " +
-                std::to_string(cx) + "x" + std::to_string(cy) + " times verticesPerChunkSide " +
-                std::to_string(segments) + " (the relation note §3.2 proves on the test maps); layout not trusted";
+    const uint32_t across = dimX / side, down = dimY / side;
+    const uint64_t row = uint64_t{side} + kExtraSamples, needed = uint64_t{across} * down * row * row;
+    if (needed != heightCount) {
+        l.why = dims + " are " + num(across) + "x" + num(down) + " chunks of " + num(row) + "x" + num(row) + " samples, " +
+                num(needed) + " in all; the map has " + num(heightCount);
         return l;
     }
-    l.chunksX = (int)cx;
-    l.chunksY = (int)cy;
-    l.segments = segments;
-    l.stored = (int)stored;
+    l.chunksX = static_cast<int>(across);
+    l.chunksY = static_cast<int>(down);
+    l.segments = static_cast<int>(side);
+    l.stored = static_cast<int>(row);
     l.ok = true;
     return l;
 }
+
+namespace {
+
+/// The samples a chunk draws, out of the ones it stores. The game starts one stored row and one sample
+/// in (0x140c47bd0) and reads side + 1 of each, so the outer ring stays behind: it repeats the
+/// neighbours. Row 0 is the north edge, column 0 the west edge, as stored.
+std::vector<float> own_samples(const TerrainLayout& l, std::span<const float> map, size_t chunk) {
+    const size_t row = static_cast<size_t>(l.stored), own = static_cast<size_t>(l.segments) + 1;
+    std::vector<float> out;
+    out.reserve(own * own);
+    const auto stored = map.subspan(chunk * row * row, row * row);
+    for (size_t r = 1; r <= own; ++r) {
+        const auto line = stored.subspan(r * row + 1, own);
+        out.insert(out.end(), line.begin(), line.end());
+    }
+    return out;
+}
+
+/// Which of @p steps equal steps a position falls in, and how far into it (0 .. 1). A position before
+/// the first step or past the last one is held at that end.
+struct GridStep {
+    int index;
+    float part;
+};
+GridStep grid_step(float along, int steps) {
+    const float held = std::clamp(along, 0.0f, static_cast<float>(steps));
+    const int index = std::min(static_cast<int>(held), steps - 1);
+    return {index, held - static_cast<float>(index)};
+}
+
+/// True when the terrain's chunk grid is complete (chunk index = cy * chunksX + cx).
+bool terrain_grid_ok(const Terrain& t) {
+    return t.present && t.chunksX > 0 && t.chunksY > 0 && t.chunks.size() == (size_t)t.chunksX * t.chunksY;
+}
+
+bool chunk_heights_ok(const TerrainChunk& c) {
+    return c.samples >= 2 && c.heights.size() == (size_t)c.samples * c.samples;
+}
+
+float between(float from, float to, float part) { return from + (to - from) * part; }
+
+} // namespace
 
 Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::vector<std::string>& warnings) {
     Terrain out;
@@ -119,7 +132,7 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
     out.chunksX = l.chunksX;
     out.chunksY = l.chunksY;
     out.chunks.reserve((size_t)l.chunksX * l.chunksY);
-    const int S = l.stored, n = l.segments + 1;
+    const int n = l.segments + 1;
     // Holes (2026-12-21; docs/research/gw2-terrain-to-unity.md §1.6). Read from the client: a chunk whose
     // chunkFlags has bit 2 is never queued for drawing (TrnUpdate.cpp), and one with bit 4 gets no terrain
     // collider (CoScene.cpp builds one heightfield per chunk, skipping `flags & 4`). Both are whole chunks:
@@ -159,23 +172,15 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
             TerrainChunk ch;
             ch.cx = cx;
             ch.cy = cy;
-            // §3.3: cx runs east from rect[0], cy runs south from rect[3]. On
-            // the test maps this is where spjinx/t3d TerrainRenderer.ts
-            // (chunk position, odd/even branch) puts every chunk.
+            // §3.3: cx runs east from rect[0], cy runs south from rect[3].
             ch.rect[0] = X0 + (X1 - X0) * (float)cx / (float)l.chunksX;
             ch.rect[2] = X0 + (X1 - X0) * (float)(cx + 1) / (float)l.chunksX;
             ch.rect[3] = Y1 - (Y1 - Y0) * (float)cy / (float)l.chunksY;
             ch.rect[1] = Y1 - (Y1 - Y0) * (float)(cy + 1) / (float)l.chunksY;
             ch.samples = n;
-            // §3.1: the chunk's own samples are the inner (segments+1)^2; the
-            // outer ring is dropped (after spjinx/t3d TerrainRenderer.ts, chunk
-            // vertex loop). Row 0 = north edge, column 0 = west edge, as stored.
-            ch.heights.resize((size_t)n * n);
-            const float* blk = &t.heights[((size_t)cy * l.chunksX + cx) * (size_t)S * S];
-            for (int j = 0; j < n; ++j)
-                for (int i = 0; i < n; ++i) ch.heights[(size_t)j * n + i] = blk[(size_t)(j + 1) * S + (i + 1)];
+            const size_t ci = (size_t)cy * l.chunksX + cx;   // the game's chunk index (0x140c47bd0)
+            ch.heights = own_samples(l, t.heights, ci);
             // Holes: the whole chunk, when the client neither draws nor collides it (see above).
-            const size_t ci = (size_t)cy * l.chunksX + cx;
             const uint32_t cut = hs.read ? (t.chunkFlags[ci] & kTerrainChunkCut) : 0u;
             if (cut && n > 1) {
                 const size_t tiles = (size_t)(n - 1) * (size_t)(n - 1);
@@ -186,6 +191,16 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
                 // without drawing it. No map in the dat has one (gw2dat_cli terrain-census, 289 maps).
                 if (cut != kTerrainChunkCut) ++hs.oneBitChunks;
             }
+            if (tileGridOk && t.chunkSurfaces.size() == chunkCount) {   // what each tile is made of
+                const size_t seg = (size_t)n - 1;
+                std::copy(t.chunkSurfaces[ci].begin(), t.chunkSurfaces[ci].end(), ch.surfaces);
+                ch.tileCodes.resize(seg * seg);
+                for (size_t j = 0; j < seg; ++j)
+                    for (size_t i = 0; i < seg; ++i) {
+                        const size_t k = ((size_t)cy * seg + j) * t.dimX + (size_t)cx * seg + i;
+                        ch.tileCodes[j * seg + i] = k / 16 < t.tileFlags.size() ? (t.tileFlags[k / 16] >> (k % 16 * 2)) & 3u : 0;
+                    }
+            }
             out.chunks.push_back(std::move(ch));
         }
     }
@@ -193,6 +208,24 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
         warnings.push_back("terrain: " + std::to_string(hs.oneBitChunks) + " chunk(s) have only one of the no-draw (2) and "
                            "no-collision (4) flags; they are cut from both");
     return out;
+}
+
+bool ground_hides_sea(const Terrain& t, float seaZ, const float* bounds) {
+    if (!t.present || t.chunks.empty() || t.chunks.size() != static_cast<size_t>(t.chunksX) * static_cast<size_t>(t.chunksY)) return false;
+    float lo[2] = {t.chunks[0].rect[0], t.chunks[0].rect[1]}, hi[2] = {t.chunks[0].rect[2], t.chunks[0].rect[3]};
+    for (const TerrainChunk& c : t.chunks) {
+        if (c.heights.empty()) return false;
+        for (const float z : c.heights)
+            if (!(z <= seaZ)) return false;   // up is -Z
+        for (int k = 0; k < 2; ++k) {
+            lo[k] = std::min(lo[k], c.rect[k]);
+            hi[k] = std::max(hi[k], c.rect[k + 2]);
+        }
+    }
+    if (bounds)
+        for (int k = 0; k < 2; ++k)
+            if (std::min(bounds[k], bounds[k + 2]) < lo[k] - 1 || std::max(bounds[k], bounds[k + 2]) > hi[k] + 1) return false;
+    return true;
 }
 
 std::vector<uint32_t> terrain_grid_indices(const TerrainChunk& c, int n) {
@@ -212,54 +245,41 @@ std::vector<uint32_t> terrain_grid_indices(const TerrainChunk& c, int n) {
 
 float terrain_height_at(const Terrain& t, float x, float y, bool* inside) {
     if (inside) *inside = false;
-    const float nan = std::numeric_limits<float>::quiet_NaN();
-    if (!t.present || t.chunksX <= 0 || t.chunksY <= 0 || t.chunks.size() != (size_t)t.chunksX * t.chunksY)
-        return nan;
-    const TerrainChunk& nw = t.chunks.front();
-    const TerrainChunk& se = t.chunks.back();
-    const float X0 = nw.rect[0], Y1 = nw.rect[3], X1 = se.rect[2], Y0 = se.rect[1];
-    if (!(x >= X0 && x <= X1 && y >= Y0 && y <= Y1)) return nan;
+    constexpr float kNone = std::numeric_limits<float>::quiet_NaN();
+    if (!terrain_grid_ok(t)) return kNone;
+    const float west = t.chunks.front().rect[0], north = t.chunks.front().rect[3];
+    const float east = t.chunks.back().rect[2], south = t.chunks.back().rect[1];
+    const bool on = x >= west && x <= east && y >= south && y <= north;
+    if (!on) return kNone;
 
-    // The chunk holding (x, y); a point on a shared edge may go either way,
-    // the heights there are equal (§3.1).
-    int cx = (int)std::floor((x - X0) / (X1 - X0) * (float)t.chunksX);
-    int cy = (int)std::floor((Y1 - y) / (Y1 - Y0) * (float)t.chunksY);
-    cx = cx < 0 ? 0 : (cx >= t.chunksX ? t.chunksX - 1 : cx);
-    cy = cy < 0 ? 0 : (cy >= t.chunksY ? t.chunksY - 1 : cy);
-    const TerrainChunk& c = t.chunks[(size_t)cy * t.chunksX + cx];
-    const int n = c.samples;
-    if (n < 2 || c.heights.size() != (size_t)n * n) return nan;
+    // Chunks count from the north-west corner (section 3.3). Two chunks hold the same heights on the edge
+    // they share, so either one answers for a point on it.
+    const int col = grid_step((x - west) / (east - west) * (float)t.chunksX, t.chunksX).index;
+    const int row = grid_step((north - y) / (north - south) * (float)t.chunksY, t.chunksY).index;
+    const TerrainChunk& c = t.chunks[(size_t)row * t.chunksX + col];
+    if (!chunk_heights_ok(c)) return kNone;
 
-    // §3.4: bilinear over the chunk's samples; column i at x0 + i*w/(n-1),
-    // row j at y1 - j*h/(n-1).
-    const int seg = n - 1;
-    float u = (x - c.rect[0]) / (c.rect[2] - c.rect[0]) * (float)seg;
-    float v = (c.rect[3] - y) / (c.rect[3] - c.rect[1]) * (float)seg;
-    u = u < 0 ? 0 : (u > (float)seg ? (float)seg : u);
-    v = v < 0 ? 0 : (v > (float)seg ? (float)seg : v);
-    int i0 = (int)u, j0 = (int)v;
-    if (i0 >= seg) i0 = seg - 1;
-    if (j0 >= seg) j0 = seg - 1;
-    const float tx = u - (float)i0, ty = v - (float)j0;
-    auto H = [&](int i, int j) { return c.heights[(size_t)j * n + i]; };
-    const float a = H(i0, j0) + (H(i0 + 1, j0) - H(i0, j0)) * tx;
-    const float b = H(i0, j0 + 1) + (H(i0 + 1, j0 + 1) - H(i0, j0 + 1)) * tx;
+    // Between the four samples around the point, along x first, then along y (section 3.4).
+    const int quads = c.samples - 1;
+    const GridStep across = grid_step((x - c.rect[0]) / (c.rect[2] - c.rect[0]) * (float)quads, quads);
+    const GridStep down = grid_step((c.rect[3] - y) / (c.rect[3] - c.rect[1]) * (float)quads, quads);
+    const float* upper = c.heights.data() + (size_t)down.index * c.samples + across.index;
+    const float* lower = upper + c.samples;
     if (inside) *inside = true;
-    return a + (b - a) * ty;
+    return between(between(upper[0], upper[1], across.part), between(lower[0], lower[1], across.part), down.part);
 }
 
-namespace {
-
-/// True when the terrain's chunk grid is complete (chunk index = cy * chunksX + cx).
-bool terrain_grid_ok(const Terrain& t) {
-    return t.present && t.chunksX > 0 && t.chunksY > 0 && t.chunks.size() == (size_t)t.chunksX * t.chunksY;
+uint16_t terrain_surface_at(const Terrain& t, float x, float y) {
+    for (const TerrainChunk& c : t.chunks) {
+        if (!(x >= c.rect[0] && x <= c.rect[2] && y >= c.rect[1] && y <= c.rect[3])) continue;
+        const int seg = c.samples - 1;
+        if (seg < 1 || c.tileCodes.size() != (size_t)seg * (size_t)seg) return kNoSurface;
+        const int i = std::clamp((int)((x - c.rect[0]) / (c.rect[2] - c.rect[0]) * (float)seg), 0, seg - 1);
+        const int j = std::clamp((int)((c.rect[3] - y) / (c.rect[3] - c.rect[1]) * (float)seg), 0, seg - 1);
+        return c.surfaces[c.tileCodes[(size_t)j * seg + i] & 3u];
+    }
+    return kNoSurface;
 }
-
-bool chunk_heights_ok(const TerrainChunk& c) {
-    return c.samples >= 2 && c.heights.size() == (size_t)c.samples * c.samples;
-}
-
-} // namespace
 
 TerrainHeightfield terrain_heightfield(const Terrain& t, int cx0, int cy0, int blockChunks) {
     TerrainHeightfield h;
@@ -431,14 +451,16 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
     if (!pages.empty()) {
         int found = 0;
         bool fitsMeasured = false;
-        for (int n = 1; n <= std::max(t.chunksX, t.chunksY); ++n)
+        // Up to the measured value also on a map smaller than one page (184799: 2x2 chunks in the first quarter of
+        // a page): counted only up to its own size, its page would be spread over it four times too wide.
+        for (int n = 1; n <= std::max({t.chunksX, t.chunksY, kMeasuredChunksPerPage}); ++n)
             if ((uint32_t)((t.chunksX + n - 1) / n) == pagesX && (uint32_t)((t.chunksY + n - 1) / n) == pagesY) {
                 if (!found) perPage = n;
                 if (n == kMeasuredChunksPerPage) fitsMeasured = true;
                 ++found;
             }
         if (found > 1 && fitsMeasured) {
-            // Small maps (Mad King's Labyrinth: 6x6 chunks on 2x2 pages) fit
+            // Small maps (Mad King's Labyrinth: 6x6 chunks on 2x2 pages; one page) fit
             // several n. Every map with a unique fit measures 4, so take it.
             warnings.push_back("terrain materials: page grid " + std::to_string(pagesX) + "x" + std::to_string(pagesY) +
                                " fits " + std::to_string(found) + " chunks-per-page values for " +
@@ -567,8 +589,7 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
                            "picker2Solid (note §4.2)");
     if (withUvData)
         warnings.push_back("terrain materials: " + std::to_string(withUvData) +
-                           " chunks have a uvData (kept as stored in TerrainMaterial::uvData; not animated: which ground UV it "
-                           "moves is per-AMAT, and its units are UNPROVEN, note §1.5-1.6)");
+                           " chunks have a moving ground texture (uvData: texture lengths a second, gw2-proofs-maps.md §2)");
     if (droppedCount) {
         std::string names;
         for (const auto& n : dropped) names += (names.empty() ? "" : ", ") + n;

@@ -902,7 +902,8 @@ namespace Castlemist
                 // highlight. Smoothness 1 made it a mirror-sharp one, and every edge of a coarse shine
                 // mask (69887's rocks, 506458) showed under the sun as blocks. Unity's mapping of a
                 // Blinn exponent: alpha = sqrt(2 / (p + 2)), smoothness = 1 - sqrt(alpha).
-                SetF(mat, "_Glossiness", GlossFromPower(e));
+                // Where the map's G is the material's own power already, nothing scales it again.
+                SetF(mat, "_Glossiness", packed.SmoothSource != null && packed.SmoothSource.StartsWith("Blinn power") ? 1f : GlossFromPower(e));
                 SetF(mat, "_UsePacked", 1f);
             }
             SetColor(mat, "_ReflectionTint", e.ReflectionTint != null ? Rgb(e.ReflectionTint) : Color.white);
@@ -2203,7 +2204,7 @@ namespace Castlemist
             Layer(ctx, mat, tag, folder, e.Map("baseColor"), "_MainTex", null);
             MaterialsFile.Extra sc = e.ExtraOf("scroll"), fr = e.ExtraOf("fresnel");
             Layer(ctx, mat, tag, folder, sc != null ? sc.Map : null, "_SlScroll", null);
-            Layer(ctx, mat, tag, folder, fr != null ? fr.Map : null, "_SlFresnel", null);
+            Layer(ctx, mat, tag, folder, fr != null ? fr.Map : null, "_SfRamp", null);
             SetVec(mat, "_SlUvA", Vec2Name(e, "uva", "uv", new Vector4(1, 1, 0, 0)));
             SetVec(mat, "_SlUvB", Vec2Name(e, "uvb", "uvb", new Vector4(1, 1, 0, 0)));
             SetVec(mat, "_SlUvC", Vec2Name(e, "uvc", "uvc", new Vector4(1, 1, 0, 0)));
@@ -2934,7 +2935,7 @@ namespace Castlemist
             mat.SetOverrideTag("RenderType", "Transparent");
             Layer(ctx, mat, tag, folder, e.Map("baseColor"), "_MainTex", null);
             MaterialsFile.Extra per = e.ExtraOf("perturb"), ramp = e.ExtraOf("ramp");
-            Layer(ctx, mat, tag, folder, per != null ? per.Map : null, "_IsPerturb", null);
+            Layer(ctx, mat, tag, folder, per != null ? per.Map : null, "_SfFlow", null);
             Layer(ctx, mat, tag, folder, ramp != null ? ramp.Map : null, "_IsRamp", null);
             if (per == null) ctx.Warnings.Add(tag + ": intersection fade without its perturb map");
             if (mode > 0 && ramp == null) ctx.Warnings.Add(tag + ": intersection fade (ramp mode) without its ramp");
@@ -2982,7 +2983,7 @@ namespace Castlemist
             mat.SetOverrideTag("RenderType", "Transparent");
             Layer(ctx, mat, tag, folder, e.Map("baseColor"), "_MainTex", null);
             var missing = new List<string>();
-            foreach (var kv in new[] { ("normalmap", "_FeNormal"), ("projtile", "_FeProj"), ("flow", "_FeFlow") })
+            foreach (var kv in new[] { ("normalmap", "_SfFlow"), ("projtile", "_SfTile"), ("flow", "_SlScroll") })
             {
                 MaterialsFile.Extra x = e.ExtraOf(kv.Item1);
                 if (x == null) { missing.Add(kv.Item1); continue; }
@@ -3678,27 +3679,27 @@ namespace Castlemist
             if (!darkDecal && e.Blend != null) ApplyRawBlend(mat, e.Blend);
             if (e.Amat == 2261285 && e.Blend != null && e.Blend.SrcRgb == 0)
             {
-                // exported opaque (no transparent pass), yet its ps premultiplies by its own coverage and writes alpha 0:
-                // drawn as 959526 (One / InvSrcColor). UNPROVEN (2026-11-06)
+                // older exports say opaque: the material's stored blend is One / InvSrcAlpha and its ps writes alpha 0, so it
+                // only adds light (gw2-proofs-materials.md, "Materials without a pass")
                 mode = 5;
-                ApplyPreset(mat, mode);
-                SetF(mat, "_SrcBlend", (float)BlendMode.One); SetF(mat, "_DstBlend", (float)BlendMode.OneMinusSrcColor);
-                SetF(mat, "_SrcBlendAlpha", (float)BlendMode.One); SetF(mat, "_DstBlendAlpha", (float)BlendMode.OneMinusSrcColor);
-            }
-            if ((e.Amat == 2467787 && e.Blend == null) || (e.Amat == 2343765 && mode != 4))
-            {
-                // 2467787 / 2343765 (census A / C, 2026-11-06): no transparent effect / no pass selected, exported Opaque (or with no
-                // blend); the template's particle ps premultiplies by its coverage: drawn One / OneMinusSrcAlpha (UNPROVEN). 2343765's
-                // Additive clouds keep their preset (One / One)
-                mode = PoiyomiMaterials.Transparent;
                 ApplyPreset(mat, mode);
                 SetF(mat, "_SrcBlend", (float)BlendMode.One); SetF(mat, "_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
                 SetF(mat, "_SrcBlendAlpha", (float)BlendMode.One); SetF(mat, "_DstBlendAlpha", (float)BlendMode.OneMinusSrcAlpha);
             }
+            if ((e.Amat == 2467787 && e.Blend == null) || e.Amat == 2343765)
+            {
+                // older exports carry no blend for these two: the stored ones are One / InvSrcAlpha (2467787) and
+                // One / InvSrcColor (2343765)
+                bool soft = e.Amat == 2343765;
+                float under = (float)(soft ? BlendMode.OneMinusSrcColor : BlendMode.OneMinusSrcAlpha);
+                mode = soft ? 5 : PoiyomiMaterials.Transparent;
+                ApplyPreset(mat, mode);
+                SetF(mat, "_SrcBlend", (float)BlendMode.One); SetF(mat, "_DstBlend", under);
+                SetF(mat, "_SrcBlendAlpha", (float)BlendMode.One); SetF(mat, "_DstBlendAlpha", under);
+            }
             if (e.Amat == 2502883)
             {
-                // census F (2026-11-06): no pass selected, exported Opaque; the template ps writes alpha 0 and sat(1 - vc.rgb): drawn
-                // One / One reverse-subtract (UNPROVEN: GW2's draw blend is not in the export; drop the BlendOp lines for a glow)
+                // older exports carry no blend for it: the stored one is One / One, reverse subtract (it darkens)
                 mode = PoiyomiMaterials.Transparent;
                 ApplyPreset(mat, mode);
                 SetF(mat, "_SrcBlend", (float)BlendMode.One); SetF(mat, "_DstBlend", (float)BlendMode.One);

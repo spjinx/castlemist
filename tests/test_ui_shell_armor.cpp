@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -571,6 +572,7 @@ CM_TEST(shell_armor, the_pieces_bring_their_icons) {
     Fixture f(false);
     std::mutex lock;
     std::vector<uint32_t> read;   // the skins whose files a worker read, in order
+    int side = 0;                 // how large
     Tool::Host h;
     h.needs_view = false;
     h.dat_path = [&f] { return f.dat; };
@@ -578,8 +580,9 @@ CM_TEST(shell_armor, the_pieces_bring_their_icons) {
     h.ensure_map = [&f](HWND) { return f.map; };
     h.compose = [](const Tool::Work&) { return Tool::Composed{std::make_shared<ModelPreview>(), "", {}}; };
     h.icon_files = [](uint32_t skin) { return std::vector<uint32_t>{skin}; };
-    h.read_icon = [&](Gw2Dat*, const std::vector<uint32_t>& files) {
+    h.read_icon = [&](Gw2Dat*, const std::vector<uint32_t>& files, int s) {
         std::lock_guard<std::mutex> l(lock);
+        side = s;
         read.push_back(files.at(0));
         if (files[0] == 102) throw std::runtime_error("made-up trouble");
         return Tool::Icon{1, 1, std::vector<uint8_t>(4, static_cast<uint8_t>(files[0]))};
@@ -620,4 +623,39 @@ CM_TEST(shell_armor, the_pieces_bring_their_icons) {
     CHECK(!t.piece_icon(0));
     CHECK(pump_until(all_there));
     CHECK(read.size() > 8);
+    // On a screen of another scale all are read again, as large as they are drawn there.
+    const size_t before = read.size();
+    t.set_icon_side(51);
+    CHECK(!t.piece_icon(0));
+    CHECK(pump_until(all_there));
+    CHECK(read.size() > before && side == 51);
+    t.set_icon_side(51);
+    CHECK(t.piece_icon(0) != nullptr);
+}
+
+CM_TEST(shell_armor, a_star_brings_its_set_back) {
+    Fixture f(false);
+    Tool& t = *f.tool;
+    int shown = -1;
+    t.on_shown = [&](int row) { shown = row; };
+    CHECK(!t.picked_thing());
+    std::set<int64_t> ids;
+    {
+        Fixture all;
+        all.tool->set_full_only(false);
+        for (size_t i = 0; i < all.tool->set_count(); ++i) {
+            all.tool->select_set(static_cast<int>(i), true);
+            const auto set = all.tool->picked_thing();
+            CHECK(set && set->kind == "armor-set" && set->id > 0 && !set->name.empty());
+            ids.insert(set->id);
+        }
+        CHECK_EQ(ids.size(), all.tool->set_count());   // each has a number of its own
+        all.tool->select_set(all.tool->find_row("banded"), true);
+        t.show_favorite("armor-set", all.tool->picked_thing()->id);   // asked for before the list is there
+    }
+    t.set_catalogue(f.cat, f.comp);
+    CHECK(shown >= 0);
+    CHECK_EQ(t.set_row(static_cast<size_t>(shown)).name, std::string("Banded"));   // the filters leave it out at first
+    t.show_favorite("armor-set", 12345);
+    CHECK_EQ(t.status(), std::string("Armor set: this one is not in your game files any more."));
 }

@@ -9,10 +9,12 @@
 //   channel 1: hsmnta hsmntb hsmntc     channel 3: hsmntg hsmnth hsmnti
 //   channel 2: hsmntd hsmnte hsmntf     channel 4: hsmntl hsmntm hsmntn
 //
-// and the shader does `c = lerp(c, dot(row_r|g|b, float4(albedo.rgb, 1)), mask_i)`
-// per channel (AMAT 1749831 ps 68, the springer). The MODL ships them as identity
-// rows, so a model previews as authored until a dye is picked. See
-// docs/research/gw2-shader-dyes.md.
+// and the shader does `c = lerp(c, dot(row_r|g|b, float4(x, 1)), mask_i)` per channel
+// (AMAT 1749831 ps 68, the springer), x = the albedo for channels 1 and 2, and what
+// they made of it for 3 and 4. Shaders that list the uniforms row by row (a d g l,
+// b e h m, ...) average the four by the mask instead. The client sets all twelve on
+// every material that declares them; what the MODL stores is only what a model
+// previews with until a dye is picked. See docs/research/gw2-shader-dyes.md.
 
 #include <array>
 #include <map>

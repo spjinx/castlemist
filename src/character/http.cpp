@@ -2,6 +2,7 @@
 
 #include "castlemist/character/key_source.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 
@@ -13,8 +14,6 @@
 
 namespace castlemist::character {
 namespace {
-
-constexpr int kTimeoutMs = 15000;
 
 std::wstring widen(const std::string& s) {
     if (s.empty()) return {};
@@ -50,10 +49,11 @@ HttpResponse WinHttpClient::get(const std::string& url, const Headers& headers) 
     std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
     if (uc.lpszExtraInfo) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
 
-    Handle session(WinHttpOpen(L"castlemist", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    const ULONGLONG started = GetTickCount64();
+    Handle session(WinHttpOpen(widen(rules_.agent).c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) return failure("opening a WinHTTP session");
-    WinHttpSetTimeouts(session.get(), kTimeoutMs, kTimeoutMs, kTimeoutMs, kTimeoutMs);
+    WinHttpSetTimeouts(session.get(), rules_.timeout_ms, rules_.timeout_ms, rules_.timeout_ms, rules_.timeout_ms);
 
     Handle connect(WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0));
     if (!connect) return failure("connecting");
@@ -61,6 +61,14 @@ HttpResponse WinHttpClient::get(const std::string& url, const Headers& headers) 
     Handle request(WinHttpOpenRequest(connect.get(), L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!request) return failure("opening the request");
+    // A redirect would take the headers along, so a key would reach whoever it points to.
+    const bool has_key = std::any_of(headers.begin(), headers.end(), [](const auto& h) { return h.first == "Authorization"; });
+    if (rules_.anonymous || has_key) {
+        DWORD off = WINHTTP_DISABLE_REDIRECTS;
+        if (rules_.anonymous) off |= WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off))
+            return failure("setting up the request");
+    }
 
     // The headers carry the API key (Authorization): built in one allocation (a UTF-16 string is
     // never longer than its UTF-8 source) and wiped once WinHTTP has them (T09b-F04).
@@ -92,6 +100,9 @@ HttpResponse WinHttpClient::get(const std::string& url, const Headers& headers) 
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(request.get(), &avail)) return failure("reading the response");
         if (avail == 0) break;
+        if (rules_.max_body && r.body.size() + avail > rules_.max_body) return {0, "", "the answer is too long"};
+        if (rules_.total_ms && GetTickCount64() - started > static_cast<ULONGLONG>(rules_.total_ms))
+            return {0, "", "the answer takes too long"};
         size_t at = r.body.size();
         r.body.resize(at + avail);
         DWORD got = 0;

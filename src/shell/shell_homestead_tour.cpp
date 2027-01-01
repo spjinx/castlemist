@@ -6,9 +6,11 @@
 #include "shell_tools.h"
 
 #include "shell_app.h"
+#include "shell_map_props.h"
 #include "shell_win32.h"
 
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_map_props.h"
 #include "castlemist/ui/shell_map_window.h"
 
 #include <chrono>
@@ -74,6 +76,7 @@ public:
                     });
                 });
             },
+            [this](auto done) { switch_next(done); },
             [this, file](auto done) {   // the same layout again on the open map: the switches stay
                 cm::map_control_click(MC::Collision);
                 start = Clock::now();
@@ -102,6 +105,38 @@ public:
     }
 
 private:
+    /// The first decoration that can be switched, in each of its states, up close and in motion.
+    void switch_next(std::function<void()> done) {
+        while (piece < 100000 && cm::map_prop_model_of(piece) && cm::map_prop_states(piece).labels.empty()) ++piece;
+        const auto model = cm::map_prop_model_of(piece);
+        if (!model) return done();
+        if (!cm::map_control_state(MC::Effects).checked) cm::map_control_click(MC::Effects);
+        if (!cm::map_control_state(MC::ShadeInGame).checked) cm::map_control_click(MC::ShadeInGame);
+        // Chosen in the prop list, whose state line the pictures show, but not painted green.
+        MapPropsList* const list = map_props_list();
+        if (list) list->show(true);
+        if (!list || !list->picked(piece)) cm::map_prop_show(*model, piece);
+        cm::map_prop_clear();
+        const cm::MapPropStates s = cm::map_prop_states(piece);
+        log << "piece " << piece << " has " << s.labels.size() << " states, shows: " << s.words << "\n";
+        const std::string name = "07-piece-" + std::to_string(shown);
+        shot(name + "-placed.png", [this, name, done] { each_state(name, 0, done); });
+    }
+    void each_state(const std::string& name, int state, std::function<void()> done) {
+        const cm::MapPropStates s = cm::map_prop_states(piece);
+        if (state >= static_cast<int>(std::min<size_t>(s.labels.size(), 4))) {
+            cm::map_prop_switch(piece, -1);
+            log << "back: " << cm::map_prop_states(piece).words << "\n";
+            ++piece;
+            return ++shown < 4 ? switch_next(std::move(done)) : done();
+        }
+        const bool ok = cm::map_prop_switch(piece, state);
+        log << "switched to " << s.labels[static_cast<size_t>(state)] << (ok ? "" : " FAILED") << ", now: " << cm::map_prop_states(piece).words << "\n";
+        shot(name + "-" + std::to_string(state + 1) + ".png", [this, name, state, done] { each_state(name, state + 1, done); });
+    }
+
+    uint32_t piece = 0;
+    int shown = 0;
     App& app;
     std::filesystem::path dir;
     std::ofstream log;
@@ -136,7 +171,7 @@ private:
         };
         (*poll)();
     }
-    void shot(const char* name, std::function<void()> then) {
+    void shot(const std::string& name, std::function<void()> then) {
         after(4000, [this, name, then] {   // the full-size textures and the status line settle
             std::vector<Overlay> overlays;
             Overlay o;

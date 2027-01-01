@@ -6,6 +6,7 @@
 #include "test_framework.h"
 
 #include "castlemist/db/index_db.h"
+#include "castlemist/db/catalog_table.h"
 
 #include "detail/index_columns.h"
 
@@ -109,6 +110,69 @@ CM_TEST(index_columns, without_a_chunks_table_the_entries_still_answer) {
     TempIndex index("nochunks", index_sql(true) + "DROP TABLE chunks;");
     CHECK_FALSE(db::load_catalog_entries([](const db::CatalogEntryRow&) {}));  // the list does not need it
     same_as_the_separate_reads();
+}
+
+CM_TEST(index_columns, an_independent_reader_does_not_join_the_catalogues_snapshot) {
+    TempIndex index("independent", "PRAGMA journal_mode=WAL;" + index_sql(true));
+    // Hold the original connection on the first row while another connection commits.
+    // Reading through the original connection would still give the old six rows.
+    size_t rows = 0;
+    CHECK(db::load_catalog_entries([&](const db::CatalogEntryRow&) {
+        if (++rows != 1) return;
+        sqlite3* writer = nullptr;
+        CHECK_EQ(sqlite3_open(index.path.string().c_str(), &writer), SQLITE_OK);
+        const int rc = sqlite3_exec(writer, "INSERT INTO entries (base_id,type) VALUES (7,'texture')", nullptr, nullptr, nullptr);
+        sqlite3_close(writer);
+        CHECK_EQ(rc, SQLITE_OK);
+        const db::OwnConnection own;
+        const IndexColumns fresh = castlemist::ui::read_index_columns();
+        IndexMeta::Entry e;
+        CHECK(fresh.meta.get(7, e));
+        CHECK_EQ(fresh.type_names.at(e.type), std::string("texture"));
+    }));
+    CHECK_EQ(rows, 6u);
+}
+
+CM_TEST(index_columns, only_a_model_with_a_geom_chunk_is_told_to_have_one) {
+    TempIndex index("geom", index_sql(true) +
+        "INSERT INTO entries (base_id,type,container) VALUES (10,'packfile','MODL'),(11,'packfile','MODL');"
+        // Out of order, twice, on entries that are no model, and on none at all.
+        "INSERT INTO chunks (base_id,fourcc) VALUES (90000,'GEOM'),(1,'GEOM'),(1,'GEOM'),(10,'SKEL'),(2,'GEOM'),"
+        "(3,'GEOM'),(NULL,'GEOM'),(99,'GEOM');");
+    std::vector<uint32_t> bases, models;
+    CHECK(db::load_catalog_entries([&](const db::CatalogEntryRow& r) {
+        bases.push_back(r.base_id);
+        if (r.geom) models.push_back(r.base_id);
+    }));
+    CHECK(bases == std::vector<uint32_t>({1, 2, 3, 4, 5, 10, 11, 90000}));
+    CHECK(models == std::vector<uint32_t>({1, 90000}));
+}
+
+CM_TEST(index_columns, compact_catalogue_preserves_the_strings_and_kinds_after_rehash) {
+    TempIndex index("compact", index_sql(true) +
+        "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 1024) "
+        "INSERT INTO entries (base_id,type,container,magic,uncompressed_size) "
+        "SELECT i,'texture','','long unusual magic ' || i,i FROM n;"
+        "INSERT INTO chunks (base_id,fourcc) VALUES (1,'GEOM');");
+    db::CatalogTable table;
+    std::vector<db::CatalogInput> full;
+    CHECK(db::load_catalog_inputs(full) == nullptr);
+    CHECK(table.read() == nullptr);
+    CHECK_EQ(table.rows.size(), full.size());
+    CHECK(table.rows.front().type.view().data() == table.rows.back().type.view().data());
+    for (size_t i = 0; i < full.size(); ++i) {
+        const auto got = table.rows[i].input();
+        CHECK_EQ(got.base_id, full[i].base_id);
+        CHECK_EQ(got.type, full[i].type);
+        CHECK_EQ(got.container, full[i].container);
+        CHECK_EQ(got.magic, full[i].magic);
+        CHECK_EQ(got.size, full[i].size);
+        CHECK_EQ(got.geom, full[i].geom);
+    }
+    CHECK(db::classify_rows(table.rows, 0) == db::classify_rows(full, 0));
+    CHECK(table.read() == nullptr);
+    CHECK_EQ(table.rows.size(), full.size());
+    CHECK_EQ(table.rows.front().input().container, std::string("MODL"));
 }
 
 CM_TEST(index_columns, a_stopped_read_ends_at_once) {

@@ -37,6 +37,10 @@ Effect object layout: 16-byte GUID @+0, type @+16 (0xb7), uid @+20, dataId (`kin
 **6** = model and/or sound, **10** = model+sound (a shared weapon-swing effect, 57192),
 **11** = no files, **0** = sound only. Names for these are not known; record the numbers.
 
+**Amendment 2026-12-29.** The slots at +184, +216, +248 are one list: the skill's +64 points to it
+and +72 is its count. Where the animation, range, recharge and effects are:
+[What a skill plays](gw2-content-objects.md#what-a-skill-plays).
+
 Codename namespaces: `Bp5rI.` = Firebrand skills (137 type-64 objects, plus bundle items,
 bars), `Bmt2N.` = Firebrand effects (68 type-183 objects, namespace index 3349).
 
@@ -84,8 +88,8 @@ receives at runtime.
 Static read of `Gw2-64.exe` (project `~/gw2re`, scripts in `tools/ghidra/`). The client
 code lives in `Gw2\Game\Effect\Cli\`: `EfCliContext`, `EfCliEffect`, and one class per
 effect type (`EfCliEffectCompound`, `...Model`, `...Audio`, `...Decal`, `...Material`,
-`...PostProc`, `...ShakeSpring`). These likely match the `kind` numbers, but the mapping
-is not proven.
+`...PostProc`, `...ShakeSpring`). They match the `kind` numbers: proven since, see the amendment of
+2026-10-28 below.
 
 Every place the client fetches an effect by id calls the content store's lookup with
 **type 0xB7 (183) and a u32 id** (27 sites, 23 functions). The ones that matter:
@@ -100,6 +104,9 @@ Every place the client fetches an effect by id calls the content store's lookup 
   `{key, effectId, valid}`), keyed by a u32 from its owner (vtable +0x218), then plays
   the effect. No function with an AnmlAnimTriggers assert fills that map, so it is
   populated elsewhere at runtime.
+  **Corrected 2026-12-30:** this map is not about skills. The key is the ground's number and the map is
+  a list of dust effects from the content packs (type 402). It belongs to a step:
+  [gw2-engine-character-effects.md](gw2-engine-character-effects.md).
 - Also: `AvCharEffect.cpp`, `AvGadgetContainer.cpp`, `MslCliMissile.cpp` (missiles),
   `EvtCliEvent.cpp`, `CnUtil.h`.
 
@@ -167,7 +174,8 @@ of Justice, Hammer of Wisdom) → 7qs8v.l5vNO / 1762377, played by the spirit-we
 sword Strike and Binding Blade → 57319/57323 + 57187/57188; Symbol of Resolution → a kind-8
 effect with no model. Most axe and greatsword swings log no effect event at all. Their
 visuals come from the skill's own content links (e.g. Core Cleave → 1764343) and from
-missiles (statechanges 57–59, 78, not read yet).
+missiles (statechanges 57–59, 78; read in [gw2-engine-effects](gw2-engine-effects.md), not yet by
+our log reader).
 
 Still unseen orphan models: 1764341, 1764452,
 1764454, 1764462, 1764464, 1764477, 1764479, 1764494, 1764500, and the core-range
@@ -243,3 +251,182 @@ the context walk `FUN_141347ca0` follows children for kinds 1 and 11 (11: two li
 `skillfx::find_effects` now expands kind 11 like kind 1 (it dropped kind-11 trees before), and
 every exported effect carries `class`. Per-class field layouts (what a decal, material or
 shake object holds) are the next read: the per-field value census is in the command's output.
+
+## Amendment 2026-12-30: the fields of each kind are read
+
+[gw2-engine-effects](gw2-engine-effects.md) has the fields of every kind, the flags, and the rule of a
+shot. What it changes here:
+
+- "Per-class field layouts are the next read" is done.
+- The class of each kind is proven by the whole code of the player, not only by the file order.
+- The addresses in the amendment of 2026-10-28 are those of the build of 2026-09. In the build of
+  2026-12-20 the factory is `0x141358e20`; the constructors are `0x14135cff0` (0), `0x14135e160` (1, 11),
+  `0x141360240` (2), `0x141360930` (3), `0x141360f10` (5), `0x141363e00` (4, 6, 10), `0x141368280` (7),
+  `0x1413687d0` (8) and `0x141368ec0` (9).
+- Kind 3 is not a material: it is a repeater that starts its child again and again. "material A" in the
+  tables above is only the name of its source file.
+- Kind 11 is not the same as kind 1. Its two lists are one for friends and one for foes; the game plays
+  one of them, `skillfx::find_effects` puts them together.
+- A kind-6 object's reference at +72 is its stand-in, not a child.
+
+## When and where a skill's effects play
+
+Added 2026-12-30 for the Skill preview (`skillfx/skill_book.h`, `skillfx/skill_timeline.h`). Every entry of a
+skill's effect list (+64, 32 bytes) says it by itself:
+
+| Place | What |
+|---|---|
+| +0 | the effect |
+| +8 | the body the far end is on, for an effect that reaches to one: 0 none, 1 the caster's, 2 the other one's |
+| +16 | the name of the far end's point there. The effect's own point is where it sits |
+| +24 | one bit: where |
+| +28 | one bit: when |
+
+**When.** The marks of the skill's animation say it. Counted over 573 weapon skills with the wiki's number of hits:
+
+| Mark | Meaning | How sure |
+|---|---|---|
+| 0 | the cast is over | PROVEN |
+| 1 | the skill goes off. A volley has one for each shot | LIKELY |
+| 3 | a hit: one mark for skills with one hit, two for those with two | LIKELY |
+| 4 | a hit when it is in the middle of a streak (Hundred Blades: eight of them, then one 3 = nine hits). Else unknown | LIKELY |
+| 5 | not a hit: an auto attack with one hit has three to five after it | what it is: OPEN |
+| 7, 8 and 9, 10 | the streak of the main and the off hand begins and ends | LIKELY |
+
+Without mark 1 we take the first hit.
+
+| Bit | Moment |
+|---|---|
+| 0x80000, 0x100000 | the cast begins: on the body, on the main hand's weapon. Stays until the cast ends |
+| 0x8, 0x20, 0x80 | the skill goes off: body, main hand, off hand. Plays once |
+| 0x10, 0x40 | the same on body and main hand, but stays until the cast ends |
+| 0x100, 0x200 | a hit on the target, a critical hit |
+| 0x400 | a hit, seen on the attacker's weapon |
+| 0x2000, 0x4000 | the shot itself, and where it lands |
+| 0x8000, 0x10000 | the two streaks of the main hand's weapon |
+| 0x20000, 0x40000 | the same two for the off hand |
+| 0x1, 0x200000, 0x400000 | a boon or condition is on: on the body, the main hand's weapon, the off hand's |
+| 0x4 | its first stack |
+| 0x2, 0x800, 0x1000, 0x800000 | OPEN. 107 effects of the player skills |
+
+**Where.** The table is in [gw2-engine-character-effects.md](gw2-engine-character-effects.md), part 3. In short: all go
+along with the effect's own point, but 0x8 (at the edge of the body, looks at the other one) and 0x2 (at the edge of the
+other one, looks back). Those two are put down once. A weapon's moments are always on the weapon.
+
+**Friends and foes.** An effect of kind 11 has two lists. 74 player skills have an effect that not everybody sees, nearly
+all for areas on the ground.
+
+**The edge of an area.** Effects with flag 0x1 (+56) mark it: 182 player skills. The model is a ball as large as the area
+(53802: 60, 53798: 120, 53806: 240; 2476931 to 2476935 for combo fields). Its shader reads the depth of the scene and
+shows the ball only where it cuts the ground, so you see a ring. `areasa` is white, for friends; `arease` is red, for
+foes. The preview has no ground in its depth, so it draws the ring itself, in the mean colour of the ball's texture. That
+flag 0x1 means just this is LIKELY; nearly all models that have it are such balls.
+
+**The aiming circle.** The ability part has the picture of the circle at +0x60 and the one for a bad spot at +0x68, both
+files. The circle fills the picture. Of 389 player skills that aim at the ground 71 have none and get the usual one;
+which file that is we did not look up, so the preview draws a green line there. The radius is at +88, the ranges at +160 and +164. At +0xc8 a
+model can take its place; none of the 389 does that.
+
+**Chains.** The ability part lists the next skills at +56 (count +64). A list that leads back to its start is a
+chain. Skill bars (type 65) name every hit in the same slot.
+
+**Values with a name.** The details (+168) hold 64-byte rows with a plain name: "Missile Velocity", "MissileType",
+"TimeBetweenLaunches", "Damage Type" and more. Type 183 rows name effects that the game's server starts. When it does
+is not in the files.
+
+**Shots.** The point a shot leaves from is at ability +0x78: a name, then 0 body, 1 main hand, 2 off hand, 3 mount.
+It leaves at each mark 1, or at the marks 3 when there are more of them. Few skills name their speed; for the others we take the middle of those that do:
+1500 inches a second from the main hand, 1800 from the off hand, 800 from the body. Paths: 1 an arc, 4 straight, 2, 8
+and 32 along the ground, 16 and 64 a circle.
+
+**Not known from the files:** how far a leap goes, when a server effect starts, how long a field on the ground stays,
+which of a creature's skills a player's form uses.
+
+**Beams, streaks, glows, shakes, pictures on the ground** are played since 2026-12-30. The rules are in
+[gw2-engine-effects.md](gw2-engine-effects.md), "The kinds, field by field", and
+[gw2-engine-cameras.md](gw2-engine-cameras.md), part 3.
+
+## The skill bar
+
+Added 2026-12-30 for the bar in the Skill preview (`skillfx/skill_bars.h`). How a choice is laid out and that the first
+one that fits wins: [gw2-content-rules.md](gw2-content-rules.md#5-which-skill-sits-in-a-slot-type-65). Here is what the
+numbers mean, and where each bar comes from. Read off the packs and checked with the public API.
+
+**Places.** 0 elite, 2 heal, 3 to 7 weapon skills, 8 a pet's skill, 9 to 13 F1 to F5, 17 a utility. In another body 18
+is the heal, 19 to 21 the utilities, 22 the elite. A slot has a profession (0 for everybody); the profession's own slot
+goes first.
+
+**Which bar.**
+
+| Part | Bar |
+|---|---|
+| weapon skills | kind 2 (+64) with that weapon (+68). A type has more than one; the players' has slots for the most professions |
+| F1 to F5 | a type 150 object names it at +56, one for eight professions; a revenant has one for each legend |
+| heal, utility, elite | 667 bars of one slot. The skills a profession learns are at +136 of type 315, those of a people at +48 of type 344 |
+| kits | skill -> bundle item (35) -> +264 |
+| other bodies | skill -> type 414 -> the first bar from +136 to +208 |
+| an engineer's F1 to F4 | the skill picked names it: ability +184 the skill, +192 a bar to pick it from |
+| a ranger's F2 | the pet (type 10): +64 its bar, +104 the bar for Beastmode |
+
+Tomes, Radiant Forge, the gunsaber, Photon Forge, Celestial Avatar, the Cyclone Bow and Shadow Shroud have no link from the
+skill that starts them. They were found by what their bars hold.
+
+**States** (+36 and +40). A weaver's pair holds either way round.
+
+| Number | State |
+|---:|---|
+| 0 | none |
+| 1 to 4 | Fire, Water, Air, Earth |
+| 7 | in a shroud. Its skills lie on the bar of the keys |
+| 9, 10, 11 | one, two, three bars of adrenaline |
+| 12, 13 | a druid's force is full; in Celestial Avatar |
+| 15 to 22 | Dragon, Assassin, Dwarf, Demon, Renegade, Centaur, Alliance, Entity |
+| 23 | any |
+
+**Buffs** (+8) say the rest. 13017 is stealth. 42811, 43370, 43229 and 44822 are a weaver's other element for the off
+hand. An untamed always has 63317 (the ranger is let loose) or 63145 (the pet is). A berserker needs 68272 for the Berserk
+key.
+
+**An empty place** holds a skill called Locked: 10586, 77388, 76790, 77107.
+
+**How well it fits.** 1,340 bars, every profession with every specialization, weapon and element: 6,571 of 6,700
+weapon skills are the ones of the API. The other 129 are right too as far as we can tell. For 125 the API leaves out the
+under-water skills of the spear (engineer and elementalist). For 4 it only names the untamed's plain hammer skills, not
+the ones of the ranger let loose.
+
+**Traits** you choose change a key in one of three ways:
+
+| How | Traits | Example |
+|---|---:|---|
+| a choice of a slot asks for the trait (+64) | 27 | most professions |
+| the trait's passive boon (trait +64) is the boon a choice asks for (+8) | 6, and 2 you always have | a ranger's spirits, a scourge's first and last key |
+| the key is Locked and the trait names the skill for it | 9 | a mechanist's F1 to F3, one for each column |
+
+34 of these 42 change a key by themselves. The other 8 need something more, such as a picked spirit. The other traits only
+let a skill go off by itself, or change numbers. Not said by the files: which stolen skill Fire for Effect gives, the
+artifacts of an antiquary, and the morphs of an amalgam (F2 to F4 stay Locked: they are picked, no trait gives them).
+Every training counts as done.
+
+**What the hands hold.** The bundle item of a kit (type 35) names a skin at +176; the skin names its model at +48. Its
+type block (+136) holds the letter of the stand, a flag for the left hand and the type of weapon. Forms (type 414) name
+the same kind of item at +104 and the look at +88: a creature with its size, or a boon with effects on the body.
+
+| | Has a model | Has none |
+|---|---|---|
+| Kits | Grenade, Bomb, Tool, Flamethrower, Elixir Gun, Elite Mortar | Med Kit |
+| Forms | Radiant Forge (weapon and shield), gunsaber, Cyclone Bow | tomes, Photon Forge, Celestial Avatar, Shadow Shroud |
+
+The Med Kit has a small device on the left arm (model 1009406), as an effect of its boon. It shows a little beside the arm.
+The files put it there: the part names the bone `TwistWristL`, with no shift, no turn, size 1 and no bone of its own, and the
+model's points lie 2.6 to 7.1 inches from the line of the forearm, along it from the elbow to past the wrist (human female).
+Nothing is added on our side. Not compared with the game.
+
+**Shrouds** are a boon on the body. The skill that starts one has the same picture as the boon: 10574 has 790, 30792 has
+29446, 62567 has 59964, 77238 has 76958. The boon's effects are on from start to end.
+
+Reaper's Shroud (model 1009838) has three effects: `wings` on the back holster, `eyel` and `eyer` on the eyes. By their
+visibility keys the loop of `wings` hides every part, so the wings only show in its start clip (0.6 s). The eyes stay: they
+share a cloud that falls, and their emitters have the flag that leaves its fall out (0x2). Until 2026-12-31 we let them fall
+to the feet. The red ball of Harbinger Shroud (model 2478050) was the smoke of material 9 (AMAT 2478033): its particles are
+red because red is the time in a film there, not a colour. Both are in [gw2-particle-system.md](gw2-particle-system.md),
+amendment 2026-12-31 (2).

@@ -17,6 +17,8 @@
 /// real-data suite checks that on a sample of retail models.
 
 #include "castlemist/extract/name_guess.h"
+#include "castlemist/extract/model_lod_view.h"
+#include "castlemist/extract/model_materials.h"
 #include "castlemist/extract/model_similar.h"
 
 #include "castlemist/core/packfile.h"
@@ -26,9 +28,10 @@
 #include "castlemist/format/font_files.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2_audio.hpp"  // parseAsnd
-#include "castlemist/native/gw2model.hpp"  // labelName64
+#include "castlemist/native/gw2model_types.hpp"  // labelName64
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -165,7 +168,8 @@ public:
     // L2: never Ok with none). A nonempty array with a null pointer, or a root field
     // past its chunk: Malformed. More distinct textures than max_clue_textures:
     // OverBudget, as soon as they are seen (M4).
-    void read_textures(std::set<uint32_t>& out, std::vector<db::ModelMaterialClue>* materials) {
+    // @p materials (optional) gets each material that names a shader (model_materials.h).
+    void read_textures(std::set<uint32_t>& out, std::vector<ModelMaterial>* materials) {
         out.clear();
         const Chunk* c = find("MODL");
         if (!c) return;
@@ -189,25 +193,62 @@ public:
         std::string tex_type;  // looked up once a material lists a texture
         uint64_t stride = 0;
         const Field* fname = nullptr;
+        const Field* ftoken = nullptr;
         for (uint32_t i = 0; i < ms.count; ++i) {
             const size_t m = follow(ms.base + static_cast<size_t>(i) * ptr_);
             if (!m) continue;  // a null material, which the extractor skips too
             const uint32_t count = texs ? u32(m + texs->offset) : 0;
+            ModelMaterial* mat = nullptr;
             if (file) {
                 const uint32_t id = filename_at(m + file->offset);
-                if (id) materials->push_back({i, id, count});
+                if (id) {
+                    mat = &materials->emplace_back();
+                    mat->slot = i;
+                    mat->shader_file_id = id;
+                    read_settings(mat_type, m, *mat);
+                }
             }
             if (!count) continue;
             if (tex_type.empty()) {
                 tex_type = element_type(*texs, stride);
                 fname = field(tex_type, "filename");
+                ftoken = field(tex_type, "token");
             }
             const Span ts = span_at(m + texs->offset, stride, lim_.max_meshes);
-            if (!fname) continue;
-            for (uint32_t t = 0; t < ts.count; ++t)
-                if (const uint32_t fid = filename_at(ts.base + static_cast<size_t>(t) * stride + fname->offset))
-                    if (out.insert(fid).second && out.size() > lim_.max_clue_textures)
-                        throw Stop{GuessRead::OverBudget};
+            for (uint32_t t = 0; t < ts.count; ++t) {
+                const size_t at = ts.base + static_cast<size_t>(t) * stride;
+                const uint32_t fid = fname ? filename_at(at + fname->offset) : 0;
+                if (mat) mat->textures.push_back({ftoken ? u64(at + ftoken->offset) : 0, fid});
+                if (fid && out.insert(fid).second && out.size() > lim_.max_clue_textures)
+                    throw Stop{GuessRead::OverBudget};
+            }
+        }
+    }
+
+    // A material's constants. Bad ones cost only themselves: the material's shader and
+    // textures, and every other clue of the model, are kept.
+    void read_settings(const std::string& mat_type, size_t material, ModelMaterial& out) {
+        try {
+            const Field* f = field(mat_type, "constants");
+            if (!f || u32(material + f->offset) == 0) return;
+            if (u32(material + f->offset) > lim_.max_meshes) throw Stop{GuessRead::Malformed};
+            uint64_t stride = 0;
+            const std::string type = element_type(*f, stride);
+            const Span s = span_at(material + f->offset, stride, lim_.max_meshes);
+            const Field* name = field(type, "name");
+            const Field* value = field(type, "value");
+            if (!name || !value) throw Stop{GuessRead::Unsupported};
+            out.settings.reserve(s.count);
+            for (uint32_t i = 0; i < s.count; ++i) {
+                const size_t at = s.base + static_cast<size_t>(i) * stride;
+                ModelMaterialSetting& set = out.settings.emplace_back();
+                set.token = u32(at + name->offset);
+                for (int k = 0; k < 4; ++k) set.value[k] = f32(at + value->offset + 4 * k);
+            }
+        } catch (const Stop& stop) {
+            if (stop.why != GuessRead::Malformed && stop.why != GuessRead::Unsupported) throw;
+            out.settings.clear();
+            out.settings_read = false;
         }
     }
 
@@ -298,8 +339,6 @@ public:
             if (!token) return;
             constexpr uint32_t kMaxBankClips = 8192;  // same bound as parseAnim
             const Span slots = span_at(b + clips->offset, ptr_, UINT32_MAX, kMaxBankClips);
-            // The token decodes to "zeropose" (test_npc.cpp, decodes_a_packed_clip_name).
-            constexpr uint64_t kZeroPoseToken = 0x2cdf07c8baULL;
             for (uint32_t i = 0; i < std::min(slots.count, kMaxBankClips) && !out.own_clip; ++i) {
                 part([&] {
                     if (const size_t clip = follow(slots.base + i * slots.stride))
@@ -452,7 +491,236 @@ public:
         if (out.meshes.empty()) throw Stop{GuessRead::NoMeshes};
     }
 
+    // What the model is, in numbers (db::ModelFactsClue). Each group is its own try: one that
+    // does not read whole stays unread, and never becomes a 0 or a part of the number.
+    void read_facts(castlemist::db::ModelFactsClue& out) {
+        out = {};
+        const auto group = [](auto&& read) {
+            try {
+                read();
+            } catch (const Stop&) {
+            }
+        };
+        std::vector<SlotFacts> slots;
+        group([&] {
+            slots = read_slots();
+            out.materials = std::count_if(slots.begin(), slots.end(), [](const SlotFacts& s) { return s.there; });
+        });
+        group([&] { read_mesh_facts(out, slots); });
+        group([&] { read_clip_facts(out); });
+        const auto effects = [&](const char* data, const char* list, int64_t& n) {
+            group([&] {
+                const Chunk* c = find("MODL");
+                const Field* f = c ? field(root_type(*c), data) : nullptr;
+                const size_t at = f ? follow(root_field(*c, *f)) : 0;
+                const Field* a = at ? field(target_struct(*f->def), list) : nullptr;
+                if (at && !a) throw Stop{GuessRead::Unsupported};
+                uint64_t size = 0;
+                n = at && u32(at + a->offset) ? span_at(at + a->offset, (element_type(*a, size), size), UINT32_MAX).count : 0;
+            });
+        };
+        effects("cloudData", "clouds", out.particles);
+        effects("lightData", "effectLights", out.lights);
+        effects("streakData", "streaks", out.streaks);
+        effects("lightningData", "systems", out.lightning);
+        group([&] {
+            Skeleton s;
+            read_skeleton(s, false);
+            out.bones = s.external_ref ? 0 : s.bone_count;
+        });
+    }
+
 private:
+    /// A material slot, as read_facts() needs it.
+    struct SlotFacts {
+        int index = 0;               ///< the slot; the names are markNamedFarCopies()'s
+        uint32_t materialFile = 0;
+        bool there = false;          ///< the slot holds a material
+        bool glows = false;
+    };
+    // The material slots of permutation 0, as read_textures() walks them.
+    std::vector<SlotFacts> read_slots() {
+        std::vector<SlotFacts> out;
+        const Chunk* c = find("MODL");
+        if (!c) return out;
+        const Field* perms = field(root_type(*c), "permutations");
+        if (!perms) throw Stop{GuessRead::Unsupported};
+        const size_t pf = root_field(*c, *perms);
+        if (u32(pf) == 0) return out;
+        uint64_t size = 0;
+        const std::string perm_type = element_type(*perms, size);
+        const size_t perm = span_at(pf, size, UINT32_MAX, 1).base;
+        const Field* mats = field(perm_type, "materials");
+        if (!mats) throw Stop{GuessRead::Unsupported};
+        if (u32(perm + mats->offset) == 0) return out;
+        const std::string mat_type = element_type(*mats, size);
+        const Span ms = span_at(perm + mats->offset, static_cast<uint64_t>(ptr_), lim_.max_meshes);
+        const Field* file = field(mat_type, "filename");
+        const Field* texs = field(mat_type, "textures");
+        if (!file || !texs) throw Stop{GuessRead::Unsupported};
+        for (uint32_t i = 0; i < ms.count; ++i) {
+            SlotFacts& s = out.emplace_back();
+            s.index = static_cast<int>(i);
+            const size_t m = follow(ms.base + static_cast<size_t>(i) * ptr_);
+            if (!m) continue;
+            s.there = true;
+            s.materialFile = filename_at(m + file->offset);
+            if (u32(m + texs->offset) == 0) continue;
+            uint64_t stride = 0;
+            const std::string tex_type = element_type(*texs, stride);
+            const Field* name = field(tex_type, "filename");
+            const Field* token = field(tex_type, "token");
+            if (!name || !token) throw Stop{GuessRead::Unsupported};
+            const Span ts = span_at(m + texs->offset, stride, lim_.max_meshes);
+            for (uint32_t t = 0; t < ts.count && !s.glows; ++t) {
+                const size_t at = ts.base + static_cast<size_t>(t) * stride;
+                s.glows = is_glow_picture(u64(at + token->offset), filename_at(at + name->offset));
+            }
+        }
+        return out;
+    }
+    // The meshes the model view draws at first, counted and measured.
+    void read_mesh_facts(castlemist::db::ModelFactsClue& out, const std::vector<SlotFacts>& slots) {
+        const Chunk* c = find("GEOM");
+        const Field* meshes = c ? field(root_type(*c), "meshes") : nullptr;
+        if (c && !meshes) throw Stop{GuessRead::Unsupported};
+        const size_t list_at = c ? root_field(*c, *meshes) : 0;
+        if (!c || u32(list_at) == 0) {
+            out.meshes = 0;
+            return;
+        }
+        const std::string mesh_type = element_struct(*meshes->def);
+        const Field* flags = field(mesh_type, "flags");
+        const Field* name = field(mesh_type, "meshName");
+        const Field* vis = field(mesh_type, "visBone");
+        const Field* material = field(mesh_type, "materialIndex");
+        const Field* morphs = field(mesh_type, "morphTargets");
+        const Field* geometry = field(mesh_type, "geometry");
+        const std::string geo_type = geometry ? target_struct(*geometry->def) : std::string();
+        const Field* verts = field(geo_type, "verts");
+        const Field* inds = field(geo_type, "indices");
+        const std::string vert_type = verts ? verts->def->value("type", std::string()) : std::string();
+        const Field* count = field(vert_type, "vertexCount");
+        const Field* buffer = field(vert_type, "mesh");
+        const std::string buffer_type = buffer ? buffer->def->value("type", std::string()) : std::string();
+        const Field* fvf = field(buffer_type, "fvf");
+        const Field* bytes = field(buffer_type, "vertices");
+        const Field* list = inds ? field(inds->def->value("type", std::string()), "indices") : nullptr;
+        if (!flags || !material || !count || !fvf || !bytes || !list) throw Stop{GuessRead::Unsupported};
+
+        struct Triangles {
+            size_t base = 0;
+            uint32_t count = 0;   ///< indices
+            bool empty() const { return count < 3; }
+        };
+        struct MeshFacts {        // the names are markNamedFarCopies()'s
+            uint64_t meshToken = 0, visBone = 0;
+            uint32_t flags = 0, materialIndex = 0;
+            Triangles indices;
+            uint32_t vertices = 0, layout = 0, shapes = 0;
+            Span points;
+        };
+        const Span at = span_at(list_at, static_cast<uint64_t>(ptr_), lim_.max_meshes);
+        std::vector<MeshFacts> found;
+        uint64_t left = kPrintWork * n_;   // as read_print()
+        for (uint32_t i = 0; i < at.count; ++i) {
+            const size_t s = follow(at.base + static_cast<size_t>(i) * ptr_);
+            const size_t geo = s ? follow(s + geometry->offset) : 0;
+            if (!geo) continue;            // the model view has nothing to draw there either
+            MeshFacts m;
+            m.flags = u32(s + flags->offset);
+            m.meshToken = name ? u64(s + name->offset) : 0;
+            m.visBone = vis ? u64(s + vis->offset) : 0;
+            m.materialIndex = u32(s + material->offset);
+            m.shapes = morphs ? u32(s + morphs->offset) : 0;
+            const Span is = span_at(geo + inds->offset + list->offset, 2, UINT32_MAX);
+            m.indices = {is.base, is.count};
+            if (m.indices.empty()) continue;
+            m.vertices = u32(geo + verts->offset + count->offset);
+            const size_t buf = geo + verts->offset + buffer->offset;
+            m.layout = u32(buf + fvf->offset);
+            m.points = span_at(buf + bytes->offset, 1, UINT32_MAX);
+            const uint64_t work = uint64_t(m.points.count) + uint64_t(is.count) * 2;
+            if (work > left) throw Stop{GuessRead::OverBudget};
+            left -= work;
+            found.push_back(m);
+        }
+        castlemist::model::markNamedFarCopies(found, slots);
+        std::vector<uint32_t> marks;
+        for (const MeshFacts& m : found) marks.push_back(m.flags);
+        const std::vector<bool> shown = lod_view_default_shown(marks);
+
+        int64_t parts = 0, triangles = 0, vertices = 0, glow = 0, shapes = 0;
+        float lo[3], hi[3];
+        bool measured = true, any = false;
+        std::vector<bool> used;
+        for (size_t i = 0; i < found.size(); ++i) {
+            if (!shown[i]) continue;
+            const MeshFacts& m = found[i];
+            ++parts;
+            triangles += m.indices.count / 3;
+            shapes += m.shapes;
+            glow += m.materialIndex < slots.size() && slots[m.materialIndex].glows;
+            // Bit 0: a position. Bit 28 makes it three half floats, which no shipped mesh has.
+            const size_t stride = m.vertices ? m.points.count / m.vertices : 0;
+            const bool points = stride >= 12 && (m.layout & 1) && !(m.layout & 0x10000000);
+            measured = measured && points;
+            used.assign(m.vertices, false);
+            const uint8_t* index = d_ + m.indices.base;
+            for (uint32_t k = 0; k < m.indices.count / 3 * 3; ++k) {
+                const uint32_t v = static_cast<uint32_t>(index[2 * k] | (index[2 * k + 1] << 8));
+                if (v >= m.vertices || used[v]) continue;
+                used[v] = true;
+                ++vertices;
+                if (!points) continue;
+                float p[3];
+                std::memcpy(p, d_ + m.points.base + v * stride, sizeof p);
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                for (int a = 0; a < 3; ++a) {
+                    lo[a] = any ? std::min(lo[a], p[a]) : p[a];
+                    hi[a] = any ? std::max(hi[a], p[a]) : p[a];
+                }
+                any = true;
+            }
+        }
+        out.meshes = parts;
+        out.triangles = triangles;
+        out.vertices = vertices;
+        out.shapes = shapes;
+        if (out.materials >= 0) out.glow = glow;
+        if (measured && any)
+            for (int a = 0; a < 3; ++a) out.size[a] = hi[a] - lo[a];
+    }
+    // The bank's clips, and the files it takes more from (read_parts() says which bank).
+    void read_clip_facts(castlemist::db::ModelFactsClue& out) {
+        const Chunk* c = find("ANIM");
+        if (!c) {
+            out.clips = out.imports = 0;
+            return;
+        }
+        std::string bank_type = root_type(*c);
+        size_t b = c->data;
+        if (const Field* bank = field(bank_type, "bank")) {
+            bank_type = target_struct(*bank->def);
+            b = follow(root_field(*c, *bank));
+        }
+        if (!b) {
+            out.clips = out.imports = 0;
+            return;
+        }
+        const Field* clips = field(bank_type, "animations");
+        const Field* imports = field(bank_type, "imports");
+        const Field* token = clips ? field(element_struct(*clips->def), "token") : nullptr;
+        if (!clips || !token) throw Stop{GuessRead::Unsupported};
+        const Span slots = span_at(b + clips->offset, ptr_, 1u << 16);
+        int64_t n = 0;
+        for (uint32_t i = 0; i < slots.count; ++i)
+            if (const size_t clip = follow(slots.base + i * slots.stride)) n += u64(clip + token->offset) != kZeroPoseToken;
+        out.clips = n;
+        out.imports = imports ? u32(b + imports->offset) : 0;
+    }
+    /// The clip token that decodes to "zeropose", the rest pose (test_npc.cpp, decodes_a_packed_clip_name).
+    static constexpr uint64_t kZeroPoseToken = 0x2cdf07c8baULL;
     /// ModelMeshData.flags of a copy drawn only from afar (gw2model.hpp bindingToken()).
     static constexpr uint32_t kStandIn = 0x5;
     /// How many times its own size a model's vertices and indices may add up to.
@@ -879,9 +1147,36 @@ GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::js
     return r;
 }
 
+bool is_glow_picture(uint64_t token, uint32_t file_id) {
+    // 27338 is four black pixels a side: the material has a place for a glow and leaves it dark.
+    if (!file_id || file_id == 27338) return false;
+    const std::string name = castlemist::model::labelName64(token);
+    if (name.starts_with("emissive")) return true;
+    const size_t at = name.find("glow");
+    if (at == std::string::npos) return false;
+    // What stands behind "glow" says what the picture is for. A mask, a noise, a flow or a
+    // perturb picture only shapes a glow that another picture has.
+    const std::string rest = name.substr(at + 4, name.find(' ', at) - (at + 4));
+    for (const char* own : {"", "b", "fringe", "ramp", "wave", "light"})
+        if (rest == own) return true;
+    return false;
+}
+
+GuessRead read_model_facts(std::span<const uint8_t> modl, const nlohmann::json& tpl, castlemist::db::ModelFactsClue& out,
+                           const GuessReadLimits& limits) {
+    castlemist::db::ModelFactsClue f;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open("MODL");
+        rd.read_facts(f);
+    });
+    out = r == GuessRead::Ok ? f : castlemist::db::ModelFactsClue{};
+    return r;
+}
+
 static GuessRead read_model_references(std::span<const uint8_t> modl, const nlohmann::json& tpl,
                                        std::vector<uint32_t>& out, const GuessReadLimits& limits,
-                                       std::vector<db::ModelMaterialClue>* materials) {
+                                       std::vector<ModelMaterial>* materials) {
     std::set<uint32_t> t;
     const GuessRead r = guarded([&] {
         GuessReader rd(modl, tpl, limits);
@@ -890,6 +1185,125 @@ static GuessRead read_model_references(std::span<const uint8_t> modl, const nloh
     });
     out.clear();
     if (r == GuessRead::Ok) out.assign(t.begin(), t.end());
+    return r;
+}
+
+namespace {
+
+// FNV-1a over whole values, with a last mix so that near values do not stay near.
+struct LookHash {
+    uint64_t h = 0xcbf29ce484222325ull;
+    void add(uint64_t v) {
+        for (int i = 0; i < 8; ++i) h = (h ^ ((v >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    }
+    uint64_t done() const {
+        uint64_t x = h;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return (x ^ (x >> 31)) | (x == 0);
+    }
+};
+
+} // namespace
+
+uint64_t ModelMaterial::look() const {
+    LookHash h;
+    h.add(shader_file_id);
+    std::vector<ModelMaterialTexture> t = textures;
+    std::stable_sort(t.begin(), t.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
+    h.add(t.size());
+    for (const ModelMaterialTexture& x : t) h.add(x.token), h.add(x.file_id);
+    std::vector<ModelMaterialSetting> s = settings;
+    std::stable_sort(s.begin(), s.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
+    h.add(settings_read ? s.size() : ~uint64_t(0));
+    for (const ModelMaterialSetting& x : s) {
+        h.add(x.token);
+        for (float v : x.value) {
+            uint32_t u = 0;
+            if (v != 0) std::memcpy(&u, &v, 4);  // -0 is 0
+            h.add(u);
+        }
+    }
+    return h.done();
+}
+
+uint32_t ModelMaterial::main_texture() const {
+    uint32_t first = 0;
+    for (const ModelMaterialTexture& t : textures) {
+        if (!t.file_id) continue;
+        if (castlemist::model::detokenizeName64(t.token) == "diffuse") return t.file_id;
+        if (!first) first = t.file_id;
+    }
+    return first;
+}
+
+namespace {
+
+// pack_material()'s first byte. Another layout needs another number, and a clue revision.
+constexpr uint8_t kMaterialPack = 1;
+
+template <class T>
+void put(std::vector<uint8_t>& out, T v) {
+    const size_t at = out.size();
+    out.resize(at + sizeof v);
+    std::memcpy(out.data() + at, &v, sizeof v);
+}
+
+template <class T>
+T take(std::span<const uint8_t>& in) {
+    T v{};
+    std::memcpy(&v, in.data(), sizeof v);
+    in = in.subspan(sizeof v);
+    return v;
+}
+
+constexpr size_t kPackedTexture = 12, kPackedSetting = 20, kPackedHead = 10;
+
+} // namespace
+
+std::vector<uint8_t> pack_material(const ModelMaterial& m) {
+    std::vector<uint8_t> out;
+    out.reserve(kPackedHead + m.textures.size() * kPackedTexture + m.settings.size() * kPackedSetting);
+    put<uint8_t>(out, kMaterialPack);
+    put<uint8_t>(out, m.settings_read ? 1 : 0);
+    put(out, static_cast<uint32_t>(m.textures.size()));
+    put(out, static_cast<uint32_t>(m.settings.size()));
+    for (const ModelMaterialTexture& t : m.textures) put(out, t.token), put(out, t.file_id);
+    for (const ModelMaterialSetting& s : m.settings) {
+        put(out, s.token);
+        for (float v : s.value) put(out, v);
+    }
+    return out;
+}
+
+bool unpack_material(std::span<const uint8_t> in, ModelMaterial& out) {
+    out.textures.clear();
+    out.settings.clear();
+    out.settings_read = false;
+    if (in.size() < kPackedHead || take<uint8_t>(in) != kMaterialPack) return false;
+    const bool read = take<uint8_t>(in) != 0;
+    const uint64_t textures = take<uint32_t>(in), settings = take<uint32_t>(in);
+    if (in.size() != textures * kPackedTexture + settings * kPackedSetting) return false;
+    for (uint64_t i = 0; i < textures; ++i) {
+        const uint64_t token = take<uint64_t>(in);
+        out.textures.push_back({token, take<uint32_t>(in)});
+    }
+    for (uint64_t i = 0; i < settings; ++i) {
+        ModelMaterialSetting s;
+        s.token = take<uint32_t>(in);
+        for (float& v : s.value) v = take<float>(in);
+        out.settings.push_back(s);
+    }
+    out.settings_read = read;
+    return true;
+}
+
+GuessRead read_model_materials(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::vector<ModelMaterial>& out,
+                               const GuessReadLimits& limits) {
+    std::vector<uint32_t> textures;
+    std::vector<ModelMaterial> found;
+    const GuessRead r = read_model_references(modl, tpl, textures, limits, &found);
+    out = r == GuessRead::Ok ? std::move(found) : std::vector<ModelMaterial>{};
     return r;
 }
 
@@ -1102,6 +1516,20 @@ std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::v
     return out;
 }
 
+std::vector<castlemist::db::ClueKind> index_clue_kinds() {
+    if (kClueKindsSeen != kIndexClueRevision) return {};
+    // Models are not here: revision 10 reads more of them. Neither are the texts, whose kinds
+    // changed after revision 5 without a new number.
+    return {
+        {"ASND", "", 5, false},
+        {"mapc", "", 5, true},
+        {"", "dds", 5, false},
+        {"", "png", 5, false},
+        {"", "jpeg", 5, false},
+        {"", "webp", 5, false},
+    };
+}
+
 void read_index_clues(const std::string& type, const std::string& container, const std::vector<uint8_t>& bytes,
                       const nlohmann::json& tpl, castlemist::db::EntryClues& out) {
     out = {};
@@ -1152,8 +1580,9 @@ void read_index_clues(const std::string& type, const std::string& container, con
         return;
     }
     GuessRead r = GuessRead::NotModel;
+    std::vector<ModelMaterial> materials;
     if (container == "MODL")
-        r = read_model_references(bytes, tpl, out.textures, index_clue_limits(), &out.materials);
+        r = read_model_references(bytes, tpl, out.textures, index_clue_limits(), &materials);
     else if (container == "mapc")
         r = read_map_models(bytes, tpl, out.placements, index_clue_limits());
     switch (r) {
@@ -1163,9 +1592,20 @@ void read_index_clues(const std::string& type, const std::string& container, con
     }
     if (out.status != castlemist::db::ClueRead::Ok) {
         out.textures.clear();
-        out.materials.clear();
         out.placements.clear();
         return;
+    }
+    for (const ModelMaterial& m : materials) {
+        castlemist::db::ModelMaterialClue& c = out.materials.emplace_back();
+        c.slot = m.slot;
+        c.material_file_id = m.shader_file_id;
+        c.texture_count = static_cast<uint32_t>(m.textures.size());
+        c.look = m.look();
+        c.file_count = static_cast<uint32_t>(
+            std::count_if(m.textures.begin(), m.textures.end(), [](const auto& t) { return t.file_id != 0; }));
+        if (m.settings_read) c.setting_count = static_cast<int32_t>(m.settings.size());
+        c.main_texture = m.main_texture();
+        c.data = pack_material(m);
     }
     // The parts are a second, separate read: a model whose textures read keeps them
     // whatever its other chunks hold, and then has no kind.
@@ -1188,6 +1628,8 @@ void read_index_clues(const std::string& type, const std::string& container, con
         ModelPrint shape;
         if (read_model_print(bytes, tpl, shape, index_clue_limits()) == GuessRead::Ok)
             out.shape = pack_model_print(shape);
+        castlemist::db::ModelFactsClue facts;
+        if (read_model_facts(bytes, tpl, facts, index_clue_limits()) == GuessRead::Ok) out.model = facts;
     }
 }
 

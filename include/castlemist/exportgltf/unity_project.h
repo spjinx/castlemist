@@ -193,6 +193,8 @@ void unity_add_missing_texture(UnityExportSummary& s, const std::string& what, s
 /// Adds the export's texture issues: "<material> - <role>" ("Model <id> - <role>"
 /// when the material has no name) with the reason in plain words.
 void unity_add_texture_issues(UnityExportSummary& s, const std::vector<TextureIssue>& issues);
+/// One more line for the message, under those before it. An empty one adds nothing.
+void unity_add_note(UnityExportSummary& s, const std::string& line);
 /// The commit's files into @p s (written, kept); a failed commit fails @p s.
 void unity_apply_commit(UnityExportSummary& s, const UnityCommit& c);
 

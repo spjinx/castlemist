@@ -13,8 +13,8 @@ namespace cmap = castlemist::cmap;
 
 namespace {
 
-constexpr cmap::TextNameField kFields[] = {{77, 44, "Trait"}, {64, 48, "Skill"}};
-constexpr cmap::TextNameField kMinorFields[] = {{77, 44, "Trait"}, {199, 44, "Gadget", true}, {293, 44, "Map marker", true}};
+constexpr cmap::TextNameField kFields[] = {{77, 44}, {64, 48}};
+constexpr cmap::TextNameField kMinorFields[] = {{77, 44}, {199, 44, true}, {293, 44, true}};
 constexpr cmap::TextNameAnchor kMinorAnchors[] = {{199, 1, 1, 7}, {199, 2, 2, 8}, {293, 3, 3, 0}, {293, 4, 4, 0}};
 constexpr cmap::TextNameAnchor kAnchors[] = {{77, 1001, 5, 11}, {77, 1002, 6, 12}, {77, 1003, 7, 13}, {64, 2001, 8, 1}, {64, 2002, 9, 2}};
 
@@ -140,6 +140,41 @@ CM_TEST(content_text_names, no_texts_no_names) {
     CHECK(scan.finish({}).empty());
 }
 
+CM_TEST(content_text_names, single_texts_by_number) {
+    int reads = 0;
+    cmap::TextSource s = source();
+    s.read = [&, good = s.read](uint32_t file) { ++reads; return good(file); };
+    cmap::GameTexts texts(s);
+    CHECK_EQ(texts.read(5).text, std::string("Dueling"));
+    CHECK_EQ(texts.read(6).text, std::string("Hard to Catch"));
+    CHECK_EQ(reads, 1);   // a file is read once
+    CHECK(texts.read(10).text.empty() && texts.read(10).locked);
+    for (const uint32_t none : {0u, 7u, 14u, 4000u}) CHECK(texts.read(none).text.empty() && !texts.read(none).locked);
+    CHECK(cmap::GameTexts({}).read(5).text.empty());
+}
+
+// Who asks all over the place says how many files stay read.
+CM_TEST(content_text_names, text_files_stay_read) {
+    const auto reads = [](size_t kept) {
+        int n = 0;
+        cmap::TextSource s = source();
+        s.read = [&, good = s.read](uint32_t file) { ++n; return good(file); };
+        cmap::GameTexts texts(s, kept);
+        for (int i = 0; i < 3; ++i) texts.read(5), texts.read(5 + s.manifest.per_file);
+        return n;
+    };
+    CHECK_EQ(reads(cmap::GameTexts::kKeepAll), 2);
+    CHECK_EQ(reads(1), 6);
+}
+
+CM_TEST(content_text_names, a_text_to_read_is_whole) {
+    const std::string longer(300, 'x');
+    CHECK_EQ(cmap::clean_game_text(longer), longer);
+    CHECK_EQ(cmap::clean_game_text("<c=@abilitytype>Signet.</c> Burn %str1%.<br>Then <c=@flavor>rest</c>."),
+             std::string("Signet. Burn …. Then rest."));
+    CHECK_EQ(cmap::clean_game_text("((1006287))"), std::string());
+}
+
 CM_TEST(content_text_names, cleans_the_marks_the_game_fills_in) {
     const std::pair<const char*, const char*> cases[] = {
         {"Dueling", "Dueling"},
@@ -161,6 +196,9 @@ CM_TEST(content_text_names, cleans_the_marks_the_game_fills_in) {
         {"<", "<"}, {"%", "%"}, {"[pl:\"", "[pl:\""},
     };
     for (const auto& [stored, shown] : cases) CHECK_EQ(cmap::clean_text_name(stored), std::string(shown));
+    // What the game writes for a text it does not have.
+    for (const char* none : {"((1203710))", "(())", "[[968934]]"}) CHECK(cmap::is_missing_text(none));
+    for (const char* text : {"", "((", "((1203710)", "((12 fish))", "(12)", "[Contested]"}) CHECK_FALSE(cmap::is_missing_text(text));
     CHECK_EQ(cmap::clean_text_name(std::string(121, 'a')), std::string());   // a sentence, not a name
 }
 

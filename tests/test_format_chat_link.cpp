@@ -210,3 +210,150 @@ CM_TEST(chatlink, report_mentions_the_type_and_the_primary_id) {
     CHECK(r.find("Skill") != std::string::npos);
     CHECK(r.find("42") != std::string::npos);
 }
+
+// ---- what the game's own readers do (docs/research/gw2-chat-links.md)
+
+CM_TEST(chatlink, a_text_link_holds_its_number_in_coded_units) {
+    // The wiki's list calls this one 10007: it counts from 256.
+    CHECK_EQ(encode_id(kTextLink, 9751), std::string("[&AxcnAAA=]"));
+    const Decoded d = decode("[&AxcnAAA=]");
+    CHECK(d.ok);
+    CHECK_EQ(d.type, std::string("NPC text"));
+    CHECK_EQ(d.primary_id, 9751u);
+    CHECK_EQ(decode("[&AyAnAAA=]").primary_id, 9760u);
+    // From 0x7f00 on it takes two units, then three.
+    constexpr uint32_t two = 0x7f00, three = two * two;
+    for (uint32_t id : {0u, 1u, two - 1, two, two + 1, 1234567u, three - 1, three, 0xFFFFFFFFu}) {
+        const Decoded big = decode(encode_id(kTextLink, id));
+        CHECK(big.ok && big.refused.empty());
+        CHECK_EQ(big.primary_id, id);
+        CHECK_EQ(big.raw.size(), size_t{id < two ? 5u : id < three ? 7u : 9u});
+    }
+    CHECK_EQ(link({0x03, 0x01, 0x81, 0x00, 0x01, 0x00, 0x00}), encode_id(kTextLink, two));
+}
+
+CM_TEST(chatlink, a_text_link_can_have_a_key_words_and_more_texts) {
+    const Decoded k = decode(link(text_payload(40000, ~uint64_t(0))));
+    CHECK(k.ok);
+    CHECK_EQ(k.primary_id, 40000u);
+    CHECK_EQ(k.texts.front().key, ~uint64_t(0));
+    CHECK_EQ(k.secret.size(), size_t{1});
+    CHECK_EQ(decode(link(text_payload(5, 7))).texts.front().key, uint64_t{7});   // a small key too
+
+    const auto units = [](std::vector<uint16_t> u) {
+        std::vector<uint8_t> p{0x03};
+        for (uint16_t v : u) p.push_back(uint8_t(v)), p.push_back(uint8_t(v >> 8));
+        return p;
+    };
+    // Text 0x234, then in its places: a number, words, and text 0x100; after it plain words.
+    const Decoded d = decode(link(units({0x334, 0x101, 0x105, 0x107, 'H', 'i', 1, 0x10d, 0x200, 1, 3, 'O', 'k', 1, 0})));
+    CHECK(d.ok);
+    CHECK_EQ(d.texts.size(), size_t{5});
+    if (d.texts.size() == 5) {
+        CHECK_EQ(d.texts[0].text, 0x234u);
+        CHECK_EQ(d.texts[1].number, uint64_t{5});
+        CHECK(d.texts[2].words == u"Hi");
+        CHECK(d.texts[3].text == 0x100u && d.texts[3].depth == 1);
+        CHECK(d.texts[4].words == u"Ok" && d.texts[4].depth == 0);
+    }
+    // Cut short, without its end, or with units that mean nothing.
+    const std::vector<std::vector<uint16_t>> bad{{0x334}, {}, {0}, {0x8101, 0}, {0x34, 0}, {0x334, 0x101, 0}, {0x334, 0x120, 0}, {0x334, 0, 0x334}, {3, 'a', 0}};
+    for (const auto& u : bad) CHECK_FALSE(decode(link(units(u))).ok);
+}
+
+CM_TEST(chatlink, an_item_link_has_up_to_five_keys) {
+    std::vector<uint8_t> p{0x02, 1, 100, 0, 0, 0x9f, 4, 0, 0, 0};
+    for (uint8_t i = 0; i < 5; ++i) p.insert(p.end(), 8, uint8_t(i + 1));
+    const Decoded d = decode(link(p));
+    CHECK(d.ok && d.refused.empty());
+    CHECK_EQ(int(d.item_keys), 0x1f);
+    CHECK_EQ(d.key_values.size(), size_t{5});
+    CHECK_EQ(d.key_values.back(), uint64_t{0x0505050505050505});
+    CHECK_EQ(without_keys(d), encode_item({100, 1, 4, 0, 0}));
+    // 0x10 is the name, 0x01 the second upgrade's name.
+    p = {0x02, 1, 100, 0, 0, 0x11};
+    p.insert(p.end(), 16, uint8_t{9});
+    CHECK_EQ(int(decode(link(p)).item_keys), 1 << int(ItemText::Name) | 1 << int(ItemText::Upgrade2));
+    p.push_back(0);
+    CHECK_FALSE(decode(link(p)).refused.empty());
+}
+
+CM_TEST(chatlink, ids_take_four_whole_bytes) {
+    for (uint8_t h : {kPointLink, kSkillLink, kTraitLink, kRecipeLink, kSkinLink, kOutfitLink, kAchievementLink}) {
+        CHECK_EQ(decode(link({h, 1, 2, 3, 4})).primary_id, 0x04030201u);
+        CHECK(decode(link({h, 1, 2, 3, 0})).refused.empty());
+        CHECK_FALSE(decode(link({h, 1, 2, 3})).refused.empty());         // it reads, but not in the game
+        CHECK_FALSE(decode(link({h, 1, 2, 3, 0, 0})).refused.empty());
+    }
+    const Decoded d = decode("[&DAYAAAAmAAAA]");
+    CHECK_EQ(d.primary_id, 6u);
+    CHECK_EQ(field(d, "Map id")->value, uint64_t{38});
+    CHECK_EQ(encode_objective(6, 38), std::string("[&DAYAAAAmAAAA]"));
+    CHECK_EQ(field(decode("[&Af////8=]"), "Total copper")->value, uint64_t{0xFFFFFFFF});
+    CHECK_EQ(encode_coin(10203), std::string("[&AdsnAAA=]"));
+}
+
+CM_TEST(chatlink, a_channel_a_match_and_a_player) {
+    const Decoded guild = decode(link({0x00, 0x11}));
+    CHECK(guild.ok && guild.refused.empty());
+    CHECK_EQ(guild.type, std::string("Chat channel"));
+    CHECK_FALSE(decode(link({0x00, 0x18})).refused.empty());
+    CHECK(encode_channel(0x18).empty());
+
+    std::vector<uint8_t> game(17, 0xAB);
+    game[0] = 0x05;
+    CHECK(decode(link(game)).ok);
+    CHECK_EQ(guid_text(decode(link(game)).game), std::string("ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB"));
+    game.pop_back();
+    CHECK_FALSE(decode(link(game)).ok);
+
+    const Decoded user = decode("[&CAECAwQFBgcICQoLDA0ODxBFAGEAcwB0AGUAcgAAAA==]");
+    CHECK(user.ok && user.refused.empty() && user.user.has_value());
+    if (user.user) CHECK(user.user->name == u"Easter");
+}
+
+CM_TEST(chatlink, a_build_reads_back_whole) {
+    BuildLink b;
+    b.profession = BuildLink::kRevenant;
+    b.specs = {{{3, {1, 2, 3}}, {15, {0, 3, 1}}, {63, {2, 2, 2}}}};
+    b.skills = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    for (uint8_t i = 0; i < 4; ++i) b.own[i] = static_cast<uint8_t>(i + 1);
+    for (size_t i = 0; i < 6; ++i) b.set_inactive(i, static_cast<uint16_t>(4000 + i));
+    b.weapons = {90, 265};
+    b.variants = {70000};
+    const Decoded d = decode(encode_build(b));
+    CHECK(d.ok && d.refused.empty());
+    CHECK(d.build == b);
+    CHECK_EQ(d.build->inactive(5), uint16_t{4005});
+    // Links from before June 2023 end after the pets and legends.
+    std::vector<uint8_t> raw = d.raw;
+    raw.resize(1 + 1 + 6 + 20 + 16);
+    const Decoded old = decode(wrap_link(raw));
+    CHECK(old.ok && old.refused.empty() && old.build->weapons.empty());
+    b.weapons.assign(9, 5);
+    CHECK(encode_build(b).empty());
+}
+
+CM_TEST(chatlink, templates_end_with_what_is_shown) {
+    // The wiki's travel template. Its last two bytes, 0x0FFF, say that all twelve are shown.
+    const std::string travel =
+        "[&EH4AHQAdAPMETQECAAEAAQABAAEAYQA/BrsBpwY5BYEASwBDANwBVQaYAHsBZACFALwChwHcAS4GPQY7BhgDPwaUBlgCmwYlARkAaQYuBl0G5gI/BkoFSgVtBhEDPwZjAmAF9wSaAXgBAQABAAEAjQEYAAEAAQABAP8P]";
+    const Decoded d = decode(travel);
+    CHECK(d.ok && d.refused.empty() && d.look.has_value());
+    if (!d.look) return;
+    CHECK_EQ(d.look->slots.size(), size_t{12});
+    CHECK_EQ(d.look->shown, uint16_t{0x0FFF});
+    CHECK_EQ(d.look->slots[0].skin, uint16_t{126});
+    CHECK(d.look->slots[0].dyes == (std::array<uint16_t, 4>{29, 29, 1267, 333}));
+    CHECK_EQ(encode_look(*d.look), travel);
+
+    LookLink w;
+    w.slots.resize(look_slots(kWardrobeLink).size());
+    w.slots[2] = {188, {2, 7, 1, 1}};
+    w.shown = 0x7ffb;
+    const Decoded back = decode(encode_look(w));
+    CHECK(back.look == w);
+    CHECK_EQ(back.raw.size(), size_t{1 + 15 * 2 + 8 * 8 + 2});   // dyes for eight of the fifteen
+    w.slots.pop_back();
+    CHECK(encode_look(w).empty());
+}

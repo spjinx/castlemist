@@ -354,6 +354,24 @@ CM_TEST(mft_list, select_base_id_finds_its_row) {
     CHECK(l.opened == std::vector<uint32_t>({32}));
 }
 
+// Entries without a file id are not in the list: its base ids have gaps.
+CM_TEST(mft_list, base_ids_with_gaps_find_their_own_rows) {
+    List l(6);
+    l.dat.mft_base_id_data_list = {{{11}, 1}, {{12}, 2}, {{15}, 5}, {{16}, 6}, {{19}, 90}};
+    mft::set_source(g_list, l.dat, false);
+    int row = 0;
+    for (uint32_t base : {1u, 2u, 5u, 6u, 90u}) {
+        CHECK(mft::select_base_id(g_list, base));
+        CHECK_EQ(l.selected(), row);
+        ++row;
+    }
+    for (uint32_t missing : {0u, 3u, 4u, 7u, 89u, 91u, UINT32_MAX}) CHECK_FALSE(mft::select_base_id(g_list, missing));
+    mft::set_filter(g_list, {3, 5, 90, 200});
+    CHECK_EQ(ListView_GetItemCount(g_list), 2);
+    CHECK(mft::select_base_id(g_list, 90));
+    CHECK_EQ(l.selected(), 1);
+}
+
 // navigate_to_file_id's order: the search refreshes the list WITHOUT selecting row 0, then the
 // entry's own row is opened -- one preview load. set_filter used to land on row 0 first, so the
 // target below it meant two loads (mft 11 for row 0, then 39), the first one wasted.

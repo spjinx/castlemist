@@ -6,7 +6,7 @@
 #include "castlemist/extract/model_types.h"
 #include "castlemist/extract/name_guess.h"
 #include "castlemist/format/content_map.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <limits>

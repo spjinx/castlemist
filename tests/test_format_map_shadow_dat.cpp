@@ -112,9 +112,9 @@ CM_TEST(map_shadow_dat, queensdale_depth_matches_the_proven_values) {
     const fmt::MapShadowImage im = fmt::decode_map_shadow(bytes.data(), bytes.size(), s);
     CHECK(im.ok());
     CHECK_NEAR(im.depth_min, 0.0671135f, 1e-6f);
-    // 22.7 % of the picture is code 65534 plus the flat 1.0 tiles; 4.5 % is code 65535.
+    // 34.4 % of the picture is flat 1.0 tiles and 4.5 % code 65535; code 65534 (22.7 %) is a depth.
     CHECK_NEAR(100.0 * im.counts[fmt::kShadowOutside] / im.depth.size(), 4.53, 0.01);
-    CHECK_NEAR(100.0 * im.counts[fmt::kShadowDepth] / im.depth.size(), 38.38, 0.01);
+    CHECK_NEAR(100.0 * im.counts[fmt::kShadowDepth] / im.depth.size(), 61.11, 0.01);
 
     // The same file through the entry extractor: a picture, with its map in the label.
     const uint32_t row = FIXTURE_ROW(dat, 192445, "mpsd");

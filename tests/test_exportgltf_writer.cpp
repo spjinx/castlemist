@@ -19,7 +19,7 @@
 #include "castlemist/exportgltf/world_lods.h"
 
 #include "castlemist/native/granny_anim.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -648,6 +648,25 @@ CM_TEST(exportgltf, tangents_are_unit_length_with_stored_handedness) {
     CHECK_FALSE(second.contains("TANGENT"));
 }
 
+// The game packs normals into bytes, so their length is a little off; glTF asks for length 1.
+CM_TEST(exportgltf, normals_are_unit_length) {
+    auto model = make_static_quad();
+    auto& v = model.meshes.front().vertices;
+    v[0].nx = 0; v[0].ny = 0; v[0].nz = 0.985f;
+    v[1].nx = 3; v[1].ny = -4; v[1].nz = 0;
+    v[2].nx = v[2].ny = v[2].nz = 0;
+    v[3].nx = NAN; v[3].ny = v[3].nz = 0;
+    std::vector<uint8_t> glb;
+    GltfExportOptions options;
+    options.glbBytes = &glb;
+    CHECK(export_model_gltf(model, "normals.glb", options).ok);
+    const auto parsed = parse_glb(glb);
+    const auto n = accessor_values(parsed, parsed.doc.at("meshes")[0].at("primitives")[0].at("attributes").at("NORMAL").get<int>());
+    const std::vector<double> want{0, 0, 1, 0.6, -0.8, 0, 0, 0, 1, 0, 0, 1};
+    CHECK_EQ(n.size(), want.size());
+    for (size_t i = 0; i < n.size() && i < want.size(); ++i) CHECK_NEAR(n[i], want[i], 1e-6);
+}
+
 CM_TEST(exportgltf, model_export_structure) {
     ModelPreview model = make_static_quad();
     fs::path dir = make_temp_dir("model");
@@ -743,6 +762,22 @@ CM_TEST(exportgltf, glowmask_is_the_emissive_map_tinted_by_the_glow) {
     CHECK_NEAR(f[1], 0.5, 1e-6);
     CHECK_NEAR(f[2], 0.0, 1e-6);
     CHECK(g.doc["meshes"][0]["primitives"][0]["attributes"].contains("TEXCOORD_2"));
+}
+
+// A hull the game never paints (AMAT 1465535, around some weapons) is clear in the file, not a solid shell.
+CM_TEST(exportgltf, a_material_that_paints_nothing_is_clear) {
+    ModelPreview model = make_effect_quad();
+    model.materials[0].isEffect = false;
+    const fs::path path = make_temp_dir("hull") / "hull.glb";
+    CHECK(export_model_gltf(model, path.string()).ok);
+    const json solid = parse_glb(read_bytes(path)).doc["materials"][0];
+    CHECK_EQ(solid.value("alphaMode", std::string("OPAQUE")), std::string("OPAQUE"));
+    model.materials[0].paintsNothing = true;
+    model.materials[0].tint[3] = 0.0f;   // as the model is read
+    CHECK(export_model_gltf(model, path.string()).ok);
+    const json clear = parse_glb(read_bytes(path)).doc["materials"][0];
+    CHECK_EQ(clear["alphaMode"].get<std::string>(), std::string("BLEND"));
+    CHECK_NEAR(clear["pbrMetallicRoughness"]["baseColorFactor"][3].get<double>(), 0.0, 1e-6);
 }
 
 // A multiply (AMAT 16091, the eyelashes: DST_COLOR, ZERO) leaves what is behind white as it is:
@@ -892,6 +927,14 @@ CM_TEST(exportgltf, animation_bakes_expected_endpoints) {
     CHECK(!values.empty());
     CHECK_NEAR(values[0], 1.0, 1e-3);                      // first keyframe's X
     CHECK_NEAR(values[values.size() - 3], 2.0, 1e-3);      // last keyframe's X
+
+    // The times say their first and last value: glTF asks for it, and strict readers refuse a file without.
+    const int inputAcc = anim["samplers"][static_cast<size_t>(translationSampler)]["input"].get<int>();
+    const std::vector<double> times = accessor_values(g, inputAcc);
+    const json& input = g.doc["accessors"][static_cast<size_t>(inputAcc)];
+    CHECK(!times.empty());
+    CHECK(input.contains("min") && input["min"].size() == 1 && input["min"][0].get<double>() == times.front());
+    CHECK(input.contains("max") && input["max"].size() == 1 && input["max"][0].get<double>() == times.back());
 }
 
 CM_TEST(exportgltf, root_rotation_and_scale_are_configurable) {

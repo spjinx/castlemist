@@ -79,6 +79,9 @@ venv/
 /api_keys.json
 /character_looks.json
 /dress_looks.json
+/closet.json
+/closet.broken-*.json
+/closet_pictures/
 *.user
 *.swp
 *.swo

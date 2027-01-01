@@ -57,9 +57,9 @@ The type table gives no appearance offset. The content map follows +136
 when listed in `localOffsets`, checking that the token fits inside the skin.
 Only records without that relocation use the old +208+v calculation.
 Cache magic `GCAN` forced a rebuild of `GC9N` maps with missing tokens;
-`GCIN` (now) holds the armor sets' facts, the back items' own dyes and models by race
+`GCKN` (now) holds the armor sets' facts, the back items' own dyes and models by race
 and sex, and each skin's type, armor slot or weapon type, and weight (`cmap::skin_facts`),
-and outfits (`cmap::outfits`), all below. Older caches (`GCBN` to `GCHN`) are rebuilt. The layout,
+and outfits (`cmap::outfits`), all below. Older caches (`GCBN` to `GCIN`) are rebuilt. The layout,
 and how to add a section, is written above `kCacheMagic` in `src/format/content_map.cpp`.
 
 Weapon types: 0 sword, 1 hammer, 2 longbow, 3 short bow, 4 axe, 5 dagger,
@@ -209,7 +209,7 @@ Blender's rest bones have none, and a vertex shared with a body bone went wrong 
 
 **Where a back item goes (measured 2026-12-29, all 450 back skins that load, on five bodies: Asura, Charr,
 Human and Norn male, Sylvari female; the same skins fall out on each).** `castlemist::back_place()`
-(`include/castlemist/extract/back_item.h`) is the one rule, for the Ripper and the game view:
+(`include/castlemist/extract/back_item.h`) is the one rule, for the Ripper and the game view. The bones say:
 
 | the item's rig | goes | skins |
 | --- | --- | --- |
@@ -230,7 +230,10 @@ Human and Norn male, Sylvari female; the same skins fall out on each).** `castle
   so for them the rule is only carried over. No picture either for 2342, 6561, 7004, 7743 and 8319.
 - Why a pack with straps is not a stow item: the Cuddly Cat (11428) has both a stow point and the cape bone. On the
   body its straps go round the shoulders of an Asura; on the holster they float in front of him.
-- Not settled: 8431, 7288 (a weapon's points) and 11297 (made on a body, no cape bone) have no name or picture.
+- Settled 2026-12-30 in the program ([gw2-engine-body-and-gear.md](gw2-engine-body-and-gear.md)): the skin says it itself. Value 2 in the
+  first byte of its block means on the body's bones (84 of 458 skins); all others hang on the holster. 8431, 7288 and
+  11297 do not have it, so the game hangs them. Castlemist reads it now (`cmap::back_on_body()`); the table above is only for a
+  model whose skin is not known.
 - **Pose.** 142 of the 357 skins with a stow point carry a `Stowed...` clip, the same on every body. The item is
   worn in it: folded wings, a pet that clings. One rule picks the clip for the Ripper and the game view
   (`back_worn_clip()` in `extract/back_item.h`): the last two digits of a clip's name are its part, `04` the way in,
@@ -241,15 +244,31 @@ Human and Norn male, Sylvari female; the same skins fall out on each).** `castle
     Sylvari female and an Asura male: 104 and 105 change, 41 and 43 of them by more than 5 units (median), up to 62.
     Each vertex is within 0.012 units of the pose worked out apart from the assembly. Skins without the clip, the
     body and the bone weights do not change.
-  - Items worn on the body are not posed, in either view: capes, and 7288, 11428, 12625, 13090, 13548, 14046.
-    12625 (Flowing Silk) sticks straight out for that reason; in the game its silk hangs.
-  - A piece exported alone, and "Open model", stay as the file has them.
+  - Items worn on the body are posed too, in both views. A clip moves six of them: 7288, 11428, 12625, 13090, 13548
+    and 14046. In all six it moves only the item's own bones: tracks for bones with a body name are there (1 to 56 of
+    them), but none turns, shifts or sizes its bone. So the pose does not fight the body's. Posed, the silk of 12625
+    falls to both sides and the tail of 13090 curls, as in the wiki's pictures; before, 12625 stuck straight out
+    behind. 13548 has no picture: its cape was in four strips side by side and is one now.
+    In the game view such an item is posed by its own bones first, then moves with the body's (`Draw::ownSlots`),
+    after its back holster is put on the body's as the Ripper does it: the file of 12625 has its body lying down.
+    Its pose also sizes its bones unevenly, so the Ripper takes that size out of the bones, as for wings. 7288 has no name and no picture: its clip closes its blades, but where it belongs is open.
+  - "Export pieces..." and "Open model" stay as the file has them. "Export character..." without "Combine into one
+    file" does not: it writes one file per piece, but of the worn character, so its back item is posed.
   - 8930 (Citadel Assault Pack) is folded in its loop, but the wiki's picture has it spread, as in its `04` clip.
-  - Not done: a stowed clip can also hide meshes (glider wings, jets) by their visibility bone. No view hides them, so
-    9617 has a second pair of wings and 8038 has its jets.
   - The game view played the pose for 65 of the 142 until 2026-12-29: it looked for a capital S, did not read clips
     kept in another file (2328, 2330 to 2335, 2337), and took the first model listed, not the one tagged for
     the race (133 of 450 skins on a Charr female).
+- **Hidden parts.** The worn clip also hides meshes, by the visibility bone they name (glider wings, the fire of jets,
+  a second pair of wings). `back_part_shown()` in `extract/back_item.h` reads its keys at the pose's moment, with the
+  reading the model view uses (`extract/clip_visibility.h`). 50 of the 450 skins on a
+  Sylvari female and a Human male, 49 on an Asura male, lose meshes: 1 to 69 of theirs, never all. Checked over all
+  450 on those three bodies: every other mesh, its weights and the body are bit for bit as before. The bones only a
+  hidden mesh hung from stay, unweighted, at the size they have in the file.
+  - They are left out of the assembled character and not drawn in the game view. `AssemblyOptions::back_parts` keeps
+    the ones the user ticked on the Ripper's View page, by bone: the meshes of one bone always go together.
+  - Later in its loop a clip can show a part it hides at the start: 9671 (7 meshes), and 12692, whose naga comes out
+    of the stone during its 33 seconds. The start counts, as for the pose, also while the game view plays.
+  - Small cubes on 11428 and 13090 stay: no clip hides them.
 
 ## 2. The Composite file (`cmpc` / chunk `comp`, PackCompositeV20)
 
@@ -300,6 +319,9 @@ channel (0 = channel unused), `maskCut` an extra cut mask, `textureNormal` the
 normal map (3DCX), `hideFlags` which body regions the piece hides (used by
 assembly later), `type` the piece kind (8 boots, 9 coat, 10 gloves, 11 helm,
 12 leggings, 13 aquatic helm, 14 shoulders), `blitRectIndex` the BlitRectSet.
+Type 13 is more than the aquatic helm: masks, glasses and crowns of the helm slot have
+it too, and keep the hair. `flags` value 2 makes channel 1 take the skin colour, with no
+dye button (484 skins, nearly all on Sylvari, 2026-12-30, [gw2-engine-body-and-gear.md](gw2-engine-body-and-gear.md)).
 
 Example, Warden Coat for SylvariFemale: mesh 40405, base 151455 (512x256),
 masks 151449/151451/151453/-, normal 151457.
@@ -308,7 +330,8 @@ masks 151449/151451/151453/-, normal 151457.
 slots, 11 to 14 the skin of chest, feet, hands and legs, 16 the ears and beard,
 17 the beard. A skin bit in `skinFlags` means that skin is **seen** on the piece.
 The character's own skin goes there, and the piece paints on it only through
-`maskCut`. Its texture has a pink stand-in skin in that place, which showed as
+its masks: `maskCut` untinted, and (read in the program 2026-12-30, [gw2-engine-body-and-gear.md](gw2-engine-body-and-gear.md))
+its four dye masks as well. Before, this note said `maskCut` alone. Its texture has a pink stand-in skin in that place, which showed as
 pink arms on outfits 8 and 9. A skin bit only in `hideFlags` is covered: the
 piece's own paint goes there.
 
@@ -409,13 +432,16 @@ race skeleton's holster/hand points by name:
 | Weapon joint | Race skeleton joint |
 |---|---|
 | `actionpoint:RGripHand` | `actionpoint:RightHand` |
-| `actionpoint:LGripHand` | `actionpoint:LeftHand` |
+| `actionpoint:RGripHand`, in the off hand too | `actionpoint:LeftHand` |
+| `actionpoint:ShieldGrip` / `CStowBack` | `actionpoint:Shield` / `CHolsterBack` |
 | `actionpoint:RStowBack` / `LStowBack` | `actionpoint:RHolsterBack` / `LHolsterBack` |
 | `actionpoint:RStowHip` / `LStowHip` | `actionpoint:RHolsterHip` / `LHolsterHip` |
 
 Joint matrices are row-vector (`p' = p * M`) with `invWorld` = model -> bone,
 so a weapon vertex moves into the body by
 `p * invWorld_weapon(point) * inverse(invWorld_body(point))`.
+Worn armor can move the holster points outward first (`boneOffsetData` in the armor's
+model, [gw2-engine-body-and-gear.md](gw2-engine-body-and-gear.md), section 5); Castlemist does it too.
 Self-rigged back items (Mawdrey) hang from the shared root with their own
 bones and an `actionpoint:CStowBack`, which goes on the race skeleton's
 `actionpoint:CHolsterBack`.
@@ -571,7 +597,9 @@ full brightness.
 
 **Eyes.** A sylvari face's `maskCut` is a white disc exactly on the iris (face
 6: texels 156-183 x 98-125, the red iris of the face texture) -- the eye colour
-mask. Other races' cut masks also cover lips and eyeballs: not used for eyes.
+mask. Other races' cut masks also cover lips and eyeballs: not used for eyes. In the game the
+cut mask puts the untinted texture back on every race, and the shader colours the iris after that
+(2026-12-30, [gw2-engine-body-and-gear.md](gw2-engine-body-and-gear.md)).
 
 **Physique and face presets.** `bodyBoneScales` (offset 36; sylvari female 6
 = the character creator's physiques, in its order) and `faceBoneScales`
@@ -644,6 +672,10 @@ the authored shape when cloth simulation is absent, so jaw and chin shape
 keys may leave the long beard behind. Check `santafb` with open-jaw visemes in
 VRChat before considering transfer of jaw weights from the face.
 
+What every bit hides, and the order in which pieces hide each other, is in
+[gw2-engine-riding-and-gear](gw2-engine-riding-and-gear.md) (2026-12-30). A bare part goes by its
+bit alone, never because a piece is worn in its place.
+
 A visible armor piece with `hideFlags` bit 17 hides the beard in ordinary
 combined assembly. VRChat and Blender body profiles keep the body and beard
 under armor. Beard geometry in the VRChat `Body` renderer shares the skin
@@ -665,10 +697,11 @@ an in-game comparison.
 The Composite preview lists the named eye, hair, skin and pattern palettes,
 bone scale file names, and each `animOverrides` role and file ID. The
 `composite-types` CLI inspector also lists the raw morph weights, FileData
-`flags` and `animRoleOverride` tokens. For example, the HumanMale `bladehib`
+`flags` and `animRoleOverride` tokens. What the client does with the role is known since 2026-12-30:
+[gw2-engine-riding-and-gear](gw2-engine-riding-and-gear.md), section 10. For example, the HumanMale `bladehib`
 entry has flags 4 and role `raidh`, which maps to animation-only MODL 1674569
-for HumanMale and 1674924 for NornMale. The flags and the role's selection and
-precedence rules are still unverified. Assembly loads clips from the existing
+for HumanMale and 1674924 for NornMale. The flags are
+still unverified. Assembly loads clips from the existing
 race skeleton selection.
 
 **Undergarments.** What a character wears where no armor covers it is armor
@@ -687,3 +720,19 @@ texture -- the dye math. Body and face entries carry no dye masks. Hair
 entries carry 1-2 dye masks: channel 1 = hair colour, channel 2 = a second
 channel; texels no mask covers (scalp, sylvari vine stems) take the skin
 colour.
+
+**NPC looks (measured 2026-12-30, all 9,612 NPCs with a player's body).** A
+race's `variants` are the looks its NPCs wear.
+
+- `boneScaleIndex` is an index into the root's shared `boneScales` (291 presets),
+  not into the race's `bodyBoneScales`: the looks use all 291 and none above 290.
+  0xFFFFFFFF is none. Some of the shared presets equal a body type of the race.
+- 32,458 of the 43,599 armor pieces have the token of a wardrobe skin. 868 are
+  only in an outfit, and 10,273 are of NPCs alone (621 tokens, a third of the uses
+  with the mesh of a player's piece). 172 NPCs wear a whole outfit.
+- 68% of the colors are a player's dye to the byte, in the piece's own material.
+- Weapon slot 192 is the water weapon: all 2,554 with a known skin are spears,
+  harpoon guns or tridents.
+- Open: `skinIndex` looks like the skin pattern (its color is neutral almost only
+  at 0, and human and norn stay inside their lists), but charr go to 30 with 17
+  patterns and asura to 20 with 8.

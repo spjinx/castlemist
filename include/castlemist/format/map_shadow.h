@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -59,7 +60,7 @@ MapShadow read_map_shadow(const uint8_t* data, size_t size);
 /// @brief What a pixel of the decoded picture is.
 enum MapShadowPixel : uint8_t {
     kShadowDepth = 0,     ///< a depth from the sun: something here casts a shadow
-    kShadowOpen = 1,      ///< nothing casts a shadow here (code 65534, or a flat tile of 1.0)
+    kShadowOpen = 1,      ///< nothing casts a shadow here: a depth of 1.0
     kShadowOutside = 2,   ///< outside the baked area (code 65535)
     kShadowNoData = 3,    ///< a flat tile of exactly 0.0: no depth was stored (UNPROVEN)
 };
@@ -83,6 +84,21 @@ struct MapShadowImage {
 ///        tile that is damaged, or stored in a way this reader does not know, sets
 ///        MapShadowImage::error and names the tile.
 MapShadowImage decode_map_shadow(const uint8_t* data, size_t size, const MapShadow& shadow, int step = 1);
+
+/// @brief Every pixel's depth as the game's shadows use it, in 16 bits: 0 at the sun's end of the box, 65535 at
+///        the far end, which is also what a pixel without anything holds.
+struct MapShadowDepths {
+    uint32_t width = 0, height = 0;
+    std::vector<uint16_t> depth;   ///< width * height, top row first
+    std::string error;             ///< why the tiles did not decode; empty when they did
+
+    bool ok() const { return error.empty(); }
+};
+
+/// @brief Decode every tile of @p shadow (as read from the same @p data) for drawing shadows. A flat tile of 0.0 stays
+///        0, as in the client. Never throws. @p stop, when given, is asked now and then; true gives up.
+MapShadowDepths decode_map_shadow_depths(const uint8_t* data, size_t size, const MapShadow& shadow,
+                                         const std::function<bool()>& stop = {});
 
 /// @brief The smallest step at which the picture has at most @p max_pixels pixels.
 int map_shadow_step(const MapShadow& shadow, size_t max_pixels);

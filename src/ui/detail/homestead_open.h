@@ -9,6 +9,7 @@
 /// Every function here runs on the UI thread.
 #pragma once
 
+#include "castlemist/armor/stand_figure.h"
 #include "castlemist/world/homestead_lookup.h"
 
 #include <windows.h>
@@ -21,9 +22,20 @@
 
 namespace castlemist::ui {
 
+/// @brief What each of HomesteadPlan::stands holds, by the same index, found and ready to build.
+using HomesteadStandLooks = std::vector<castlemist::armor::StandLook>;
+/// @brief Finds them. Needs the content map in memory, as resolve_homestead; null when the layout has none.
+std::shared_ptr<const HomesteadStandLooks> find_stand_looks(Gw2Dat& dat, const castlemist::world::HomesteadPlan& plan);
+
+/// @brief What a stand holds, in lines for a person: skins, dyes, pose, and what is not as in the game.
+std::string stand_text(const castlemist::armor::StandLook& look);
+/// @brief The same for a decoration whose payload is no figure or weapon on show: a sign's words, or why it is empty.
+std::string payload_text(const castlemist::world::HomesteadProp& prop);
+
 /// @brief What a Map window about to open starts with.
 struct HomesteadForWindow {
     std::shared_ptr<const castlemist::world::HomesteadPlan> plan;   ///< null: the map without a layout
+    std::shared_ptr<const HomesteadStandLooks> stands;              ///< null: none
     uint32_t mapFileId = 0;
     uint64_t archive = 0;      ///< archive_generation() when it was read
     std::wstring note;         ///< said before the count: why this map
@@ -42,6 +54,8 @@ void ask_homestead_layout(HWND owner);
 /// @brief Reads the layout at @p path and shows it in the Map Window, or says why not. Returns at
 ///        once. A second call replaces the first.
 void open_homestead_layout(const std::wstring& path);
+/// @brief The same for the layout opened last, from the archive that is open now. False without one.
+bool open_homestead_again();
 /// @brief The Map Window's map again without its layout, the camera where it is.
 void remove_homestead_layout();
 

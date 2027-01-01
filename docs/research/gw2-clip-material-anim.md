@@ -159,8 +159,9 @@ clip offset (the scroll wrapped, the clip offset not).
 - The VRChat exporter (`vrchat_export.cpp` `const_anims_json` / `uv_anims_json`)
   samples the tracks over the whole clip without the last-knot clamp, so its
   keys past a track's end are extrapolated where the views hold.
-- The map scene path (`scene.cpp`, WorldView animated props) does not evaluate
-  clip material state: a placed hall still draws as rubble there.
+- WorldView evaluates it for decorations, for models a map state can switch, for the rest clip of map props
+  (`world_rest.h`; in Materials only a diffuse picture that slides) and, since 2026-12-31, for the clip a prop names itself
+  (29,452 placements).
 - Game 1:1 does not apply the static `texTransforms` scroll, and its engine
   uniforms give identity only to `TexTransform0..4` (`kEngineUniforms`): a
   clip offset on UV5..7 is written, but an undriven `TexTransform5..7` is not.

@@ -281,10 +281,10 @@ std::vector<OverviewSection> composite_race_overview(const CompositeDoc& doc, in
     if (r.base_head_token) fact("Base head", token_cell(doc, race, r.base_head_token));
     fact("Type", text_cell(std::to_string(r.type)));
     fact("Flags", text_cell(hex(r.flags)));
-    if (!r.eye_color_palette.empty()) fact("Eye colours", text_cell(r.eye_color_palette));
-    if (!r.hair_color_palette.empty()) fact("Hair colours", text_cell(r.hair_color_palette));
-    if (!r.skin_color_palette.empty()) fact("Skin colours", text_cell(r.skin_color_palette));
-    if (!r.skin_pattern_palette.empty()) fact("Pattern colours", text_cell(r.skin_pattern_palette));
+    if (!r.eye_color_palette.empty()) fact("Eye colors", text_cell(r.eye_color_palette));
+    if (!r.hair_color_palette.empty()) fact("Hair colors", text_cell(r.hair_color_palette));
+    if (!r.skin_color_palette.empty()) fact("Skin colors", text_cell(r.skin_color_palette));
+    if (!r.skin_pattern_palette.empty()) fact("Pattern colors", text_cell(r.skin_pattern_palette));
     std::string physiques = composite_count_label(r.body_bone_scales.size());
     if (!r.body_bone_scale_files.empty()) {
         physiques += ":";
@@ -400,17 +400,18 @@ std::vector<VariantRow> composite_variant_rows(const CompositeDoc& doc, int race
         row.variant = static_cast<int>(i);
         row.name = composite_token_name(v.token);
         row.components = composite_count_label(v.components.size());
-        // The preset index names one of the physiques of the race whose parts the look
-        // wears; the race's own file names when it has them.
-        const cmp::CompositeRace& owner = [&]() -> const cmp::CompositeRace& {
-            const int ref = doc.variant_race[static_cast<size_t>(race)];
-            return r.body_bone_scale_files.empty() && ref >= 0 ? doc.comp->races[static_cast<size_t>(ref)] : r;
-        }();
-        row.preset = v.bone_scale_index < owner.body_bone_scale_files.size()
-                         ? owner.body_bone_scale_files[v.bone_scale_index]
-                         : v.bone_scale_index == 0xFFFFFFFFu ? std::string("no build")
-                                                             : "build #" + std::to_string(v.bone_scale_index);
-        row.skin = "style " + std::to_string(v.skin_style) + kSep + "colour " + std::to_string(v.skin_index);
+        // Into the presets all races share. The name is that of the same body type in the race
+        // whose parts the look wears: its own, else the one an NPC race refers to.
+        const int ref = doc.variant_race[static_cast<size_t>(race)];
+        const cmp::CompositeRace& owner = r.body_bone_scale_files.empty() && ref >= 0 ? doc.comp->races[static_cast<size_t>(ref)] : r;
+        const auto& own = owner.body_bone_scales;
+        const size_t at = v.bone_scale_index < doc.comp->bone_scales.size()
+                              ? static_cast<size_t>(std::find(own.begin(), own.end(), doc.comp->bone_scales[v.bone_scale_index]) - own.begin())
+                              : own.size();
+        row.preset = at < std::min(own.size(), owner.body_bone_scale_files.size()) ? owner.body_bone_scale_files[at]
+                     : v.bone_scale_index == 0xFFFFFFFFu ? std::string("no build")
+                                                         : "build #" + std::to_string(v.bone_scale_index);
+        row.skin = "style " + std::to_string(v.skin_style) + kSep + "color " + std::to_string(v.skin_index);
         for (size_t k = 0; k < v.components.size(); ++k)
             row.names += (k ? ", " : "") + composite_token_name(v.components[k].token);
         if (!f.empty() && lower(row.name).find(f) == std::string::npos && lower(row.names).find(f) == std::string::npos) continue;
@@ -428,8 +429,8 @@ OverviewSection composite_variant_detail(const CompositeDoc& doc, int race, int 
     const cmp::CompositeVariant& v = r.variants[static_cast<size_t>(variant)];
     s.title = composite_token_name(v.token);
     s.count = composite_count_label(v.components.size());
-    s.columns = {"component", "slot", "colour 1", "colour 2", "colour 3", "colour 4"};
-    s.note = "Colours as stored: brightness, contrast, hue, saturation, lightness. How the game turns them into "
+    s.columns = {"component", "slot", "color 1", "color 2", "color 3", "color 4"};
+    s.note = "Colors as stored: brightness, contrast, hue, saturation, lightness. How the game turns them into "
              "RGB is not decoded (UNPROVEN).";
     for (const cmp::VariantComponent& c : v.components) {
         const auto [owner, part] = component_part(doc, race, c.token);

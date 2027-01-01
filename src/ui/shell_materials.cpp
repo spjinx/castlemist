@@ -111,7 +111,7 @@ void fill_slots(shell::MaterialsView& v, int& budget) {
         shell::MatSlot s;
         s.index = g.index;
         std::string label = me::material_label(g.index);
-        label += g.ok ? "  (AMAT " + std::to_string(g.amatFile) + ")" : "  (no game shader)";
+        label += g.ok ? "  (shader " + std::to_string(g.amatFile) + ")" : "  (no game shader)";
         s.label = utf8_to_wide(label);
         s.ok = g.ok;
         s.selected = g.index == g_mv.selected;
@@ -124,16 +124,16 @@ void fill_slots(shell::MaterialsView& v, int& budget) {
 
 // draw_shader_combo
 void fill_shaders(shell::MaterialsView& v, const GameMaterial& g) {
-    v.shader = utf8_to_wide("GW2 / AMAT " + std::to_string(g.amatFile) + (g.blendedEffect ? "  (blended)" : ""));
+    v.shader = utf8_to_wide("Shader " + std::to_string(g.amatFile) + (g.blendedEffect ? "  (blended)" : ""));
     v.shaders.push_back({0, L"Effect", 0, false, false});
     v.shaders.push_back({1, L"Default effect", 0, !g.blendedEffect, true});
     v.shaders.push_back({2, L"Blended effect", 0, g.blendedEffect, g.hasBlendedEffect});
-    v.shaders.push_back({0, L"AMATs seen this session", 0, false, false});
+    v.shaders.push_back({0, L"Shaders seen this session", 0, false, false});
     std::vector<uint32_t> amats;
     for (const auto& l : me::session().library)
         if (l.amat && std::find(amats.begin(), amats.end(), l.amat) == amats.end()) amats.push_back(l.amat);
     std::sort(amats.begin(), amats.end());
-    for (uint32_t a : amats) v.shaders.push_back({3, L"GW2 / AMAT " + std::to_wstring(a), a, a == g.amatFile, true});
+    for (uint32_t a : amats) v.shaders.push_back({3, L"Shader " + std::to_wstring(a), a, a == g.amatFile, true});
 }
 
 // draw_textures
@@ -156,7 +156,7 @@ void fill_textures(shell::MaterialsView& v, const GameMaterial& g, const me::ex:
             t.detail = text("composited armor atlas   %dx%d", tex->width, tex->height);
         } else {
             t.kind = 2;
-            t.detail = L"missing: reads grey";
+            t.detail = L"missing: reads gray";
         }
         t.edited = e && e->textures.count(smp.slot);
         t.targeted = g_mv.target == Target::TextureSlot && g_mv.targetIndex == g.index && g_mv.targetSlot == smp.slot;
@@ -181,8 +181,8 @@ void fill_properties(shell::MaterialsView& v, const GameMaterial& g, const me::e
 
 // draw_engine_inputs
 void fill_engine_inputs(shell::MaterialsView& v, const GameMaterial& g) {
-    static const char* const kNames[] = {"", "Light buffer / other (grey)", "Environment cube (grey)",
-                                         "Shadow map (white)", "Scene depth (far)"};
+    static const char* const kNames[] = {"", "Light buffer / other (gray)", "Environment cube (gray)",
+                                         "Shadow map (white)", "Scene depth"};
     for (const GameSamplerCPU& smp : g.samplers)
         if (smp.role.empty() && smp.global > 0 && smp.global < 5) v.engine_inputs.push_back(text("Slot %d   %s", smp.slot, kNames[smp.global]));
 }
@@ -194,6 +194,8 @@ void fill_inspector(shell::MaterialsView& v, int& budget) {
     const me::ex::MaterialEdit* e = me::edit_of(g->index);
     v.inspector = true;
     v.selected = g->index;
+    v.shader_file = g->amatFile;
+    v.model_file = me::session().model;
     v.title = utf8_to_wide(me::material_label(g->index) + "  (Material)");
     v.preview = image(me::material_thumbnail(g->index, budget));
     fill_shaders(v, *g);
@@ -221,7 +223,7 @@ void fill_material_cells(shell::MaterialsView& v, int& budget) {
         shell::MatCell c;
         c.id = static_cast<int>(i);
         c.label = utf8_to_wide(name);
-        c.tip = text("%s   model %u, material #%u   AMAT %u   Double-click: use for the %s slot. Drag: onto any slot.",
+        c.tip = text("%s   model %u, material #%u   shader %u   Double-click: use for the %s slot. Drag: onto any slot.",
                      name.c_str(), l.model, l.index, l.amat, g_mv.target == Target::Element ? "picked" : "selected");
         c.picked = g_mv.pickedEntry == static_cast<int>(i);
         // Cells scrolled out of view cost no preview render.
@@ -498,8 +500,8 @@ const std::vector<MaterialsControl>& materials_controls() {
         {"##shader", "Shader list", "mt-shader"},
         {"Default effect", "Shader list item", "mt-shader-item"},
         {"Blended effect", "Shader list item", "mt-shader-item"},
-        {"##amat", "AMAT file id box", "mt-amat"},
-        {"Use", "uses the AMAT typed", "mt-amat-use"},
+        {"##amat", "shader file id box", "mt-amat"},
+        {"Use", "uses the shader typed", "mt-amat-use"},
         {"Revert shader", "inspector button", "mt-revert-shader"},
         {"Reset material", "inspector button", "mt-reset-material"},
         // draw_textures
@@ -510,9 +512,9 @@ const std::vector<MaterialsControl>& materials_controls() {
         // draw_properties
         {"Properties", "section header", "mt-properties-head"},
         {"props", "the constants table", "mt-properties"},
-        {"##v", "a constant: four numbers to scrub, or a colour", "mt-value"},
+        {"##v", "a constant: four numbers to scrub, or a color", "mt-value"},
         {"ctx", "a constant's context menu", "mt-value-menu"},
-        {"Show as colour", "context menu item", "mt-show-colour"},
+        {"Show as color", "context menu item", "mt-show-colour"},
         {"Show as numbers", "context menu item", "mt-show-numbers"},
         // draw_engine_inputs
         {"Engine inputs", "section header", "mt-engine-head"},

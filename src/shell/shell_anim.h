@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "shell.h"  // generated from ui/shell.slint (AnimView and its structs)
+#include "shell_anim_skill_bar.h"
+#include "shell_ticker.h"
 
 #include "castlemist/ui/shell_anim.h"
 
@@ -26,6 +28,7 @@ namespace castlemist::shell {
 
 namespace cm = castlemist::ui::shell;
 class App;
+class MovePanel;
 
 class AnimViewer {
 public:
@@ -50,7 +53,8 @@ public:
     void toggle_node(int row);
     void set_graph_mode(int mode);
     void set_graph_filter(const std::string& text);
-    /// An animation file's side: its clips as a list (0) or as the proposed blend tree (1).
+    /// An animation file's side: its clips as a list (0) or as the proposed blend tree (1). A
+    /// model's also has the Move panel (2, shell_move.h).
     void set_clip_mode(int mode);
     void pick_host(uint32_t fileId, bool remember);
     void set_stance(char stance);
@@ -72,6 +76,11 @@ public:
     const cm::AnimState* state() const;
     /// Nothing is loading and the worker has nothing in hand.
     bool settled() const;
+    /// @name An animation file's own list
+    /// @{
+    int file_clip() const;          ///< the clip that plays, a place in its AnimFileView::clips; -1 = none
+    void play_file_clip(int clip);
+    /// @}
     const std::vector<cm::AnimClipRow>& clip_rows() const { return clip_rows_; }
     const std::vector<cm::AnimGraphRow>& graph_rows() const { return graph_rows_; }
     const cm::AnimTimeline& timeline() const { return timeline_; }
@@ -80,8 +89,11 @@ public:
     std::string self_host_label() const;
     float duration() const { return duration_; }
     float time() const { return clock_.time; }
+    bool playing() const { return clock_.playing; }
+    SkillBar& skill_bar() { return *skill_; }
     /// The anic entry of the open index, 0 when there is none.
     uint32_t graph_base();
+    MovePanel& move() { return *move_; }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -90,6 +102,7 @@ private:
     void ensure_session(const std::string& dat_path);
     void close();
     void open_model_clips();
+    void open_move();             ///< the Move panel for the model on show, when it is the side's choice
     void close_model_clips();
     void play_model_clip(int clip);
     void sync();
@@ -142,6 +155,9 @@ private:
     cm::AnimState model_state_;
     const void* model_seen_ = nullptr;   ///< the ModelPreview the list was made from
     size_t model_clips_seen_ = 0;
+    uint32_t model_base_ = 0;            ///< its entry
+    std::unique_ptr<MovePanel> move_;
+    bool move_on_ = false;               ///< the side shows the Move panel
 
     // The graph.
     std::vector<cm::AnimGraphRow> graph_rows_;
@@ -175,7 +191,11 @@ private:
     float speed_ = 1.0f;
     bool loop_ = true;
     bool scrubbing_ = false;
-    slint::Timer clock_timer_;
+    std::unique_ptr<SkillBar> skill_;  ///< the clip as a skill at its real speed
+    bool skill_on() const { return skill_ && skill_->play().on(); }
+    void skill_changed(double seconds);
+    void show_pose();                  ///< the model at the playhead
+    ShellTicker clock_timer_{[this] { tick(); }};
     Clock::time_point last_tick_;
 
     // The model choice.

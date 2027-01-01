@@ -4,9 +4,14 @@
 
 #include "test_framework.h"
 
+#include "aim_rig_fixture.h"
+
+#include "castlemist/render/aim_view.h"
+#include "castlemist/render/ground_view.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/render/model_view.h"
 #include "castlemist/render/photo.h"
+#include "castlemist/render/soft_light.h"
 
 #include <windows.h>
 
@@ -17,6 +22,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace r = castlemist::render;
@@ -295,4 +301,469 @@ CM_TEST(photo, looks_like_the_view_and_leaves_it_alone) {
             }
     std::printf("  %d values off, by %d at most\n", off, worst);
     CHECK(worst <= 1);
+}
+
+// What the user set on the model goes over to a second view with the same model, and the first
+// view does not change.
+CM_TEST(photo, a_second_view_shows_the_model_as_the_first_does) {
+    PhotoView v;
+    if (!v.ok) SKIP_NO_DEVICE("no D3D11 device");
+    r::set_gizmo_mode(r::GizmoMode::None);
+    const ModelPreview model = made_up_model();
+    const r::PhotoPixels plain = take(200, 150, true, 1);
+
+    r::set_part_shown(1, false);
+    const float at[3] = {0.1f, 0, 0}, turned[3] = {0, 0, 20}, scale[3] = {1, 0.5f, 1};
+    r::set_object_transform(at, turned, scale);
+    std::vector<GVertex> moved = model.meshes[0].vertices;
+    for (GVertex& p : moved) p.px -= 0.3f;
+    CHECK_EQ(r::model_edits().vertices, 0u);
+    CHECK(r::update_vertices(0, moved.data(), moved.size()));
+    CHECK_EQ(r::model_edits().vertices, 1u);
+    CHECK_EQ(r::model_vertices()[0].px, moved[0].px);
+    const r::ModelLook look = r::model_look();
+    CHECK(look.parts.size() == 4 && look.parts[1].picked && !look.parts[1].shown && !look.parts[0].picked);
+    const std::vector<GVertex> vertices = r::model_vertices();
+    const r::PhotoPixels wanted = take(200, 150, true, 1);
+    CHECK(wanted.rgba != plain.rgba);
+
+    r::View* second = r::create_view();
+    const HWND wnd = photo_test_window(200, 150);
+    {
+        r::ViewScope scope(second);
+        CHECK(r::initialize(wnd));
+        r::on_resize(200, 150);
+        r::set_model(model);
+        r::set_gizmo_mode(r::GizmoMode::None);
+        r::set_time_pin(1.0f);
+        CHECK(take(200, 150, true, 1).rgba == plain.rgba);
+        r::set_model_look(look);
+        CHECK(r::update_vertices(0, vertices.data(), vertices.size()));
+        CHECK(r::model_look() == look);
+        CHECK(take(200, 150, true, 1).rgba == wanted.rgba);
+        r::set_part_shown(1, true);
+        r::reset_object_transform();
+        r::shutdown();
+    }
+    r::destroy_view(second);
+    DestroyWindow(wnd);
+    CHECK(r::model_look() == look);
+    CHECK(take(200, 150, true, 1).rgba == wanted.rgba);
+
+    r::refresh_model_materials(model);
+    r::set_model_clips(model);
+    CHECK(r::model_edits().materials == 1 && r::model_edits().clips == 1);
+    const uint64_t upload = r::model_edits().upload;
+    r::set_model(model);
+    CHECK(r::model_edits() == (r::ModelEdits{upload + 1, 0, 0, 0}));
+}
+
+// Whatever its size and shape, the whole model is in the picture and fills it.
+CM_TEST(photo, small_big_and_flat_models_fit) {
+    PhotoView v;
+    if (!v.ok) SKIP_NO_DEVICE("no D3D11 device");
+    const float shapes[][3] = {{1, 1, 1}, {0.004f, 0.004f, 0.004f}, {30000, 30000, 30000}, {1000, 1000, 0.001f}, {5, 170, 5}, {9000, 90, 90}};
+    for (const auto& s : shapes)
+        for (const auto& [w, h] : {std::pair{640, 360}, std::pair{360, 640}, std::pair{400, 400}}) {
+            ModelPreview m;
+            add_square(m, 0, 0, {200, 200, 200, 255}, 0);   // its material, on a closed box
+            ModelMeshCPU& box = m.meshes.back();
+            box.vertices.resize(8, box.vertices[0]);
+            for (int i = 0; i < 8; ++i) {
+                GVertex& p = box.vertices[static_cast<size_t>(i)];
+                p.px = 0.4f * s[0] * (i & 1 ? 1.0f : -1.0f);
+                p.py = 0.4f * s[1] * (i & 2 ? 1.0f : -1.0f);
+                p.pz = 0.4f * s[2] * (i & 4 ? 1.0f : -1.0f);
+            }
+            box.vertexCount = 8;
+            box.indices = {0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 3, 7, 1, 7, 5};
+            m.radius = 0.4f * std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+            r::set_model(m);
+            r::home_view(static_cast<float>(w) / static_cast<float>(h));
+            const r::PhotoPixels p = take(w, h, true, 4);
+            CHECK(p.rgba.size() == size_t(w) * h * 4);
+            if (p.rgba.size() != size_t(w) * h * 4) return;
+            int x0 = w, x1 = -1, y0 = h, y1 = -1;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    if (p.rgba[(size_t(y) * w + x) * 4 + 3]) {
+                        x0 = std::min(x0, x); x1 = std::max(x1, x);
+                        y0 = std::min(y0, y); y1 = std::max(y1, y);
+                    }
+            const double fills = std::max(double(x1 - x0 + 1) / w, double(y1 - y0 + 1) / h);
+            std::printf("  %g x %g x %g in %d x %d: %d..%d, %d..%d, fills %.2f\n", s[0], s[1], s[2], w, h, x0, x1, y0, y1, fills);
+            CHECK(x0 > 0 && y0 > 0 && x1 < w - 1 && y1 < h - 1);
+            CHECK(fills > 0.4);
+        }
+}
+
+// A head on a body, seen from a little to its side. Looking at the camera turns the head's square, not
+// the hip's; off, every pixel is as it was; a picture and a second view show what the view shows.
+CM_TEST(photo, the_model_looks_at_the_camera) {
+    PhotoView v;
+    if (!v.ok) SKIP_NO_DEVICE("no D3D11 device");
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    CHECK(!r::can_look_at_camera());   // the made-up model has no rig
+    r::set_look_at_camera(true, true);
+    CHECK_EQ(r::aim_setting(), uint64_t(0));
+    r::set_look_at_camera(false);
+
+    ModelPreview mp;
+    add_square(mp, 0, 0, {200, 120, 40, 255}, 0);
+    add_square(mp, 0, 0, {90, 140, 200, 255}, 0);
+    for (int m = 0; m < 2; ++m)
+        for (GVertex& p : mp.meshes[size_t(m)].vertices) {   // stood up, facing -Y: the hip's below, the head's above
+            p.pz = p.py * 0.5f + (m ? -0.6f : 0.4f);
+            p.py = m ? -0.3f : 0.0f;
+            p.nz = 0;
+            p.ny = -1;
+            p.bidx[0] = m ? 2 : 0;
+            p.bwt[0] = 1;
+        }
+    mp.radius = 1.5f;
+    mp.meshes[0].hasSkin = mp.meshes[1].hasSkin = true;
+    give_a_head(mp);
+    castlemist::granny::Anim still;   // clips without a track: the pose is the rig's own
+    still.valid = true;
+    still.duration = 2.0f;
+    still.name = "stand";
+    mp.animClips = {still, still};
+    mp.animClipAims = {0, castlemist::model::tokenizeBoneName("disabled")};
+    r::set_model(mp);
+    CHECK(r::can_look_at_camera());
+    CHECK(!r::looks_at_camera());
+    r::home_view(200.0f / 150.0f);   // from the front, a little to the side
+    for (const r::RenderMode mode : {r::RenderMode::Full, r::RenderMode::Plain}) {
+        r::set_mode(mode);
+        for (const int clip : {-1, 0}) {
+            r::set_animation(clip);
+            const r::PhotoPixels off = take(200, 150, true, 1);
+            r::set_look_at_camera(true, true);
+            r::render();
+            CHECK_EQ(r::aim_setting(), castlemist::model::tokenizeBoneName("idle"));
+            const r::PhotoPixels on = take(200, 150, true, 1);
+            int head = 0, hip = 0;
+            for (size_t i = 0; i < off.rgba.size() && i < on.rgba.size(); i += 4)
+                if (std::memcmp(&off.rgba[i], &on.rgba[i], 4)) ++(off.rgba[i] + on.rgba[i] > off.rgba[i + 2] + on.rgba[i + 2] ? hip : head);
+            std::printf("  mode %d clip %d: %d pixels of the head changed, %d of the hip\n", int(mode), clip, head, hip);
+            CHECK(head > 100 && hip < head / 10);
+            r::set_look_at_camera(false, true);
+            r::render();
+            CHECK(take(200, 150, true, 1).rgba == off.rgba);
+        }
+    }
+    // A clip that asks to be left alone.
+    r::set_animation(1);
+    const r::PhotoPixels plain = take(200, 150, true, 1);
+    r::set_look_at_camera(true, true);
+    r::render();
+    CHECK_EQ(r::aim_setting(), uint64_t(0));
+    CHECK(take(200, 150, true, 1).rgba == plain.rgba);
+
+    // It gets there in steps, asks for frames meanwhile, and then rests.
+    r::set_animation(-1);
+    r::set_look_at_camera(false, true);
+    r::render();
+    r::set_time_pin(-1.0f);
+    CHECK(!r::moves_by_itself());
+    r::set_look_at_camera(true);
+    r::render();
+    CHECK(r::moves_by_itself());
+    int frames = 0;
+    for (; frames < 400 && r::moves_by_itself(); ++frames) {
+        Sleep(10);
+        r::render();
+    }
+    CHECK(frames > 10 && frames < 400);
+    r::set_time_pin(1.0f);
+    const r::PhotoPixels there = take(200, 150, true, 1);
+    CHECK(there.rgba != plain.rgba);
+
+    // Another view with the same look.
+    const r::ModelLook look = r::model_look();
+    CHECK(look.at_camera);
+    const r::Camera camera = r::camera();
+    r::View* second = r::create_view();
+    const HWND wnd = photo_test_window(200, 150);
+    {
+        r::ViewScope scope(second);
+        CHECK(r::initialize(wnd));
+        r::on_resize(200, 150);
+        r::set_model(mp);
+        r::set_gizmo_mode(r::GizmoMode::None);
+        r::set_show_grid(false);
+        r::set_time_pin(1.0f);
+        r::set_mode(r::RenderMode::Plain);
+        CHECK(!r::looks_at_camera());
+        r::set_model_look(look);
+        r::set_camera(camera);
+        r::set_animation(0);
+        r::render();
+        const r::PhotoPixels same = take(200, 150, true, 1);
+        int off = 0;
+        for (size_t i = 0; i < same.rgba.size() && i < there.rgba.size(); ++i) off += std::abs(int(same.rgba[i]) - int(there.rgba[i])) > 8;
+        CHECK(same.rgba.size() == there.rgba.size() && off < 100);
+        r::shutdown();
+    }
+    r::destroy_view(second);
+    DestroyWindow(wnd);
+
+    // The next model starts without a turn of the last one; the switch stays on.
+    r::set_model(made_up_model());
+    r::render();
+    CHECK(r::looks_at_camera() && !r::can_look_at_camera() && !r::moves_by_itself());
+    r::set_look_at_camera(false);
+}
+
+// Two squares on a pair of legs. A slope moves them; flat ground and off leave every pixel; the grid lies
+// on the ground; a second view with the same look shows the same.
+CM_TEST(photo, the_model_stands_on_a_slope) {
+    PhotoView v;
+    if (!v.ok) SKIP_NO_DEVICE("no D3D11 device");
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    const castlemist::extract::SlopedGround flat{true, 0, 0, 0}, steep{true, 30, 180, 0.2f}, off;
+    CHECK(!r::can_stand_on_ground());
+    r::set_ground(steep);   // a model with no rig is as it was
+    const r::PhotoPixels before = take(200, 150, true, 1);
+    r::set_ground(off);
+    CHECK(take(200, 150, true, 1).rgba == before.rgba);
+
+    ModelPreview mp;
+    add_square(mp, 0, 0, {200, 120, 40, 255}, 0);
+    add_square(mp, 0, 0, {90, 140, 200, 255}, 0);
+    give_legs(mp);
+    for (int m = 0; m < 2; ++m)
+        for (GVertex& p : mp.meshes[size_t(m)].vertices) {   // on the left ankle and the right one
+            p.px = p.px * 0.4f + (m ? -0.3f : 0.3f);
+            p.pz = p.py * 0.4f - 0.2f;
+            p.py = -0.1f;
+            p.nz = 0;
+            p.ny = -1;
+            p.bidx[0] = uint8_t(m ? 6 : 3);
+            p.bwt[0] = 1;
+        }
+    mp.radius = 1.5f;
+    mp.meshes[0].hasSkin = mp.meshes[1].hasSkin = true;
+    castlemist::granny::Anim still;
+    still.valid = true;
+    still.duration = 2.0f;
+    still.name = "stand";
+    mp.animClips = {still};
+    r::set_model(mp);
+    CHECK(r::can_stand_on_ground());
+    r::home_view(200.0f / 150.0f);
+    for (const int clip : {-1, 0}) {
+        r::set_animation(clip);
+        r::set_ground(off);
+        const r::PhotoPixels plain = take(200, 150, true, 1);
+        r::set_ground(flat);
+        CHECK(take(200, 150, true, 1).rgba == plain.rgba);
+        r::set_ground(steep);
+        r::render();
+        const r::PhotoPixels on = take(200, 150, true, 1);
+        int changed = 0;
+        for (size_t i = 0; i < on.rgba.size() && i < plain.rgba.size(); i += 4) changed += std::memcmp(&on.rgba[i], &plain.rgba[i], 4) != 0;
+        std::printf("  clip %d: %d pixels changed\n", clip, changed);
+        CHECK(changed > 50);
+        r::set_ground(off);
+        r::render();
+        CHECK(take(200, 150, true, 1).rgba == plain.rgba);
+    }
+
+    // The grid: the ground itself.
+    r::set_show_grid(true);
+    r::render();
+    const std::vector<uint8_t> own = window_frame();
+    r::set_ground(steep);
+    r::render();
+    CHECK(window_frame() != own);
+    r::set_ground(off);
+    r::render();
+    CHECK(window_frame() == own);
+    r::set_show_grid(false);
+
+    // With the clock running it gets there in steps, and then rests.
+    r::set_time_pin(-1.0f);
+    r::set_ground(flat);
+    r::render();
+    CHECK(!r::moves_by_itself());
+    r::set_ground(steep);
+    int frames = 0;
+    do {
+        r::render();
+        Sleep(10);
+    } while (++frames < 400 && r::moves_by_itself());
+    CHECK(frames > 10 && frames < 400);
+    r::set_time_pin(1.0f);
+    CHECK(r::model_look().ground == steep);
+    r::set_ground(off);
+    r::set_model(made_up_model());
+    CHECK(!r::can_stand_on_ground());
+}
+
+// ---- soft light (render/soft_light.h) on a real view --------------------------------------------
+
+namespace {
+
+/// A box standing on a wide plate, up along -Z as the game's models do, in our own shading.
+std::shared_ptr<const ModelPreview> box_on_a_plate() {
+    auto mp = std::make_shared<ModelPreview>();
+    const auto face = [&](std::array<float, 3> a, std::array<float, 3> u, std::array<float, 3> v, std::array<float, 3> n) {
+        ModelMeshCPU& m = mp->meshes.back();
+        const uint32_t base = static_cast<uint32_t>(m.vertices.size());
+        for (const auto& [s, t] : {std::pair{0, 0}, {1, 0}, {1, 1}, {0, 1}}) {
+            GVertex g{};
+            g.px = a[0] + static_cast<float>(s) * u[0] + static_cast<float>(t) * v[0];
+            g.py = a[1] + static_cast<float>(s) * u[1] + static_cast<float>(t) * v[1];
+            g.pz = a[2] + static_cast<float>(s) * u[2] + static_cast<float>(t) * v[2];
+            g.nx = n[0];
+            g.ny = n[1];
+            g.nz = n[2];
+            g.u = g.v = 0.5f;
+            m.vertices.push_back(g);
+        }
+        m.indices.insert(m.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+        m.vertexCount = static_cast<uint32_t>(m.vertices.size());
+    };
+    mp->meshes.emplace_back();
+    face({-2, -2, 0}, {4, 0, 0}, {0, 4, 0}, {0, 0, -1});
+    face({-0.4f, -0.4f, -1.2f}, {0.8f, 0, 0}, {0, 0.8f, 0}, {0, 0, -1});
+    face({-0.4f, -0.4f, 0}, {0.8f, 0, 0}, {0, 0, -1.2f}, {0, -1, 0});
+    face({-0.4f, 0.4f, 0}, {0.8f, 0, 0}, {0, 0, -1.2f}, {0, 1, 0});
+    face({-0.4f, -0.4f, 0}, {0, 0.8f, 0}, {0, 0, -1.2f}, {-1, 0, 0});
+    face({0.4f, -0.4f, 0}, {0, 0.8f, 0}, {0, 0, -1.2f}, {1, 0, 0});
+    ModelTextureCPU t;
+    t.width = t.height = 1;
+    t.rgba = {170, 170, 170, 255};
+    mp->textures.push_back(t);
+    ModelMaterialCPU mat;
+    mat.diffuseTex = 0;
+    mp->materials.push_back(mat);
+    mp->center[2] = -0.6f;
+    mp->radius = 2.4f;
+    return mp;
+}
+
+std::unique_ptr<r::PhotoShot> layers(const std::shared_ptr<const ModelPreview>& model, int w, int h, bool clear, bool floor = false) {
+    std::string error;
+    r::PhotoShot::Layered what;
+    what.model = model;
+    what.floor = floor;
+    auto shot = r::PhotoShot::begin_layers(w, h, clear, 4, what, error);
+    while (shot && !shot->done())
+        if (!shot->step()) return nullptr;
+    if (!shot) std::printf("  no layers: %s\n", error.c_str());
+    return shot;
+}
+
+} // namespace
+
+CM_TEST(photo, layers_are_the_photo_with_parts_of_its_light_off) {
+    PhotoView view;
+    if (!view.ok) SKIP_NO_DEVICE("no Direct3D 11 device");
+    const auto model = box_on_a_plate();
+    r::set_model(*model);
+    r::home_view(4.0f / 3.0f);
+    r::orbit(0.5f, 0.6f);
+    const uint64_t key = r::picture_key();
+    const r::PhotoPixels before = take(160, 120, false);
+
+    auto shot = layers(model, 160, 120, false);
+    CHECK(shot != nullptr);
+    if (!shot) return;
+    const auto scene = shot->scene();
+    CHECK(scene && scene->meshes.size() == 1 && scene->key.size() == 3 && scene->tonemapped);
+    const r::PhotoLayers l = shot->take_layers();
+    CHECK(l.even.empty() && l.back.empty());
+    uint64_t dark = 0, sky = 0, full = 0;
+    for (const uint16_t v : l.dark) dark += v;
+    for (const uint16_t v : l.sky) sky += v;
+    for (const uint16_t v : l.full) full += v;
+    std::printf("  dark %.2f, sky %.1f, full %.1f of 255\n", double(dark) / double(l.dark.size() * 4), double(sky) / double(l.dark.size() * 4),
+                double(full) / double(l.dark.size() * 4));
+    CHECK(double(dark) / double(l.dark.size() * 4) < 1.5);
+    CHECK(sky > 10 * dark && full > sky);
+    // Nothing of it stays behind in the view.
+    CHECK_EQ(r::picture_key(), key);
+    const r::PhotoPixels after = take(160, 120, false);
+    CHECK(before.rgba == after.rgba);
+
+    // With all of the light let through it is the photo again.
+    if (!scene) return;
+    r::soft::SoftLight::Setup setup;
+    setup.width = 80;
+    setup.height = 60;
+    auto light = r::soft::SoftLight::make(scene, &l, setup);
+    CHECK(light && light->add(16));
+    if (!light) return;
+    r::soft::Maps open = light->maps();
+    for (size_t i = 0; i < open.light.size(); ++i) {
+        const size_t c = i % r::soft::Maps::kChannels;
+        open.light[i] = c < 3 || c == 6 || c == 7 ? 1.0f : 0.0f;
+    }
+    const auto off = [](const r::PhotoPixels& a, const r::PhotoPixels& b) {
+        int most = 0;
+        for (size_t i = 0; i < a.rgba.size() && a.rgba.size() == b.rgba.size(); ++i) most = std::max(most, std::abs(int(a.rgba[i]) - b.rgba[i]));
+        return a.rgba.size() == b.rgba.size() ? most : 999;
+    };
+    CHECK(off(r::resolve_photo(light->compose(open, r::PhotoLayers(l))), before) <= 2);
+
+    // With its own light: the lit top of the box as it was, the plate at the box's foot darker.
+    const r::PhotoPixels lit = r::resolve_photo(light->compose(light->maps(), r::PhotoLayers(l)));
+    int same = 0, darker = 0, lighter = 0;
+    for (size_t i = 0; i < before.rgba.size() && lit.rgba.size() == before.rgba.size(); i += 4) {
+        const int d = int(lit.rgba[i + 1]) - before.rgba[i + 1];
+        (std::abs(d) <= 3 ? same : d < 0 ? darker : lighter)++;
+    }
+    std::printf("  %d as they were, %d darker, %d lighter\n", same, darker, lighter);
+    CHECK(same > 160 * 120 / 2);
+    CHECK(darker > 300);
+}
+
+CM_TEST(photo, layers_of_a_dark_sky_have_a_strong_one_for_bounced_light) {
+    PhotoView view;
+    if (!view.ok) SKIP_NO_DEVICE("no Direct3D 11 device");
+    const auto model = box_on_a_plate();
+    r::set_model(*model);
+    r::set_ambient(0.05f);
+    auto shot = layers(model, 64, 48, true, true);
+    CHECK(shot && shot->scene());
+    if (!shot || !shot->scene()) return;
+    const auto s = shot->scene();
+    CHECK(s->floor && std::fabs(s->even[0][3] - 0.275f) < 0.001f && s->sky[0][3] < 0.02f);
+    const r::PhotoLayers l = shot->take_layers();
+    CHECK(l.clear && !l.even.empty());
+    CHECK(*std::max_element(l.even.begin(), l.even.end()) > *std::max_element(l.sky.begin(), l.sky.end()));
+    r::set_mode(r::RenderMode::Wireframe);
+    std::string error;
+    r::PhotoShot::Layered what;
+    what.model = model;
+    CHECK(r::PhotoShot::begin_layers(64, 48, false, 4, what, error) == nullptr && !error.empty());
+    r::set_mode(r::RenderMode::Full);   // the next test's view starts with these
+    r::set_ambient(1.0f);
+}
+
+CM_TEST(photo, a_still_is_shown_until_it_is_taken_away) {
+    PhotoView view;
+    if (!view.ok) SKIP_NO_DEVICE("no Direct3D 11 device");
+    const std::vector<uint8_t> before = window_frame();
+    const uint64_t key = r::picture_key();
+    r::PhotoPixels red;
+    red.width = 200;
+    red.height = 150;
+    for (int i = 0; i < 200 * 150; ++i) red.rgba.insert(red.rgba.end(), {200, 10, 20, static_cast<uint8_t>(i % 200 < 100 ? 255 : 0)});
+    r::set_still(&red);
+    CHECK(r::has_still());
+    CHECK_EQ(r::picture_key(), key);
+    const std::vector<uint8_t> now = window_frame();
+    CHECK(now.size() > 90000 && now[54 + 600 * 75] == 20 && now[54 + 600 * 75 + 2] == 200);
+    CHECK(now.size() > 90000 && std::abs(now[54 + 600 * 75 + 599] - 26) <= 1);   // the backdrop where it is clear (0.10)
+    CHECK(take(200, 150, false).rgba.size() > 0 && take(200, 150, false).rgba[1] != 10);   // a picture is of the model
+    CHECK(window_frame() == now);
+    r::set_still(nullptr);
+    CHECK(window_frame() == before);
+    r::orbit(0.1f, 0);
+    CHECK(r::picture_key() != key);
 }

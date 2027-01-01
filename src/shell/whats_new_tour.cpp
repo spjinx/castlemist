@@ -4,14 +4,17 @@
 ///
 /// Opens the window on the open archive and index, waits for the update's items and skins,
 /// then walks the list: everything, a changed model and texture with their old pictures, a
-/// file that is gone, the skins, the window at 1000 px, and the light theme. Each stop writes a PNG into
-/// <dir>, and whats-new-tour.txt says what was on show.
+/// file that is gone, the skins, the window at 1000 px, a map with what changed on it in the Map window, and the
+/// light theme. Each stop writes a PNG into <dir>, and whats-new-tour.txt says what was on show.
 
 #include "tool_windows.h"
 
 #include "shell_app.h"
+#include "shell_tools.h"
 #include "shell_win32.h"
 
+#include "castlemist/ui/shell_map_changes.h"
+#include "castlemist/ui/shell_map_window.h"
 #include "castlemist/ui/shell_whats_new.h"
 #include "castlemist/ui/theme.h"
 
@@ -53,6 +56,26 @@ public:
             [this] {
                 castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);   // of this run only: nothing is saved
                 stop("light.png", static_cast<int>(Category::Textures), static_cast<int>(Change::Changed), true);
+            },
+            [this] { castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Dark), changed_map("map.png", 0); },
+            [this] { show_map(); },
+            [this] { map_shot("map-changes.png"); },
+            [this] { go_change("map-changes-gone.png", "Gone"); },
+            [this] { go_change("map-changes-moved.png", "Moved"); },
+            [this] { go_change("map-changes-ground.png", "Up to"); },
+            [this] { castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light), go_change("map-changes-light.png", "New"); },
+            [this] { changed_map("map-light.png", 0); },
+            [this] {   // the map as it was, from another Gw2.dat: the same one is good enough to see it open
+                castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Dark);
+                cm::map_changes_dat(cm::WhatsNewTool::app_host().dat_path());
+                when_compared([this] {
+                    log << "before: " << cm::map_changes_view().summary << (cm::map_changes_view().can_show_before ? ", can be shown\n" : ", can NOT be shown\n");
+                    cm::map_changes_before(true);
+                    when_compared([this] {
+                        log << "  " << (cm::map_changes_view().before_shown ? "shown" : "NOT shown") << ", " << cm::map_changes_view().summary << "\n";
+                        map_shot("map-before.png");
+                    });
+                });
             },
         };
         wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; }, [this] { next(); }, 180000);
@@ -103,6 +126,66 @@ private:
             // The content map: read from its file, or built.
             wait_until([] { return whats_new_tool()->status().find("Reading the game's") == std::string::npos && !whats_new_tool()->busy(); },
                        [this] { wait_until([] { return !whats_new_tool()->busy(); }, [this] { next(); }, 60000); }, 600000);
+        }, 60000);
+    }
+
+    // The first changed map from @p row on that the Map window can show with its changes.
+    void changed_map(const char* file, int row) {
+        Tool* t = whats_new_tool();
+        if (row == 0) {
+            t->pick_category(static_cast<int>(Category::Maps));
+            t->pick_change(static_cast<int>(Change::Changed));
+        }
+        t->pick(static_cast<size_t>(row) < t->row_count() ? row : -1);
+        if (t->picked_row() < 0) {
+            log << file << ": no changed map that can be shown\n";
+            return next();
+        }
+        wait_until([] { return whats_new_tool()->picked().note.find("Comparing the map") == std::string::npos; }, [this, file, row] {
+            const Tool::Picked& p = whats_new_tool()->picked();
+            if (!p.can_show) return changed_map(file, row + 1);
+            log << file << "\n";
+            shoot(file);
+        }, 60000);
+    }
+    void show_map() {
+        if (!whats_new_tool()->picked().can_show) return next();
+        whats_new_tool()->show_picked();
+        wait_until([] { return map_tool_window() && cm::map_is_open(); }, [this] {
+            place_tool_window(map_tool_window(), 40, 40, 1440, 860);
+            when_compared([this] { next(); });
+        }, 60000);
+    }
+    void when_compared(std::function<void()> then) {
+        wait_until([] {
+            const cm::MapChangesView v = cm::map_changes_view();
+            return v.ready && !cm::map_status().loading && !v.working && (!v.summary.empty() || !v.note.empty());
+        }, std::move(then), 240000);
+    }
+    void go_change(const char* file, const std::string& words) {
+        const size_t n = cm::map_changes_view().count;
+        size_t row = 0;
+        while (row < n && cm::map_change_row(row).words.find(words) == std::string::npos) ++row;
+        if (row == n) {
+            log << file << ": nothing is " << words << "\n";
+            return next();
+        }
+        cm::map_change_go(static_cast<int>(row));
+        map_shot(file);
+    }
+    void map_shot(const char* file) {
+        if (!map_tool_window()) return next();
+        const auto until = Clock::now() + milliseconds(3000);   // the textures round the new place
+        wait_until([until] { return Clock::now() > until; }, [this, file] {
+            Overlay o;
+            o.bmp_path = (dir / "map-view.bmp").string();
+            const bool view = cm::save_map_view(o.bmp_path, o.screen);
+            const bool ok = save_window_png(map_tool_window(), (dir / file).string(), view ? std::vector<Overlay>{o} : std::vector<Overlay>{});
+            const cm::MapChangesView v = cm::map_changes_view();
+            log << file << (ok ? ": saved | " : ": FAILED | ") << v.summary << " | " << v.count << " rows | " << v.rest << v.note << " | chosen " << v.chosen;
+            if (v.chosen >= 0) log << ": " << cm::map_change_row(static_cast<size_t>(v.chosen)).name << ", " << cm::map_change_row(static_cast<size_t>(v.chosen)).words;
+            log << "\n";
+            next();
         }, 60000);
     }
 

@@ -10,13 +10,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <fstream>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,6 +83,15 @@ struct PendingObject {
 };
 std::vector<PendingObject> g_pending;
 
+// own_sound() before the translation: key(type, dataId), index into g_file_refs.
+std::vector<std::pair<uint64_t, uint32_t>> g_pending_sounds;
+constexpr uint32_t kCreatureSilent = 0xE8;   // bit 0: this creature has no sound script, not even its model's
+
+// Where a record names its sound script; 0: its kind names none.
+constexpr uint32_t own_sound_field(uint32_t type) {
+    return type == CONTENT_TYPE_SKIN ? 0x48 : type == CONTENT_TYPE_CREATURE ? 0xE0 : type == CONTENT_TYPE_MOUNT_SKIN ? 0xB8 : 0;
+}
+
 // The names in the game's own text (content_text_names.h). The scan is there only while a
 // build runs that was given the texts. The names are part of the disk cache.
 std::unique_ptr<TextNameScan> g_text_scan;
@@ -115,6 +127,7 @@ std::optional<cschema::ContentMetadata> g_root_tables;
 std::unordered_map<uint32_t, std::vector<ContentLink>> g_item_links;
 std::unordered_map<uint32_t, uint64_t> g_skin_tokens;  // skin dataId -> appearance token
 std::unordered_map<uint32_t, SkinFacts> g_skin_facts;  // skin dataId -> what it is. Part of the disk cache.
+std::unordered_map<uint64_t, uint32_t> g_own_sounds;  // key(type, dataId) -> its sound script. Part of the disk cache.
 constexpr size_t kMaxLinksPerItem = 1024;  // the largest box of the live game grants 108 skins
 
 // Armor skins (see ArmorSkinFacts), the type-317 lists and the achievements that lead to
@@ -229,6 +242,69 @@ std::vector<PendingOutfit> g_pending_outfits;
 std::unordered_map<uint32_t, PendingSkinDyes> g_pending_skin_dyes;       // armor skins, until finalize
 std::unordered_map<uint32_t, std::vector<uint32_t>> g_outfits;           // outfit -> skins. Part of the disk cache.
 std::unordered_map<uint32_t, std::vector<SkinDye>> g_outfit_dyes;        // skin -> its dyes. Part of the disk cache.
+// What armor skins hang on their wearer: in the appearance block a pointer at +40 to one {effect, u32 when}, and one at
+// +56 to a list of them, counted at +64. The effects (type 183) say at +40 what they are: 1 and 11 a group, 6 a model,
+// 5 a change of the materials (docs/research/skin-infusions.md has the fields), 0 a sound. Measured 2026-12-30: 101
+// skins, 64 with the one and 40 with a list.
+constexpr uint32_t CONTENT_TYPE_EFFECT = 183;
+constexpr uint32_t kMaxArmorEffects = 64;
+constexpr uint32_t kGlowConstant = 0x3003D255;   // token32 "glow"
+struct PendingEffect {
+    uint32_t pack;
+    uint32_t file_ref = UINT32_MAX;   // fileRefs index until finalize()
+    ArmorEffect shows;
+    std::vector<PaletteRef> parts;    // a group's
+    bool stays = false;
+    uint32_t pause_ms = 0;
+    // Its sound (docs/research/gw2-emotes-finishers.md): of kind 0, which is nothing else, and of kind 6.
+    bool only_sound = false;
+    uint32_t sound_ref = UINT32_MAX;  // fileRefs index
+    std::vector<PaletteRef> cues;
+    uint32_t delay_ms = 0;
+    bool sounds() const { return sound_ref != UINT32_MAX || !cues.empty(); }
+};
+struct PendingArmorEffects {
+    uint32_t skin, pack;
+    std::vector<std::pair<uint8_t, PaletteRef>> list;
+};
+std::unordered_map<uint64_t, PendingEffect> g_effects_at;   // key(pack ordinal, offset), until finalize
+std::vector<PendingArmorEffects> g_pending_armor_effects;
+std::unordered_map<uint32_t, std::vector<ArmorEffect>> g_armor_effects;  // skin dataId -> what it shows. Part of the disk cache.
+// The other models a character shows (docs/research/gw2-engine-character-effects.md, part 3).
+enum class ShownBy : uint8_t { Weapon = 1, WeaponStep = 2, Emote = 3, Fixed = 4 };
+constexpr uint32_t kMaxShownEffects = 64;
+constexpr uint32_t CONTENT_TYPE_EMOTE = 19;
+struct PendingShown {
+    ShownBy by;
+    uint64_t key;                    // a skin, an emote's clip, or a FixedEffect
+    uint32_t object, pack;
+    std::vector<std::pair<ShownEffect, PaletteRef>> list;
+};
+std::vector<PendingShown> g_pending_shown;
+/// What the flags of a weapon's effect ask for, 0x141138aa0; none: it never shows. Of each pair the character's state
+/// must have its flag: 1 in combat or 4 out of it; 8 or 0x10 by the hour of the day, which is not known here; 0x800 or
+/// 0x1000 and 0x2000 or 0x4000, two states nobody has named, taken as off; one flag for every race.
+std::optional<ShownEffect> weapon_rule(uint32_t flags) {
+    if (!(flags & 5) || !(flags & 0x18) || ((flags & 0x1800) == 0x800) || ((flags & 0x6000) == 0x2000)) return std::nullopt;
+    ShownEffect s;
+    if (!(flags & 4)) s.shows.when = ArmorEffect::kInCombat;
+    if (!(flags & 1)) s.shows.when = ArmorEffect::kOutOfCombat;
+    if (flags & 0x3e0) s.races = static_cast<uint8_t>((flags >> 5) & 0x1f);
+    return s;
+}
+std::map<std::pair<ShownBy, uint64_t>, std::vector<ShownEffect>> g_shown;   // Part of the disk cache.
+constexpr uint32_t CONTENT_TYPE_SOUND_CUE = 107;
+std::unordered_map<uint64_t, std::pair<uint64_t, float>> g_cues_at;   // key(pack ordinal, offset): name and delay, until finalize
+std::map<uint64_t, std::vector<ShownSound>> g_emote_sounds;           // by clip. Part of the disk cache.
+/// The effects the program names itself, by the first 16 bytes of their object.
+constexpr std::pair<FixedEffect, std::array<uint8_t, 16>> kFixedEffects[] = {
+    {FixedEffect::DustDirt, {0x17, 0x9b, 0xa6, 0x7d, 0x07, 0x4d, 0xd1, 0x43, 0xa1, 0xa6, 0x6e, 0xc7, 0x01, 0xe8, 0xaf, 0xdc}},
+    {FixedEffect::DustMud, {0x38, 0x79, 0xf3, 0x5d, 0xd4, 0x56, 0xf7, 0x4d, 0x93, 0x32, 0x88, 0x44, 0x4f, 0x88, 0x0d, 0x81}},
+    {FixedEffect::DustSand, {0x28, 0xa1, 0x81, 0xfa, 0x08, 0xb5, 0xd3, 0x4b, 0xa1, 0x42, 0xf2, 0x0e, 0xb5, 0x10, 0x1f, 0x35}},
+    {FixedEffect::DustSnow, {0xa1, 0xe4, 0x97, 0xf6, 0x14, 0xf9, 0xa3, 0x49, 0xab, 0x6a, 0x74, 0x9d, 0x52, 0x8d, 0x0b, 0x14}},
+    {FixedEffect::StepInWater, {0xce, 0xe7, 0x12, 0x1f, 0x9a, 0x96, 0x70, 0x48, 0xa2, 0x61, 0x77, 0x82, 0x9c, 0x07, 0x85, 0x3a}},
+    {FixedEffect::StepWading, {0xb9, 0xc1, 0x18, 0x55, 0x1f, 0x7b, 0xc9, 0x47, 0xbd, 0xd6, 0x7a, 0x8a, 0x8d, 0xff, 0x7e, 0x3f}},
+    {FixedEffect::HandSplash, {0x3e, 0xf1, 0x5e, 0x77, 0x41, 0xb1, 0xb2, 0x45, 0xb8, 0xd5, 0xd3, 0x3a, 0x62, 0x96, 0x94, 0xfc}}};
 std::unordered_map<uint32_t, Palette> g_palettes;  // palette dataId -> palette. Part of the disk cache.
 std::string g_revision;  // the archive revision the map was built from (R20 #9); part of the disk cache.
 std::vector<Edge> g_edges;
@@ -510,6 +586,95 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             g_pending_palettes.push_back(std::move(pal));
         }
 
+        if (type == CONTENT_TYPE_EFFECT && index_type == type && uint64_t{o} + 168 <= cCnt) {
+            const auto f32 = [&](uint32_t at) {
+                const uint32_t bits = u32(cOff + at);
+                float v;
+                std::memcpy(&v, &bits, 4);
+                return std::isfinite(v) && v > 0 && v < 1000 ? v : 1.0f;
+            };
+            const auto follow = [&](uint64_t at) -> uint32_t {   // a pointer in this pack; 0 = none
+                return at + 8 <= cCnt && std::binary_search(lo.begin(), lo.end(), static_cast<uint32_t>(at)) ? u32(cOff + at) : 0;
+            };
+            for (const auto& [which, guid] : kFixedEffects)
+                if (std::memcmp(d.data() + cOff + o, guid.data(), guid.size()) == 0)
+                    g_pending_shown.push_back({ShownBy::Fixed, static_cast<uint64_t>(which), 0, pack, {{ShownEffect{}, PaletteRef{false, 0, o}}}});
+            PendingEffect e{pack, UINT32_MAX, {}, {}, (u32(cOff + o + 56) & 2) != 0, u32(cOff + o + 84)};
+            bool keep = false;
+            if (id == 6 && std::binary_search(fi.begin(), fi.end(), o + 120)) {
+                e.file_ref = u32(cOff + o + 120);
+                e.shows.at = u64_at(cOff + o + 96);
+                e.shows.clip = u64_at(cOff + o + 136);
+                e.shows.scale = f32(o + 152);   // the larger one, at +156, is the same in every effect of armor
+                e.shows.speed = f32(o + 164);
+                if (std::binary_search(fi.begin(), fi.end(), o + 104) && !(uint64_t{o} + 196 <= cCnt && u32(cOff + o + 192) & 1)) e.sound_ref = u32(cOff + o + 104);
+                if (uint64_t{o} + 172 <= cCnt) e.delay_ms = u32(cOff + o + 168);
+                keep = true;
+            } else if (id == 0) {
+                if (std::binary_search(fi.begin(), fi.end(), o + 112)) e.sound_ref = u32(cOff + o + 112);
+                const uint32_t count = u32(cOff + o + 128);
+                if (const auto list = pointer_at(o + 120); list && count <= kMaxShownEffects) {
+                    for (uint32_t i = 0; !list->external && i < count; ++i)
+                        if (const auto cue = pointer_at(list->target_off + 8 * i)) e.cues.push_back(*cue);
+                    if (e.cues.empty() && count == 1) e.cues.push_back(*list);   // the one cue itself
+                }
+                e.only_sound = true;
+                keep = e.sounds();
+            } else if (id == 1 || id == 11) {
+                for (auto r = std::lower_bound(lo.begin(), lo.end(), o); r != lo.end() && *r < nextOff; ++r) e.parts.push_back({false, 0, u32(cOff + *r)});
+                for (auto x = std::lower_bound(eo.begin(), eo.end(), std::make_pair(o, 0u)); x != eo.end() && x->first < nextOff; ++x)
+                    e.parts.push_back({true, x->second, u32(cOff + x->first)});
+                keep = !e.parts.empty();
+            } else if (const uint32_t swaps = id == 5 ? follow(o + 168) : 0) {
+                // Only the change armor makes: no other shader, just the glow of the piece's own.
+                const uint32_t constants = u32(cOff + o + 176) == 1 ? follow(uint64_t{swaps} + 64) : 0;
+                const uint32_t curve = constants && u32(cOff + swaps + 72) == 1 && u32(cOff + constants) == kGlowConstant &&
+                                               !std::binary_search(fi.begin(), fi.end(), swaps + 40)
+                                           ? follow(uint64_t{constants} + 8) : 0;
+                const uint32_t keys = curve ? follow(curve) : 0, count = keys ? u32(cOff + curve + 8) : 0;
+                if (count && count <= 64)
+                    if (const uint32_t color = follow(uint64_t{keys} + 24ull * (count - 1) + 16); color && uint64_t{color} + 4 <= cCnt) {
+                        e.shows.glow = u32(cOff + color);
+                        keep = true;
+                    }
+            }
+            if (keep) g_effects_at[key(pack, o)] = std::move(e);
+        }
+
+        if (type == CONTENT_TYPE_SOUND_CUE && index_type == type && uint64_t{o} + 52 <= cCnt && cOff + o + 52 <= n) {
+            float delay;
+            const uint32_t bits = u32(cOff + o + 48);
+            std::memcpy(&delay, &bits, 4);
+            g_cues_at[key(pack, o)] = {u64_at(cOff + o + 40), std::isfinite(delay) && delay > 0 && delay < 600 ? delay : 0.0f};
+        }
+
+        if (type == CONTENT_TYPE_EMOTE && index_type == type && uint64_t{o} + 80 <= nextOff && cOff + o + 80 <= n) {
+            // The clip's name at +56, and at +64 its effects, 48 bytes each, counted at +72.
+            PendingShown emote{ShownBy::Emote, u64_at(cOff + o + 56), id, pack, {}};
+            const uint32_t count = u32(cOff + o + 72);
+            if (const auto list = pointer_at(o + 64); list && !list->external && count <= kMaxShownEffects)
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint64_t e = uint64_t{list->target_off} + 48ull * i;
+                    if (e + 48 > cCnt) break;
+                    const auto effect = pointer_at(static_cast<uint32_t>(e));
+                    if (!effect) continue;
+                    ShownEffect s;
+                    s.length_ms = u32(cOff + e + 8);
+                    const uint32_t rule = u32(cOff + e + 16), race = u32(cOff + e + 36), sex = u32(cOff + e + 40);
+                    s.shows.when = rule & 1 ? 0 : ArmorEffect::kOnce;
+                    s.fades = (rule & 2) != 0;   // whether it stays where it began is the effect's own word (each_effect)
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        const uint32_t bits = u32(cOff + e + 20 + 4 * k);
+                        std::memcpy(&s.offset[k], &bits, 4);
+                        if (!std::isfinite(s.offset[k]) || std::fabs(s.offset[k]) > 10000) s.offset[k] = 0;
+                    }
+                    s.races = race < 5 ? static_cast<uint8_t>(1u << race) : uint8_t{0x1f};
+                    s.sexes = sex < 2 ? static_cast<uint8_t>(1u << sex) : uint8_t{3};
+                    emote.list.emplace_back(s, *effect);
+                }
+            if (emote.key) g_pending_shown.push_back(std::move(emote));
+        }
+
         if (type == CONTENT_TYPE_SKIN_SIBLINGS && index_type == type && cOff + o + 24 <= n)
             g_sibling_uid_at[key(pack, o)] = u32(cOff + o + cschema::CONTENT_UID_OFFSET);
 
@@ -568,7 +733,12 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                     return at + off + 4 <= nextOff && cOff + at + off + 4 <= n ? small(u32(cOff + at + off)) : SkinFacts::kUnknown;
                 };
                 if (facts.type == SkinFacts::kArmor) facts.part = field(48), facts.weight = field(52);
-                if (facts.type == SkinFacts::kWeapon) facts.part = field(72);
+                if (facts.type == SkinFacts::kWeapon) {
+                    facts.part = field(72);
+                    if (o + 0xB8 + 4 <= nextOff) facts.place = static_cast<uint8_t>(std::min(u32(cOff + o + 0xB8), 0xFFu));
+                }
+                // The first byte (docs/research/gw2-engine-body-and-gear.md, section 5): 84 of the 458 have value 2.
+                if (facts.type == SkinFacts::kBack && at < nextOff && cOff + at < n) facts.part = static_cast<uint8_t>(d[cOff + at]);
             }
             g_skin_facts[id] = facts;
             if (facts.type == SkinFacts::kArmor && std::binary_search(lo.begin(), lo.end(), o + 136) && at >= o &&
@@ -576,6 +746,39 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                 PendingSkinDyes dyes{pack, {}};
                 for (uint32_t i = 0; i < 4; ++i) dyes.colors[i] = pointer_at(static_cast<uint32_t>(at + 8 + 8 * i));
                 g_pending_skin_dyes[id] = dyes;
+            }
+            if (facts.type == SkinFacts::kArmor && std::binary_search(lo.begin(), lo.end(), o + 136) && at >= o && at + 72 <= nextOff &&
+                cOff + at + 72 <= n) {
+                PendingArmorEffects effects{id, pack, {}};
+                const auto add = [&](uint32_t reloc) {
+                    if (const auto effect = pointer_at(reloc); effect && uint64_t{reloc} + 12 <= cCnt)
+                        effects.list.emplace_back(static_cast<uint8_t>(u32(cOff + reloc + 8) & 7), *effect);
+                };
+                if (const auto one = pointer_at(static_cast<uint32_t>(at + 40)); one && !one->external) add(one->target_off);
+                const uint32_t count = u32(cOff + at + 64);
+                if (const auto list = pointer_at(static_cast<uint32_t>(at + 56)); list && !list->external && count <= kMaxArmorEffects)
+                    for (uint32_t i = 0; i < count; ++i) add(list->target_off + 16 * i);
+                if (!effects.list.empty()) g_pending_armor_effects.push_back(std::move(effects));
+            }
+            if (facts.type == SkinFacts::kWeapon && std::binary_search(lo.begin(), lo.end(), o + 136) && at >= o && at + 68 <= nextOff &&
+                cOff + at + 68 <= n) {
+                if (const auto step = pointer_at(static_cast<uint32_t>(at + 32)))
+                    g_pending_shown.push_back({ShownBy::WeaponStep, id, id, pack, {{ShownEffect{}, *step}}});
+                PendingShown glow{ShownBy::Weapon, id, id, pack, {}};
+                const uint32_t count = u32(cOff + at + 64);
+                if (const auto list = pointer_at(static_cast<uint32_t>(at + 56)); list && !list->external && count <= kMaxShownEffects)
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint64_t e = uint64_t{list->target_off} + 24ull * i;
+                        if (e + 24 > cCnt) break;
+                        const std::optional<ShownEffect> rule = weapon_rule(u32(cOff + e + 16));
+                        if (!rule) continue;
+                        for (const uint32_t hand : {0u, 8u})
+                            if (const auto effect = pointer_at(static_cast<uint32_t>(e + hand))) {
+                                glow.list.emplace_back(*rule, *effect);
+                                glow.list.back().first.off_hand = hand != 0;
+                            }
+                    }
+                if (!glow.list.empty()) g_pending_shown.push_back(std::move(glow));
             }
             if (facts.type == SkinFacts::kBack) {
                 PendingBack b{id, pack, {}};
@@ -598,6 +801,14 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                     if (!pm.models.empty()) g_pending_back_models.push_back(std::move(pm));
                 }
             }
+        }
+
+        // Its own sound script: the file field at a place of its kind. A creature can say that it has none.
+        if (const uint32_t field = own_sound_field(type); field && index_type == type) {
+            const auto f = std::lower_bound(fi.begin(), fi.end(), o + field);
+            const bool silent = type == CONTENT_TYPE_CREATURE && uint64_t{o} + kCreatureSilent + 4 <= nextOff &&
+                                cOff + o + kCreatureSilent + 4 <= n && (u32(cOff + o + kCreatureSilent) & 1);
+            if (f != fi.end() && *f == o + field && *f < nextOff && !silent) g_pending_sounds.emplace_back(key(type, id), u32(cOff + *f));
         }
 
         // Collect every fileIndices reloc inside this object [o, nextOff), in
@@ -853,6 +1064,112 @@ void finalize_outfits() {
     g_pending_skin_dyes.clear();
 }
 
+// Every effect @p from comes down to: itself, or what a group and its groups are made of. The files are fileRefs indices
+// still: only finalize() calls these three, once those are known.
+// @p only_sounds: those that are nothing else come, too.
+void each_effect(const PackOrder& order, uint32_t from_pack, const PaletteRef& from,
+                 const std::function<void(const PendingEffect&, const ArmorEffect&)>& take, bool only_sounds = false) {
+    std::unordered_set<uint64_t> seen;   // a group can name itself
+    const std::function<void(uint32_t, const PaletteRef&, int)> walk = [&](uint32_t pack, const PaletteRef& r, int depth) {
+        const uint32_t tpack = r.external ? order.target(r.tfi) : pack;
+        if (tpack == UINT32_MAX || depth > 6 || !seen.insert(key(tpack, r.target_off)).second) return;
+        const auto it = g_effects_at.find(key(tpack, r.target_off));
+        if (it == g_effects_at.end()) return;
+        const PendingEffect& e = it->second;
+        for (const PaletteRef& part : e.parts) walk(e.pack, part, depth + 1);
+        if (!e.parts.empty() || (e.only_sound && !only_sounds)) return;
+        ArmorEffect shows = e.shows;
+        if (e.file_ref != UINT32_MAX) {
+            shows.file = e.file_ref < g_file_refs.size() ? g_file_refs[e.file_ref] : 0;
+            if (!shows.file) return;
+        }
+        take(e, shows);
+    };
+    walk(from_pack, from, 0);
+}
+
+// Follow every queued skin's effects down to their models.
+void finalize_armor_effects(const PackOrder& order) {
+    for (const PendingArmorEffects& p : g_pending_armor_effects) {
+        std::vector<ArmorEffect> out;
+        for (const auto& [when, effect] : p.list)
+            each_effect(order, p.pack, effect, [&, when = when](const PendingEffect&, ArmorEffect shows) {
+                shows.when = when;
+                if (out.size() < kMaxArmorEffects) out.push_back(shows);
+            });
+        if (!out.empty()) g_armor_effects[p.skin] = std::move(out);
+    }
+    g_pending_armor_effects.clear();
+}
+
+// The same for what else a character shows.
+void finalize_shown(const PackOrder& order) {
+    std::map<uint64_t, std::map<uint32_t, std::vector<ShownEffect>>> emotes;   // clip -> emote -> what it shows
+    std::map<uint64_t, std::map<uint32_t, std::vector<ShownSound>>> heard;     // the same for its sounds
+    const auto sounds_of = [&](const PendingShown& p) {
+        std::vector<ShownSound> out;
+        for (const auto& [rule, effect] : p.list)
+            each_effect(order, p.pack, effect, [&, &rule = rule](const PendingEffect& e, const ArmorEffect& shows) {
+                if (!e.sounds() || out.size() >= kMaxShownEffects) return;
+                ShownSound s;
+                s.by = rule;
+                s.by.shows = shows;
+                s.by.shows.when = rule.shows.when;
+                s.by.pause_ms = e.pause_ms;
+                s.delay_ms = e.delay_ms;
+                if (e.sound_ref < g_file_refs.size()) s.script = g_file_refs[e.sound_ref];
+                for (const PaletteRef& c : e.cues) {
+                    const uint32_t pack = c.external ? order.target(c.tfi) : e.pack;
+                    if (const auto it = pack == UINT32_MAX ? g_cues_at.end() : g_cues_at.find(key(pack, c.target_off)); it != g_cues_at.end()) s.cues.push_back(it->second);
+                }
+                if (s.script || !s.cues.empty()) out.push_back(std::move(s));
+            }, true);
+        return out;
+    };
+    for (const PendingShown& p : g_pending_shown) {
+        std::vector<ShownEffect> out;
+        for (const auto& [rule, effect] : p.list)
+            each_effect(order, p.pack, effect, [&, &rule = rule](const PendingEffect& e, const ArmorEffect& shows) {
+                if (!shows.file || out.size() >= kMaxShownEffects) return;
+                ShownEffect s = rule;
+                s.shows = shows;
+                s.shows.when = rule.shows.when;
+                s.stays |= e.stays;
+                s.pause_ms = e.pause_ms;
+                out.push_back(s);
+            });
+        if (p.by == ShownBy::Emote) emotes[p.key][p.object] = std::move(out), heard[p.key][p.object] = sounds_of(p);   // the same one can be in two packs
+        else if (!out.empty()) g_shown[{p.by, p.key}] = std::move(out);
+    }
+    g_pending_shown.clear();
+    g_cues_at.clear();
+    // The emote whose list most have, when half of them or more have one.
+    const auto common = [](const auto& all) {
+        auto best = all.end();
+        size_t some = 0, most = 0;
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (it->second.empty()) continue;
+            ++some;
+            const size_t same = static_cast<size_t>(std::count_if(all.begin(), all.end(), [&](const auto& o) { return o.second == it->second; }));
+            if (best == all.end() || same > most || (same == most && it->second.size() > best->second.size())) best = it, most = same;
+        }
+        return some * 2 >= all.size() ? best : all.end();
+    };
+    for (auto& [clip, all] : emotes) {
+        const auto best = common(all);
+        auto& sounds = heard[clip];
+        const auto own = best != all.end() ? sounds.find(best->first) : common(sounds);   // of the emote that shows
+        if (own != sounds.end() && !own->second.empty()) g_emote_sounds[clip] = own->second;
+        if (best != all.end()) g_shown[{ShownBy::Emote, clip}] = best->second;
+    }
+}
+
+const std::vector<ShownEffect>& shown(ShownBy by, uint64_t id) {
+    static const std::vector<ShownEffect> none;
+    const auto it = g_shown.find({by, id});
+    return it == g_shown.end() ? none : it->second;
+}
+
 // Resolve every queued palette's entries to their colours. An entry whose
 // colour can't be found is left out.
 void finalize_palettes() {
@@ -935,6 +1252,15 @@ void finalize() {
         if (!models.empty()) g_back_models[p.id] = std::move(models);
     }
     g_pending_back_models.clear();
+    {
+        const PackOrder order = pack_order();
+        finalize_armor_effects(order);
+        finalize_shown(order);
+        g_effects_at.clear();
+    }
+    for (const auto& [object, index] : g_pending_sounds)
+        if (index < g_file_refs.size() && g_file_refs[index]) g_own_sounds[object] = g_file_refs[index];
+    g_pending_sounds.clear();
     std::vector<std::pair<uint32_t, const std::string*>> uses;  // {fileId, code name}, one per object
     for (PendingObject& p : g_pending) {
         std::vector<uint32_t> fids;
@@ -990,9 +1316,12 @@ const ContentKind* content_kind(uint32_t content_type) {
     static const ContentKind kPet{"Pet", "pets", 0};
     static const ContentKind kMini{"Mini", "minis", 0};
     static const ContentKind kFinisher{"Finisher", "finishers", 0};
+    static const ContentKind kGlider{"Glider", "gliders", 0};
+    static const ContentKind kNovelty{"Novelty", "novelties", 0};
     switch (content_type) {
     case 0: return &kAchievement;
     case 10: return &kPet;
+    case 23: return &kGlider;
     case CONTENT_TYPE_ITEM: return &kItem;
     case 45: return &kMap;
     case 48: return &kMini;
@@ -1001,6 +1330,7 @@ const ContentKind* content_kind(uint32_t content_type) {
     case 64: return &kSkill;
     case CONTENT_TYPE_SKIN: return &kSkin;
     case CONTENT_TYPE_MOUNT_SKIN: return &kMountSkin;
+    case 410: return &kNovelty;
     default: return nullptr;
     }
 }
@@ -1053,6 +1383,8 @@ void clear() {
     g_pending_lists.clear();
     g_sibling_uid_at.clear();
     g_skin_facts.clear();
+    g_own_sounds.clear();
+    g_pending_sounds.clear();
     g_obj_at.clear();
     g_edges.clear();
     g_pack_file_ids.clear();
@@ -1067,6 +1399,13 @@ void clear() {
     g_pending_skin_dyes.clear();
     g_outfits.clear();
     g_outfit_dyes.clear();
+    g_effects_at.clear();
+    g_pending_armor_effects.clear();
+    g_armor_effects.clear();
+    g_pending_shown.clear();
+    g_shown.clear();
+    g_cues_at.clear();
+    g_emote_sounds.clear();
     g_pending_palettes.clear();
     g_palettes.clear();
     g_revision.clear();
@@ -1091,7 +1430,7 @@ void release_build_state() {
     const auto drop = [](auto&... held) { (std::decay_t<decltype(held)>().swap(held), ...); };
     drop(g_obj_at, g_file_refs, g_pack_file_ids, g_pending, g_edges, g_named_folders, g_pending_dyes, g_pending_lists,
          g_sibling_uid_at, g_colors_at, g_color_materials, g_pending_backs, g_pending_back_models, g_pending_outfits,
-         g_pending_skin_dyes, g_pending_palettes);
+         g_pending_skin_dyes, g_pending_palettes, g_pending_sounds);
     g_profession_scan.reset();
     g_anchor_pack = UINT32_MAX;
 }
@@ -1181,6 +1520,28 @@ uint64_t skin_token(uint32_t skin_id) {
 
 const std::unordered_map<uint32_t, SkinFacts>& skin_facts() { return g_skin_facts; }
 
+uint32_t own_sound(uint32_t content_type, uint32_t id) {
+    const auto it = g_own_sounds.find(key(content_type, id));
+    return it == g_own_sounds.end() ? 0 : it->second;
+}
+
+ModelSound sound_of_model(uint32_t file) {
+    ModelSound best;
+    if (!file) return best;
+    std::vector<std::pair<ModelSound, size_t>> named;   // in users_of()'s order: by type, then id
+    for (const ContentRef& r : users_of(file)) {
+        const uint32_t script = own_sound(r.type, r.id);
+        if (!script) continue;
+        const auto it = std::find_if(named.begin(), named.end(), [&](const auto& n) { return n.first.script == script; });
+        if (it == named.end()) named.push_back({{script, r.type}, 1});
+        else ++it->second;
+    }
+    size_t most = 0;
+    for (const auto& [sound, count] : named)
+        if (count > most) most = count, best = sound;
+    return best;
+}
+
 const std::vector<BackDye>& back_dyes(uint32_t skin_id) {
     static const std::vector<BackDye> none;
     auto it = g_back_dyes.find(skin_id);
@@ -1209,6 +1570,36 @@ const std::vector<SkinDye>& outfit_dyes(uint32_t skin_id) {
     static const std::vector<SkinDye> none;
     const auto it = g_outfit_dyes.find(skin_id);
     return it == g_outfit_dyes.end() ? none : it->second;
+}
+
+const std::vector<ArmorEffect>& armor_effects(uint32_t skin_id) {
+    static const std::vector<ArmorEffect> none;
+    const auto it = g_armor_effects.find(skin_id);
+    return it == g_armor_effects.end() ? none : it->second;
+}
+
+const std::vector<ShownEffect>& weapon_effects(uint32_t skin_id) { return shown(ShownBy::Weapon, skin_id); }
+const std::vector<ShownEffect>& weapon_steps(uint32_t skin_id) { return shown(ShownBy::WeaponStep, skin_id); }
+const std::vector<ShownEffect>& emote_effects(uint64_t clip) { return shown(ShownBy::Emote, clip); }
+const std::vector<ShownSound>& emote_sounds(uint64_t clip) {
+    static const std::vector<ShownSound> none;
+    const auto it = g_emote_sounds.find(clip);
+    return it == g_emote_sounds.end() ? none : it->second;
+}
+const std::vector<ShownEffect>& fixed_effect(FixedEffect which) { return shown(ShownBy::Fixed, static_cast<uint64_t>(which)); }
+
+const std::vector<ArmorEffect>& armor_effects_of(uint64_t token) {
+    static const std::vector<ArmorEffect> none;
+    const std::vector<ArmorEffect>* all = nullptr;
+    if (!token || std::none_of(g_armor_effects.begin(), g_armor_effects.end(), [&](const auto& e) { return skin_token(e.first) == token; }))
+        return none;
+    for (const auto& [skin, facts] : g_armor) {
+        if (facts.token != token) continue;
+        const std::vector<ArmorEffect>& one = armor_effects(skin);
+        if (all && *all != one) return none;
+        all = &one;
+    }
+    return all ? *all : none;
 }
 
 const Palette* palette(uint32_t id) {
@@ -1257,8 +1648,41 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
     return pick_back_model(back_models(skin_id), race_key);
 }
 
+// What `says` makes of the facts of skin `skin_id`, or, for 0, of every skin with model `file`: nothing when they differ.
+template <class Says>
+auto said_by_skins(uint32_t skin_id, uint32_t file, Says&& says) -> decltype(says(SkinFacts{})) {
+    if (skin_id) {
+        const auto it = g_skin_facts.find(skin_id);
+        return it == g_skin_facts.end() ? std::nullopt : says(it->second);
+    }
+    decltype(says(SkinFacts{})) all;
+    if (!file) return all;
+    for (const auto& [id, facts] : g_skin_facts) {
+        const auto one = says(facts);
+        if (!one) continue;
+        const std::vector<BackModel>& models = back_models(id);
+        if (resolve(CONTENT_TYPE_SKIN, id) != file && std::none_of(models.begin(), models.end(), [&](const BackModel& m) { return m.file == file; }))
+            continue;
+        if (all && *all != *one) return std::nullopt;
+        all = one;
+    }
+    return all;
+}
+
+std::optional<bool> back_on_body(uint32_t skin_id, uint32_t file) {
+    return said_by_skins(skin_id, file, [](const SkinFacts& f) {
+        return f.type == SkinFacts::kBack && f.part != SkinFacts::kUnknown ? std::optional((f.part & SkinFacts::kOnBodyBones) != 0) : std::nullopt;
+    });
+}
+
+std::optional<SkinFacts> weapon_facts(uint32_t skin_id, uint32_t file) {
+    return said_by_skins(skin_id, file, [](const SkinFacts& f) {
+        return f.type == SkinFacts::kWeapon && f.part != SkinFacts::kUnknown ? std::optional(f) : std::nullopt;
+    });
+}
+
 // ---- binary cache ----
-// "GCIN", then these sections in this order, each a u32 count and that many records:
+// "GCKN", then these sections in this order, each a u32 count and that many records:
 //   1 objects            {u64 key, u8 n, n * u32 fileId}
 //   2 item links         {u32 item dataId, u16 n, n * {u32 type, u32 id, u32 via}}
 //   3 skin tokens        {u32 skin, u64 token}
@@ -1269,13 +1693,19 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 //   8 outfit skins       {u32 skin}
 //   9 back items' dyes   {u32 skin, u8 d, d * {u32 slot, u32 colour id, u32 material, 5 floats}}
 //  10 back items' models {u32 skin, u8 n, n * {u32 race, u32 sex, u32 fileId}}
-//  11 skin facts         {u32 skin, u8 type, u8 part, u8 weight}
+//  11 skin facts         {u32 skin, u8 type, u8 part, u8 weight, u8 place}
 //  12 outfits            {u32 outfit, u8 n, n * u32 skin}: at most kMaxOutfitSkins
 //  13 outfit dyes        {u32 skin, u8 d, d * {u32 slot, u32 colour id, 4 * 5 floats}}
 //  14 file names         {u32 fileId, u8 n, n chars}: the code names (name_for_fileid), for the
 //                        Name column's content folder
 //  15 text names         ContentTextNames::save(): the names in the game's own text
 //  16 professions        ContentProfessions::save()
+//  17 armor effects      {u32 skin, u8 n, n * {u8 when, u32 fileId, u64 bone, u64 clip, 2 floats, u32 glow}}:
+//                        at most kMaxArmorEffects
+//  18 own sound scripts  {u64 key, u32 fileId}: own_sound()
+//  19 shown effects      {u8 by whom, u64 id, u8 n, n * {the fields of 17 but for the glow, u8 races, u8 sexes, u8 bits,
+//                        u32 pause, u32 length, 3 floats}}: weapons, their steps, emotes and the program's own
+//  20 emotes' sounds     {u64 clip, u8 n, n * {an effect as in 19, u32 script, u32 delay, u8 c, c * {u64 cue, float}}}
 // then the end: u64 FNV-1a of every byte before it and then of the revision text (so a cache
 // cannot be relabelled for another archive), the revision's bytes, u32 length, u32 kRevisionTag.
 // The loader takes a cache only when every record reads in full, the records end exactly at the
@@ -1283,7 +1713,7 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 //
 // To add one: write it in save() after the last section, read it in load() at the same place
 // into a local, hand the local over below the check at the end of load(), and move its line up into
-// the list. The magic stays GCIN until a release has it: a cache with fewer or more sections does
+// the list. The magic stays GCKN until a release has it: a cache with fewer or more sections does
 // not end at its checksum and is refused. After that release every change of the layout needs a new
 // magic. The map names are a list of their own and need no section.
 //
@@ -1291,10 +1721,11 @@ uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
 // item->skin links), GC7N / GC8N (a wrong token for skins with an inline array), GC9N (no armor tokens
 // after a patch), GCAN (sections 1 to 4), GCBN to GCEN (each written by two branches in different
 // layouts), GCFN (outfits without the rest), GCGN (0.6.2: sections 1 to 14), GCHN
-// (never released: without the names of eleven kinds).
+// (never released: without the names of eleven kinds), GCIN (0.6.3: no word on how a back item is worn, nor on a weapon's own place),
+// GCJN (never released: an emote's cups stay behind the hand that holds them).
 namespace {
 
-constexpr uint32_t kCacheMagic = 0x4E494347;  // 'GCIN'
+constexpr uint32_t kCacheMagic = 0x4E4B4347;  // 'GCKN'
 constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
 constexpr size_t kMaxFileNameLength = 32;
 
@@ -1447,9 +1878,9 @@ bool save(const std::wstring& path) {
     uint32_t count11 = static_cast<uint32_t>(g_skin_facts.size());
     put(&count11, 4, 1);
     for (const auto& [skin, facts] : g_skin_facts) {
-        const uint8_t v[3] = {facts.type, facts.part, facts.weight};
+        const uint8_t v[4] = {facts.type, facts.part, facts.weight, facts.place};
         put(&skin, 4, 1);
-        put(v, 1, 3);
+        put(v, 1, 4);
     }
     const uint32_t count12 = static_cast<uint32_t>(g_outfits.size());
     put(&count12, 4, 1);
@@ -1484,6 +1915,62 @@ bool save(const std::wstring& path) {
     }
     text_names()->save(f);
     professions()->save(f);
+    const uint32_t count17 = static_cast<uint32_t>(g_armor_effects.size());
+    put(&count17, 4, 1);
+    for (const auto& [skin, effects] : g_armor_effects) {
+        const uint8_t ne = static_cast<uint8_t>(effects.size());   // kMaxArmorEffects at most
+        put(&skin, 4, 1);
+        put(&ne, 1, 1);
+        for (const ArmorEffect& e : effects) {
+            const uint64_t bones[2] = {e.at, e.clip};
+            const float v[2] = {e.scale, e.speed};
+            put(&e.when, 1, 1);
+            put(&e.file, 4, 1);
+            put(bones, 8, 2);
+            put(v, 4, 2);
+            put(&e.glow, 4, 1);
+        }
+    }
+    const uint32_t count18 = static_cast<uint32_t>(g_own_sounds.size());
+    put(&count18, 4, 1);
+    for (const auto& [object, file] : g_own_sounds) {
+        put(&object, 8, 1);
+        put(&file, 4, 1);
+    }
+    const auto put_shown = [&](const ShownEffect& e) {
+        const uint64_t bones[2] = {e.shows.at, e.shows.clip};
+        const float v[5] = {e.shows.scale, e.shows.speed, e.offset[0], e.offset[1], e.offset[2]};
+        const uint8_t bits[4] = {e.shows.when, e.races, e.sexes, static_cast<uint8_t>((e.off_hand ? 1 : 0) | (e.stays ? 2 : 0) | (e.fades ? 4 : 0))};
+        const uint32_t n32[3] = {e.shows.file, e.pause_ms, e.length_ms};
+        put(bits, 1, 4);
+        put(n32, 4, 3);
+        put(bones, 8, 2);
+        put(v, 4, 5);
+    };
+    const uint32_t count19 = static_cast<uint32_t>(g_shown.size());
+    put(&count19, 4, 1);
+    for (const auto& [of, effects] : g_shown) {
+        const uint8_t by = static_cast<uint8_t>(of.first), ne = static_cast<uint8_t>(effects.size());   // kMaxShownEffects at most
+        put(&by, 1, 1);
+        put(&of.second, 8, 1);
+        put(&ne, 1, 1);
+        for (const ShownEffect& e : effects) put_shown(e);
+    }
+    const uint32_t count20 = static_cast<uint32_t>(g_emote_sounds.size());
+    put(&count20, 4, 1);
+    for (const auto& [clip, sounds] : g_emote_sounds) {
+        const uint8_t ns = static_cast<uint8_t>(sounds.size());   // kMaxShownEffects at most
+        put(&clip, 8, 1);
+        put(&ns, 1, 1);
+        for (const ShownSound& s : sounds) {
+            const uint8_t nc = static_cast<uint8_t>(s.cues.size());   // the same
+            put_shown(s.by);
+            put(&s.script, 4, 1);
+            put(&s.delay_ms, 4, 1);
+            put(&nc, 1, 1);
+            for (const auto& [name, delay] : s.cues) put(&name, 8, 1), put(&delay, 4, 1);
+        }
+    }
     // The next section goes here.
     const uint32_t rev_len = static_cast<uint32_t>(std::min<size_t>(g_revision.size(), 4096));
     const uint64_t sum = fnv1a(g_revision.data(), rev_len, fnv1a(f.data(), f.size()));  // the records, then the revision
@@ -1627,11 +2114,11 @@ bool load(const std::wstring& path, const std::string& expected_revision) {
         back_models.emplace_back(skin, std::move(models));
     }
     std::vector<std::pair<uint32_t, SkinFacts>> skin_facts;
-    for (uint32_t i = 0, n = r.count(7); i < n && r.ok; ++i) {
+    for (uint32_t i = 0, n = r.count(8); i < n && r.ok; ++i) {
         const uint32_t skin = r.one<uint32_t>();
-        uint8_t v[3] = {0, 0, 0};
-        r.get(v, 1, 3);
-        skin_facts.emplace_back(skin, SkinFacts{v[0], v[1], v[2]});
+        uint8_t v[4] = {0, 0, 0, 0};
+        r.get(v, 1, 4);
+        skin_facts.emplace_back(skin, SkinFacts{v[0], v[1], v[2], v[3]});
     }
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> outfits;
     for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
@@ -1671,6 +2158,72 @@ bool load(const std::wstring& path, const std::string& expected_revision) {
     ContentProfessions professions_read;
     r.ok = r.ok && names.load(rest) && professions_read.load(rest);
     r.at = r.end - rest.size();
+    std::vector<std::pair<uint32_t, std::vector<ArmorEffect>>> armor_effects_read;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        const uint8_t ne = r.one<uint8_t>();
+        if (ne > kMaxArmorEffects) r.ok = false;
+        std::vector<ArmorEffect> effects(r.ok ? ne : 0);
+        for (ArmorEffect& e : effects) {
+            uint64_t bones[2] = {0, 0};
+            float v[2] = {1, 1};
+            e.when = r.one<uint8_t>();
+            e.file = r.one<uint32_t>();
+            r.get(bones, 8, 2);
+            r.get(v, 4, 2);
+            e.glow = r.one<uint32_t>();
+            e.at = bones[0], e.clip = bones[1], e.scale = v[0], e.speed = v[1];
+        }
+        armor_effects_read.emplace_back(skin, std::move(effects));
+    }
+    std::vector<std::pair<uint64_t, uint32_t>> own_sounds;
+    for (uint32_t i = 0, n = r.count(12); i < n && r.ok; ++i) {
+        const uint64_t object = r.one<uint64_t>();
+        own_sounds.emplace_back(object, r.one<uint32_t>());
+    }
+    const auto get_shown = [&](ShownEffect& e) {
+        uint8_t bits[4] = {};
+        uint32_t n32[3] = {};
+        uint64_t bones[2] = {};
+        float v[5] = {};
+        r.get(bits, 1, 4);
+        r.get(n32, 4, 3);
+        r.get(bones, 8, 2);
+        r.get(v, 4, 5);
+        e.shows.when = bits[0], e.races = bits[1], e.sexes = bits[2];
+        e.off_hand = bits[3] & 1, e.stays = bits[3] & 2, e.fades = bits[3] & 4;
+        e.shows.file = n32[0], e.pause_ms = n32[1], e.length_ms = n32[2];
+        e.shows.at = bones[0], e.shows.clip = bones[1], e.shows.scale = v[0], e.shows.speed = v[1];
+        e.offset = {v[2], v[3], v[4]};
+    };
+    std::map<std::pair<ShownBy, uint64_t>, std::vector<ShownEffect>> shown_read;
+    const uint32_t count19 = r.one<uint32_t>();
+    for (uint32_t i = 0; r.ok && i < count19; ++i) {
+        const uint8_t by = r.one<uint8_t>();
+        const uint64_t id = r.one<uint64_t>();
+        const uint8_t ne = r.one<uint8_t>();
+        if (ne > kMaxShownEffects || by < 1 || by > static_cast<uint8_t>(ShownBy::Fixed)) r.ok = false;
+        std::vector<ShownEffect> effects(r.ok ? ne : 0);
+        for (ShownEffect& e : effects) get_shown(e);
+        if (r.ok) shown_read[{static_cast<ShownBy>(by), id}] = std::move(effects);
+    }
+    std::map<uint64_t, std::vector<ShownSound>> emote_sounds_read;
+    for (uint32_t i = 0, n = r.count(9); i < n && r.ok; ++i) {
+        const uint64_t clip = r.one<uint64_t>();
+        const uint8_t ns = r.one<uint8_t>();
+        if (ns > kMaxShownEffects) r.ok = false;
+        std::vector<ShownSound> sounds(r.ok ? ns : 0);
+        for (ShownSound& s : sounds) {
+            get_shown(s.by);
+            s.script = r.one<uint32_t>();
+            s.delay_ms = r.one<uint32_t>();
+            for (uint8_t c = r.one<uint8_t>(); c && r.ok; --c) {
+                const uint64_t name = r.one<uint64_t>();
+                s.cues.emplace_back(name, r.one<float>());
+            }
+        }
+        if (r.ok) emote_sounds_read[clip] = std::move(sounds);
+    }
     // The next section goes here.
     if (!r.ok || r.at != r.end) return false;  // a short record, or bytes nothing accounts for
 
@@ -1692,8 +2245,12 @@ bool load(const std::wstring& path, const std::string& expected_revision) {
     for (auto& [skin, dyes] : back_dyes) g_back_dyes[skin] = std::move(dyes);
     for (auto& [skin, models] : back_models) g_back_models[skin] = std::move(models);
     for (const auto& [skin, facts] : skin_facts) g_skin_facts[skin] = facts;
+    for (const auto& [object, file] : own_sounds) g_own_sounds[object] = file;
     for (auto& [outfit, skins] : outfits) g_outfits[outfit] = std::move(skins);
     for (auto& [skin, dyes] : outfit_dyes) g_outfit_dyes[skin] = std::move(dyes);
+    for (auto& [skin, effects] : armor_effects_read) g_armor_effects[skin] = std::move(effects);
+    for (auto& [of, effects] : shown_read) g_shown[of] = std::move(effects);
+    for (auto& [clip, sounds] : emote_sounds_read) g_emote_sounds[clip] = std::move(sounds);
     sort_armor();
     for (auto& [file, name] : file_names) g_fileid_name[file] = std::move(name);
     set_text_names(std::move(names));

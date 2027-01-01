@@ -63,7 +63,8 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
         std::vector<uint8_t> extraChannels;
         if (mesh.materialIndex < materialIndices.size()) {
             const ModelMaterialCPU& mat = model.materials[mesh.materialIndex];
-            auto addChannel = [&](uint8_t c) {
+            auto addChannel = [&](uint8_t named) {
+                const uint8_t c = vertex_uv_set(named);
                 if (c != 0 && std::find(extraChannels.begin(), extraChannels.end(), c) == extraChannels.end())
                     extraChannels.push_back(c);
             };
@@ -106,7 +107,12 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
             minP[0] = std::min(minP[0], v.px); minP[1] = std::min(minP[1], v.py); minP[2] = std::min(minP[2], v.pz);
             maxP[0] = std::max(maxP[0], v.px); maxP[1] = std::max(maxP[1], v.py); maxP[2] = std::max(maxP[2], v.pz);
 
-            normals.push_back(v.nx); normals.push_back(v.ny); normals.push_back(v.nz);
+            // The game packs a normal into bytes, up to 1.5% off in length; glTF asks for length 1.
+            const float len = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+            const bool dir = len > 1e-6f && std::isfinite(len);
+            normals.push_back(dir ? v.nx / len : 0.0f);
+            normals.push_back(dir ? v.ny / len : 0.0f);
+            normals.push_back(dir ? v.nz / len : 1.0f);
             uvs.push_back(v.u); uvs.push_back(v.v);
             for (size_t e = 0; e < extraChannels.size(); ++e) {
                 const float* c = v.uv1[extraSource[e] - 1];

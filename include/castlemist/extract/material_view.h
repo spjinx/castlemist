@@ -148,6 +148,9 @@ AmatView read_material(const std::vector<uint8_t>& bytes, const nlohmann::json& 
 /// facts); read_material() calls it for every shader. Public for the tests.
 void read_shader_blob(AmatViewShader& shader);
 
+/// A whole DXBC container of exactly @p size bytes: its chunks are inside and do not overlap.
+bool dxbc_container_valid(const uint8_t* data, size_t size);
+
 /// "default" for 0, else the bgfx state's parts: "blend src-alpha, inv-src-alpha",
 /// "alpha ref 128", "cull cw", "write rgb", ... joined by ", ".
 std::string render_state_label(uint64_t state);

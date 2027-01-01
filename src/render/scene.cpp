@@ -177,8 +177,7 @@ void render_scene_game() {
     g_game_vals["ScreenDims"] =
         std::vector<float>{1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), (float)g_w, (float)g_h};
     double tsec = g_qpc_freq.QuadPart ? double(now_qpc() - g_qpc_start.QuadPart) / g_qpc_freq.QuadPart : 0.0;
-    float tf = static_cast<float>(tsec);
-    g_game_vals["Time"] = std::vector<float>{tf, tf, tf, tf};
+    g_game_vals["Time"] = game_time(tsec);
 
     if (g_lightprepass_on) render_scene_light_prepass(sceneRot, VP);
 
@@ -226,6 +225,7 @@ void render_scene_game() {
             for (int i = 0; i < 16; i++)
                 if (g.lightSlots & (1u << i)) srvs[i] = g_lightSRV.Get();
         g_ctx->PSSetShaderResources(0, 16, srvs);
+        bind_game_samplers(&g);
         ID3D11Buffer* vbs[] = {sm.vb.Get()};
         g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
         g_ctx->IASetIndexBuffer(sm.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
@@ -264,9 +264,7 @@ void render_scene_game() {
         g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
     };
 
-    ID3D11SamplerState* samps16[16];
-    for (int i = 0; i < 16; i++) samps16[i] = g_samp.Get();
-    g_ctx->PSSetSamplers(0, 16, samps16);
+    bind_game_samplers(nullptr);
 
     auto matIsBlend = [&](const SceneModelGPU& sm, const SubMesh& s) {
         if (sm.gameOk && s.matIndex < sm.gameMats.size() && sm.gameMats[s.matIndex].ok)

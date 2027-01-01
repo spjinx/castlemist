@@ -1,10 +1,10 @@
 """Runs gw2sweep over a Gw2.dat in many processes and adds the results up.
 
   python sweep.py --exe build/fast/bin/gw2sweep.exe --dat Gw2.dat --index gw2_index.db
-                  --template gw2_packfile.json --work DIR [--mode read|glb|npc|armor]
+                  --template gw2_packfile.json --work DIR [--mode read|glb|cut|npc|armor]
                   [--types MODL,ASND,texture:CTEX] [--per-type N] [--ids FILE] [--jobs 10]
 
-read: every type of the index, N entries of each spread evenly (0 = all). glb: N models.
+read: every type of the index, N entries of each spread evenly (0 = all). glb, cut: N models.
 npc: N NPCs. armor: N armor sets, race and gender in turn. Results land in
 DIR/<mode>.tsv, one line per entry (gw2sweep.cpp says what a line holds); a second run
 goes on where the first stopped. A worker that dies costs one id: it is written down
@@ -57,7 +57,7 @@ def pick(args):
             return [int(x) for x in f.read().split()]
     if args.mode == "read":
         return pick_read(args.index, args.types, args.per_type)
-    if args.mode == "glb":
+    if args.mode in ("glb", "cut"):
         db = sqlite3.connect("file:%s?mode=ro" % args.index.replace("\\", "/"), uri=True)
         rows = db.execute("select distinct e.base_id from entries e join chunks c using(base_id) join file_ids f using(base_id) "
                           "where e.container='MODL' and c.fourcc='GEOM' order by 1")
@@ -77,7 +77,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("exe", "dat", "index", "template", "work"):
         ap.add_argument("--" + name, required=True)
-    ap.add_argument("--mode", default="read", choices=["read", "glb", "npc", "armor"])
+    ap.add_argument("--mode", default="read", choices=["read", "glb", "cut", "npc", "armor"])
     ap.add_argument("--types", default="")
     ap.add_argument("--per-type", type=int, default=0)
     ap.add_argument("--ids")

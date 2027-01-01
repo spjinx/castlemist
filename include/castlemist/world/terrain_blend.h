@@ -44,6 +44,15 @@ void page_uv(const TerrainMaterial&, float s, float t, float uv[2]);
 ///        chunk is drawn with a single texel of the texture.
 void ground_uv(float s, float t, float repeats, float uv[2]);
 
+/// @brief How far the chunk's own movement (`uvData`) has carried its third UV set at @p seconds,
+///        wrapped into 0..1: frac(translation * seconds), as the game does it for flowing lava, mud
+///        and rivers (docs/research/gw2-proofs-maps.md §2). 0 for a chunk without `uvData`. The
+///        scale and turn a few chunks add are not applied.
+void ground_scroll(const TerrainMaterial& m, double seconds, float out[2]);
+
+/// @brief Whether colour slot 0 of the chunk moves: it has `uvData` and draws slot 0 with the third set.
+bool ground_moves(const TerrainMaterial& m);
+
 /// @brief The shift ground_uv subtracts: frac(repeats / 2); 0 for a non-finite or negative count.
 float ground_uv_shift(float repeats);
 

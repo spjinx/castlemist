@@ -82,6 +82,10 @@ uint8_t to_byte(double v) {
 /// Shine from a diffuse alpha: `saturate(2a - 1)`.
 uint8_t shine(uint8_t a) { return to_byte(2.0 * a / 255.0 - 1.0); }
 
+/// Unity's smoothness for a Blinn-Phong power: its highlight has the width of the game's pow(N.H, power).
+/// Unity's own rule (PerceptualRoughnessToSpecPower): power = 2 / roughness^4 - 2, smoothness = 1 - roughness.
+double power_smoothness(double power) { return 1.0 - std::pow(2.0 / (std::max(power, 1.0) + 2.0), 0.25); }
+
 ModelTextureCPU blank(int w, int h, uint32_t fileId) {
     ModelTextureCPU t;
     t.fileId = fileId;
@@ -143,7 +147,7 @@ public:
     MaterialMaps run() {
         out_.metalSource = out_.smoothSource = out_.reflectionSource = out_.specularSource = "none";
         if (isDefault_)
-            out_.warnings.push_back("default profile used: AMAT " +
+            out_.warnings.push_back("default profile used: shader " +
                                     std::to_string(mat_.materialFile) +
                                     " is not in the shader table, channels read generically; " +
                                     (profile_.clips ? std::string("its shaders discard: alpha-tested on the diffuse alpha")
@@ -597,14 +601,13 @@ private:
     /// R metal, G smooth, B reflection mask, A specular mask.
     void build_packed() {
         const Layer* mask = reads_mask() ? find({profile_.maskRole.c_str()}) : nullptr;
-        // Gloss (weapon-spec) or exponent/128 (legacy-spec): either way the
-        // specular layer's alpha is the smoothness.
+        // The specular layer's alpha: gloss (weapon-spec), or the highlight's power / 128 (legacy-spec).
         const Layer* spec = profile_.specLayer != SpecLayer::None ? find({"specular"}) : nullptr;
         const bool shineGA = diffuse_has_shine();
         const bool shineB = diffuse_.usable() && profile_.diffuseAlpha == AlphaUse::ReflectionOnly;
 
         // Each channel: a per-texel source, or a constant.
-        enum class Src { Const, Mask, SpecA, Shine, MrMetal, MrSmooth };
+        enum class Src { Const, Mask, SpecA, Shine, MrMetal, MrSmooth, SpecPower };
         // 2026-11-02: the ripper's baked surface (glTF metallic-roughness: G roughness, B metal) on a character
         // atlas: per texel, where no mask, specular layer or constant says otherwise.
         const Layer* mr = find({"metalRough"});
@@ -629,11 +632,13 @@ private:
         if (mask && profile_.maskGloss != Channel::None) {
             ch[1] = {Src::Mask, static_cast<int>(profile_.maskGloss), 0};
             out_.smoothSource = profile_.maskRole + "." + channel_name(profile_.maskGloss);
-        } else if (spec) {
-            ch[1] = {Src::SpecA, 3, 0};
-            out_.smoothSource = profile_.specLayer == SpecLayer::ExponentInAlpha
-                                    ? "specular.A (exponent/128)"
-                                    : "specular.A";
+        } else if (const auto power = profile_.specLayer == SpecLayer::ExponentConstant ? vec("speccp") : std::nullopt) {
+            ch[1].value = to_byte(power_smoothness((*power)[3]));
+            out_.smoothSource = "Blinn power speccp.w";
+        } else if (spec && profile_.specLayer != SpecLayer::ExponentConstant) {
+            const bool is_power = profile_.specLayer == SpecLayer::ExponentInAlpha;
+            ch[1] = {is_power ? Src::SpecPower : Src::SpecA, 3, 0};
+            out_.smoothSource = is_power ? "Blinn power 128 x specular.A" : "specular.A";
         } else if (shineGA) {
             ch[1].src = Src::Shine;
             out_.smoothSource = "diffuseAlpha";
@@ -728,6 +733,8 @@ private:
         for (const Layer* l : std::initializer_list<const Layer*>{base, mask, spec})
             if (l && l->real()) { w = l->tex->width; h = l->tex->height; break; }
 
+        std::array<uint8_t, 256> smooth{};   // of 128 x alpha
+        for (int a = 0; a < 256; ++a) smooth[static_cast<size_t>(a)] = to_byte(power_smoothness(128.0 * a / 255.0));
         ModelTextureCPU t = blank(w, h, 0);
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
@@ -739,6 +746,7 @@ private:
                         case Src::Const: t.rgba[i + c] = k.value; break;
                         case Src::Mask: t.rgba[i + c] = mask->at(x, y, w, h, k.channel); break;
                         case Src::SpecA: t.rgba[i + c] = spec->at(x, y, w, h, 3); break;
+                        case Src::SpecPower: t.rgba[i + c] = smooth[spec->at(x, y, w, h, 3)]; break;
                         case Src::Shine: t.rgba[i + c] = shine(diffuse_.at(x, y, w, h, 3)); break;
                         case Src::MrMetal: t.rgba[i + c] = mr->at(x, y, w, h, 2); break;
                         case Src::MrSmooth: t.rgba[i + c] = static_cast<uint8_t>(255 - mr->at(x, y, w, h, 1)); break;

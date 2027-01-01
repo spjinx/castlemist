@@ -19,7 +19,7 @@ namespace {
 
 constexpr size_t kLibraryCap = 400;
 constexpr int kPreviewSize = 128;
-constexpr int kTextureThumb = 96;
+constexpr int kTextureThumb = 128;
 const Image kNoImage;
 
 void note(const std::wstring& s) {

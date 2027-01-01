@@ -9,6 +9,7 @@
 #include "detail/tool_worker.h"
 
 #include "castlemist/ui/export_jobs.h"
+#include "castlemist/exportgltf/far_copies.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/unity_folder.h"
@@ -171,24 +172,26 @@ void do_export_unity(HWND hwnd) {
         fileId = ids.front();
     // A copy, so the live preview is never touched by the worker.
     auto model = copy_shown_model();
+    const size_t farCopies = leave_out_export_far_copies(*model);
     eg::append_cloth_meshes(*model);   // its wave mask, as in a world
     const std::string name = fileId ? "model_" + std::to_string(fileId) : std::string("model");
     const std::string source = "model " + std::to_string(fileId);
     // A model with many clips: all of them, or only the basic ones? Few: all, no question.
-    ask_model_clips(hwnd, *model, [hwnd, model, fileId, name, source](rp::ClipPick clips) {
-        begin_unity_export(hwnd, eg::UnityKind::Model, name, source, [hwnd, model, fileId, clips](const eg::UnityTarget& t) {
+    ask_model_clips(hwnd, *model, [hwnd, model, fileId, name, source, farCopies](rp::ClipPick clips) {
+        begin_unity_export(hwnd, eg::UnityKind::Model, name, source, [hwnd, model, fileId, clips, farCopies](const eg::UnityTarget& t) {
             const size_t kept = rp::plan_clip_pick(*model, clips).kept;
             set_main_status(kept > rp::kManyClips
                                 ? L"Exporting to Unity: Blender bakes " + std::to_wstring(kept) +
                                       L" animations. This can take a long time..."
                                 : std::wstring(L"Exporting to Unity (Blender runs after the textures)..."));
             const ExportJob job = begin_export_job(ExportOwner::Main, "Unity export: " + t.name, true, &g_cancel);
-            unity_worker().run([hwnd, model, fileId, t, clips, job]() -> ToolWorker::Done {
+            unity_worker().run([hwnd, model, fileId, t, clips, job, farCopies]() -> ToolWorker::Done {
                 rp::VrchatOptions vrc;
                 vrc.cancel = &g_cancel;
                 vrc.clips = clips;
                 vrc.progress = job.get();
                 eg::UnityExportSummary s = rp::export_unity_model(*model, t, fileId, vrc);
+                eg::unity_add_note(s, eg::far_copies_note(farCopies));
                 const bool cancelled = !s.ok && job->cancelled();
                 job->finish();
                 return [hwnd, cancelled, s = std::move(s)] {
@@ -211,9 +214,10 @@ void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, cons
         std::shared_ptr<MapReader> reader = map ? std::make_shared<MapReader>() : nullptr;
         const ExportJob job = begin_export_job(ExportOwner::Npc, "Unity export: " + label, true, &g_cancel);
         job->next("Opening the game file");
-        unity_worker().post(0, dat_path, [owner, record, t, whole_body, progress, reader, job](Gw2Dat* dat) mutable -> ToolWorker::Done {
+        const bool keep_far = model_export_far_copies();
+        unity_worker().post(0, dat_path, [owner, record, t, whole_body, keep_far, progress, reader, job](Gw2Dat* dat) mutable -> ToolWorker::Done {
             eg::UnityExportSummary s = rp::unity_summary_of(t);
-            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true, {}, &g_cancel, nullptr, whole_body, job.get());
+            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true, {}, &g_cancel, nullptr, whole_body, job.get(), keep_far);
             else s.error = "Castlemist couldn't open Gw2.dat.";
             reader.reset();
             const bool cancelled = !s.ok && job->cancelled();
@@ -231,11 +235,12 @@ void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, cons
 }
 
 void export_unity_avatar(HWND owner, const castlemist::character::CharacterManifest& manifest,
-                         const rp::AssemblyOptions& options, const std::string& dat_path, UnityProgress progress) {
+                         const rp::AssemblyOptions& options, const std::string& dat_path, UnityProgress progress,
+                         ExportOwner job_of) {
     begin_unity_export(owner, eg::UnityKind::Avatar, manifest.name, "avatar " + manifest.name,
-                       [owner, manifest, options, dat_path, progress](const eg::UnityTarget& t) {
+                       [owner, manifest, options, dat_path, progress, job_of](const eg::UnityTarget& t) {
         if (progress) progress(true, "Exporting " + manifest.name + " to Unity (Blender runs in the background)...");
-        const ExportJob job = begin_export_job(ExportOwner::Character, "Unity export: " + manifest.name, true, &g_cancel);
+        const ExportJob job = begin_export_job(job_of, "Unity export: " + manifest.name, true, &g_cancel);
         unity_worker().run([owner, manifest, options, dat_path, progress, t, job]() -> ToolWorker::Done {
             rp::VrchatOptions vrc;
             vrc.progress = job.get();

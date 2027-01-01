@@ -83,7 +83,7 @@ ArchiveIdentity archive_identity_of(const Gw2Dat& dat) {
 std::optional<ArchiveIdentity> read_archive_identity(const std::string& dat_path, std::string& err) {
     Gw2Dat dat;
     try {
-        load_dat_file(dat, dat_path);
+        load_dat_file_anew(dat, dat_path);   // asks what the file holds now, not what an open window read
     } catch (const std::exception& ex) {
         err = std::string("cannot read archive: ") + ex.what();
         return std::nullopt;

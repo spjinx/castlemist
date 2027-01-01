@@ -15,6 +15,7 @@
 // missing/mismatched DLL degrades to "no video preview" instead of a load failure.
 
 #include "castlemist/media/video_player.h"
+#include "castlemist/media/audio_player.h"
 
 #include <algorithm>
 #include <cstring>
@@ -580,6 +581,7 @@ void play() {
     g_paused = false;
     g_finished = false;
     g_api.Pause(g_bink, 0);
+    if (!g_muted && has_audio()) castlemist::snd::clip_starts();
 }
 
 void pause() {
@@ -780,6 +782,7 @@ int volume() {
 void set_muted(bool on) {
     g_muted = on;
     apply_volume();
+    if (!on && playing() && has_audio()) castlemist::snd::clip_starts();
 }
 
 bool muted() {

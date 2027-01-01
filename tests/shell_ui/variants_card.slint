@@ -1,0 +1,11 @@
+// A model's Variants alone in a window, for tests/test_shell_ui_variants.cpp.
+import { VariantsView, VariantsBox } from "../../src/shell/ui/variants.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { VariantsView, VariantItem } from "../../src/shell/ui/variants.slint";
+
+export component VariantsWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    out property <length> box-height: box.preferred-height;
+    box := VariantsBox { x: 0px; y: 0px; width: 320px; height: self.preferred-height; }
+}

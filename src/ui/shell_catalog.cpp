@@ -15,6 +15,7 @@
 #include <unordered_set>
 
 #include "castlemist/db/catalog_facts.h"
+#include "castlemist/db/catalog_table.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/db/type_names.h"
 
@@ -25,6 +26,7 @@ namespace {
 // src/shell/ui/category_icons.slint.
 constexpr const char* kCategoryIcons[][2] = {
     {"All entries", "all"},
+    {"Favorites", "favorites"},
     {"Binaries", "binaries"},
     {"Binaries / DLL", "dll"},
     {"Binaries / EXE", "exe"},
@@ -62,6 +64,8 @@ constexpr const char* kCategoryIcons[][2] = {
     {"Models / Meshes / Models with animation", "mesh-animated"},
     {"Models / Meshes / Models without animation", "mesh-static"},
     {"Models / Meshes / Only materials", "mesh-materials"},
+    {"Shaders", "shaders"},
+    {"Shaders / In the game program", "shaders-program"},
     {"Sounds", "sounds"},
     {"Sounds / asndMP3", "sound-asnd-mp3"},
     {"Sounds / asndOgg", "sound-asnd-ogg"},
@@ -188,17 +192,75 @@ uint32_t Catalog::first_row_of_kind(Kind k) const {
     return static_cast<uint32_t>(it - kind.begin());
 }
 
-std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
-                                             const std::unordered_map<uint32_t, std::string>& asset_paths,
-                                             bool indexed, int clue_revision) {
+void CatalogRows::build(const std::vector<uint32_t>& bases) {
+    rows_.clear();
+    rows_.reserve(bases.size());
+    for (size_t i = 0; i < bases.size(); ++i) rows_.emplace_back(bases[i], static_cast<uint32_t>(i));
+}
+
+CatalogRows::Iterator CatalogRows::find(uint32_t base) const {
+    if (base && base <= rows_.size() && rows_[base - 1].first == base) return rows_.begin() + (base - 1);
+    const auto it = std::lower_bound(rows_.begin(), rows_.end(), Entry{base, 0});
+    return it != end() && it->first == base ? it : end();
+}
+
+uint32_t CatalogRows::at(uint32_t base) const {
+    const auto it = find(base);
+    if (it == end()) throw std::out_of_range("unknown base id");
+    return it->second;
+}
+
+/// The branch of the starred files. It has no rows of its own.
+static Node favorites_node() {
+    Node stars;
+    stars.label = "Favorites";
+    stars.icon = category_icon(stars.label);
+    stars.special = NodeSpecial::Favorites;
+    return stars;
+}
+
+std::shared_ptr<const Catalog> plain_catalog(std::vector<uint32_t> bases, bool favorites) {
+    if (!std::is_sorted(bases.begin(), bases.end())) std::sort(bases.begin(), bases.end());
+    bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
+    auto c = std::make_shared<Catalog>();
+    c->base_id = std::move(bases);
+    c->row_of_base.build(c->base_id);
+    const size_t n = c->rows();
+    c->kind.assign(n, static_cast<uint8_t>(Kind::Unknown));
+    c->leaf.assign(n, 0);
+    c->label.assign(n, 0);
+    c->size.assign(n, 0);
+    if (n) {
+        c->labels.emplace_back();
+        c->label_rank.push_back(0);
+    }
+    c->leaf_node.push_back(0);
+    c->leaf_tone.push_back(kOther);
+    Node& all = c->nodes.emplace_back();
+    all.label = "All entries";
+    all.count = n;
+    all.leaves.push_back(0);
+    if (favorites) c->nodes.push_back(favorites_node());
+    return c;
+}
+
+namespace {
+
+std::string label_of(const CatalogInput& e, Kind k) { return type_label(e, k); }
+std::string label_of(const db::CatalogTable::Row& e, Kind k) { return type_label(e.input(), k); }
+
+template <class Row>
+std::shared_ptr<const Catalog> build_rows(std::vector<Row>& rows,
+                                         const std::unordered_map<uint32_t, std::string>& asset_paths,
+                                         bool indexed, int clue_revision, int64_t materials, bool favorites) {
     auto c = std::make_shared<Catalog>();
     c->indexed = indexed;
     // The index's rows come in base-id order already (load_catalog_from_index): sorted
     // only when they are not.
-    const auto by_base = [](const CatalogInput& a, const CatalogInput& b) { return a.base_id < b.base_id; };
+    const auto by_base = [](const Row& a, const Row& b) { return a.base_id < b.base_id; };
     if (!std::is_sorted(rows.begin(), rows.end(), by_base)) std::sort(rows.begin(), rows.end(), by_base);
     rows.erase(std::unique(rows.begin(), rows.end(),
-                           [](const CatalogInput& a, const CatalogInput& b) { return a.base_id == b.base_id; }),
+                           [](const Row& a, const Row& b) { return a.base_id == b.base_id; }),
                rows.end());
     const std::vector<Kind> kinds = db::classify_rows(rows, clue_revision);
 
@@ -208,14 +270,13 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
     c->leaf.assign(n, 0);
     c->label.resize(n);
     c->size.resize(n);
-    c->row_of_base.reserve(n);
     std::unordered_map<std::string, uint16_t> label_ids;
     // How many rows each kind has, and of each size for the kinds split by size.
     std::vector<size_t> count(kKinds, 0);
     std::vector<std::map<uint64_t, size_t>> sizes(kKinds);
-    auto size_key = [](const CatalogInput& e) { return (static_cast<uint64_t>(e.width) << 32) | e.height; };
+    auto size_key = [](const Row& e) { return (static_cast<uint64_t>(e.width) << 32) | e.height; };
     for (size_t r = 0; r < n; ++r) {
-        const CatalogInput& e = rows[r];
+        const Row& e = rows[r];
         // Filed with the shared taxonomy (db/entry_kind.h), as the command-line tools file them.
         const Kind k = indexed ? kinds[r] : Kind::Unknown;
         const int ki = static_cast<int>(k);
@@ -223,14 +284,14 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
         c->kind[r] = static_cast<uint8_t>(k);
         ++count[ki];
         if (indexed && kind_def(k).by_size && e.width && e.height) ++sizes[ki][size_key(e)];
-        std::string lab = type_label(e, k);
+        std::string lab = label_of(e, k);
         auto [li, fresh] = label_ids.try_emplace(lab, static_cast<uint16_t>(c->labels.size()));
         if (fresh) c->labels.push_back(lab);
         c->label[r] = li->second;
         c->size[r] = e.size;
         if (e.rig_file_id) c->rig_rows.emplace_back(e.rig_file_id, static_cast<uint32_t>(r));
-        c->row_of_base.emplace(e.base_id, static_cast<uint32_t>(r));
     }
+    c->row_of_base.build(c->base_id);
     std::sort(c->rig_rows.begin(), c->rig_rows.end());
     // Labels ranked alphabetically, so a Type sort compares one number per row.
     std::vector<uint16_t> by_name(c->labels.size());
@@ -248,6 +309,7 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
     c->nodes.push_back(std::move(all));
     c->leaf_node.push_back(0);
     c->leaf_tone.push_back(kOther);
+    if (favorites) c->nodes.push_back(favorites_node());
     std::vector<uint16_t> kind_leaf(kKinds, 0);                       // a kind's own leaf
     std::vector<std::map<uint64_t, uint16_t>> size_leaf(kKinds);      // (kind, size) -> its leaf
     std::vector<uint16_t> other_leaf(kKinds, 0);                      // a kind's "Other sizes"
@@ -270,7 +332,18 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
             c->nodes.push_back(std::move(nd));
             return static_cast<int>(c->nodes.size()) - 1;
         };
+        // What is no file of the archive: the materials on models, and the shaders the game
+        // program holds. Both only where there are shader files.
+        const auto add_special = [&](const char* label, int parent, const std::string& path, NodeSpecial special) {
+            const int nd = add_node(label, parent, special == NodeSpecial::Materials ? kMaterials : kShaders, path);
+            c->nodes[static_cast<size_t>(nd)].special = special;
+            return nd;
+        };
+        const bool shaders = count[static_cast<int>(Kind::Material)] != 0;
+        int materials_node = -1;
         for (int k = 0; k < kKinds; ++k) {
+            if (k == static_cast<int>(Kind::AnimSequences) && shaders)
+                materials_node = add_special("Materials", -1, "Materials", NodeSpecial::Materials);
             if (!count[k]) continue;
             const db::KindDef& def = db::kind_def(static_cast<Kind>(k));
             int node = -1;
@@ -281,6 +354,8 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
                 node = it != node_at.end() ? it->second : (node_at[path] = add_node(def.path[d], node, def.tone, path));
             }
             kind_leaf[k] = add_leaf(node, def.tone);
+            if (k == static_cast<int>(Kind::Material))
+                add_special("In the game program", node, "Shaders / In the game program", NodeSpecial::GameShaders);
             // Sizes: only where there is more than one, the commonest kMaxSizeNodes each
             // with a node, in size order; the rest (and rows of no known size) together.
             if (sizes[k].size() < 2) continue;
@@ -309,6 +384,7 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
             }
             c->leaf[r] = leaf;
         }
+        if (materials_node >= 0) c->nodes[static_cast<size_t>(materials_node)].count = materials > 0 ? static_cast<size_t>(materials) : 0;
     }
     // Each leaf counts for the node it is filed under and every node above it.
     std::vector<size_t> leaf_rows(c->leaf_node.size(), 0);
@@ -333,6 +409,14 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
     return c;
 }
 
+} // namespace
+
+std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
+                                             const std::unordered_map<uint32_t, std::string>& asset_paths,
+                                             bool indexed, int clue_revision, int64_t materials, bool favorites) {
+    return build_rows(rows, asset_paths, indexed, clue_revision, materials, favorites);
+}
+
 bool catalog_source_holds(const CatalogSource& source, uint64_t archive_now, const db::ConnectionState& connection_now,
                           const db::ChangeToken& token_now) {
     if (source.archive != archive_now) return false;
@@ -348,7 +432,7 @@ bool catalog_source_current(const CatalogSource& source, uint64_t archive_now) {
 }
 
 std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(const char*, float)>& step,
-                                                       CatalogSource* source) {
+                                                       CatalogSource* source, bool favorites) {
     namespace db = castlemist::db;
     // The stages read through whichever connection is open when each runs: the one
     // sampled here, with a current change token, must still be the one, with the same
@@ -368,12 +452,14 @@ std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(
     // worker reports it) rather than ready with part of the archive. A stage that
     // fails because the connection went or the file was committed to under it reports
     // that (and is read again), not a failure of the index itself.
-    std::vector<CatalogInput> rows;
-    if (const char* what = db::load_catalog_inputs(rows, step)) {
+    db::CatalogTable table;
+    if (const char* what = table.read(step)) {
         if (!unchanged()) throw IndexChangedWhileRead();
         throw std::runtime_error(std::string("the index could not be read (") + what + ")");
     }
     const int clue_revision = db::clue_revision_of(db::status().clue_provenance);
+    size_t materials = 0;
+    const bool counted = db::count_materials(materials) == db::MaterialsAnswer::Ok;   // an older index has none
 
     step("Reading asset paths", 0.82f);
     std::unordered_map<uint32_t, std::string> paths;
@@ -383,7 +469,7 @@ std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(
 
     if (!unchanged()) throw IndexChangedWhileRead();
     step("Building categories", 0.90f);
-    auto c = build_catalog(std::move(rows), paths, true, clue_revision);
+    auto c = build_rows(table.rows, paths, true, clue_revision, counted ? static_cast<int64_t>(materials) : -1, favorites);
     if (!unchanged()) throw IndexChangedWhileRead();
     if (source) *source = read;
     step("Ready", 1.0f);
@@ -455,6 +541,20 @@ bool is_id_query(const std::string& query) {
     for (char ch : query)
         if (ch != ' ') q += ch;
     return !q.empty() && q.size() <= 10 && std::all_of(q.begin(), q.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+}
+
+std::vector<uint32_t> pick_rows(const Catalog& c, const std::vector<uint32_t>& order, const std::vector<uint32_t>& bases) {
+    std::vector<uint8_t> on(c.rows(), 0);
+    size_t n = 0;
+    for (const uint32_t base : bases)
+        if (const auto it = c.row_of_base.find(base); it != c.row_of_base.end()) n += !std::exchange(on[it->second], uint8_t{1});
+    std::vector<uint32_t> out;
+    out.reserve(n);
+    for (const uint32_t r : order) {
+        if (out.size() == n) break;
+        if (on[r]) out.push_back(r);
+    }
+    return out;
 }
 
 std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>& order, int node,

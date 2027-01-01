@@ -11,6 +11,9 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/media/video_player.h"
 
+#include <algorithm>
+#include <optional>
+
 namespace castlemist::ui::shell {
 namespace {
 
@@ -41,6 +44,18 @@ bool movie_choice() {
         if (store.read) g_movie = store.read();
     }
     return g_movie;
+}
+
+const wchar_t* const kLookPref = L"ShellCinematicLook";
+
+castlemist::render::WorldShading g_look = castlemist::render::WorldShading::Materials;
+bool g_look_read = false;
+bool g_look_given = false;   // set_cinematic_look_store() replaced the application's own
+CineLookStore g_look_store;
+
+CineLookStore& look_store() {
+    if (!g_look_given && !g_look_store.read) g_look_store = cinematic_look_registry_store();
+    return g_look_store;
 }
 
 bool cinematic_loaded() {
@@ -94,6 +109,48 @@ CineMovieStore cinematic_movie_registry_store() {
     s.read = [] { return g_app && read_ui_pref_dword(kMoviePref).value_or(0) != 0; };
     s.write = [](bool movie) {
         if (g_app) write_ui_pref_dword(kMoviePref, movie ? 1 : 0);
+    };
+    return s;
+}
+
+castlemist::render::WorldShading cinematic_look_from(int n) {
+    using castlemist::render::WorldShading;
+    return n >= 0 && n <= static_cast<int>(WorldShading::InGame) ? static_cast<WorldShading>(n) : WorldShading::Materials;
+}
+
+castlemist::render::WorldShading cinematic_look() {
+    if (!g_look_read) {
+        const CineLookStore& store = look_store();
+        if (!g_look_given && !g_app) return g_look;   // as movie_choice()
+        g_look_read = true;
+        if (store.read) g_look = cinematic_look_from(store.read());
+    }
+    return g_look;
+}
+
+void set_cinematic_look(castlemist::render::WorldShading look) {
+    const bool changed = cinematic_look() != look;
+    g_look = look;
+    if (changed && look_store().write) look_store().write(static_cast<int>(look));
+}
+
+CineLookStore set_cinematic_look_store(CineLookStore store) {
+    CineLookStore old = look_store();
+    g_look_store = std::move(store);
+    g_look_given = true;
+    g_look = castlemist::render::WorldShading::Materials;
+    g_look_read = false;
+    return old;
+}
+
+CineLookStore cinematic_look_registry_store() {
+    CineLookStore s;
+    s.read = [] {
+        const std::optional<DWORD> v = g_app ? read_ui_pref_dword(kLookPref) : std::nullopt;
+        return v ? static_cast<int>(std::min<DWORD>(*v, 1000)) : -1;
+    };
+    s.write = [](int look) {
+        if (g_app) write_ui_pref_dword(kLookPref, static_cast<DWORD>(look));
     };
     return s;
 }

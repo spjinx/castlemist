@@ -10,7 +10,7 @@
 #include "ripper_physique_rule.h"
 
 #include "castlemist/exportgltf/gltf_export.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/clip_rebase.h"
 #include "castlemist/ripper/physique.h"

@@ -63,6 +63,7 @@ json manifest_to_json(const CharacterManifest& m) {
                           {"file_ids", p.file_ids},
                           {"status", to_string(p.status)},
                           {"dyes", dyes}});
+        if (p.version) pieces.back()["weapon_version"] = std::string(1, p.version);
     }
     json out = {{"version", 1},
             {"name", m.name},
@@ -74,7 +75,28 @@ json manifest_to_json(const CharacterManifest& m) {
             {"pieces", pieces}};
     if (!m.look_slots.empty()) out["dress_up"] = {{"look", m.look}, {"changed", m.look_slots}};
     if (m.infusion) out["infusion"] = {{"item_id", m.infusion}, {"name", m.infusion_name}};
+    if (m.emblem.any()) out["guild_emblem"] = emblem_to_json(m.emblem);
     return out;
+}
+
+json emblem_to_json(const GuildEmblem& e) {
+    return {{"background", e.background}, {"foreground", e.foreground}, {"colors", e.colors}, {"flips", e.flips}};
+}
+
+GuildEmblem emblem_from_json(const json& j) {
+    const auto number = [](const json& v, uint64_t most) {
+        if (!v.is_number_unsigned() || v.get<uint64_t>() > most) throw std::runtime_error("a guild emblem has a number that is none");
+        return static_cast<uint32_t>(v.get<uint64_t>());
+    };
+    if (!j.is_object() || !j.contains("background") || !j.contains("foreground") || !j.contains("colors") || !j["colors"].is_array() ||
+        j["colors"].size() != 3)
+        throw std::runtime_error("a guild emblem is not whole");
+    GuildEmblem e;
+    e.background = number(j["background"], UINT32_MAX);
+    e.foreground = number(j["foreground"], UINT32_MAX);
+    for (size_t i = 0; i < 3; ++i) e.colors[i] = number(j["colors"][i], UINT32_MAX);
+    if (j.contains("flips")) e.flips = static_cast<uint8_t>(number(j["flips"], 15));
+    return e;
 }
 
 CharacterManifest manifest_from_json(const json& j) {
@@ -102,6 +124,7 @@ CharacterManifest manifest_from_json(const json& j) {
             auto st = piece_status_from_string(pj.at("status").get<std::string>());
             if (!st) throw std::runtime_error("unknown piece status");
             p.status = *st;
+            if (const std::string v = pj.value("weapon_version", std::string()); v.size() == 1 && v[0] >= 'a' && v[0] <= 'z') p.version = v[0];
             for (const json& dj : pj.at("dyes")) {
                 ManifestDye d;
                 d.slot = dj.at("slot").get<int>();
@@ -128,6 +151,7 @@ CharacterManifest manifest_from_json(const json& j) {
             m.infusion = j["infusion"].at("item_id").get<uint32_t>();
             m.infusion_name = j["infusion"].value("name", std::string());
         }
+        if (j.contains("guild_emblem")) m.emblem = emblem_from_json(j["guild_emblem"]);
         return m;
     } catch (const json::exception& e) {
         throw std::runtime_error(std::string("malformed manifest: ") + e.what());

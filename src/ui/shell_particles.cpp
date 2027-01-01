@@ -6,11 +6,13 @@
 /// without its window. Workers leave their results in a mailbox that
 /// particles_pulse() empties on the UI thread: there is no window to post to.
 
+#include "castlemist/ui/shell_catalog.h"
 #include "castlemist/ui/shell_particles.h"
 
 #include "castlemist/ui/particle_preview.h"
 #include "detail/app_state.h"
 #include "detail/particle_browser.h"
+#include "detail/tool_worker.h"
 
 #include <algorithm>
 #include <chrono>
@@ -83,7 +85,7 @@ StatsResult run_stats(const pv::Scene& scene, uint64_t gen, uint32_t seed) {
     StatsResult r;
     r.gen = gen;
     r.seed = seed;
-    fxsim::Sim run(scene.input, seed, true);
+    fxsim::Sim run = pv::preview_sim(scene, seed, true);
     for (int k = 0; k < 240; ++k) run.step(pv::kStep);
     r.stats = run.stats();
     r.approximations = run.approximations();
@@ -204,6 +206,7 @@ private:
 
 struct Session {
     std::shared_ptr<Mail> mail = std::make_shared<Mail>();
+    ArchiveNow of;   // what was open when it began
     ParticleQuery q;
     // Models
     pb::ModelScan scan;
@@ -230,6 +233,7 @@ struct Session {
     uint32_t seed = 1;
     int speed_item = 3;
     bool loop = true, grid = true, markers = true;
+    bool shakes = false, shaking = false;   ///< the picked effect has some; they are shown
     // Export for Unity, waiting for the main preview to show the model.
     uint32_t export_file = 0;
     Clock::time_point export_until;
@@ -305,7 +309,7 @@ void start_effects_load() {
         } catch (const std::exception& e) {
             error = e.what();
         } catch (...) {
-            error = "content packs unreadable";
+            error = "the game's content files could not be read";
         }
         std::lock_guard<std::mutex> l(mail->m);
         mail->effects = std::move(set);
@@ -454,6 +458,7 @@ constexpr Meta kMeta[] = {
     {ParticleControl::Markers, "Emitter markers"},
     {ParticleControl::ResetView, "Reset view"},
     {ParticleControl::ShowInBrowser, "Show in browser"},
+    {ParticleControl::Shake, "Shake"},
 };
 static_assert(sizeof kMeta / sizeof kMeta[0] == static_cast<size_t>(kParticleControlCount));
 
@@ -500,7 +505,7 @@ const std::vector<ClassicParticleControl>& classic_particle_controls() {
 
 const std::vector<ParticleControl>& added_particle_controls() {
     using C = ParticleControl;
-    static const std::vector<ParticleControl> k = {C::Preview, C::Loop, C::Grid, C::Markers, C::ResetView, C::ShowInBrowser};
+    static const std::vector<ParticleControl> k = {C::Preview, C::Loop, C::Grid, C::Markers, C::ResetView, C::ShowInBrowser, C::Shake};
     return k;
 }
 
@@ -516,6 +521,7 @@ bool particles_begin() {
     if (!g_app || !g_app->index_loaded || !castlemist::db::is_open() || !g_app->dat_loaded) return false;
     if (!castlemist::tpl::get()) return false;
     g_fx = std::make_unique<Session>();
+    g_fx->of = archive_now();
     g_fx->worker = std::make_unique<Worker>(g_fx->mail, g_app->data_gw2.file_info.file_path);
     // The Models scan, resumed from its cache file, as the classic window starts it.
     pb::ScanSource src = pb::dat_model_source();
@@ -540,31 +546,33 @@ void particles_end() {
 }
 
 bool particles_running() { return g_fx != nullptr; }
+bool particles_outdated() { return g_fx && g_fx->of != archive_now(); }
 
 // -------------------------------------------------------------------- list --
 
 const std::vector<ParticleColumn>& particle_columns(ParticleTab tab) {
-    static const std::vector<ParticleColumn> models = {{"fileId", 76}, {"clouds", 52}, {"emitters", 60}, {"streaks", 54},
-                                                       {"bolts", 46}, {"lights", 46},  {"mesh", 44},     {"bursts", 50},
-                                                       {"tracks", 50}};
-    static const std::vector<ParticleColumn> effects = {{"uid", 68},   {"class", 84},    {"kind", 40},     {"model", 76},
-                                                        {"sound", 68}, {"children", 60}, {"codename", 110}};
+    static const std::vector<ParticleColumn> models = {{"File ID", 76}, {"Clouds", 52}, {"Emitters", 60}, {"Streaks", 54},
+                                                       {"Bolts", 46}, {"Lights", 46},  {"Mesh", 44},     {"Bursts", 50},
+                                                       {"Tracks", 50}};
+    // Narrow enough that the last one, the longest text, has room in the list as it opens.
+    static const std::vector<ParticleColumn> effects = {{"ID", 54},   {"Class", 74}, {"Kind", 36},     {"Model", 62},
+                                                        {"Size", 56}, {"Sound", 60}, {"Children", 56}, {"Code name", 60}};
     return tab == ParticleTab::Models ? models : effects;
 }
 
 const std::vector<const char*>& particle_alignment_items() {
-    static const std::vector<const char*> k = {"any alignment",   "0: faces alignmentDir",     "1: camera-facing",
+    static const std::vector<const char*> k = {"Any alignment",   "0: faces alignmentDir",     "1: camera-facing",
                                                "2: faces motion", "3: faces away from motion", "4: along on-screen motion",
                                                "5: axis billboard"};
     return k;
 }
 
 const std::vector<const char*>& particle_class_items() {
-    static const std::vector<const char*> k = {"any class", "audio", "compound", "decal", "material", "model", "postproc", "shakespring"};
+    static const std::vector<const char*> k = {"Any class", "audio", "compound", "decal", "material", "model", "postproc", "shakespring"};
     return k;
 }
 
-const char* particle_search_hint() { return "an id, a range (1450950-1451100), a pasted list; Effects: or codename text"; }
+const char* particle_search_hint() { return "A number, a range like 1450950-1451100, a pasted list, or an effect's code name"; }
 
 void particles_set_query(const ParticleQuery& q) {
     if (!g_fx) return;
@@ -602,9 +610,10 @@ std::string particles_cell(size_t row, int column) {
     case 1: return skillfx::effect_class_name(skillfx::effect_class_of_kind(r.kind));
     case 2: return n(r.kind);
     case 3: return r.model ? n(r.model) : std::string();
-    case 4: return r.sound ? n(r.sound) : std::string();
-    case 5: return r.children ? n(r.children) : std::string();
-    case 6: return r.codename;
+    case 4: return skillfx::size_text(r);
+    case 5: return r.sound ? n(r.sound) : std::string();
+    case 6: return r.children ? n(r.children) : std::string();
+    case 7: return r.codename;
     default: return {};
     }
 }
@@ -613,10 +622,18 @@ uint32_t particles_row_model(size_t row) {
     if (!g_fx) return 0;
     const Session& s = *g_fx;
     if (s.q.tab == ParticleTab::Models) return row < s.shown_models.size() ? s.models[s.shown_models[row]].fileId : 0;
-    return row < s.shown_effects.size() ? s.effects[s.shown_effects[row]].model : 0;
+    return row < s.shown_effects.size() ? s.effects[s.shown_effects[row]].plays : 0;
 }
 
 // --------------------------------------------------------------- selection --
+
+namespace {
+using Shakes = decltype(skillfx::EffectRow::shakes);
+void set_shakes(Shakes shakes) {
+    g_fx->shakes = !shakes.empty();
+    g_fx->player->set_shakes(std::move(shakes));
+}
+}  // namespace
 
 void particles_select(size_t row) {
     if (!g_fx || row >= particles_row_count()) return;
@@ -625,10 +642,13 @@ void particles_select(size_t row) {
     s.picked_id = s.q.tab == ParticleTab::Models ? s.models[s.shown_models[row]].fileId : s.effects[s.shown_effects[row]].uid;
     s.picked_row = static_cast<int>(row);
     const uint32_t model = particles_row_model(row);
+    const bool effect = s.q.tab == ParticleTab::Effects;
+    set_shakes(effect ? s.effects[s.shown_effects[row]].shakes : Shakes{});
     if (model == s.scene.file_id && model != 0) return;   // already on show
     play_model(model);
     if (!model) {
-        s.scene.error = "This effect names no model.";
+        s.scene.error = effect && !s.effects[s.shown_effects[row]].shakes.empty() ? "This effect shakes the view and names no model."
+                                                                                  : "This effect names no model.";
         ++s.scene.serial;
     }
 }
@@ -639,6 +659,7 @@ void particles_select_model(uint32_t file_id) {
     s.picked_tab = ParticleTab::Models;
     s.picked_id = file_id;
     find_picked();
+    set_shakes({});
     if (file_id != s.scene.file_id) play_model(file_id);
 }
 
@@ -699,6 +720,8 @@ ParticleTransport particles_transport() {
     t.replays = ps.looping;
     t.grid = s.grid;
     t.markers = s.markers;
+    t.shakes = s.shakes && s.playing != nullptr;
+    t.shaking = s.shaking;
     t.cost = s.playing ? pv::cost_line(ps) : std::string();
     t.live = ps.render.live;
     t.drawn = ps.render.drawn;
@@ -752,6 +775,13 @@ void particles_set_view_options(bool grid, bool markers) {
     g_fx->grid = grid;
     g_fx->markers = markers;
     g_fx->player->set_options(grid, markers);
+}
+
+void particles_set_shaking(bool on) {
+    if (!g_fx) return;
+    g_fx->shaking = on;
+    g_fx->player->set_shaking(on);
+    if (on && !g_fx->player->paused()) g_fx->player->restart();   // it is over a moment after the start
 }
 
 // ----------------------------------------------------------------- actions --
@@ -841,7 +871,7 @@ ParticlePulse particles_pulse() {
     if (effects_done) {
         s.effects_loading = false;
         if (effects) s.effects = pb::classified_effect_rows(*effects);
-        else s.effects_error = effects_error.empty() ? "content packs unreadable" : effects_error;
+        else s.effects_error = effects_error.empty() ? "the game's content files could not be read" : effects_error;
         if (s.q.tab == ParticleTab::Effects) {
             refilter();
             out.rows = true;
@@ -875,12 +905,11 @@ std::string particles_status() {
     const Session& s = *g_fx;
     if (!s.notice.empty() && Clock::now() < s.notice_until) return s.notice;
     if (s.q.tab == ParticleTab::Models)
-        return "Models: " + std::to_string(s.shown_models.size()) + " shown of " + std::to_string(s.models.size()) +
-               " with effects; scanned " + std::to_string(s.scan.done()) + " / " + std::to_string(s.scan.total()) +
-               (s.scan.running() ? " (scanning)" : "");
-    if (s.effects_loading) return "Reading the content packs...";
-    if (!s.effects_error.empty()) return "Effects: " + s.effects_error;
-    return "Effects: " + std::to_string(s.shown_effects.size()) + " shown of " + std::to_string(s.effects.size());
+        return format_count(s.shown_models.size()) + " of " + format_count(s.models.size()) + " models with effects" +
+               (s.scan.running() ? ". Still looking: " + format_count(s.scan.done()) + " of " + format_count(s.scan.total()) + " models read" : "");
+    if (s.effects_loading) return "Reading the effects...";
+    if (!s.effects_error.empty()) return "No effects: " + s.effects_error;
+    return format_count(s.shown_effects.size()) + " of " + format_count(s.effects.size()) + " effects";
 }
 
 } // namespace castlemist::ui::shell

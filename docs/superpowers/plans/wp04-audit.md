@@ -21,8 +21,8 @@ All dat access went through castlemist's own CLI (build/debug, branch exhaustive
 ```
 gw2dat_cli amat-recipe-audit --dat <Gw2.dat> --template dumps/packfile/gw2_packfile.json --out tabled.jsonl
 gw2dat_cli profile-audit --dat <Gw2.dat> --template dumps/packfile/gw2_packfile.json \
-    --map-dir E:/cm_stage/map_3414888_LowlandShore --out lowland.jsonl --threads 8
-gw2dat_cli profile-audit ... --map-dir E:/cm_stage/map_3415804_JanthirSyntri --out syntri.jsonl
+    --map-dir STAGE/map_3414888_LowlandShore --out lowland.jsonl --threads 8
+gw2dat_cli profile-audit ... --map-dir STAGE/map_3415804_JanthirSyntri --out syntri.jsonl
 python tools/world/profile_audit_report.py --tabled tabled.jsonl \
     --map "Lowland Shore 3414888=lowland.jsonl" --map "Janthir Syntri 3415804=syntri.jsonl" --out wp04-audit-body.md
 ```

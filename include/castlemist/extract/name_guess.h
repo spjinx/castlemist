@@ -74,6 +74,8 @@
 
 namespace castlemist::db {
 struct EntryClues;
+struct ClueKind;
+struct ModelFactsClue;
 }
 
 namespace castlemist::extract {
@@ -339,6 +341,13 @@ GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::js
 
 using db::kIndexClueRevision;
 
+/// The kinds of entry read_index_clues() has read the same way since an older revision
+/// (db::BuildOptions::clue_kinds): an update keeps their rows. Only the big kinds are worth a
+/// line, the others are read again in no time. Whoever changes kIndexClueRevision looks at the
+/// list and then sets kClueKindsSeen; until then nothing is kept, which is slow but right.
+inline constexpr std::string_view kClueKindsSeen = "10";
+std::vector<db::ClueKind> index_clue_kinds();
+
 /// The texture fileIds (distinct, ascending) the materials of a decompressed MODL list:
 /// permutation 0's materials' textures, as the model extractor reads them. Same reader
 /// and checks as read_guess_clues(); a MODL without materials is Ok with none.
@@ -388,6 +397,15 @@ struct ModelParts {
 /// nothing for it either); a template that cannot name a chunk the file carries is
 /// Unsupported, as read_model_textures().
 GuessRead read_model_parts(std::span<const uint8_t> modl, const nlohmann::json& tpl, ModelParts& out,
+                           const GuessReadLimits& limits = {});
+
+/// True for a texture slot that makes a part glow: its name says glow or emissive, not a mask, noise
+/// or movement for one, and it names a picture that is not the shared black one.
+bool is_glow_picture(uint64_t token, uint32_t file_id);
+
+/// What a decompressed MODL is, in numbers (db/index_builder.h ModelFactsClue): of the meshes the
+/// model view draws at first. What could not be read whole is ModelFactsClue::kUnread.
+GuessRead read_model_facts(std::span<const uint8_t> modl, const nlohmann::json& tpl, castlemist::db::ModelFactsClue& out,
                            const GuessReadLimits& limits = {});
 
 /// The fileIds a bitmap font table (a decompressed AFNT packfile) references, distinct

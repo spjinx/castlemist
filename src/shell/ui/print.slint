@@ -1,0 +1,285 @@
+// Export for 3D printing: a few choices, a 3D picture of what it becomes, Save
+// (castlemist/ui/shell_print.h; src/shell/print_window.cpp fills it in).
+
+import { Theme, Glyph } from "theme.slint";
+import { ProgressBar } from "widgets.slint";
+import { PButton, PCombo, PField, PRadio, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+component Name inherits Text {
+    width: 122px;
+    color: Theme.text;
+    font-size: Theme.body;
+    vertical-alignment: center;
+}
+
+component Unit inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+component Row inherits HorizontalLayout {
+    height: 30px;
+    spacing: 10px;
+    alignment: start;
+}
+
+component Say inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+component Key inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> colour;
+    spacing: 6px;
+    Rectangle { width: 10px; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: root.colour; } }
+    Text { text: root.text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+}
+
+export component PrintWindow inherits Window {
+    title: root.subject == "" ? "Export for 3D printing" : "Export for 3D printing: " + root.subject;
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 800px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <string> subject;
+    in-out property <string> model-height <=> height-field.text;    // aliases: typing would end a binding
+    in-out property <string> wall <=> wall-field.text;
+    in-out property <string> stand-height <=> stand-height-field.text;
+    in-out property <string> stand-size <=> stand-size-field.text;
+    in-out property <string> gap <=> gap-field.text;
+    in property <string> size-text;
+    in property <bool> size-wrong;
+    in property <int> printer;          // 0 resin, 1 filament
+    in property <int> turn;             // 0 as shown, 1 upright, 2 the other end
+    in property <int> stand;            // 0 none, 1 round, 2 square
+    in property <int> loose;            // 0 join, 1 leave out, 2 keep
+    in property <int> see-through;      // 0 automatic, 1 leave out, 2 solid, 3 separate file
+    in property <int> glow;             // 0 leave out, 1 solid, 2 separate file
+    in property <bool> has-see-through;
+    in property <bool> has-glow;
+    in property <bool> shows-see-through;
+    in property <bool> shows-glow;
+    in property <bool> gap-on;
+    in property <string> automatic;     // what it did, and why
+    in property <string> left-out;
+    in property <int> picture;          // 0 none, 1 what goes in, 2 the finished print
+    in property <bool> two-files;
+    in property <int> files;            // 0 both, 1 the main one, 2 the separate one
+    in property <color> see-through-colour;
+    in property <color> glow-colour;
+    in property <bool> reading;
+    in property <bool> making;
+    in property <bool> saving;
+    in property <bool> can-make;
+    in property <string> step;
+    in property <float> progress: -1;
+    in property <string> result;
+    in property <[string]> notes;
+    in property <string> status;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    callback close-window();
+    callback typed();
+    callback printer-picked(int);
+    callback turn-picked(int);
+    callback stand-picked(int);
+    callback loose-picked(int);
+    callback see-through-picked(int);
+    callback glow-picked(int);
+    callback files-picked(int);
+    callback view-reset();
+    callback make();
+    callback cancel();
+    callback save();
+
+    property <bool> free: !root.making && !root.saving;
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { if root.making { root.cancel(); } else { root.close-window(); } return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+            vertical-stretch: 1;
+            PScroll {
+                width: 460px;
+                vertical-stretch: 1;
+                content-height: page.preferred-height;
+                page := VerticalLayout {
+                    width: parent.width - 8px;
+                    padding: 18px;
+                    padding-bottom: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    Row {
+                        Name { text: "Height"; }
+                        height-field := PField { width: 76px; enabled: root.free; label: "Height in millimetres"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                        Unit { text: "mm"; }
+                    }
+                    Row {
+                        Name { text: "Size"; }
+                        Text {
+                            text: root.reading ? "Reading the model\u{2026}" : root.size-text;
+                            color: root.size-wrong ? Theme.warning : Theme.text;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Row {
+                        Name { text: "Position"; }
+                        PCombo { width: 160px; label: "Position"; enabled: root.free && !root.reading; items: ["As shown", "Upright", "Upright, other end"]; current: root.turn; selected(i) => { root.turn-picked(i); } }
+                    }
+                    Row {
+                        Name { text: "Printer"; }
+                        PRadio { text: "Resin"; checked: root.printer == 0; enabled: root.free; picked => { root.printer-picked(0); } }
+                        PRadio { text: "Filament"; checked: root.printer == 1; enabled: root.free; picked => { root.printer-picked(1); } }
+                    }
+                    Row {
+                        Name { text: "Smallest wall"; }
+                        wall-field := PField { width: 76px; enabled: root.free; label: "Smallest wall in millimetres"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                        Unit { text: "mm. Thinner parts are made this thick."; }
+                    }
+                    Row {
+                        Name { text: "Stand"; }
+                        PCombo { width: 160px; label: "Stand"; enabled: root.free; items: ["None", "Round", "Square"]; current: root.stand; selected(i) => { root.stand-picked(i); } }
+                    }
+                    Row {
+                        visible: root.stand != 0;
+                        height: root.stand != 0 ? 30px : 0px;
+                        Name { text: "Stand size"; }
+                        stand-height-field := PField { width: 76px; enabled: root.free; label: "Stand height in millimetres"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                        Unit { text: "mm high,"; }
+                        stand-size-field := PField { width: 76px; enabled: root.free; placeholder: "auto"; label: "Stand width in millimetres; empty: as wide as it needs"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                        Unit { text: "mm wide"; }
+                    }
+                    Row {
+                        Name { text: "Loose pieces"; }
+                        PCombo { width: 160px; label: "Loose pieces"; enabled: root.free; items: ["Join with a pin", "Leave out", "Keep loose"]; current: root.loose; selected(i) => { root.loose-picked(i); } }
+                    }
+                    Row {
+                        Name { text: "See-through parts"; }
+                        PCombo { width: 160px; label: "See-through parts"; enabled: root.free && root.has-see-through; items: ["Automatic", "Leave out", "Make solid", "Separate file"]; current: root.see-through; selected(i) => { root.see-through-picked(i); } }
+                        Unit { text: root.reading || root.has-see-through ? "" : "It has none."; }
+                    }
+                    Row {
+                        Name { text: "Glowing parts"; }
+                        PCombo { width: 160px; label: "Glowing parts"; enabled: root.free && root.has-glow; items: ["Leave out", "Make solid", "Separate file"]; current: root.glow; selected(i) => { root.glow-picked(i); } }
+                        Unit { text: root.reading || root.has-glow ? "" : "It has none."; }
+                    }
+                    Row {
+                        visible: root.gap-on;
+                        height: root.gap-on ? 30px : 0px;
+                        Name { text: "Gap"; }
+                        gap-field := PField { width: 76px; enabled: root.free; label: "Gap between the two files in millimetres"; edited(t) => { root.typed(); } accepted(t) => { root.typed(); } }
+                        Unit { text: "mm between the two files"; }
+                    }
+                    if root.automatic != "" : Say { text: root.automatic; color: Theme.text; }
+                    if root.left-out != "" : Say { text: root.left-out; }
+                    if root.making : Rectangle {
+                        height: 46px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Text { text: root.step; color: Theme.text; font-size: Theme.small; }
+                            ProgressBar { width: 100%; progress: root.progress; }
+                        }
+                    }
+                    if root.result != "" : Rectangle {
+                        background: Theme.panel;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: root.result; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                            for note in root.notes : HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 16px; text: Glyph.info; font-family: Theme.icons; font-size: 12px; color: Theme.warning; vertical-alignment: top; }
+                                Text { horizontal-stretch: 1; text: note; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { width: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                host := Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg;
+                    accessible-role: image;
+                    accessible-label: root.picture == 2 ? "The finished print" : "The model before it is made";
+                    if root.picture == 0 : Text {
+                        text: root.reading ? "Reading the model\u{2026}" : "";
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                    }
+                }
+                Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 14px;
+                        Text {
+                            text: root.picture == 2 ? "The finished print" : root.picture == 1 ? "Before it is made" : "";
+                            color: Theme.text;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                        }
+                        if root.shows-see-through : Key { text: "was see-through"; colour: root.see-through-colour; }
+                        if root.shows-glow : Key { text: "was glowing"; colour: root.glow-colour; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.two-files : VerticalLayout {
+                            alignment: center;
+                            PCombo { width: 130px; label: "Files in the picture"; items: ["Both files", "Main file", "Separate file"]; current: root.files; selected(i) => { root.files-picked(i); } }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            PButton { text: "Reset view"; enabled: root.picture != 0; clicked => { root.view-reset(); } }
+                        }
+                    }
+                }
+            }
+            }
+            Rectangle {
+                height: 50px;
+                background: Theme.panel;
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                    }
+                    if root.making : PButton { text: "Cancel"; clicked => { root.cancel(); } }
+                    if !root.making : PButton { text: "Make the print"; primary: root.result == ""; enabled: root.can-make && root.free; clicked => { root.make(); } }
+                    if !root.making : PButton { text: "Save .stl\u{2026}"; primary: root.result != ""; enabled: root.result != "" && root.free; clicked => { root.save(); } }
+                }
+            }
+        }
+    }
+}

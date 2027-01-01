@@ -43,4 +43,20 @@ void start_open_index(HWND hwnd, bool silent, std::function<void()> then);
 /// An index is open and may answer, but the window's own columns are still being read.
 bool index_opening();
 
+// An index belongs to an archive when it is a complete build of exactly that revision. One that
+// does not is closed as soon as another archive is open (on_archive_installed), and the one that
+// does is opened here: whoever opens an archive, or ends a job that kept the index closed, asks.
+
+/// Opens the index of the open archive when none is open: one that was in use since the start, the
+/// one just closed, or one of the places the start looks in. Does nothing before the start has
+/// looked for one, while an index is being built or held (hold_index), and when none fits.
+void open_index_of_archive(HWND hwnd);
+/// Another program replaces the index file: it stays closed until this is taken back.
+void hold_index(bool on);
+
+/// Tells every open tool that another archive is open, or that its index came or went. The tools
+/// with a ToolWorker hear it from ToolWorker::on_archive; the Map Window and the Texture Gallery
+/// come back here.
+void tell_archive_now();
+
 } // namespace castlemist::ui

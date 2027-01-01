@@ -58,10 +58,6 @@ export struct AnimDocChip {
     tip: string,
 }
 
-export struct AnimDocChipLine {
-    chips: [AnimDocChip],
-}
-
 export struct AnimDocVariant {
     name: string,
     facts: string,
@@ -70,7 +66,7 @@ export struct AnimDocVariant {
     segments: [AnimDocSegment],
     markers: [AnimDocMarker],
     steps: [AnimDocStep],
-    chip-lines: [AnimDocChipLine],
+    chips: [AnimDocChip],
     playing: bool,
 }
 
@@ -536,22 +532,20 @@ component SeqCardView inherits Rectangle {
             }
             if root.card.steps.length == 0 : StepCell { height: 22px; text: "No steps."; color: Theme.muted; }
         }
-        if root.card.chip-lines.length > 0 : HorizontalLayout {
+        if root.card.chips.length > 0 : HorizontalLayout {
             spacing: 8px;
             Text {
+                width: 52px;
                 y: 3px;
                 text: "Triggers:";
                 color: Theme.muted;
                 font-size: Theme.small;
             }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 4px;
-                for line in root.card.chip-lines : HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    for c in line.chips : Chip { text: c.text; tone: AnimDocsView.kind-color(c.kind); tip: c.tip; }
-                }
+            // As many lines as the triggers need.
+            FlexboxLayout {
+                width: max(60px, root.width - 28px - 60px);
+                spacing: 5px;
+                for c in root.card.chips : Chip { text: c.text; tone: AnimDocsView.kind-color(c.kind); tip: c.tip; }
             }
         }
         if root.card.charge != "" : Text {

@@ -118,7 +118,7 @@ def read_data(packs_dir):
     codes = [packs[root].text(at + 16 * i) for i in range(count)]
     parents = [struct.unpack_from("<I", packs[root].d, at + 16 * i + 12)[0] for i in range(count)]
     source = open(os.path.join(SRC, "content_text_names.cpp"), encoding="utf-8").read()
-    text_at = {int(a): int(b) for a, b in re.findall(r'^\s*\{(\d+), (\d+), "[A-Z]', source, re.M)}
+    text_at = {int(a): int(b) for a, b in re.findall(r'^\s*\{(\d+), (\d+)(?:, true)?\},', source, re.M)}
     text_at[45] = 360       # maps: docs/research/gw2-map-names.md
     objects, places, strings = [], [], set()
     for pack in packs:

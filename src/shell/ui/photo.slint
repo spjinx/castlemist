@@ -11,6 +11,7 @@ import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, ProgressBar } from "widgets.slint";
 import { VGlyph } from "viewer.slint";
 import { PField, PScroll } from "popup_widgets.slint";
+import { FocusRing, KButton, KSlider, Head } from "panel_widgets.slint";
 
 export { Theme }
 
@@ -18,130 +19,6 @@ export struct PhotoPoseRow {
     label: string,
     detail: string,    // the clip's name, and how long it is
     emote: bool,
-}
-
-// The line around what the keyboard is on.
-component FocusRing inherits Rectangle {
-    in property <bool> on;
-    Rectangle {
-        x: -2px;
-        y: -2px;
-        width: root.width + 4px;
-        height: root.height + 4px;
-        border-radius: Theme.radius + 2px;
-        border-width: root.on ? 2px : 0px;
-        border-color: Theme.accent;
-    }
-}
-
-// A button; lit while `checked`.
-component KButton inherits Rectangle {
-    in property <string> text;
-    in property <string> glyph;
-    in property <string> tip;           // its name when the text is not enough
-    in property <bool> checked;
-    in property <bool> primary;
-    in property <bool> enabled: true;
-    callback clicked;
-    height: 28px;
-    min-width: max(28px, row.preferred-width);
-    border-radius: Theme.radius;
-    border-width: 1px;
-    border-color: root.checked || root.primary ? Theme.accent.with-alpha(0.7) : Theme.hairline;
-    background: root.checked || root.primary ? (touch.pressed ? Theme.accent.with-alpha(0.4) : touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.selected)
-        : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : Theme.bg;
-    opacity: root.enabled ? 1 : 0.45;
-    accessible-role: button;
-    accessible-label: root.tip != "" ? root.tip : root.text;
-    accessible-checked: root.checked;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    row := HorizontalLayout {
-        padding-left: root.text == "" ? 7px : 10px;
-        padding-right: root.text == "" ? 7px : 10px;
-        spacing: 6px;
-        alignment: center;
-        if root.glyph != "" : Text { text: root.glyph; font-family: Theme.icons; font-size: 12px; color: root.checked ? Theme.accent : Theme.text; vertical-alignment: center; }
-        if root.text != "" : Text { text: root.text; font-size: Theme.small; color: root.checked || root.primary ? Theme.accent : Theme.text; vertical-alignment: center; }
-    }
-    keys := FocusScope {
-        enabled: root.enabled;
-        key-pressed(e) => {
-            if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
-            reject
-        }
-        touch := TouchArea {
-            enabled: root.enabled;
-            clicked => { root.clicked(); }
-        }
-    }
-    FocusRing { on: keys.has-focus; }
-}
-
-// A slider the arrow keys move too. `value-text` is what it says beside its name.
-component KSlider inherits HorizontalLayout {
-    in property <string> label;
-    in property <string> value-text;
-    in property <int> value;
-    in property <int> max: 100;
-    in property <int> step: 1;
-    in property <bool> enabled: true;
-    callback moved(int);
-    function set(v: int) { root.moved(clamp(v, 0, root.max)); }
-    height: 26px;
-    spacing: 8px;
-    Text { width: 74px; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
-    Rectangle {
-        horizontal-stretch: 1;
-        min-width: 60px;
-        opacity: root.enabled ? 1 : 0.45;
-        accessible-role: slider;
-        accessible-label: root.label;
-        accessible-value: root.value-text;
-        accessible-value-minimum: 0;
-        accessible-value-maximum: root.max;
-        accessible-value-step: root.step;
-        accessible-enabled: root.enabled;
-        accessible-action-increment => { if root.enabled { root.set(root.value + root.step); } }
-        accessible-action-decrement => { if root.enabled { root.set(root.value - root.step); } }
-        property <float> shown: root.max > 0 ? clamp(root.value / root.max, 0, 1) : 0;
-        keys := FocusScope {
-            enabled: root.enabled;
-            key-pressed(e) => {
-                if e.text == Key.LeftArrow || e.text == Key.DownArrow { root.set(root.value - root.step); return accept; }
-                if e.text == Key.RightArrow || e.text == Key.UpArrow { root.set(root.value + root.step); return accept; }
-                if e.text == Key.PageDown { root.set(root.value - root.step * 10); return accept; }
-                if e.text == Key.PageUp { root.set(root.value + root.step * 10); return accept; }
-                if e.text == Key.Home { root.set(0); return accept; }
-                if e.text == Key.End { root.set(root.max); return accept; }
-                reject
-            }
-            touch := TouchArea {
-                enabled: root.enabled;
-                function follow() { root.set(round(clamp((self.mouse-x - 6px) / Math.max(1px, self.width - 12px), 0, 1) * root.max)); }
-                pointer-event(e) => { if e.kind == PointerEventKind.down { keys.focus(); self.follow(); } }
-                moved => { if self.pressed { self.follow(); } }
-            }
-        }
-        Rectangle {
-            y: (parent.height - 4px) / 2;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.hairline;
-            Rectangle { x: 0; width: 6px + (parent.width - 12px) * shown; border-radius: 2px; background: Theme.accent; }
-        }
-        Rectangle {
-            x: (parent.width - 12px) * shown;
-            y: (parent.height - 12px) / 2;
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            border-width: keys.has-focus ? 2px : 0px;
-            border-color: Theme.accent;
-            background: Theme.text;
-        }
-    }
-    Text { width: 58px; text: root.value-text; color: Theme.text; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
 }
 
 // A choice with its list under it; the arrow keys go through it without opening it.
@@ -219,7 +96,7 @@ component ColourRow inherits HorizontalLayout {
     in-out property <string> hex;
     in property <bool> enabled: true;
     in property <[color]> ready: [#ffffff, #c9ced8, #7d8597, #5b6b86, #1b1f29, #000000, #3f6b52, #7a3f4b];
-    in property <[string]> names: ["White", "Light grey", "Grey", "Blue grey", "Dark", "Black", "Green", "Red"];
+    in property <[string]> names: ["White", "Light gray", "Gray", "Blue gray", "Dark", "Black", "Green", "Red"];
     callback picked(color);
     callback typed(string);
     height: 28px;
@@ -252,20 +129,10 @@ component ColourRow inherits HorizontalLayout {
         horizontal-stretch: 1;
         height: 28px;
         text <=> root.hex;
-        label: root.label + ": colour as #RRGGBB";
+        label: root.label + ": color as #RRGGBB";
         accepted(t) => { root.typed(t); }
         edited(t) => { root.typed(t); }
     }
-}
-
-component Head inherits Text {
-    color: Theme.muted;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.6px;
-    height: 20px;
-    vertical-alignment: bottom;
-    accessible-role: text;
 }
 
 export component PhotoWindow inherits Window {
@@ -288,6 +155,8 @@ export component PhotoWindow inherits Window {
     in property <bool> playing;
     in property <int> frame;
     in property <int> frame-count: 1;
+    in property <bool> pose-ok;             // it has bones to bend
+    in property <bool> by-hand;             // the user bent it
     // Background
     in property <int> background-kind;      // 0 colour, 1 gradient, 2 clear
     in property <color> top-colour;
@@ -303,6 +172,16 @@ export component PhotoWindow inherits Window {
     in property <int> light-ambient;
     in property <bool> look-ok;
     in property <bool> in-game-look;
+    in property <bool> at-camera-ok;
+    in property <bool> at-camera;
+    // Soft light
+    in property <bool> soft;
+    in property <bool> floor-shadow;
+    in property <[string]> soft-names;
+    in property <[string]> soft-hints;
+    in property <int> soft-quality;
+    in property <string> soft-status;
+    in property <float> soft-progress: -1;  // less than 0: nothing is being worked out
     // Picture
     in property <[string]> size-names;
     in property <int> size;
@@ -321,6 +200,7 @@ export component PhotoWindow inherits Window {
     callback filter-edited(string);
     callback pose-picked(int);
     callback play-toggled();
+    callback pose-open();
     callback frame-moved(int);
     callback turned(float, float);          // degrees
     callback zoomed(float);
@@ -332,6 +212,10 @@ export component PhotoWindow inherits Window {
     callback light-picked(int);
     callback light-moved(int, int);
     callback look-toggled();
+    callback at-camera-toggled();
+    callback soft-toggled();
+    callback floor-shadow-toggled();
+    callback soft-quality-picked(int);
     callback size-picked(int);
     callback size-typed(string, string);
     callback save();
@@ -486,6 +370,26 @@ export component PhotoWindow inherits Window {
                                     moved(v) => { root.frame-moved(v); }
                                 }
                             }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                KButton {
+                                    horizontal-stretch: 1;
+                                    glyph: VGlyph.pose;
+                                    text: "Pose it myself...";
+                                    tip: root.pose-ok ? "Bend the arms, legs, head and fingers of this moment by hand" : "This model has no bones to bend";
+                                    enabled: root.pose-ok && !root.busy;
+                                    checked: root.by-hand;
+                                    clicked => { root.pose-open(); }
+                                }
+                                KButton {
+                                    horizontal-stretch: 1;
+                                    text: "Look at the camera";
+                                    tip: root.at-camera-ok ? "Turn the head and body to the camera" : "This model has no bones the game can turn that way";
+                                    enabled: root.at-camera-ok && !root.by-hand && !root.busy;
+                                    checked: root.at-camera;
+                                    clicked => { root.at-camera-toggled(); }
+                                }
+                            }
 
                             Head { text: "CAMERA"; }
                             HorizontalLayout {
@@ -514,12 +418,12 @@ export component PhotoWindow inherits Window {
                             Head { text: "BACKGROUND"; }
                             HorizontalLayout {
                                 spacing: 6px;
-                                KButton { horizontal-stretch: 1; text: "Colour"; tip: "One colour behind it"; checked: root.background-kind == 0; clicked => { root.background-picked(0); } }
-                                KButton { horizontal-stretch: 1; text: "Gradient"; tip: "One colour running into another behind it"; checked: root.background-kind == 1; clicked => { root.background-picked(1); } }
+                                KButton { horizontal-stretch: 1; text: "Color"; tip: "One color behind it"; checked: root.background-kind == 0; clicked => { root.background-picked(0); } }
+                                KButton { horizontal-stretch: 1; text: "Gradient"; tip: "One color running into another behind it"; checked: root.background-kind == 1; clicked => { root.background-picked(1); } }
                                 KButton { horizontal-stretch: 1; text: "Clear"; tip: "Clear: nothing behind it"; checked: root.background-kind == 2; clicked => { root.background-picked(2); } }
                             }
                             if root.background-kind != 2 : ColourRow {
-                                label: root.background-kind == 1 ? "Top" : "Colour";
+                                label: root.background-kind == 1 ? "Top" : "Color";
                                 value: root.top-colour;
                                 hex <=> root.top-hex;
                                 picked(c) => { root.colour-picked(0, c); }
@@ -557,6 +461,53 @@ export component PhotoWindow inherits Window {
                                 Text { width: 74px; text: "Drawn with"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
                                 KButton { horizontal-stretch: 1; text: "Our shading"; checked: !root.in-game-look; clicked => { if root.in-game-look { root.look-toggled(); } } }
                                 KButton { horizontal-stretch: 1; text: "Game materials"; enabled: root.look-ok; checked: root.in-game-look; clicked => { if !root.in-game-look { root.look-toggled(); } } }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                KButton {
+                                    horizontal-stretch: 1;
+                                    text: "Soft light";
+                                    tip: "Soft light: light that bounces, soft shadows and dark corners";
+                                    enabled: !root.busy;
+                                    checked: root.soft;
+                                    clicked => { root.soft-toggled(); }
+                                }
+                                KButton {
+                                    horizontal-stretch: 1;
+                                    text: "Shadow on the floor";
+                                    tip: "A soft shadow under the model. It needs soft light";
+                                    enabled: root.soft && !root.busy;
+                                    checked: root.soft && root.floor-shadow;
+                                    clicked => { root.floor-shadow-toggled(); }
+                                }
+                            }
+                            if root.soft : VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for name[i] in root.soft-names : KButton {
+                                        horizontal-stretch: 1;
+                                        text: name;
+                                        tip: name + ": " + root.soft-hints[i];
+                                        enabled: !root.busy;
+                                        checked: i == root.soft-quality;
+                                        clicked => { root.soft-quality-picked(i); }
+                                    }
+                                }
+                                Text {
+                                    height: 30px;
+                                    text: root.soft-status;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                    accessible-role: text;
+                                    accessible-label: root.soft-status;
+                                }
+                                HorizontalLayout {
+                                    ProgressBar { width: 316px; visible: root.soft-progress >= 0; progress: max(0, root.soft-progress); }
+                                }
                             }
 
                             Head { text: "PICTURE SIZE"; }

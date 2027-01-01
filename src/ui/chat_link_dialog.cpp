@@ -13,8 +13,10 @@
 #include <thread>
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/format/chat_link_words.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/content_schema.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include <optional>
 
@@ -33,24 +35,37 @@ HWND g_cl_status = nullptr;
 castlemist::chat::Decoded g_cl_last;
 
 
+// What the link holds in words, with the names at hand, then its numbers. No key shows in it.
+std::wstring cl_report() {
+    namespace chat = castlemist::chat;
+    if (!g_cl_last.ok) return castlemist::core::from_ascii(chat::to_report(g_cl_last));
+    chat::LinkWords words;
+    words.name = [](uint32_t type, uint32_t id) { return content_name_copy(type, id).value_or(std::string()); };
+    std::string text = chat::link_report(g_cl_last, words);
+    if (g_cl_last.build || !g_cl_last.texts.empty() || g_cl_last.has_keys()) text += castlemist::ui::shell::menu_place("tools.chat-links") + " shows this link with its texts and pictures.\n";
+    std::wstring out;
+    for (wchar_t c : utf8_to_wide(text)) out += c == L'\n' ? std::wstring(L"\r\n") : std::wstring(1, c);
+    return out + L"\r\n" + castlemist::core::from_ascii(chat::to_report(g_cl_last));
+}
+
 void cl_do_decode() {
-    wchar_t wbuf[1024] = L"";
-    GetWindowTextW(g_cl_input, wbuf, 1024);
+    wchar_t wbuf[4096] = L"";   // a build with many changed skills is long
+    GetWindowTextW(g_cl_input, wbuf, 4096);
     std::string s;
     for (wchar_t* p = wbuf; *p; ++p)
         if (*p < 128) s.push_back(static_cast<char>(*p));
     g_cl_last = castlemist::chat::decode(s);
-    SetWindowTextW(g_cl_output, castlemist::core::from_ascii(castlemist::chat::to_report(g_cl_last)).c_str());
+    SetWindowTextW(g_cl_output, cl_report().c_str());
     if (g_cl_last.ok && g_cl_last.primary_id) {
         wchar_t st[160];
         // %ls: with this toolchain %s in a wide format takes a narrow string, and the label
-        // came out as its first letter ("Search-ready: I = 23029").
-        swprintf(st, 160, L"Search-ready: %ls = %u", castlemist::core::from_ascii(g_cl_last.primary_label).c_str(),
+        // came out as its first letter ("I = 23029").
+        swprintf(st, 160, L"Ready to search for: %ls %u", castlemist::core::from_ascii(g_cl_last.primary_label).c_str(),
                  g_cl_last.primary_id);
         SetWindowTextW(g_cl_status, st);
     } else {
-        SetWindowTextW(g_cl_status, g_cl_last.ok ? L"Decoded (no single id to search)"
-                                                 : L"Not a valid chat link");
+        SetWindowTextW(g_cl_status, g_cl_last.ok ? L"This link has no single number to search for."
+                                                 : L"This is not a chat link. One looks like [&AgH1WQAA].");
     }
 }
 
@@ -68,8 +83,7 @@ uint32_t cl_content_id() {
 
 // Decompresses one cntc pack by baseId (idx == base_id - 1, this codebase's
 // standing baseId/MFT-index convention). Reuses the extract layer's own
-// method0 decompress rather than a fifth copy of it -- see content_schema.h's
-// resolve_item_skin() for why this exact signature is needed.
+// method0 decompress rather than a fifth copy of it.
 std::optional<std::vector<uint8_t>> cl_load_pack_bytes(uint32_t base_id) {
     if (!base_id) return std::nullopt;
     uint32_t idx = base_id - 1;
@@ -128,10 +142,10 @@ void cl_show_resolved() {
     uint32_t ctype = castlemist::cmap::content_type_for_header(g_cl_last.header);
     uint32_t id = cl_content_id();
     if (!ctype || !id) {
-        SetWindowTextW(g_cl_status, L"This link type has no cntc asset mapping (item/skin/outfit only).");
+        SetWindowTextW(g_cl_status, L"Only links to items, skins and outfits have files to find.");
         return;
     }
-    std::wstring rep = castlemist::core::from_ascii(castlemist::chat::to_report(g_cl_last));
+    std::wstring rep = cl_report();
     size_t total = 0;
     // Classify each fileId via the index, arm the first texture / model, and list it.
     auto list_assets = [&](const wchar_t* heading, const std::vector<uint32_t>& fids) {
@@ -149,8 +163,8 @@ void cl_show_resolved() {
             if (tex && !g_cl_icon_fid) g_cl_icon_fid = fid;
             if (mdl && !g_cl_model_fid) g_cl_model_fid = fid;
             wchar_t line[96];
-            swprintf(line, 96, L"  fileId %u   (%hs)%ls\r\n", fid, kind.c_str(),
-                     (fid == g_cl_icon_fid ? L"  <- texture" : fid == g_cl_model_fid ? L"  <- model" : L""));
+            swprintf(line, 96, L"  File %u   (%hs)%ls\r\n", fid, kind.c_str(),
+                     (fid == g_cl_icon_fid ? L"  <- Open texture" : fid == g_cl_model_fid ? L"  <- Open model" : L""));
             rep += line;
         }
         total += fids.size();
@@ -158,31 +172,33 @@ void cl_show_resolved() {
 
     // Item: its own refs are just the icon; models live on what it grants (its
     // skin, an unlock's skin / mount skin / outfit, a container's items' skins).
-    list_assets(L"\r\nAssets (cntc):\r\n", castlemist::cmap::resolve_all(ctype, id));
+    list_assets(L"\r\nIts files:\r\n", castlemist::cmap::resolve_all(ctype, id));
     if (ctype == castlemist::cmap::CONTENT_TYPE_ITEM) {
         const auto& links = castlemist::cmap::item_links(id);
         for (const castlemist::cmap::ContentLink& l : links) {
-            const wchar_t* kind = l.type == castlemist::cmap::CONTENT_TYPE_MOUNT_SKIN ? L"Mount skin"
-                                  : l.type == castlemist::cmap::CONTENT_TYPE_OUTFIT  ? L"Outfit"
-                                                                                     : L"Skin";
+            const wchar_t* kind = l.type == castlemist::cmap::CONTENT_TYPE_MOUNT_SKIN ? L"mount skin"
+                                  : l.type == castlemist::cmap::CONTENT_TYPE_OUTFIT  ? L"outfit"
+                                                                                     : L"skin";
             wchar_t h[128];
             if (l.via_item)
-                swprintf(h, 128, L"\r\n%ls %u (via item %u) assets (cntc):\r\n", kind, l.id, l.via_item);
+                swprintf(h, 128, L"\r\nFiles of %ls %u (from item %u):\r\n", kind, l.id, l.via_item);
             else
-                swprintf(h, 128, L"\r\n%ls %u assets (cntc):\r\n", kind, l.id);
+                swprintf(h, 128, L"\r\nFiles of %ls %u:\r\n", kind, l.id);
             list_assets(h, castlemist::cmap::resolve_all(l.type, l.id));
         }
-        if (links.empty()) rep += L"\r\nNo skin / mount skin / outfit linked in the content map\r\n";
+        if (links.empty()) rep += L"\r\nThe item gives no skin, mount skin or outfit.\r\n";
         rep += cl_item_detail_report(id);
     }
     SetWindowTextW(g_cl_output, rep.c_str());
     wchar_t st[200];
     if (total == 0)
-        swprintf(st, 200, L"id %u: no asset in content map (%zu entries)", id, castlemist::cmap::size());
+        swprintf(st, 200, L"No files found for %u.", id);
     else
-        swprintf(st, 200, L"id %u -> %zu asset(s). model=%u  texture=%u", id, total, g_cl_model_fid,
-                 g_cl_icon_fid);
-    SetWindowTextW(g_cl_status, st);
+        swprintf(st, 200, L"%zu %ls found for %u.", total, total == 1 ? L"file" : L"files", id);
+    std::wstring found = st;
+    if (g_cl_model_fid) found += L" Open model shows file " + std::to_wstring(g_cl_model_fid) + L".";
+    if (g_cl_icon_fid) found += L" Open texture shows file " + std::to_wstring(g_cl_icon_fid) + L".";
+    SetWindowTextW(g_cl_status, found.c_str());
 }
 
 // The preview navigate_to_file_id started, so navigate_preview_done can say how it ended.
@@ -293,24 +309,22 @@ void cl_open_fid(uint32_t fid) { navigate_to_file_id(fid); }
 // background thread -- needs the main Gw2.dat index loaded for the cntc list).
 void cl_resolve_asset() {
     if (!g_cl_last.ok || castlemist::cmap::content_type_for_header(g_cl_last.header) == 0) {
-        SetWindowTextW(g_cl_status, L"Asset resolve supports Item / Skin / Outfit links.");
+        SetWindowTextW(g_cl_status, L"Only links to items, skins and outfits have files to find.");
         return;
     }
     switch (ensure_content_map(g_cl_wnd)) {
     case CmapEnsure::Ready: cl_show_resolved(); return;
-    case CmapEnsure::Building: SetWindowTextW(g_cl_status, L"Still building content map..."); return;
+    case CmapEnsure::Building: SetWindowTextW(g_cl_status, L"Still building the content map\x2026"); return;
     case CmapEnsure::NeedDat:
-        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, L"Open the .dat first (previews + asset resolve read from it).",
-                   L"castlemist", MB_ICONINFORMATION);
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, utf8_to_wide(shell::needs_dat()).c_str(), L"castlemist",
+                   MB_ICONINFORMATION);
         return;
     case CmapEnsure::NeedIndex:
-        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd,
-                   L"No cntc entries available.\nLoad the main Gw2.dat index DB "
-                   L"(File > Open Index DB) so the content packs can be enumerated.",
-                   L"castlemist", MB_ICONINFORMATION);
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, utf8_to_wide(shell::needs_index()).c_str(), L"castlemist",
+                   MB_ICONINFORMATION);
         return;
     case CmapEnsure::Started:
-        SetWindowTextW(g_cl_status, L"Building content map from the cntc packs... (one-time)");
+        SetWindowTextW(g_cl_status, L"Building the content map. This is done once and can take a few minutes\x2026");
         return;
     }
 }
@@ -319,15 +333,15 @@ void cl_resolve_asset() {
 // dat (e.g. after a game patch -- the cache carries no game-version check).
 void cl_rebuild_map() {
     switch (rebuild_content_map(g_cl_wnd)) {
-    case CmapEnsure::Building: SetWindowTextW(g_cl_status, L"Still building content map..."); return;
+    case CmapEnsure::Building: SetWindowTextW(g_cl_status, L"Still building the content map\x2026"); return;
     case CmapEnsure::InUse:
-        SetWindowTextW(g_cl_status, L"Content map in use by a character fetch - try again in a moment.");
+        SetWindowTextW(g_cl_status, L"The content map is in use right now. Try again in a moment.");
         return;
     case CmapEnsure::NeedDat:
-        SetWindowTextW(g_cl_status, L"Open the .dat first - the map is rebuilt from it (current map kept).");
+        SetWindowTextW(g_cl_status, utf8_to_wide(shell::needs_dat()).c_str());
         return;
     case CmapEnsure::NeedIndex:
-        SetWindowTextW(g_cl_status, L"Open the index DB first - it lists the cntc packs (current map kept).");
+        SetWindowTextW(g_cl_status, utf8_to_wide(shell::needs_index()).c_str());
         return;
     default: cl_resolve_asset(); return;  // Ready/Started: same reporting as Resolve
     }
@@ -338,7 +352,7 @@ void cl_rebuild_map() {
 void cl_search(bool by_file_id) {
     if (!g_cl_last.ok || g_cl_last.primary_id == 0) { MessageBeep(MB_ICONWARNING); return; }
     if (!g_app->dat_loaded && !g_app->index_loaded) {
-        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, L"Open a .dat or an index DB first, then search.", L"castlemist",
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, utf8_to_wide(shell::needs_dat()).c_str(), L"castlemist",
                    MB_ICONINFORMATION);
         return;
     }
@@ -398,7 +412,7 @@ void open_chat_link_decoder(HWND owner) {
         registered = true;
     }
     const int W = 560, H = 470;
-    g_cl_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"Gw2ChatLinkWnd", L"Decode Chat Link",
+    g_cl_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"Gw2ChatLinkWnd", L"Decode a chat link",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
                                W, H, owner, nullptr, g_hinstance, nullptr);
     if (!g_cl_wnd) return;
@@ -415,7 +429,7 @@ void open_chat_link_decoder(HWND owner) {
         return c;
     };
 
-    mk(L"STATIC", L"Paste a chat link ( [&AgH1WQAA] ):", SS_LEFT, 10, 10, 400, 18, ID_CL_LABEL);
+    mk(L"STATIC", L"Paste a chat link, like [&AgH1WQAA]:", SS_LEFT, 10, 10, 400, 18, ID_CL_LABEL);
     g_cl_input = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 10, 30, W - 130, 24, ID_CL_INPUT);
     mk(L"BUTTON", L"Decode", BS_DEFPUSHBUTTON, W - 110, 29, 90, 26, ID_CL_DECODE);
 
@@ -423,14 +437,15 @@ void open_chat_link_decoder(HWND owner) {
                      10, 64, W - 24, H - 200, ID_CL_OUTPUT);
     SendMessageW(g_cl_output, WM_SETFONT, reinterpret_cast<WPARAM>(mono), TRUE);
 
-    mk(L"BUTTON", L"Resolve assets via cntc (Item/Skin/Outfit)", BS_PUSHBUTTON, 10, H - 128, 290, 26,
-       ID_CL_RESOLVE);
-    mk(L"BUTTON", L"Rebuild map", BS_PUSHBUTTON, 305, H - 128, 100, 26, ID_CL_REBUILD);
+    mk(L"BUTTON", L"Find its files", BS_PUSHBUTTON, 10, H - 128, 140, 26, ID_CL_RESOLVE);
+    mk(L"BUTTON", L"Rebuild content map", BS_PUSHBUTTON, 155, H - 128, 160, 26, ID_CL_REBUILD);
     g_cl_status = mk(L"STATIC", L"", SS_LEFT, 10, H - 98, W - 24, 18, ID_CL_STATUS);
     mk(L"BUTTON", L"Open model", BS_PUSHBUTTON, 10, H - 76, 100, 28, ID_CL_OPEN_MODEL);
     mk(L"BUTTON", L"Open texture", BS_PUSHBUTTON, 115, H - 76, 100, 28, ID_CL_OPEN_ICON);
-    mk(L"BUTTON", L"id->base", BS_PUSHBUTTON, 220, H - 76, 75, 28, ID_CL_SEARCH_BASE);
-    mk(L"BUTTON", L"id->file", BS_PUSHBUTTON, 300, H - 76, 75, 28, ID_CL_SEARCH_FILE);
+    HWND search_base = mk(L"BUTTON", L"Search as base ID", BS_PUSHBUTTON, 340, H - 76, 115, 28, ID_CL_SEARCH_BASE);
+    mk(L"BUTTON", L"Search this number", BS_PUSHBUTTON, 220, H - 76, 115, 28, ID_CL_SEARCH_FILE);
+    // The shell's search box takes both kinds of number at once.
+    if (shell::dialogs_hosted()) ShowWindow(search_base, SW_HIDE);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, W - 90, H - 76, 80, 28, ID_CL_CLOSE);
 
     present_dialog(shell::Dialog::ChatLink, g_cl_wnd);

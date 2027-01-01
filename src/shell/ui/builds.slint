@@ -1,0 +1,446 @@
+// Tools > Builds: a build link as the game's build window shows it, and builds of one's own
+// (castlemist/ui/shell_builds.h).
+//
+// At the top the link, in the middle the build, on the right what is picked and, while a build is
+// changed, what can go in its place. C++ (src/shell/builds_window.cpp) fills it.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ProgressBar, IconButton, TabStop, RowStop } from "widgets.slint";
+import { PButton, PCheck, PField, PScroll } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { TipView, TipLine, TipCard } from "tooltip_card.slint";
+import { BdCell, BdLine, Face, FaceSides, SpecRow } from "spec_row.slint";
+
+export { Theme, TipView, TipLine, Wiki, FaceSides }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> profession: 24px;
+    out property <length> picked: 44px;
+    out property <length> choice: 32px;
+    out property <length> slot: 48px;
+}
+
+export struct BdGroup {
+    title: string,
+    note: string,
+    cells: [BdCell],
+    cols: int,
+    left: bool,        // else in the right half
+    y: length,
+    height: length,
+    weapon: int,       // of the link, to take it out; -1: none
+}
+
+export struct BdProfession {
+    id: int,
+    name: string,
+    icon: image,
+    current: bool,
+}
+
+export struct BdChoice {
+    name: string,
+    note: string,
+    icon: image,
+    has-icon: bool,
+    on: bool,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Slot inherits Rectangle {
+    in property <BdCell> cell;
+    in property <bool> changing;
+    callback clicked;
+    visible: !root.cell.blank;
+    Face {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: Drawn.slot + 4px;
+        height: Drawn.slot + 4px;
+        cell: root.cell;
+        changing: root.changing;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        x: 2px;
+        y: 55px;
+        width: parent.width - 4px;
+        height: 30px;
+        text: root.cell.empty ? root.cell.label : root.cell.name;
+        color: root.cell.empty ? Theme.muted : root.cell.picked ? Theme.accent : Theme.text;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+}
+
+export component BuildsWindow inherits Window {
+    title: "Builds";
+    preferred-width: 1280px;
+    preferred-height: 840px;
+    min-width: 1040px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in-out property <string> link-text;
+    in property <string> wrong;          // one sentence; "" when the text is a build
+    in property <string> doubt;
+    in property <bool> copied;
+    in property <bool> has-build;
+    in property <string> build-title;
+    in property <[BdProfession]> professions;
+    in property <[BdLine]> lines;
+    in property <[BdGroup]> groups;
+    in property <length> groups-h;
+    in property <bool> changing;
+    in property <bool> can-undo;
+    in property <string> empty-text;
+    in property <string> status;
+    in property <bool> busy;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-kind;
+    in property <string> picked-text;
+    in property <string> picked-web;
+    in property <image> picked-icon;
+    in property <bool> can-watch;
+    in property <string> choices-title;
+    in property <[BdChoice]> choices;
+
+    callback link-edited(string);
+    callback paste();
+    callback example();
+    callback copy-link();
+    callback profession-picked(int);
+    callback change-toggled();
+    callback undo();
+    callback add-weapon();
+    callback spec-clicked(int);
+    callback trait-clicked(int, int, bool);
+    callback cell-clicked(int, int);
+    callback weapon-removed(int);
+    callback choice-picked(int);
+    callback watch();
+    callback close-window();
+    ScaleWatch { }
+
+    public function to-top() { page.content-y = 0; }
+    public function scroll-to(y: length) { page.content-y = max(min(0px, page.height - page.content-height), -y); }
+    property <int> choice-at;            // where the keys are in them
+    public function choices-to-top() { list.content-y = 0; root.choice-at = 0; }
+    // The name under the pointer, for the traits: they have no room for it.
+    property <string> hover-name;
+    property <length> hover-x;
+    property <length> hover-y;
+
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        key-pressed(e) => {
+            if e.modifiers.control && e.text == "v" { root.paste(); return accept; }
+            if e.modifiers.control && e.text == "c" { root.copy-link(); return accept; }
+            if e.modifiers.control && e.text == "z" { root.undo(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            // The link.
+            Rectangle {
+                background: Theme.panel;
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PField {
+                            horizontal-stretch: 1;
+                            text <=> root.link-text;
+                            placeholder: "Paste a build link here: [&DQ...]";
+                            label: "Build link";
+                            mono: true;
+                            edited(t) => { root.link-edited(t); }
+                        }
+                        PButton { text: "Paste"; clicked => { root.paste(); } }
+                        PButton { text: "Example"; clicked => { root.example(); } }
+                        PButton {
+                            text: root.copied ? "Copied" : "Copy link";
+                            primary: true;
+                            enabled: root.has-build;
+                            clicked => { root.copy-link(); }
+                        }
+                    }
+                    if root.wrong != "" || root.doubt != "" : Text {
+                        text: root.wrong != "" ? root.wrong : root.doubt;
+                        color: Theme.warning;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: "New build"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        Rectangle { width: 4px; }
+                        for p in root.professions : prof := Rectangle {
+                            width: 34px;
+                            height: 32px;
+                            border-radius: Theme.radius;
+                            background: p.current ? Theme.selected : prof-touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "New build: " + p.name;
+                            accessible-action-default => { root.profession-picked(p.id); }
+                            TabStop { pressed => { root.profession-picked(p.id); } }
+                            // The pictures are white: on a light surface they stand on a dark one.
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 5px;
+                                background: Theme.dark ? transparent : #4a5160;
+                                Image { width: Drawn.profession; height: Drawn.profession; source: p.icon; image-fit: contain; }
+                            }
+                            prof-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.profession-picked(p.id); }
+                                changed has-hover => {
+                                    root.hover-name = self.has-hover ? p.name : "";
+                                    root.hover-x = prof.absolute-position.x + 17px;
+                                    root.hover-y = prof.absolute-position.y + 64px;
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        PButton { text: "Undo"; enabled: root.can-undo; clicked => { root.undo(); } }
+                        Rectangle { width: 6px; }
+                        PCheck { text: "Change this build"; checked: root.changing; enabled: root.has-build; toggled => { root.change-toggled(); } }
+                    }
+                }
+            }
+            Line { height: 1px; }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // The build.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    page := PScroll {
+                        width: parent.width;
+                        height: parent.height;
+                        visible: root.empty-text == "";
+                        content-height: 48px + 3 * 150px + 8px + root.groups-h + 8px;
+                        Text {
+                            x: 16px;
+                            y: 0;
+                            width: parent.width - 32px;
+                            height: 48px;
+                            text: root.build-title;
+                            color: Theme.text;
+                            font-size: 19px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        for l[i] in root.lines : SpecRow {
+                            x: 16px;
+                            y: 48px + i * 150px;
+                            width: parent.width - 32px;
+                            line: l;
+                            changing: root.changing;
+                            spec-clicked => { keys.focus(); root.spec-clicked(i); }
+                            trait-clicked(at, minor) => { keys.focus(); root.trait-clicked(i, at, minor); }
+                            hovered(on, name, x, y) => {
+                                root.hover-name = on ? name : "";
+                                root.hover-x = x;
+                                root.hover-y = y;
+                            }
+                        }
+                        for g[at] in root.groups : Rectangle {
+                            property <length> half: (parent.width - 32px) / 2;
+                            property <length> cell-w: min(86px, (self.half - 8px) / 5);
+                            x: g.left ? 16px : 16px + self.half;
+                            y: 48px + 3 * 150px + 8px + g.y;
+                            width: self.half;
+                            height: g.height;
+                            HorizontalLayout {
+                                y: 0;
+                                height: 28px;
+                                alignment: start;
+                                spacing: 8px;
+                                Text { text: g.title; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+                                Text { text: g.note; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                if g.weapon >= 0 && root.changing : IconButton { glyph: Glyph.dismiss; tip: "Take it out"; clicked => { root.weapon-removed(g.weapon); } }
+                            }
+                            for c[i] in g.cells : Slot {
+                                x: mod(i, g.cols) * parent.cell-w;
+                                y: 32px + floor(i / g.cols) * 88px;
+                                width: parent.cell-w;
+                                height: 86px;
+                                cell: c;
+                                changing: root.changing;
+                                clicked => { keys.focus(); root.cell-clicked(at, i); }
+                            }
+                        }
+                    }
+                    if root.empty-text != "" : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Line { width: 1px; }
+                // What is picked, and what can go in its place.
+                Rectangle {
+                    width: 380px;
+                    property <length> list-h: root.choices-title == "" && !root.changing ? 0px : self.height * 0.52;
+                    about := PScroll {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height - parent.list-h;
+                        content-height: details.preferred-height;
+                        details := VerticalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            padding: 16px;
+                            spacing: 10px;
+                            if root.picked && TipView.state != 3 : HorizontalLayout {
+                                spacing: 10px;
+                                Image { width: Drawn.picked; height: Drawn.picked; source: root.picked-icon; image-fit: contain; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: root.picked-title; color: Theme.text; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                                    Text { text: root.picked-kind; color: Theme.muted; font-size: Theme.small; }
+                                }
+                            }
+                            // Over the tooltip, which can be longer than the window.
+                            if root.picked : HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if root.can-watch : PButton { text: "Watch it"; clicked => { root.watch(); } }
+                                WikiButton { }
+                            }
+                            if root.picked-text != "" : Text { text: root.picked-text; color: Theme.text; wrap: word-wrap; }
+                            if TipView.state != 0 : TipCard { }
+                            if root.picked-web != "" : Text { text: root.picked-web; color: Theme.text; wrap: word-wrap; }
+                            if !root.picked && root.has-build : Text {
+                                text: root.changing ? "Click a place in the build to fill it." : "Click a trait or a skill to read about it.";
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - parent.list-h;
+                        width: parent.width;
+                        height: parent.list-h;
+                        visible: parent.list-h > 0px;
+                        clip: true;
+                        background: Theme.panel;
+                        Line { y: 0; height: 1px; }
+                        Text {
+                            x: 16px;
+                            y: 1px;
+                            width: parent.width - 140px;
+                            height: 40px;
+                            text: root.choices-title == "" ? "Click a place to fill it" : root.choices-title;
+                            color: root.choices-title == "" ? Theme.muted : Theme.text;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        PButton { x: parent.width - self.width - 14px; y: 6px; text: "Weapons"; clicked => { root.add-weapon(); } }
+                        list := PScroll {
+                            y: 42px;
+                            width: parent.width;
+                            height: parent.height - 42px;
+                            content-height: root.choices.length * 42px + 8px;
+                            for c[i] in root.choices : Rectangle {
+                                x: 8px;
+                                y: i * 42px;
+                                width: parent.width - 20px;
+                                height: 40px;
+                                border-radius: Theme.radius;
+                                background: c.on ? Theme.selected : choice-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: c.name + (c.note == "" ? "" : ", " + c.note);
+                                accessible-item-selected: c.on;
+                                accessible-item-index: i;
+                                accessible-action-default => { root.choice-picked(i); }
+                                RowStop { index: i; count: root.choices.length; at <=> root.choice-at; pressed => { root.choice-picked(i); } }
+                                choice-touch := TouchArea { mouse-cursor: pointer; clicked => { keys.focus(); root.choice-picked(i); } }
+                                if c.has-icon : Image { x: 8px; y: 4px; width: Drawn.choice; height: Drawn.choice; source: c.icon; image-fit: contain; }
+                                Text {
+                                    x: 50px;
+                                    width: parent.width - 50px - note.width - 16px;
+                                    height: parent.height;
+                                    text: c.name;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                note := Text {
+                                    x: parent.width - self.width - 10px;
+                                    width: min(self.preferred-width, 120px);
+                                    height: parent.height;
+                                    text: c.note;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 32px;
+                background: Theme.panel;
+                Line { y: 0; height: 1px; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.busy : VerticalLayout {
+                        alignment: center;
+                        ProgressBar { progress: -1; }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.hover-name != "" : Rectangle {
+        x: clamp(root.hover-x - self.width / 2, 8px, root.width - self.width - 8px);
+        y: root.hover-y - self.height - 4px;
+        width: hover-text.preferred-width + 16px;
+        height: 24px;
+        border-radius: Theme.badge-radius;
+        border-width: 1px;
+        border-color: Theme.edge(25%);
+        background: Theme.raised;
+        hover-text := Text {
+            text: root.hover-name;
+            color: Theme.text;
+            font-size: Theme.small;
+        }
+    }
+    if Wiki.tip : WikiTip { room: root.width; }
+}

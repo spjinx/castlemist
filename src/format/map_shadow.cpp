@@ -54,7 +54,67 @@ constexpr uint32_t kMaxTiles = 1u << 20;
 constexpr uint64_t kMaxPackedPixels = 1ull << 28;   // the largest retail file has 47 million in all
 
 constexpr uint32_t kModeFlat = 0, kModePacked = 2;
-constexpr unsigned kCodeOpen = 65534, kCodeOutside = 65535;
+constexpr unsigned kCodeDeepest = 65534, kCodeOutside = 65535;
+
+/// One tile as stored: one depth, or a depth range and a code for each pixel.
+struct Tile {
+    bool flat = false;
+    float lo = 0, hi = 0;           ///< flat: both the tile's depth
+    std::vector<uint16_t> codes;    ///< row after row; empty when flat
+
+    /// The depth of a code, as the client works it out: 65534 is the range's far end, 65535 stands for "nothing".
+    float depth(unsigned code) const {
+        return code == kCodeOutside ? 1.0f : std::clamp(lo + static_cast<float>(code) / static_cast<float>(kCodeDeepest) * (hi - lo), 0.0f, 1.0f);
+    }
+};
+
+/// Whether the header and the tile table fit together, for a MapShadow a caller made or changed.
+bool holds_together(const uint8_t* data, const MapShadow& s) {
+    return data && s.width <= kMaxSide && s.height <= kMaxSide && s.tile_width != 0 && s.tile_height != 0 &&
+           s.tile_width <= kMaxTileSide && s.tile_height <= kMaxTileSide && s.columns != 0 && s.rows != 0 &&
+           static_cast<uint64_t>(s.columns) * s.rows == s.tiles.size() &&
+           static_cast<uint64_t>(s.columns) * s.tile_width >= s.width && static_cast<uint64_t>(s.rows) * s.tile_height >= s.height;
+}
+
+/// Unpacks tile @p i into @p out. Returns why it cannot be read ("tile 3 of 12 is damaged: ..."), or "".
+std::string unpack_tile(const uint8_t* data, size_t size, const MapShadow& s, size_t i, Tile& out) {
+    const auto why = [&](const std::string& what) {
+        return "tile " + std::to_string(i) + " of " + std::to_string(s.tiles.size()) + " " + what;
+    };
+    const MapShadowTile& t = s.tiles[i];
+    if (t.offset > size || t.size > size - t.offset) return why("lies outside the file");
+    out.codes.clear();
+    out.flat = t.mode == kModeFlat;
+    if (out.flat) {
+        if (t.size < 4) return why("is damaged: a flat tile needs 4 bytes");
+        std::memcpy(&out.lo, data + t.offset, 4);
+        if (!std::isfinite(out.lo)) return why("is damaged: its depth is not a number");
+        out.hi = out.lo;
+        return {};
+    }
+    if (t.mode != kModePacked) return why("is stored in a way this reader does not know (mode " + std::to_string(t.mode) + ")");
+    const size_t pixels = static_cast<size_t>(s.tile_width) * s.tile_height, packed_size = 8 + pixels * 2;
+    std::vector<uint8_t> raw;
+    try {
+        raw = castlemist::cmp::decompress_method0(std::span<const uint8_t>(data + t.offset, t.size), packed_size);
+    } catch (const std::exception& e) {
+        return why(std::string("is damaged: ") + e.what());
+    }
+    if (raw.size() != packed_size) return why("is damaged: it unpacks to the wrong size");
+    std::memcpy(&out.lo, raw.data(), 4);
+    std::memcpy(&out.hi, raw.data() + 4, 4);
+    if (!std::isfinite(out.lo) || !std::isfinite(out.hi)) return why("is damaged: its depth range is not a number");
+    // The codes are a running sum over the whole tile, row after row, modulo 65536.
+    out.codes.resize(pixels);
+    unsigned code = 0;
+    const uint8_t* d = raw.data() + 8;
+    for (uint16_t& c : out.codes) {
+        code = (code + (static_cast<unsigned>(d[0]) | static_cast<unsigned>(d[1]) << 8)) & 0xFFFFu;
+        c = static_cast<uint16_t>(code);
+        d += 2;
+    }
+    return {};
+}
 
 MapShadow fail(std::string why) {
     MapShadow out;
@@ -193,12 +253,7 @@ MapShadowImage decode_map_shadow(const uint8_t* data, size_t size, const MapShad
         out.error = "the file holds no picture";
         return out;
     }
-    const uint64_t grid = static_cast<uint64_t>(shadow.columns) * shadow.rows;
-    if (!data || shadow.width > kMaxSide || shadow.height > kMaxSide || shadow.tile_width == 0 ||
-        shadow.tile_height == 0 || shadow.tile_width > kMaxTileSide || shadow.tile_height > kMaxTileSide ||
-        shadow.columns == 0 || shadow.rows == 0 || grid != shadow.tiles.size() ||
-        static_cast<uint64_t>(shadow.columns) * shadow.tile_width < shadow.width ||
-        static_cast<uint64_t>(shadow.rows) * shadow.tile_height < shadow.height) {
+    if (!holds_together(data, shadow)) {
         out.error = "the shadow header does not hold together";
         return out;
     }
@@ -218,8 +273,6 @@ MapShadowImage decode_map_shadow(const uint8_t* data, size_t size, const MapShad
     }
 
     const uint32_t tw = shadow.tile_width, th = shadow.tile_height;
-    const size_t pixels = static_cast<size_t>(tw) * th;
-    const size_t packed_size = 8 + pixels * 2;
     float lo_all = 0, hi_all = 0;
     bool any = false;
     auto put = [&](uint32_t x, uint32_t y, float depth, uint8_t kind) {
@@ -232,64 +285,65 @@ MapShadowImage decode_map_shadow(const uint8_t* data, size_t size, const MapShad
             any = true;
         }
     };
-    auto tile_fail = [&](size_t i, const std::string& why) {
-        out = {};
-        out.error = "tile " + std::to_string(i) + " of " + std::to_string(shadow.tiles.size()) + " " + why;
-        return out;
-    };
-
+    Tile t;
     for (size_t i = 0; i < shadow.tiles.size(); ++i) {
-        const MapShadowTile& t = shadow.tiles[i];
-        if (t.offset > size || t.size > size - t.offset) return tile_fail(i, "lies outside the file");
+        if (std::string why = unpack_tile(data, size, shadow, i, t); !why.empty()) {
+            out = {};
+            out.error = std::move(why);
+            return out;
+        }
         const uint32_t x0 = static_cast<uint32_t>(i % shadow.columns) * tw, y0 = static_cast<uint32_t>(i / shadow.columns) * th;
         // The first kept pixel of this tile on each axis.
         const uint32_t fx = (x0 + st - 1) / st * st, fy = (y0 + st - 1) / st * st;
         const uint32_t x1 = std::min(x0 + tw, shadow.width), y1 = std::min(y0 + th, shadow.height);
-        if (t.mode == kModeFlat) {
-            if (t.size < 4) return tile_fail(i, "is damaged: a flat tile needs 4 bytes");
-            float v;
-            std::memcpy(&v, data + t.offset, 4);
-            if (!std::isfinite(v)) return tile_fail(i, "is damaged: its depth is not a number");
-            // A whole tile of exactly 0.0 is a hole, not ground at the sun (five retail files; see the doc).
-            const uint8_t kind = v >= 1.0f ? kShadowOpen : v == 0.0f ? kShadowNoData : kShadowDepth;
-            v = kind == kShadowNoData ? 1.0f : std::clamp(v, 0.0f, 1.0f);
-            for (uint32_t y = fy; y < y1; y += st)
-                for (uint32_t x = fx; x < x1; x += st) put(x, y, v, kind);
-            continue;
-        }
-        if (t.mode != kModePacked)
-            return tile_fail(i, "is stored in a way this reader does not know (mode " + std::to_string(t.mode) + ")");
-        std::vector<uint8_t> raw;
-        try {
-            raw = castlemist::cmp::decompress_method0(std::span<const uint8_t>(data + t.offset, t.size), packed_size);
-        } catch (const std::exception& e) {
-            return tile_fail(i, std::string("is damaged: ") + e.what());
-        }
-        if (raw.size() != packed_size) return tile_fail(i, "is damaged: it unpacks to the wrong size");
-        float lo, hi;
-        std::memcpy(&lo, raw.data(), 4);
-        std::memcpy(&hi, raw.data() + 4, 4);
-        if (!std::isfinite(lo) || !std::isfinite(hi)) return tile_fail(i, "is damaged: its depth range is not a number");
-        const float scale = (hi - lo) / 65535.0f;
-        // The codes are a running sum over the whole tile, row after row, modulo 65536.
-        unsigned code = 0;
-        const uint8_t* d = raw.data() + 8;
-        for (uint32_t ty = 0; ty < th; ++ty) {
-            const uint32_t y = y0 + ty;
-            const bool keep_row = y < y1 && y % st == 0;
-            for (uint32_t tx = 0; tx < tw; ++tx, d += 2) {
-                code = (code + (static_cast<unsigned>(d[0]) | static_cast<unsigned>(d[1]) << 8)) & 0xFFFFu;
-                const uint32_t x = x0 + tx;
-                if (!keep_row || x >= x1 || x % st != 0) continue;
-                if (code == kCodeOutside) put(x, y, 1.0f, kShadowOutside);
-                else if (code == kCodeOpen) put(x, y, 1.0f, kShadowOpen);
-                else put(x, y, std::clamp(lo + static_cast<float>(code) * scale, 0.0f, 1.0f), kShadowDepth);
+        // A whole tile of exactly 0.0 is a hole, not ground at the sun (five retail files; see the doc).
+        const bool hole = t.flat && t.lo == 0.0f;
+        for (uint32_t y = fy; y < y1; y += st)
+            for (uint32_t x = fx; x < x1; x += st) {
+                const unsigned code = t.flat ? 0u : t.codes[static_cast<size_t>(y - y0) * tw + (x - x0)];
+                const float v = hole ? 1.0f : t.depth(code);
+                put(x, y, v, hole ? kShadowNoData : code == kCodeOutside ? kShadowOutside : v >= 1.0f ? kShadowOpen : kShadowDepth);
             }
-        }
     }
     for (uint8_t k : out.kind) ++out.counts[k];
     out.depth_min = any ? lo_all : 0.0f;
     out.depth_max = any ? hi_all : 0.0f;
+    return out;
+}
+
+MapShadowDepths decode_map_shadow_depths(const uint8_t* data, size_t size, const MapShadow& shadow,
+                                         const std::function<bool()>& stop) {
+    MapShadowDepths out;
+    out.error = !shadow.ok() ? shadow.error : shadow.empty() ? "the file holds no picture"
+                : !holds_together(data, shadow) ? "the shadow header does not hold together" : "";
+    if (!out.ok()) return out;
+    const auto gave_up = [&](std::string why) {
+        out = {};
+        out.error = std::move(why);
+        return out;
+    };
+    try {
+        out.depth.resize(static_cast<size_t>(shadow.width) * shadow.height);
+    } catch (const std::exception&) {
+        return gave_up("not enough memory for a picture this large");
+    }
+    out.width = shadow.width;
+    out.height = shadow.height;
+    const uint32_t tw = shadow.tile_width, th = shadow.tile_height;
+    Tile t;
+    for (size_t i = 0; i < shadow.tiles.size(); ++i) {
+        if (stop && i % 256 == 0 && stop()) return gave_up("stopped");
+        if (std::string why = unpack_tile(data, size, shadow, i, t); !why.empty()) return gave_up(std::move(why));
+        const uint32_t x0 = static_cast<uint32_t>(i % shadow.columns) * tw, y0 = static_cast<uint32_t>(i / shadow.columns) * th;
+        const uint32_t x1 = std::min(x0 + tw, shadow.width), y1 = std::min(y0 + th, shadow.height);
+        const auto stored = [&](unsigned code) { return static_cast<uint16_t>(t.depth(code) * 65535.0f + 0.5f); };
+        const uint16_t flat = stored(0);
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint16_t* row = out.depth.data() + static_cast<size_t>(y) * shadow.width;
+            const uint16_t* codes = t.flat ? nullptr : t.codes.data() + static_cast<size_t>(y - y0) * tw;
+            for (uint32_t x = x0; x < x1; ++x) row[x] = codes ? stored(codes[x - x0]) : flat;
+        }
+    }
     return out;
 }
 

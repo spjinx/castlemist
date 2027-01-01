@@ -5,9 +5,12 @@
 #include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/extract/clip_shapes.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/render/photo.h"
 #include "castlemist/ui/shell_model_info.h"
 #include "detail/app_state.h"
 
@@ -64,10 +67,11 @@ HWND test_window() {
 struct PartsApp {
     std::unique_ptr<ui::AppState> state = std::make_unique<ui::AppState>();
     HWND model = test_window(), game = nullptr;
+    bool ready = false;
     PartsApp() { ui::bind_app_state(state.get()); }
     ~PartsApp() {
         ui::bind_app_state(nullptr);
-        r::clear_model();
+        r::shutdown();   // the next test starts on a device of its own
         if (game) {
             gv::shutdown();
             DestroyWindow(game);
@@ -75,7 +79,8 @@ struct PartsApp {
         DestroyWindow(model);
     }
     void show(std::shared_ptr<ModelPreview> m) {
-        CHECK(r::initialize(model));
+        if (!ready) CHECK(r::initialize(model));   // once: a second device under the first one's textures is lost
+        ready = true;
         r::set_model(*m);
         ExtractedEntry e;
         e.kind = PreviewKind::Model;
@@ -157,6 +162,97 @@ CM_TEST(shell_model_parts, lists_the_parts_and_takes_the_choices) {
     app.show(other);
     CHECK_EQ(shown(shell::model_parts()), std::string("11"));
 }
+
+// A far copy is off up close but stays in the list, and can be ticked on: one the file marks and
+// one known by its name.
+CM_TEST(shell_model_parts, a_far_copy_can_be_ticked_on) {
+    if (!hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    namespace ex = castlemist::extract;
+    PartsApp app;
+    auto m = std::make_shared<ModelPreview>();
+    m->meshes = {triangle(1, "lod"), triangle(0, "body"), triangle(2, "lod")};
+    m->meshes[0].meshFlags = ex::kMeshFlagLodProxy;
+    m->meshes[2].meshFlags = ex::kMeshFlagLodProxy | ex::kMeshFlagLodByName;
+    app.show(m);
+    std::vector<shell::ModelPart> parts = shell::model_parts();
+    CHECK_EQ(shown(parts), std::string("100"));   // the parts first, then the far copies
+    CHECK(parts[0].index == 1 && !parts[0].far_copy);
+    CHECK(parts[1].index == 0 && parts[1].far_copy && parts[1].mesh == L"far copy" && parts[1].vertices == 3);
+    CHECK(parts[2].index == 2 && parts[2].far_copy);
+    CHECK_EQ(shell::model_parts_title(parts), std::string("Parts: 1 of 1 shown, 2 far copies"));
+    CHECK_EQ(shell::model_facts().triangles, 1ll);
+    shell::show_model_part(0, true);
+    CHECK_EQ(shown(shell::model_parts()), std::string("1Y0"));
+    CHECK_EQ(shell::model_facts().triangles, 2ll);
+    shell::show_model_part(0, false);
+    CHECK_EQ(shown(shell::model_parts()), std::string("1N0"));
+    CHECK_EQ(shell::model_facts().triangles, 1ll);
+    shell::reset_model_parts();
+
+    // "Hide all" leaves a copy that is off alone: the far level still has it.
+    shell::hide_model_parts();
+    CHECK_EQ(shown(shell::model_parts()), std::string("N00"));
+    r::set_lod_level(1);
+    CHECK_EQ(shown(shell::model_parts()), std::string("11"));
+    CHECK_EQ(shell::model_parts_title(shell::model_parts()), std::string("Parts: 2 of 2 shown"));
+    r::set_lod_level(0);
+    shell::show_model_part(0, true);
+    shell::hide_model_parts();
+    CHECK_EQ(shown(shell::model_parts()), std::string("NN0"));
+    shell::reset_model_parts();
+
+    // Side by side: ticked on, it stands in every copy of the row.
+    r::set_lod_side_by_side(true);
+    CHECK_EQ(shell::model_facts().triangles, 3ll);
+    shell::show_model_part(0, true);
+    CHECK_EQ(shell::model_facts().triangles, 4ll);
+    r::set_lod_side_by_side(false);
+}
+
+// A model of far copies alone: they are its parts, listed at their level as before.
+CM_TEST(shell_model_parts, far_copies_alone_are_plain_parts) {
+    if (!hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    namespace ex = castlemist::extract;
+    PartsApp app;
+    auto m = std::make_shared<ModelPreview>();
+    m->meshes = {triangle(0, "lod"), triangle(1, "lod")};
+    m->meshes[0].meshFlags = ex::kMeshFlagLodProxy;
+    m->meshes[1].meshFlags = ex::kMeshFlagLodProxy2;
+    app.show(m);
+    const std::vector<shell::ModelPart> parts = shell::model_parts();
+    CHECK_EQ(shown(parts), std::string("1"));
+    CHECK(!parts[0].far_copy && parts[0].mesh == L"mesh 0");
+    CHECK_EQ(shell::model_parts_title(parts), std::string("Parts: 1 of 1 shown"));
+}
+
+// The same on real ones, in both views: a chimney whose copy only its name gives away (81039) and
+// a prop whose copy the file marks (908978).
+void real_far_copy(uint32_t file) {
+    Gw2Dat& dat = parts_dat();
+    if (!gv::available() || !hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    PartsApp app;
+    const uint32_t row = FIXTURE_ROW(dat, file, "MODL");
+    const std::shared_ptr<ModelPreview> model = load_model_by_fileid(dat, file);
+    CHECK(model != nullptr);
+    app.show(model);
+    CHECK_EQ(shown(shell::model_parts()), std::string("10"));
+    app.game = test_window();
+    CHECK(gv::initialize(app.game));
+    std::string error;
+    CHECK(gv::set_model(dat, row, error));
+    app.state->bgfx_view_active = true;
+    CHECK_EQ(shown(shell::model_parts()), std::string("10"));
+    CHECK_EQ(gv::part_state(r::part_slot(1)), 0);
+    shell::show_model_part(1, true);
+    CHECK_EQ(shown(shell::model_parts()), std::string("1Y"));
+    CHECK_EQ(gv::part_state(r::part_slot(1)), 1);
+    app.state->bgfx_view_active = false;
+    CHECK_EQ(shown(shell::model_parts()), std::string("1Y"));
+    shell::reset_model_parts();
+    CHECK_EQ(gv::part_state(r::part_slot(1)), 0);
+}
+CM_TEST(shell_model_parts, a_real_far_copy_known_by_name_is_off_in_both_views_until_ticked) { real_far_copy(81039); }
+CM_TEST(shell_model_parts, a_real_marked_far_copy_is_off_in_both_views_until_ticked) { real_far_copy(908978); }
 
 // A winged mount (2245424) whose cloth was in neither view: a part like the others, in both.
 CM_TEST(shell_model_parts, cloth_is_a_part_in_both_views) {
@@ -262,6 +358,139 @@ CM_TEST(shell_model_shapes, a_sail_rolls_up_and_down) {
     CHECK_EQ(different(rest, picture()), size_t(0));
 }
 
+// A clip moves the shapes, a slider holds one against it, and Reset gives it back to the clip.
+CM_TEST(shell_model_shapes, the_clip_moves_them_and_a_hand_holds_them) {
+    if (!hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    namespace ex = castlemist::extract;
+    PartsApp app;
+    auto m = std::make_shared<ModelPreview>();
+    m->meshes = {triangle(0, "body"), triangle(1, "face")};
+    m->meshes[1].morphs = {{"open", {0, 0, 0, 0, 0, 3, 0, 0, 0}, 0.0f, 1}, {"wide", {0, 0, 0, 0, 0, 0, 1, 0, 0}, 0.0f, 1}};
+    auto shapes = std::make_shared<ex::FileShapes>();
+    ex::ShapeOffset up, side;
+    up.place[2] = 3;
+    side.place[0] = 1;
+    shapes->shapes = {{11, "open", {{0, up}}}, {22, "wide", {{1, side}}}};
+    shapes->vertices = {1, 2};
+    m->meshes[1].fileShapes = shapes;
+    castlemist::granny::Anim talk, still;
+    talk.name = "talk";
+    still.name = "still";
+    talk.valid = still.valid = true;
+    talk.duration = still.duration = 2.0f;
+    castlemist::granny::VectorTrack t;
+    t.curve.fmt = castlemist::granny::F_K32fC32f;
+    t.curve.degree = t.curve.dim = 1;
+    t.curve.knots = {0.0f, 2.0f};
+    t.curve.controls = {0.0f, 3.0f};
+    talk.vectorTracks = {t};
+    talk.shapeTracks = {{11, 0}};
+    m->animClips = {talk, still};
+    app.show(m);
+    const auto weights = [] {
+        r::render();
+        std::string s;
+        for (const shell::BlendShape& b : shell::model_blend_shapes())
+            s += b.name + "=" + std::to_string(int(std::lround(b.weight * 100))) + (b.held ? "! " : " ");
+        return s;
+    };
+    CHECK_EQ(weights(), std::string("open=0 wide=0 "));
+    CHECK(r::animation_has_motion(0) && !r::animation_has_motion(1));
+    r::set_animation(0);
+    r::set_anim_time(0.5f);
+    CHECK_EQ(weights(), std::string("open=75 wide=0 "));
+    r::set_anim_time(2.0f);
+    CHECK_EQ(weights(), std::string("open=300 wide=0 "));
+    CHECK_EQ(r::model_vertices()[4].pz, 0.0f);   // the vertices at rest are still told as they were
+    CHECK_EQ(r::model_edits().vertices, 0u);     // and nobody edited them
+
+    shell::set_blend_shape("open", 0.5f);
+    CHECK_EQ(weights(), std::string("open=50! wide=0 "));
+    r::set_anim_time(1.0f);
+    CHECK_EQ(weights(), std::string("open=50! wide=0 "));
+    r::set_animation(1);
+    CHECK_EQ(weights(), std::string("open=50! wide=0 "));
+    CHECK(r::model_look().shapes == (std::vector<ex::HeldShape>{{"open", 0.5f}}));   // photo mode takes it along
+    shell::reset_blend_shapes();
+    CHECK_EQ(weights(), std::string("open=0 wide=0 "));   // this clip has no such track
+    r::set_animation(0);
+    r::set_anim_time(1.0f);
+    CHECK_EQ(weights(), std::string("open=150 wide=0 "));
+
+    // New vertices from outside are the new rest, with the shape still on them.
+    std::vector<GVertex> moved = m->meshes[1].vertices;
+    moved[1].pz = 5;
+    CHECK(r::update_vertices(3, moved.data(), moved.size()));
+    CHECK_EQ(weights(), std::string("open=150 wide=0 "));
+    CHECK_EQ(r::model_vertices()[4].pz, 5.0f);
+    r::set_animation(-1);
+    CHECK_EQ(weights(), std::string("open=0 wide=0 "));
+
+    // Another model has none of it.
+    auto other = std::make_shared<ModelPreview>();
+    other->meshes = {triangle(0, "")};
+    other->animClips = {talk};
+    app.show(other);
+    CHECK(!r::has_clip_shapes() && !r::animation_has_motion(0));
+    r::set_animation(0);
+    r::render();
+    CHECK_EQ(r::shape_weight("open"), 0.0f);
+}
+
+// The boat (2977646) sails in both views: its clips fill and roll up the sail alike.
+CM_TEST(shell_model_shapes, a_real_clip_moves_the_sail_in_both_views) {
+    Gw2Dat& dat = parts_dat();
+    if (!gv::available() || !hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    PartsApp app;
+    const uint32_t row = FIXTURE_ROW(dat, 2977646, "MODL");
+    const std::shared_ptr<ModelPreview> boat = extract_entry(dat, row).model;
+    CHECK(boat != nullptr);
+    app.show(boat);
+    CHECK(r::has_clip_shapes());
+    app.game = test_window();
+    CHECK(gv::initialize(app.game));
+    std::string error;
+    CHECK(gv::set_model(dat, row, error));
+    CHECK(gv::has_clip_shapes());
+    CHECK_EQ(gv::animation_count(), r::animation_count());
+    int with_shapes = 0;
+    float most = 0;
+    for (int c = 0; c < r::animation_count(); ++c) {
+        with_shapes += !boat->animClips[static_cast<size_t>(c)].shapeTracks.empty();
+        r::set_animation(c);
+        gv::set_animation(c);
+        for (const float part : {0.0f, 0.3f, 0.7f, 1.0f}) {
+            const float at = part * r::animation_duration(c);
+            r::set_anim_time(at);
+            gv::set_anim_time(at);
+            r::render();
+            gv::render();
+            for (const char* name : {"blow", "blow 2", "blow 3", "sailup"}) {
+                CHECK_NEAR(gv::shape_weight(name), r::shape_weight(name), 0.002f);
+                most = std::max(most, std::fabs(r::shape_weight(name)));
+            }
+        }
+    }
+    std::printf("    %d of %d clips have shape tracks, the largest weight %.3f\n", with_shapes, r::animation_count(), most);
+    CHECK(with_shapes >= 24);
+    CHECK(most > 0.5f);
+
+    // A slider holds in Game 1:1 too, and goes over to it with the model.
+    app.state->bgfx_view_active = true;
+    CHECK(shell::blend_shapes_move());
+    shell::set_blend_shape("sailup", 0.25f);
+    gv::render();
+    CHECK_EQ(gv::shape_weight("sailup"), 0.25f);
+    CHECK(gv::set_model(dat, row, error));
+    shell::carry_parts_to_game_view();
+    gv::render();
+    CHECK_EQ(gv::shape_weight("sailup"), 0.25f);
+    shell::reset_blend_shapes();
+    gv::set_animation(-1);
+    gv::render();
+    CHECK_EQ(gv::shape_weight("sailup"), 0.0f);
+}
+
 // The main window's repaint timer: on only while the view on screen has something that moves.
 CM_TEST(shell_model_parts, the_repaint_timer_runs_only_while_something_moves) {
     if (!hardware_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
@@ -275,10 +504,10 @@ CM_TEST(shell_model_parts, the_repaint_timer_runs_only_while_something_moves) {
     m->animClips = {still, blink};
     m->animClipVis = {{}, {{9, {1.0f}}}};
     app.show(m);
-    app.state->hwnd_main = app.model;
+    app.state->hwnd_main = app.state->hwnd_model = app.model;
     const auto timer = [&] {
         ui::sync_anim_timer();
-        return app.state->anim_timer_on;
+        return ui::anim_timer_on();
     };
     CHECK(!timer());
     r::set_animation(0);

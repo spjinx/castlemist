@@ -5,10 +5,12 @@
 #include "world_layers.h"
 
 #include "castlemist/render/world_prep.h"
+#include "castlemist/world/homestead.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 namespace castlemist::render {
 
@@ -36,11 +38,13 @@ PreparedModel prepare_world_model(const ModelPreview& m, bool withSkin) {
     }
 
     // MatVtx in flatten's vertex order: mesh by mesh, each mesh's vertices.
-    const bool skin = withSkin && m.joints.size() <= 256;
+    const bool skin = withSkin && m.joints.size() <= kSkinMaxJoints;
     p.matVerts.reserve(p.verts.size());
     if (skin) p.skinVerts.reserve(p.verts.size());
     const bool moreUvs = layers_need_more_uvs(m);
     if (moreUvs) p.uv23.reserve(p.verts.size());
+    const bool plant = std::any_of(m.materials.begin(), m.materials.end(), [](const ModelMaterialCPU& x) { return x.plant != 0; });
+    if (plant) p.colours.reserve(p.verts.size());
     size_t vi = 0;
     for (const ModelMeshCPU& mesh : m.meshes) {
         for (const GVertex& g : mesh.vertices) {
@@ -52,10 +56,11 @@ PreparedModel prepare_world_model(const ModelPreview& m, bool withSkin) {
             o.u1 = g.uv1[0][0]; o.v1 = g.uv1[0][1];
             p.matVerts.push_back(o);
             if (moreUvs) p.uv23.push_back({g.uv1[1][0], g.uv1[1][1], g.uv1[2][0], g.uv1[2][1]});
+            if (plant) p.colours.push_back({g.col[0], g.col[1], g.col[2], g.col[3]});
             if (skin) {
                 SkinVtx k{};
                 for (int j = 0; j < 4; ++j) {
-                    k.bone[j] = static_cast<uint8_t>(std::min<uint32_t>(g.bidx[j], 255));
+                    k.bone[j] = static_cast<uint16_t>(std::min<uint32_t>(g.bidx[j], kSkinMaxJoints - 1));
                     const float w = std::isfinite(g.bwt[j]) ? std::clamp(g.bwt[j], 0.0f, 1.0f) : 0.0f;
                     k.weight[j] = mesh.hasSkin ? static_cast<uint8_t>(std::lround(w * 255.0f)) : 0;
                 }
@@ -198,12 +203,37 @@ float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], 
     return best < 0 ? -1.0f : static_cast<float>(best);
 }
 
-void PropSwapSlots::reset(const castlemist::world::WorldScene& s) {
+void PropSwapSlots::reset(const castlemist::world::WorldScene& s, const std::map<uint32_t, std::vector<uint64_t>>& told) {
     models_ = s.models.size();
     swaps_ = castlemist::world::prop_swaps(s);
     atRest_.clear();
     slot_.resize(swaps_.sets.size());
     for (size_t k = 0; k < slot_.size(); ++k) slot_[k] = swaps_.sets[k].model;
+    // Room for the looks of a layout's decorations: most show one or two sets of parts, none more than six.
+    spare_ = swaps_.sets.size();
+    std::set<uint32_t> decorations;
+    for (const castlemist::world::PropInstance& p : s.props)
+        if (p.group == castlemist::world::kHomesteadGroup) decorations.insert(p.model);
+    // And for each clip a placement can be told to play: the parts it shows, twice where they change on the way.
+    size_t clips = 0;
+    for (const auto& [m, c] : told)
+        if (m < swaps_.ofModel.size()) clips += c.size() * (1 + swaps_.ofModel[m].size()) * 2;
+    swaps_.sets.resize(spare_ + std::min<size_t>(decorations.size() * 4, 1024) + std::min<size_t>(clips, 4096));
+}
+
+uint32_t PropSwapSlots::take(uint32_t base, const std::vector<int>& hidden, bool& fresh) {
+    fresh = false;
+    if (base >= size() || this->hidden(base) == hidden) return base;
+    castlemist::world::PropSwap want = changes(base);
+    want.model = model_of(base);
+    want.hidden = hidden;
+    if (want == castlemist::world::PropSwap{want.model, {}, {}, {}, 0, this->hidden(want.model)}) return want.model;
+    for (size_t k = 0; k < spare_; ++k)
+        if ((k >= slot_.size() || slot_[k] == models_ + k) && swaps_.sets[k] == want) return static_cast<uint32_t>(models_ + k);
+    if (spare_ >= swaps_.sets.size()) return base;
+    fresh = true;
+    swaps_.sets[spare_] = std::move(want);
+    return static_cast<uint32_t>(models_ + spare_++);
 }
 
 namespace {

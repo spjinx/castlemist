@@ -44,7 +44,12 @@ CM_TEST(world_sky, parse_time_of_day) {
     CHECK(parse_world_sky_time("off", t));
     CHECK(t == WorldSkyTime::Off);
     t = WorldSkyTime::Night;
-    CHECK_FALSE(parse_world_sky_time("dusk", t));
+    CHECK(parse_world_sky_time("dusk", t));
+    CHECK(t == WorldSkyTime::Dusk);
+    CHECK(parse_world_sky_time("dawn", t));   // the same mix of day and night
+    CHECK(t == WorldSkyTime::Dusk);
+    t = WorldSkyTime::Night;
+    CHECK_FALSE(parse_world_sky_time("noon", t));
     CHECK_FALSE(parse_world_sky_time("", t));
     CHECK(t == WorldSkyTime::Night);   // untouched
     CHECK_EQ(std::string(world_sky_time_name(WorldSkyTime::Night)), std::string("night"));
@@ -68,7 +73,7 @@ CM_TEST(world_sky, parse_time_and_kind) {
     CHECK(parse_world_sky("day", t, k));
     CHECK(t == WorldSkyTime::Day);
     CHECK(k == WorldSkyKind::Proven);
-    CHECK_FALSE(parse_world_sky("day,dusk", t, k));
+    CHECK_FALSE(parse_world_sky("day,noon", t, k));
     CHECK_FALSE(parse_world_sky("", t, k));
     CHECK(t == WorldSkyTime::Day);
     CHECK_EQ(std::string(world_sky_kind_name(WorldSkyKind::Approx)), std::string("approx"));
@@ -124,6 +129,44 @@ CM_TEST(world_sky, approximate_bake_draws_the_haze) {
     bool labelled = false;
     for (const auto& w : wa) labelled = labelled || w.find("approx input: FogColorFar") != std::string::npos;
     CHECK(labelled);
+}
+
+// Bit 0 of the sky's flags picks sets 2 and 3 for day and night; other bits do nothing, and a flagged map
+// without pictures there keeps sets 0 and 1.
+CM_TEST(world_sky, the_flag_takes_the_second_pair_of_pictures) {
+    auto in = hazy_inputs();
+    auto& s = in.sky;
+    s.params = {};
+    s.params.dayBrightness = s.params.nightBrightness = 1;
+    s.modes.clear();
+    for (uint32_t set = 0; set < 4; ++set) {
+        castlemist::model::Extractor::MapSkyMode m;
+        m.ne = m.sw = m.top = 10 + set;
+        s.modes.push_back(m);
+        castlemist::exportgltf::sky::Image img;
+        img.width = img.height = 8;
+        img.rgba.assign(8 * 8 * 4, 255);
+        for (size_t i = 0; i < img.rgba.size(); i += 4) img.rgba[i] = static_cast<uint8_t>(40 * (set + 1));
+        in.textures[10 + set] = img;
+    }
+    const auto reds = [&] {
+        std::vector<std::string> w;
+        std::vector<int> r;
+        for (const auto& m : bake_world_sky(in, 64, w)) {
+            CHECK_EQ(m.mode, static_cast<int>(r.size()));   // still day and night for the view
+            r.push_back(m.rgba[0]);
+        }
+        return r;
+    };
+    CHECK(reds() == (std::vector<int>{40, 80}));
+    s.params.flags = 2;
+    CHECK(reds() == (std::vector<int>{40, 80}));
+    s.params.flags = 1;
+    CHECK(reds() == (std::vector<int>{120, 160}));
+    s.modes[3] = {};
+    CHECK(reds() == (std::vector<int>{120, 80}));
+    s.modes.resize(2);
+    CHECK(reds() == (std::vector<int>{40, 80}));
 }
 
 CM_TEST(world_sky, no_sky_bakes_nothing) {

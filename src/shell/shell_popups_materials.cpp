@@ -6,6 +6,9 @@
 
 #include "shell_popups.h"
 
+#include "drawn_side.h"
+#include "shell_app.h"
+#include "shell_material_list.h"
 #include "shell_popups_util.h"
 
 #include <cstdlib>
@@ -35,16 +38,19 @@ uint32_t sample(const cm::MatImage& img) {
 
 } // namespace
 
-slint::Image Popups::material_image(const cm::MatImage& img, bool& has) {
+slint::Image Popups::material_image(const cm::MatImage& img, MatPlace place, float points, bool& has) {
     has = img.id && img.rgba && img.width > 0 && img.height > 0;
     ++mat_wanted_;
     if (!has) return {};
     ++mat_ready_;
     const uint32_t mark = sample(img);
-    auto it = mat_images_.find(img.id);
-    if (it == mat_images_.end() || it->second.mark != mark)
-        it = mat_images_.insert_or_assign(img.id, MatThumb{image_of(img.rgba, img.width, img.height, false), mark}).first;
-    return it->second.image;
+    const int side = drawn_side(*materials_, points);
+    MatThumb& kept = mat_images_[{img.id, place}];
+    if (kept.side != side || kept.mark != mark) {
+        const size_t bytes = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4;
+        kept = {fitted_image(*materials_, points, points, img.width, img.height, {img.rgba, img.rgba + bytes}), mark, side};
+    }
+    return kept.image;
 }
 
 void Popups::create_materials() {
@@ -91,6 +97,18 @@ void Popups::create_materials() {
     });
     ui->on_revert_shader([act] { act([] { cm::materials_revert_shader(); }); });
     ui->on_reset_material([act] { act([] { cm::materials_reset_material(); }); });
+    ui->on_open_shader([act, this] {
+        act([this] {
+            if (const uint32_t base = cm::base_of_file_id(cm::materials_view().shader_file)) app_.open_base(base);
+        });
+    });
+    ui->on_open_material([act, this] {
+        act([this] {
+            const cm::MaterialsView v = cm::materials_view();
+            if (const uint32_t base = cm::base_of_file_id(v.model_file); base && app_.material_list)
+                app_.material_list->open_slot(base, v.selected);
+        });
+    });
     ui->on_texture_clicked([this](int slot) {
         cm::materials_pick_texture(slot);
         refresh();
@@ -168,7 +186,7 @@ void Popups::refresh_materials() {
         d.selected = s.selected;
         d.edited = s.edited;
         d.targeted = s.targeted;
-        d.thumb = material_image(s.thumb, has);
+        d.thumb = material_image(s.thumb, MatPlace::Slot, ui->get_slot_side(), has);
         d.has_thumb = has;
         slots.push_back(std::move(d));
     }
@@ -176,7 +194,7 @@ void Popups::refresh_materials() {
 
     ui->set_inspector(v.inspector);
     ui->set_inspector_title(text_of(v.title));
-    ui->set_preview(material_image(v.preview, has));
+    ui->set_preview(material_image(v.preview, MatPlace::Preview, ui->get_preview_side(), has));
     ui->set_has_preview(has);
     if (v.inspector) --mat_wanted_, mat_ready_ -= has ? 1 : 0;  // the same picture as its slot's
     ui->set_shader(text_of(v.shader));
@@ -205,7 +223,7 @@ void Popups::refresh_materials() {
         d.edited = t.edited;
         d.targeted = t.targeted;
         if (t.kind == 0) {
-            d.thumb = material_image(t.thumb, has);
+            d.thumb = material_image(t.thumb, MatPlace::Texture, ui->get_texture_side(), has);
             d.has_thumb = has;
         }
         textures.push_back(std::move(d));
@@ -245,7 +263,7 @@ void Popups::refresh_materials() {
         d.tip = text_of(c.tip);
         d.picked = c.picked;
         const int wanted = mat_wanted_, ready = mat_ready_;
-        d.thumb = material_image(c.thumb, has);
+        d.thumb = material_image(c.thumb, MatPlace::Cell, v.thumb, has);
         d.has_thumb = has;
         // Only the cells on show count as wanted: the rest are drawn when scrolled to.
         if (static_cast<int>(i) < first || static_cast<int>(i) >= first + count) mat_wanted_ = wanted, mat_ready_ = ready;

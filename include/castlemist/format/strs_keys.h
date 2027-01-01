@@ -64,6 +64,19 @@ std::vector<castlemist::strs::Record> records(const uint8_t* data, size_t size, 
 /// Merges into the existing table. Returns number of keys after load, -1 on open error.
 long load_keys(const std::wstring& path);
 
+/// A record of a strs blob under a key that came with a pasted chat link.
+enum class PastedKey {
+    Opened,       ///< the key opens it: it is among the keys of this run now
+    WasOpen,      ///< plain text, or a key that opens it is loaded: nothing changed
+    DoesNotOpen,  ///< it gives no text: nothing changed
+    NoText,       ///< the blob has no such record
+    Blank,        ///< the record is empty
+};
+/// Tries @p key on the record @p index of @p data (textId = baseTextId + index). It is kept in
+/// memory for this run only, for this text only, and only when what it gives reads as a text.
+/// A loaded key that opens the record always stays.
+PastedKey try_pasted_key(const uint8_t* data, size_t size, long long baseTextId, uint32_t index, uint64_t key);
+
 /// Load "fileId,baseTextId" rows. Returns rows loaded, -1 on open error.
 long load_textbase(const std::wstring& path);
 

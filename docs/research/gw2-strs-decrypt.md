@@ -56,7 +56,7 @@ GW2 "packed"/password strs decryption, reversed from Gw2-64 (IDB `Gw2-64-disable
 
 **Where the dat data lives** (Gw2.dat, index `gw2index/gw2_index.db`, 807k entries): TextPackManifest = container `txtm` (1 file, base 58570) = `{stringsPerFile, filenames[]→strs fileIds, languages[]}`. Variants=`txtV`/chunk`vari`/TextPackVariants (base156894). Voices=`txtv` (base69220). Content=`cntc` (32 files, each a `Main` chunk = nested packfile). The actual strings are `strs` files referenced by the manifest. **No `txtp` file/chunk exists in Gw2.dat** (no txtp container; cntc Main has no txtp; manifest has no passwords[]).
 
-**Passwords come at RUNTIME** into map ctx+512 via: (a) cross-ref control codes in *parent* strings (`sub_1410D4610`); (b) msg/command dispatch `sub_1408F5810`→`sub_1410CBBB0` (vtable @0x141b64130) + streaming `sub_1413026F0`. But a logged-in client DOES receive MANY keys (for released content): a live capture yielded ~770 valid textId→key8 pairs just from login + a few maps.
+**Passwords come at RUNTIME** into map ctx+512 via: (a) inside a *coded text* that names the string (`sub_1410D4610`; not a strs text, see "No password stands in the files we read" below); (b) msg/command dispatch `sub_1408F5810`→`sub_1410CBBB0` (vtable @0x141b64130) + streaming `sub_1413026F0`. But a logged-in client DOES receive MANY keys (for released content): a live capture yielded ~770 valid textId→key8 pairs just from login + a few maps.
 
 **CAPTURE (verified working)**: run Gw2-64-disable-aslr.exe under IDA dbg (base 0x140000000). BP `sub_1410CBBB0` (0x1410CBBB0), read RCX=textId, RDX=key8 (registers only — clean). Sentinel textId 0xFFFFFFFF/key 0xFFFF... = skip. `sub_1410D6A10` is a GENERIC map loader (many callers) — noisy, prefer the insert BP or dump map ctx+512 directly (read via ida_dbg.read_dbg_memory, NOT ida_bytes). Script: gw2app/gw2_capture_textkeys.py → gw2app/textkeys.csv.
 
@@ -74,3 +74,31 @@ Raw-utf16 records (baseChar==0 && rangeBits==16) are plaintext, need no key. Dec
 - sub_1410CBBB0 (insert, RCX=textId RDX=key8): `85 C9 0F 84 ?? ?? ?? ?? 48 89 74 24 20 89 4C 24 08 57 48 83 EC 20 48 8B F2 48 89 5C 24 38 8B F9 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8D 54 24 30 48 8B 58 50 48 81 C3 00 02 00 00`
 - sub_1410D6A10 (bulk txtp, RDX=chunk {u8 count@2,u64 arr@3}, rec 12B {u32 id,u64 key@4}): `40 53 55 57 48 83 EC 20 48 8B EA E8 ?? ?? ?? ?? 0F B6 55 02 48 8B 48 50 03 91 04 02 00 00 48 8D 99 00 02 00 00 83 FA 08`
 If a patch recompiles these, re-derive sigs in IDA. See [[gw2mcp-server]] [[gw2index-tool]].
+
+## No password stands in the files we read (2026-12-30)
+
+**What the "parent string" is.** The parser that finds a key inside a text (`TextParser.cpp`, `0x1410f5cd0` in the client
+of 2026-12-20) does not read strs texts. It reads the game's *coded text*: a list of 16-bit numbers that says which text to
+show, with which key and which arguments. In it:
+
+- a number is written in units of 15 bits, base 0x7f00, each plus 0x100; the high bit (0x8000) says that more follow
+  (`0x1410f5ec0`);
+- first the text number, then, when the next unit has the high bit, the key in the same way (`0x1410f6350`);
+- units 0x10d to 0x112 start an argument that is a coded text itself; 0 and 1 end one, 2 and 3 join parts.
+
+So one coded text can carry the keys of many texts. Such texts reach the client from the server.
+
+**What was searched**, with the 38,548 keys we have, in the English files and the content packs:
+
+| Where | Found |
+|---|---|
+| 209,023 plain English texts | no character from 0x8000 up, so no coded key can be in them; no long number that is a key |
+| 38,253 texts our keys unlock | the same |
+| the 1,178 English strs files as bytes | no key, neither as 8 bytes nor as a coded number |
+| the 32 content packs (353 MB) | no key, neither way |
+
+The search finds planted keys: 200 of 200, half of each kind. Not searched: the other languages (a key is the same for all
+of them) and the rest of the archive.
+
+**Counts** (English, 1,206,272 places at most): 209,023 plain, 710,263 locked, 286,986 empty. Our keys open 38,253 of the
+locked ones, 5 %.

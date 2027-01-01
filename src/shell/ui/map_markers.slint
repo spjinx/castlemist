@@ -1,0 +1,246 @@
+// The Map window's markers (shell_map_markers.cpp): the row of switches, one for each kind,
+// and the marker list beside the view. The view draws the markers themselves.
+//
+// Like the prop list, both sit around the native view and never over it.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph, MapDrawn } from "theme.slint";
+import { ScrollThumb, SearchBox, IconButton } from "widgets.slint";
+import { ToolButton, ToolSep } from "viewer.slint";
+import { WikiButton } from "wiki.slint";
+import { MapFlightUi, VistaButtons } from "map_flight.slint";
+
+export struct MarkerKindItem {
+    kind: int,
+    name: string,        // "Waypoints"
+    count: string,       // "20"
+    on: bool,
+    picture: image,
+    has-picture: bool,   // areas have none: their name stands for it
+}
+
+export struct MarkerRow {
+    head: bool,
+    name: string,        // "Waypoints", "Shaemoor Waypoint"
+    note: string,        // "20"; "Shaemoor Fields"
+    open: bool,          // headings
+    chosen: bool,
+    picture: image,
+    has-picture: bool,
+}
+
+export component KindSwitch inherits Rectangle {
+    in property <MarkerKindItem> item;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked;
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius;
+    background: root.item.on ? Theme.selected : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.item.name + ", " + root.item.count;
+    accessible-checked: root.item.on;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 8px;
+        spacing: 5px;
+        if root.item.has-picture : VerticalLayout {
+            alignment: center;
+            Image {
+                width: MapDrawn.marker-kind;
+                height: MapDrawn.marker-kind;
+                source: root.item.picture;
+                image-fit: contain;
+                opacity: root.item.on ? 1 : 0.4;
+            }
+        }
+        Text {
+            text: root.item.has-picture ? root.item.count : root.item.name + " " + root.item.count;
+            font-size: Theme.small;
+            color: root.item.on ? Theme.accent : Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component MapMarkerRow inherits Rectangle {
+    in property <[MarkerKindItem]> kinds;
+    in property <string> note;           // while there are no kinds: why
+    in property <bool> list-open;
+    in property <bool> has-choice;
+    in property <string> title;
+    in property <string> link;
+    callback list-toggled;
+    callback kind-clicked(int);
+    callback copy-link;
+    callback take-off;
+    callback pointed(string, length);    // the name of the kind the pointer is on, "" when it left
+
+    height: 40px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        ToolButton {
+            glyph: "\u{E8FD}";
+            text: "Marker list";
+            checked: root.list-open;
+            tip: "Show or hide the list of markers on this map";
+            clicked => { root.list-toggled(); }
+        }
+        ToolSep { }
+        if root.kinds.length == 0 : Text {
+            text: root.note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+        for k in root.kinds : KindSwitch {
+            item: k;
+            property <bool> on-it: self.hovered;
+            changed on-it => { root.pointed(self.on-it ? k.name : "", self.absolute-position.x); }
+            clicked => { root.kind-clicked(k.kind); }
+        }
+        ToolSep { }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: root.has-choice ? root.title : "";
+            color: Theme.text;
+            font-size: Theme.small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.has-choice && MapFlightUi.vista : VistaButtons { narrow: root.width < 1300px; tight: root.width < 1100px; }
+        if root.has-choice && root.link != "" : ToolButton {
+            text: MapFlightUi.vista && root.width < 1100px ? "Copy link" : "Copy chat link";
+            tip: "Copy " + root.link + ". Paste it in the game's chat to find the place there.";
+            clicked => { root.copy-link(); }
+        }
+        if root.has-choice : WikiButton { height: 28px; }
+        if root.has-choice : IconButton { glyph: Glyph.dismiss; tip: "Take the choice off (Esc)"; clicked => { root.take-off(); } }
+    }
+}
+
+export component MapMarkersPanel inherits Rectangle {
+    in property <[MarkerRow]> rows;
+    in property <string> summary;
+    in property <string> empty;
+    in property <bool> keys-elsewhere;   // the native view has the keyboard
+    in-out property <string> filter <=> search.text;
+    in-out property <length> scroll-y <=> list.content-y;
+    out property <length> list-h: list.height;
+    // One height for every row: C++ scrolls to a row by its number.
+    out property <length> row-h: 36px;
+    callback edited(string);
+    callback accepted;
+    callback focus-wanted;
+    callback row-clicked(int);
+    public function focus-filter() { search.focus-input(); }
+
+    background: Theme.panel;
+    clip: true;
+
+    VerticalLayout {
+        VerticalLayout {
+            padding: 8px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            search := SearchBox {
+                placeholder: "Name or area";
+                edited(t) => { root.edited(t); }
+                key(e) => {
+                    if e.text == Key.Return { root.accepted(); return accept; }
+                    reject
+                }
+                TouchArea {
+                    // The clear button keeps its own clicks.
+                    width: parent.width - (root.filter != "" ? 34px : 0px);
+                    x: 0;
+                    mouse-cursor: MouseCursor.text;
+                    enabled: root.keys-elsewhere;
+                    visible: root.keys-elsewhere;
+                    clicked => { root.focus-wanted(); }
+                }
+            }
+            Text { text: root.summary; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Markers on this map";
+                for r[i] in root.rows : Rectangle {
+                    height: root.row-h;
+                    background: r.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.name + ", " + r.note;
+                    accessible-item-selected: r.chosen;
+                    accessible-item-index: i;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea { clicked => { root.row-clicked(i); } }
+                    if r.chosen : Rectangle { x: 0; width: 3px; background: Theme.accent; }
+                    HorizontalLayout {
+                        padding-left: r.head ? 8px : 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        if r.head : Text {
+                            width: 14px;
+                            text: r.open ? Glyph.chevron-down : Glyph.chevron-right;
+                            font-family: Theme.icons;
+                            font-size: 10px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        if !r.head && r.has-picture : VerticalLayout {
+                            alignment: center;
+                            Image { width: MapDrawn.marker; height: MapDrawn.marker; source: r.picture; image-fit: contain; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: r.name;
+                                color: Theme.text;
+                                font-size: Theme.body;
+                                font-weight: r.head ? 600 : 400;
+                                overflow: elide;
+                            }
+                            if !r.head && r.note != "" : Text { text: r.note; color: Theme.muted; font-size: 11px; overflow: elide; }
+                        }
+                        if r.head : Text { text: r.note; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.height;
+            }
+            if root.rows.length == 0 : Text {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                text: root.empty;
+                color: Theme.muted;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

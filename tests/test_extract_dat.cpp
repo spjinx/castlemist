@@ -22,12 +22,14 @@
 #include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/core/bytes.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/db/sniff.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
+#include "castlemist/extract/aim_pose.h"
 #include "castlemist/extract/cinematic.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
@@ -1971,6 +1973,49 @@ CM_TEST(mapsky, labyrinth_haze_zones_rect_and_lighting) {
     if (s.lighting.size() == 3) CHECK(s.lighting[0].present);
 }
 
+// Queensdale's env: lighting slot 0 is the day, slot 1 the night (docs/research/gw2-day-night.md). The sun turns
+// from warm to blue; the eight lights keep their places in the list, so the two can be mixed one by one.
+CM_TEST(mapsky, queensdale_has_a_night_of_its_own) {
+    auto s = map_sky(192711);
+    CHECK(s.present);
+    CHECK_EQ(s.lighting.size(), size_t{3});
+    CHECK_EQ(s.haze.size(), size_t{3});
+    if (s.lighting.size() < 3 || s.haze.size() < 3) return;
+    const auto &day = s.lighting[0], &night = s.lighting[1];
+    CHECK_EQ(day.lights.size(), size_t{8});
+    CHECK_EQ(night.lights.size(), size_t{8});
+    CHECK_NEAR(day.sunColor[0], 1.0f, 1e-6f);
+    CHECK_NEAR(day.sunColor[2], 157 / 255.f, 1e-6f);
+    CHECK_NEAR(night.sunColor[0], 135 / 255.f, 1e-6f);
+    CHECK_NEAR(night.sunColor[2], 1.0f, 1e-6f);
+    CHECK_NEAR(day.sunIntensity, 1.2f, 1e-3f);
+    CHECK_NEAR(night.sunIntensity, 1.173844f, 1e-4f);
+    CHECK_NEAR(day.fillIntensity, 1.871878f, 1e-4f);
+    CHECK_NEAR(night.fillIntensity, 1.986259f, 1e-4f);
+    CHECK_NEAR(s.haze[0].farColor[0], 66 / 255.f, 1e-6f);
+    CHECK_NEAR(s.haze[1].farColor[0], 35 / 255.f, 1e-6f);
+    CHECK_NEAR(s.haze[1].farColor[2], 142 / 255.f, 1e-6f);
+}
+
+// Queensdale's filter: a warm glow by day, a blue tint at night (docs/research/gw2-colour-filter.md).
+CM_TEST(mapsky, queensdale_has_a_filter_for_day_night_and_water) {
+    auto s = map_sky(192711);
+    CHECK_EQ(s.effect.size(), size_t{3});
+    if (s.effect.size() < 3) return;
+    const auto &day = s.effect[0], &night = s.effect[1], &water = s.effect[2];
+    CHECK_NEAR(day.glow[0], 88 / 255.f, 1e-6f);
+    CHECK_NEAR(day.glow[2], 66 / 255.f, 1e-6f);
+    CHECK_NEAR(day.glowLevel[0], 6 / 255.f, 1e-6f);
+    CHECK_EQ(day.tintAmount, 0.0f);
+    CHECK_NEAR(night.saturation, 1.2f, 1e-6f);
+    CHECK_NEAR(night.tintAmount, 0.44f, 1e-6f);
+    CHECK_NEAR(night.tintColor[2], 90 / 255.f, 1e-6f);
+    CHECK_NEAR(water.tintColor[2], 148 / 255.f, 1e-6f);
+    size_t own = 0;
+    for (const auto& z : s.zones) own += !z.effect.empty();
+    CHECK(own > 0);
+}
+
 // gw2-sky.md §8.2: starFile 187544 is a PF packfile with chunk STAR v0 --
 // S = 0.125, 1699 stars of {e0, e1, u0, u1, v0, v1}, atlas fileId 187543.
 CM_TEST(mapstars, star_file_187544) {
@@ -2333,7 +2378,14 @@ CM_TEST(skyexport_dat, map_187611) {
                     c.night.scale[1], c.night.density, c.night.brightness, c.night.lightIntensity,
                     c.night.hazeDensity, c.night.minHaze);
     }
+    // The sky's flag is set here: "day" and "night" are the map's second pair of pictures.
+    CHECK_EQ(int(in.sky.params.flags), 1);
     if (j.is_object()) {
+        CHECK_EQ(j["modes"][0]["name"].get<std::string>(), std::string("day"));
+        CHECK_EQ(j["modes"][0]["set"].get<int>(), 2);
+        CHECK_EQ(j["modes"][0]["sources"]["ne"].get<uint32_t>(), in.sky.modes[2].ne);
+        CHECK(in.sky.modes[2].ne != in.sky.modes[0].ne);
+        CHECK_EQ(j["modes"][1]["set"].get<int>(), 3);
         // §8.1: the star mesh is hidden while the mode's StarDensity is 0, so
         // "stars" is in a mode's layers exactly when its density is non-zero.
         for (int mode = 0; mode < 2; ++mode) {
@@ -2354,7 +2406,8 @@ CM_TEST(skyexport_dat, map_187611) {
     fs::remove_all(parent);
 }
 
-// 3264516: cube-only sky in modes 0-1; the faces go out as stored.
+// 3264516: cube-only sky in modes 0-1; the faces go out as stored, and baked. The sides meet: along every
+// edge above the horizon the two pictures hold nearly the same colours, which they would not when one was turned.
 CM_TEST(skyexport_dat, map_3264516_raw) {
     sky::SkyInputs in = sky_inputs(3264516);
     CHECK(in.sky.present);
@@ -2378,7 +2431,39 @@ CM_TEST(skyexport_dat, map_3264516_raw) {
         CHECK_EQ(w, e->second.width);
         CHECK_EQ(h, e->second.height);
     }
-    CHECK_FALSE(fs::exists(parent / "Sky" / "day" / "baked"));
+    CHECK(png_dims(parent / "Sky" / "day" / "baked" / "equirect.png", w, h));
+    CHECK_EQ(w, 128);
+    in.sky.cards.clear();
+    in.sky.clouds.clear();
+    in.sky.starFile = 0;
+    const sky::BakeResult b = sky::make_sky_sampler(in.sky, 0, in.textures);
+    CHECK(b.ok);
+    double across = 0, spread = 0, mean = 0;
+    std::vector<float> seen;
+    for (int edge = 0; edge < 12; ++edge) {   // two of the three axes, and a sign for each
+        const int along = edge / 4, first = (along + 1) % 3, second = (along + 2) % 3;
+        const float s1 = edge & 1 ? -1.0f : 1.0f, s2 = edge & 2 ? -1.0f : 1.0f;
+        for (int i = -9; i <= 9; ++i) {
+            // Above the horizon only: the painters left the part below it unfinished, with steps of its own.
+            if ((along == 1 ? static_cast<float>(i) : first == 1 ? s1 : s2) < 0) continue;
+            float c[2];
+            for (int side = 0; side < 2; ++side) {   // just this side and just that side of the edge
+                float d[3];
+                d[along] = i / 10.0f;
+                d[first] = s1 * (side ? 1.0f : 0.997f);
+                d[second] = s2 * (side ? 0.997f : 1.0f);
+                const sky::Rgb p = b.radiance(d);
+                c[side] = p.r + p.g + p.b;
+            }
+            across += std::fabs(c[0] - c[1]);
+            seen.push_back(c[0]);
+        }
+    }
+    for (float v : seen) mean += v;
+    mean /= seen.size();
+    for (float v : seen) spread += std::fabs(v - mean);
+    std::printf("      3264516: step across the edges %.4f, spread along them %.4f\n", across / seen.size(), spread / seen.size());
+    CHECK(across < 0.25 * spread);
     fs::remove_all(parent);
 }
 
@@ -2585,7 +2670,7 @@ CM_TEST(dat, fx_sim_1450958_is_deterministic) {
     CHECK_EQ(in.emitters.size(), size_t{13});
     castlemist::fxsim::Sim a(in, 1), b(in, 1);
     for (int i = 0; i < 240; ++i) { a.step(1.0f / 60.0f); b.step(1.0f / 60.0f); }
-    CHECK_EQ(a.frame().particles.size(), size_t{212});   // re-pinned 2026-10-28: spawn also draws the acceleration
+    CHECK_EQ(a.frame().particles.size(), size_t{201});   // re-pinned 2026-12-31: file flags 0x2 and 0x800 draw other numbers at spawn
     CHECK_EQ(b.frame().particles.size(), a.frame().particles.size());
     CHECK_EQ(a.dropped(), size_t{0});
     CHECK(a.frame().particles.front().pos.x == b.frame().particles.front().pos.x);
@@ -2746,6 +2831,31 @@ CM_TEST(dat, fx_sim_84108_dust_is_hidden_at_rest_and_its_shader_doubles) {
     CHECK(doubled > 0);
 }
 
+// How wide the soft edges of real particle materials are, as their pixel shaders have them: a
+// brazier's fire and smoke (91494: 17 units, a constant of the shader or `depdist`) and a
+// fountain's spray (1377640: `depfade`, 10 and 17). AMAT 27304, the brazier's dome, reads
+// the same depth for something else.
+CM_TEST(dat, fx_soft_edges_have_their_materials_width) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    const auto widths = [](const ModelPreview& m) {
+        std::map<uint32_t, float> out;   // by AMAT
+        for (const ParticleCloudCPU& c : m.clouds)
+            if (c.materialIndex < m.materials.size()) out[m.materials[c.materialIndex].materialFile] = m.materials[c.materialIndex].softFade;
+        return out;
+    };
+    auto brazier = fixture_model(91494, true), fountain = fixture_model(1377640, true);
+    if (!brazier || !fountain) SKIP("model 91494 or 1377640 did not build on this dat");
+    std::map<uint32_t, float> b = widths(*brazier), f = widths(*fountain);
+    for (const auto& [amat, w] : b) std::printf("    brazier %u: %g\n", amat, w);
+    for (const auto& [amat, w] : f) std::printf("    fountain %u: %g\n", amat, w);
+    CHECK(std::fabs(b[709206] - 17.0f) < 0.01f);
+    CHECK(std::fabs(b[19255] - 17.0f) < 0.01f);
+    CHECK(std::fabs(f[79057] - 10.0f) < 0.01f);
+    CHECK(std::fabs(f[19796] - 17.0f) < 0.01f);
+    for (const ModelMaterialCPU& m : brazier->materials)
+        if (m.materialFile == 27304) CHECK_EQ(m.softFade, 0.0f);
+}
+
 // The warclaw 3376226 has three clouds. Two (25 emitters, sprites 23 to 86 units across the
 // half-size that grow 6 to 50 a second) are on AMAT 2329257, whose pixel shader reads the scene
 // behind it (texture role 36) and takes the vertex colour as parameters: x a brightness, y how
@@ -2896,6 +3006,60 @@ CM_TEST(dat, lod_view_separates_the_stand_ins_of_3132869) {
     CHECK_EQ(raw1, n1);
 }
 
+// Far copies the file does not mark, by the decoded meshes and by the ones Game 1:1 reads: four in
+// 3806917, a second crossed square in 2202263 (its own is of the 0x1 kind), the bone's word in
+// 3135489. In 1917659 and 1676402 the "lod" is the only mesh, and in 27218 it is an owl.
+CM_TEST(dat, far_copies_without_a_mark_are_found_by_name) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    using namespace castlemist::extract;
+    struct Want { uint32_t file; std::string names; uint32_t flags; };
+    const std::vector<Want> wants = {{3806917, "lodab lodd lodc lod01 ", kMeshFlagLodProxy},
+                                     {2202263, "lod01 ", kMeshFlagLodProxy2},
+                                     {3135489, "wizardpiece ", kMeshFlagLodProxy},
+                                     {81039, "lod ", kMeshFlagLodProxy},
+                                     {1917659, "", 0},
+                                     {1676402, "", 0},
+                                     {27218, "", 0}};
+    int read = 0;
+    for (const Want& w : wants) {
+        const std::vector<uint8_t> bytes = packfile_by_file_id(w.file, "MODL");
+        if (bytes.empty()) continue;
+        ++read;
+        castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
+        const auto named = [&](const auto& meshes) {
+            std::string out;
+            for (const auto& m : meshes)
+                if (m.flags & kMeshFlagLodByName) {
+                    out += castlemist::model::labelName64(m.meshToken) + " ";
+                    CHECK_EQ(m.flags & (kMeshFlagLodProxy | kMeshFlagLodProxy2), w.flags);
+                }
+            return out;
+        };
+        CHECK_EQ(named(ex.extract().meshes), w.names);
+        CHECK_EQ(named(ex.extractGeosetsRaw()), w.names);
+        if (w.flags) {   // the viewer's first level leaves them out
+            const auto pv = fixture_model(w.file, false);
+            const std::vector<LodViewMesh> v = lod_view_meshes(*pv);
+            const std::vector<int> first = lod_view_select(v, lod_view_levels(v).front());
+            size_t copies = 0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                copies += mesh_flags_lod_by_name(v[i].flags);
+                CHECK_EQ(first[i] >= 0, !mesh_flags_lod_proxy(v[i].flags));
+            }
+            CHECK_EQ(copies, size_t(std::count(w.names.begin(), w.names.end(), ' ')));
+        }
+    }
+    if (!read) SKIP("none of the models is in this dat");
+    // As a world export's far level they do for the whole model, but for 3135489's copy of one part.
+    for (uint32_t file : {81039u, 526023u, 1769316u, 2202263u, 3135489u, 3374302u, 3730978u, 3806917u})
+        if (const auto pv = fixture_model(file, false)) {
+            const auto lods = castlemist::exportgltf::model_lods_json(*pv);
+            CHECK_EQ(castlemist::exportgltf::named_far_copies_cover(*pv), file != 3135489);
+            CHECK_EQ(lods["farMeshes"].empty(), file == 3135489);
+            CHECK_EQ(lods["hiddenMeshes"].size(), size_t(file == 3135489));
+        }
+}
+
 // 3135444 (a vendor curtain: cloth plus a flag-4 "lod", world_lods.h) has no ordinary mesh: its
 // first level, the default, is the far stand-in, so the viewer does not come up blank.
 CM_TEST(dat, lod_view_shows_a_stand_ins_only_model_3135444) {
@@ -3024,5 +3188,99 @@ CM_TEST(dat, a_stored_nan_does_not_reach_the_mesh) {
                 bad += !std::isfinite(sum);
             }
         CHECK_EQ(bad, size_t(0));
+    }
+}
+
+// The aim settings of the archive's one anic file: every angle and weight as a character can use
+// it, and the rigs of people, wolves and dragons turned with them.
+CM_TEST(dat, the_games_aim_settings_turn_its_rigs) {
+    namespace ex = castlemist::extract;
+    namespace cm = castlemist::model;
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    const ex::AimIkDoc d = ex::read_aim_ik(ex::read_anic(shared_dat()));
+    CHECK_EQ(d.error, std::string());
+    CHECK(d.ok && d.aims.size() >= 8 && d.groups.size() >= 7);
+    const auto name = [](const char* n) { return cm::tokenizeBoneName(n); };
+    for (const char* n : {"idle", "melee", "ranged", "caninehead", "dragonhead", "mraptor", "livetankaim"}) {
+        const ex::AimConfig* c = d.find(name(n));
+        CHECK(c && !c->bones.empty());
+        if (!c) continue;
+        CHECK(c->eye == name("ikeye") && c->sight == name("iksight"));
+        float all = 0;
+        for (const ex::AimBone& b : c->bones) {
+            all += b.weight;
+            CHECK(b.clamp >= 0.5f && b.clamp <= 1.4f);
+        }
+        CHECK(all > 0.85f && all < 1.1f);
+    }
+    CHECK(d.find(name("disabled")) && d.find(name("disabled"))->bones.empty());
+    for (const ex::IkChainGroup& g : d.groups)
+        for (const ex::IkChain& c : g.chains) CHECK(c.bones.size() == 3 && c.ray && c.ray_direction[2] == 1.0f);
+
+    // A charr boss, a plant hound, a warclaw, a dragon hatchling, and a shark: it has no neck, and its
+    // spine leads to the tail.
+    for (const auto& [file, setting] : {std::pair<uint32_t, const char*>{2313588, "idle"}, {830707, "idle"}, {3376226, "idle"},
+                                        {1226732, "idle"}, {23711, nullptr}}) {
+        const auto model = fixture_model(file);
+        CHECK(model != nullptr);
+        if (!model) continue;
+        ex::read_aim_settings(*model, shared_dat());
+        CHECK(model->aimSettings != nullptr);
+        std::vector<uint64_t> joints;
+        std::vector<int> parents;
+        ex::AimPose::Pose pose;
+        for (const ModelJoint& j : model->joints) {
+            joints.push_back(name(j.name.c_str()));
+            parents.push_back(j.parent);
+            pose.push_back(ex::bind_pose(j.invWorld));
+        }
+        ex::AimPose aim;
+        aim.set_rig(model->aimSettings, joints, parents);
+        aim.set_strength(1);
+        CHECK_EQ(aim.can_aim(), setting != nullptr);
+        if (!setting) continue;
+        const ex::AimConfig* c = aim.config(aim.setting(0));
+        CHECK(c && c->name == name(setting));
+        if (!c) continue;
+        const ex::AimFit fit = ex::aim_fit(*c, joints);
+        // From the spine up: each bone hangs from the one before it.
+        for (size_t k = 1; k < fit.bones.size(); ++k) {
+            int up = fit.bones[k];
+            while (up >= 0 && up != fit.bones[k - 1]) up = parents[size_t(up)];
+            CHECK(up == fit.bones[k - 1]);
+        }
+        const auto look = [&](const ex::AimPose::Pose& p) {
+            std::array<float, 3> v{};
+            float l = 0;
+            for (int i = 0; i < 3; ++i) {
+                v[size_t(i)] = p[size_t(fit.sight)].pos[i] - p[size_t(fit.eye)].pos[i];
+                l += v[size_t(i)] * v[size_t(i)];
+            }
+            for (float& x : v) x /= std::sqrt(l);
+            return v;
+        };
+        const std::array<float, 3> rest = look(pose);
+        CHECK(rest[1] < -0.8f);   // it looks along -Y
+        // 40 degrees to the side, level, far away.
+        const float* head = pose[size_t(fit.end)].pos;
+        const float target[3] = {head[0] + 6427.9f, head[1] - 7660.4f, head[2]};
+        const ex::AimPose::Pose before = pose;
+        aim.set_on(true);
+        aim.settle(pose, target, 0);
+        aim.apply(pose);
+        // The last bone has the whole turn: what was the rig's look, held to that bone, points at the
+        // target. (The eyes themselves need not: in the charr boss they hang from another bone.)
+        const auto &was = before[size_t(fit.bones.back())], &is = pose[size_t(fit.bones.back())];
+        std::array<float, 3> now{};
+        for (int axis = 0; axis < 3; ++axis) {
+            float along = 0, l = 0;
+            for (int i = 0; i < 3; ++i) {
+                along += was.lin[i * 3 + axis] * rest[size_t(i)];
+                l += was.lin[i * 3 + axis] * was.lin[i * 3 + axis];
+            }
+            for (int i = 0; i < 3; ++i) now[size_t(i)] += is.lin[i * 3 + axis] * along / l;
+        }
+        std::printf("  file %u looks %.3f %.3f %.3f, eyes under %s, %.3f\n", file, now[0], now[1], now[2], model->joints[size_t(parents[size_t(fit.eye)])].name.c_str(), look(pose)[0]);
+        CHECK(std::fabs(now[0] - 0.6428f) < 0.04f && std::fabs(now[1] + 0.7660f) < 0.04f && std::fabs(now[2]) < 0.04f);
     }
 }

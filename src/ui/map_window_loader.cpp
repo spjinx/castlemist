@@ -7,11 +7,15 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
+#include <future>
 #include <stdexcept>
 #include <thread>
 
+#include "castlemist/extract/billboard_pose.h"
+#include "castlemist/extract/spring_bones.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/exportgltf/sky_export.h"
@@ -19,8 +23,10 @@
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/render/world_sky.h"
+#include "castlemist/render/world_sky_live.h"
 #include "castlemist/world/anim.h"
 #include "castlemist/world/load_world.h"
+#include "castlemist/world/map_wind.h"
 #include "castlemist/world/zone_tint.h"
 
 namespace castlemist::ui {
@@ -80,6 +86,7 @@ int mapwin_pool_size(unsigned hw) {
 
 void mapwin_free_payload(UINT msg, LPARAM lparam) {
     switch (msg) {
+    case WM_APP_MAPWIN_GROUND: delete reinterpret_cast<MapWinGroundMsg*>(lparam); break;
     case WM_APP_MAPWIN_WORLD: delete reinterpret_cast<MapWinWorldMsg*>(lparam); break;
     case WM_APP_MAPWIN_COLLISION: delete reinterpret_cast<MapWinCollisionMsg*>(lparam); break;
     case WM_APP_MAPWIN_MODELS: delete reinterpret_cast<MapWinModelsMsg*>(lparam); break;
@@ -100,12 +107,37 @@ bool mapwin_wait_workers(int ms) {
     return true;
 }
 
+namespace {
+
+/// The ground on a thread of its own beside load_world, which it does not hold up. Without a thread to be had,
+/// the window waits for the whole scene.
+void start_ground(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, uint32_t mapFileId,
+                  std::shared_ptr<const nlohmann::json> tpl) try {
+    std::thread([wnd, gen, dat = std::move(dat), mapFileId, tpl = std::move(tpl)]() {
+        MapWinLiveThread live;
+        try {
+            auto ground = castlemist::world::load_world_ground(*dat, mapFileId, *tpl);
+            if (!ground || cancelled(gen)) return;
+            auto r = std::make_unique<MapWinGroundMsg>();
+            r->gen = gen;
+            r->scene = std::make_shared<castlemist::world::WorldScene>(std::move(*ground));
+            r->dat = dat;
+            post(wnd, WM_APP_MAPWIN_GROUND, gen, std::move(r));
+        } catch (...) {
+            // The window waits for the whole scene, as for a map without terrain.
+        }
+    }).detach();
+} catch (const std::exception&) {
+}
+
+} // namespace
+
 // Every thread body below is wrapped in catch (...): nothing may reach
 // std::terminate from a detached worker, allocation failures included.
 
 void mapwin_start_world(HWND wnd, uint64_t gen, std::string datPath, uint32_t mapFileId,
-                        std::shared_ptr<const castlemist::world::HomesteadPlan> homestead) {
-    std::thread([wnd, gen, datPath = std::move(datPath), mapFileId, homestead = std::move(homestead)]() {
+                        std::shared_ptr<const castlemist::world::HomesteadPlan> homestead, std::optional<MftData> oldEntry) {
+    std::thread([wnd, gen, datPath = std::move(datPath), mapFileId, homestead = std::move(homestead), oldEntry]() {
         MapWinLiveThread live;
         try {
             auto r = std::make_unique<MapWinWorldMsg>();
@@ -118,10 +150,31 @@ void mapwin_start_world(HWND wnd, uint64_t gen, std::string datPath, uint32_t ma
                 auto dat = std::make_shared<Gw2Dat>();
                 load_dat_file(*dat, datPath);
                 if (cancelled(gen)) return;
+                if (const uint32_t base = oldEntry ? get_by_base_id(*dat, mapFileId) : 0; base && base <= dat->mft_data_list.size())
+                    dat->mft_data_list.edit()[base - 1] = *oldEntry;   // this window's own copy of the rows
+                start_ground(wnd, gen, dat, mapFileId, tpl);
+                // What a state shows and hides stands in the content packs: read beside the map.
+                auto table = std::async(std::launch::async, [&] {
+                    return castlemist::world::read_map_states(*dat, 8, [gen] { return cancelled(gen); });
+                });
                 auto scene = std::make_shared<castlemist::world::WorldScene>(
                     castlemist::world::load_world(*dat, mapFileId, *tpl));
                 if (cancelled(gen)) return;
-                if (homestead) r->homestead = castlemist::world::place_homestead(*homestead, *scene);
+                const auto c0 = Clock::now();
+                try {
+                    if (auto c = std::make_shared<castlemist::world::MapChoices>(castlemist::world::map_choices(*scene, table.get())); !c->empty())
+                        r->choices = std::move(c);
+                } catch (const std::exception& e) {   // the map opens with everything on it
+                    scene->warnings.push_back(std::string("what is on the map: ") + e.what());
+                }
+                r->choicesSeconds = seconds_since(c0);
+                if (cancelled(gen)) return;
+                r->firstHome = scene->props.size();
+                if (homestead) {
+                    r->homestead = castlemist::world::place_homestead(*homestead, *scene);
+                    castlemist::world::place_stands(*homestead, r->firstHome, *scene);
+                    castlemist::world::play_pieces(*homestead, r->firstHome, *scene);
+                }
                 // The foliage grid here too, so the UI thread's set_world only takes it over.
                 const auto g0 = Clock::now();
                 r->foliage = std::make_unique<castlemist::render::FoliageGrid>(
@@ -174,11 +227,12 @@ void mapwin_start_terrain_textures(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Da
     std::thread([wnd, gen, dat = std::move(dat), scene = std::move(scene), claims = std::move(claims)]() {
         MapWinLiveThread live;
         try {
-            std::vector<uint32_t> ids =
-                (scene && dat) ? castlemist::render::world_texture_ids(*scene, castlemist::render::WorldMaterialSettings{})
-                               : std::vector<uint32_t>{};
-            if (scene && dat)
+            std::vector<uint32_t> ids;
+            if (scene && dat) {
+                ids = castlemist::render::world_filter_table_ids(*scene);   // first: the whole picture waits for them
+                for (uint32_t id : castlemist::render::world_texture_ids(*scene, castlemist::render::WorldMaterialSettings{})) ids.push_back(id);
                 for (uint32_t id : castlemist::render::decal_texture_ids(*scene)) ids.push_back(id);
+            }
             auto batch = std::make_unique<MapWinTexturesMsg>();
             batch->gen = gen;
             size_t bytes = 0;
@@ -228,13 +282,15 @@ void mapwin_start_sky(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,
                 in.sky = scene->environment.sky;
                 in.mapFileId = mapFileId;
                 if (cancelled(gen)) return;
-                castlemist::exportgltf::sky::load_sky_textures(*dat, *tpl, in, /*approx=*/true);
+                castlemist::exportgltf::sky::load_sky_textures(*dat, *tpl, in, /*approx=*/true, /*live=*/true);
                 if (cancelled(gen)) return;
                 r->warnings = in.decodeWarnings;
                 r->modes = castlemist::render::bake_world_sky(in, kMapWinSkyWidth, r->warnings);
+                castlemist::render::add_dusk_sky(r->modes);
                 if (cancelled(gen)) return;
                 r->approxWarnings = in.decodeWarnings;
-                r->approxModes = castlemist::render::bake_world_sky(in, kMapWinSkyWidth, r->approxWarnings, true);
+                r->live = castlemist::render::make_world_sky_live(in, r->approxWarnings);
+                r->approxModes = castlemist::render::bake_world_sky_live(in, kMapWinSkyWidth, r->approxWarnings, r->live.get());
             } catch (const std::exception& e) {
                 r->warnings.push_back(std::string("sky: not baked: ") + e.what());
             }
@@ -282,6 +338,8 @@ void mapwin_start_terrain_game(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                     r->textures.push_back(decode_for_cache(*dat, id));
                 }
             }
+            for (auto& l : castlemist::render::world_river_game_loads(*dat, *scene, [gen] { return cancelled(gen); }))
+                r->water.push_back(std::move(l));
             // The positional textures the Materials terrain did not decode
             // (posted with the traces: the chunks build once both are in).
             for (uint32_t id : castlemist::render::world_terrain_game_texture_ids(*scene)) {
@@ -328,6 +386,8 @@ int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                 while (!cancelled(gen) && queue->queue.pop(mi)) {
                     castlemist::render::WorldGameLoad out;
                     out.model = mi;
+                    // What stands hold is built without the game's shaders and keeps the Materials look.
+                    if (mi < scene.models.size() && scene.models[mi].stand >= 0) continue;
                     if (mi < scene.models.size()) {
                         try {
                             std::shared_ptr<ModelPreview> m = load_model_by_fileid(
@@ -342,13 +402,31 @@ int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                                 slim->gameMaterials = std::move(m->gameMaterials);
                                 slim->textures = std::move(m->textures);
                                 // Only each material's slot and texTransforms: WorldGamePass::build_mat
-                                // plans the UV scroll from them (game_uv_scrolls).
+                                // plans the UV scroll from them (game_uv_scrolls). A decoration's also go by its clips,
+                                // and so do those a state of the map switches (a finished guild hall building opens up that way)
+                                // and those whose rest clip, or the clip the map gives a prop, has them glow or slide.
+                                const bool switches = queue->decorations.count(mi) != 0 || queue->told.count(mi) != 0 ||
+                                                      (queue->resting.count(mi) != 0 && castlemist::render::world_rest(*m).materials) ||
+                                                      std::ranges::any_of(queue->clips_of(mi), [&](uint64_t seq) { return castlemist::render::world_clip_look(*m, seq).materials; });
                                 for (const ModelMaterialCPU& mat : m->materials) {
-                                    if (mat.texTransforms.empty()) continue;
+                                    // A mesh that only bends the picture behind it is known by the last four.
+                                    if (mat.texTransforms.empty() && !switches && !mat.sceneDistortion) continue;
                                     ModelMaterialCPU keep;
                                     keep.index = mat.index;
                                     keep.texTransforms = mat.texTransforms;
+                                    keep.materialId = mat.materialId;
+                                    keep.uvAnimBindings = mat.uvAnimBindings;
+                                    keep.isEffect = mat.isEffect;
+                                    keep.sceneDistortion = mat.sceneDistortion;
+                                    keep.diffuseTex = mat.diffuseTex;
+                                    keep.hasRenderState = mat.hasRenderState;
                                     slim->materials.push_back(std::move(keep));
+                                }
+                                if (switches) {
+                                    slim->animClipUvs = std::move(m->animClipUvs);
+                                    slim->animClipConsts = std::move(m->animClipConsts);
+                                    slim->animClips = std::move(m->animClips);
+                                    slim->animClipTokens = std::move(m->animClipTokens);
                                 }
                                 for (const GameMaterial& gm : slim->gameMaterials) {
                                     const auto src = std::find_if(m->materials.begin(), m->materials.end(),
@@ -356,7 +434,9 @@ int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                                     const castlemist::world::BlitSlots none;
                                     const castlemist::world::BlitSlots& slots =
                                         src == m->materials.end() ? none : src->blitSlots;
-                                    for (const GameSamplerCPU& smp : gm.samplers) {
+                                    std::vector<GameSamplerCPU> samplers = gm.samplers;
+                                    if (gm.normalPass) samplers.insert(samplers.end(), gm.normalPass->samplers.begin(), gm.normalPass->samplers.end());
+                                    for (const GameSamplerCPU& smp : samplers) {
                                         if (smp.global != 0 || smp.gameTex < 0 ||
                                             static_cast<size_t>(smp.gameTex) >= slim->textures.size())
                                             continue;
@@ -406,7 +486,7 @@ void MapWinEffectQueue::add(uint32_t model) {
     for (const castlemist::world::PropInstance& p : scene->props)
         if (p.model == model) {
             e.at.push_back({p.world[12], p.world[13], p.world[14]});
-            e.sequences.push_back(p.animSequence);
+            e.sequences.push_back(castlemist::render::plays_rest_clip(p) ? castlemist::world::rest_clip_token() : p.animSequence);
         }
     for (const castlemist::world::ZoneInstance& z : scene->zones.instances)
         if (z.model == model) e.at.push_back({z.world[12], z.world[13], z.world[14]});
@@ -414,6 +494,12 @@ void MapWinEffectQueue::add(uint32_t model) {
     std::lock_guard<std::mutex> lock(m_);
     waiting_.push_back(std::move(e));
     cv_.notify_one();
+}
+
+bool MapWinEffectQueue::decoration(uint32_t model) const {
+    return told.count(model) || std::any_of(scene->props.begin(), scene->props.end(), [&](const castlemist::world::PropInstance& p) {
+        return p.model == model && p.group == castlemist::world::kHomesteadGroup;
+    });
 }
 
 void MapWinEffectQueue::pause(bool on) {
@@ -454,7 +540,8 @@ void mapwin_start_effects(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, s
         std::thread([wnd, gen, dat, queue, claims, w]() {
             MapWinLiveThread live;
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            if (w == 0) {   // the rain's and snow's pictures first
+            const castlemist::world::WindRange wind = castlemist::world::wind_range(queue->scene->environment.sky);
+            if (w == 0) {   // the pictures of rain, snow and mist first
                 auto msg = std::make_unique<MapWinEffectsMsg>();
                 msg->gen = gen;
                 msg->weather = true;
@@ -477,7 +564,7 @@ void mapwin_start_effects(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, s
                         ModelLoadOptions opts{/*wantGame=*/true, /*decodeTextures=*/false};
                         opts.permutation = queue->scene->models[mi].permutation;
                         const std::shared_ptr<ModelPreview> m = load_model_by_fileid(*dat, queue->scene->models[mi].fileId, opts);
-                        if (m) out.fx = castlemist::render::prepare_world_effects(*m, sequences.size(), sequences);
+                        if (m) out.fx = castlemist::render::prepare_world_effects(*m, sequences.size(), sequences, queue->decoration(mi), wind);
                         if (out.fx)
                             for (uint32_t id : castlemist::render::world_effect_texture_ids(*m))
                                 if (claims->claim(id)) msg->textures.push_back(decode_for_cache(*dat, id));
@@ -556,8 +643,151 @@ void mapwin_start_sharp(uint64_t gen, std::shared_ptr<Gw2Dat> dat, std::shared_p
     }
 }
 
+namespace {
+
+/// The model of what a stand holds, its textures among @p textures; null where there is nothing to show.
+std::shared_ptr<ModelPreview> stand_model(Gw2Dat& dat, const castlemist::armor::StandLook& look,
+                                          castlemist::armor::StandBuilder& figures, MaterialBlendWords& words, int textureSize,
+                                          std::atomic<uint32_t>& nextTexture, MapWinTextureClaims& claims,
+                                          std::vector<std::shared_ptr<const CappedTexture>>& textures) {
+    ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+    if (look.weapon_file) {
+        const std::shared_ptr<ModelPreview> on = load_model_by_fileid(dat, look.display, opts);
+        opts.blendWords = &words;
+        std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, look.weapon_file, opts);
+        castlemist::armor::WeaponHold hold;
+        if (!on || !m || !castlemist::armor::weapon_hold(look.weapon_type, look.payload.weapon, hold)) return nullptr;
+        castlemist::exportgltf::append_cloth_meshes(*m);
+        castlemist::exportgltf::keep_placed_parts(*m, {0});
+        castlemist::armor::hold_weapon(*m, *on, hold);
+        // Its sparks and lights are left out: they need the weapon's own bones and clips.
+        m->clouds.clear();
+        m->emitters.clear();
+        m->effectLights.clear();
+        m->lightning.clear();
+        m->streaks.clear();
+        for (const ModelMaterialCPU& mat : m->materials) {
+            uint8_t uv = 0;
+            std::vector<uint32_t> files = castlemist::render::layer_files(*m, mat);
+            if (const int tex = castlemist::render::drawn_texture(mat, uv); tex >= 0 && uv <= 1 && static_cast<size_t>(tex) < m->textures.size())
+                files.push_back(m->textures[static_cast<size_t>(tex)].fileId);
+            for (uint32_t id : files)
+                if (claims.claim(id)) textures.push_back(decode_for_cache(dat, id));
+        }
+        return m;
+    }
+    std::string why;
+    std::shared_ptr<ModelPreview> m = figures.figure(look, why);
+    if (!m) return nullptr;
+    std::unordered_set<int> drawn;
+    for (const ModelMaterialCPU& mat : m->materials) {
+        uint8_t uv = 0;
+        if (const int tex = castlemist::render::drawn_texture(mat, uv); tex >= 0) drawn.insert(tex);
+    }
+    for (size_t i = 0; i < m->textures.size(); ++i) {
+        ModelTextureCPU& t = m->textures[i];
+        auto made = std::make_shared<CappedTexture>();
+        if (drawn.count(static_cast<int>(i)) && cap_texture(std::move(t.rgba), t.width, t.height, textureSize, *made)) {
+            made->fileId = made->baseId = t.fileId = nextTexture++;
+            made->isNormal = t.isNormal;
+            made->hasCutout = t.hasCutout;
+            textures.push_back(std::move(made));
+        }
+        std::vector<uint8_t>().swap(t.rgba);   // "= {}" would keep the memory
+        t.channels.clear();
+    }
+    return m;
+}
+
+/// The one thread that builds what stands hold. Its last post says workerDone.
+void start_stands(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std::shared_ptr<const castlemist::world::WorldScene> scene,
+                  std::shared_ptr<MapWinTextureClaims> claims, std::shared_ptr<const std::vector<castlemist::armor::StandLook>> stands,
+                  const std::string& datPath) {
+    struct Job {
+        std::vector<std::vector<uint32_t>> groups;   // models by race: a builder keeps one race's rig
+        std::atomic<size_t> next{0};
+        std::atomic<uint32_t> nextTexture{kMapWinMadeTexture};
+        std::atomic<int> left{1};
+        int textureSize = 0;
+        std::shared_ptr<const castlemist::world::WorldScene> scene;
+        std::shared_ptr<const std::vector<castlemist::armor::StandLook>> stands;
+        const castlemist::armor::StandLook& look_of(uint32_t model) const {
+            static const castlemist::armor::StandLook kEmpty;
+            const auto i = static_cast<size_t>(scene->models[model].stand);
+            return stands && i < stands->size() ? (*stands)[i] : kEmpty;
+        }
+    };
+    auto job = std::make_shared<Job>();
+    job->scene = scene;
+    job->stands = std::move(stands);
+    std::vector<uint32_t> todo;
+    for (uint32_t m = 0; m < scene->models.size(); ++m)
+        if (scene->models[m].stand >= 0) todo.push_back(m);
+    std::stable_sort(todo.begin(), todo.end(), [&](uint32_t a, uint32_t b) {
+        return castlemist::armor::builds_before(job->look_of(a), job->look_of(b));
+    });
+    std::string last;
+    size_t figures = 0;
+    for (const uint32_t m : todo) {
+        const castlemist::armor::StandLook& look = job->look_of(m);
+        const bool figure = look.ready() && !look.weapon_file;
+        figures += figure;
+        const std::string race = figure ? look.payload.look.race_key() : std::string();
+        if (job->groups.empty() || race != last) job->groups.emplace_back();
+        job->groups.back().push_back(m);
+        last = race;
+    }
+    // A crowd gets smaller textures, so that hundreds of figures fit in memory.
+    job->textureSize = figures <= 24 ? 1024 : castlemist::render::WorldMaterialSettings{}.maxTextureSize;
+    // A builder holds up to about 1 GB while it works: three at most.
+    const int threads = static_cast<int>(std::clamp<size_t>(job->groups.size(), 1, 3));
+    job->left = threads;
+    for (int t = 0; t < threads; ++t)
+        std::thread([=]() {
+            MapWinLiveThread live;
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            try {
+                castlemist::armor::StandBuilder builder(datPath);
+                MaterialBlendWords words;
+                for (size_t g; (g = job->next++) < job->groups.size();) {
+                    for (const uint32_t mi : job->groups[g]) {
+                        if (cancelled(gen)) return;
+                        auto msg = std::make_unique<MapWinModelsMsg>();
+                        msg->gen = gen;
+                        castlemist::render::WorldModelLoad out;
+                        out.model = mi;
+                        std::shared_ptr<ModelPreview> m;
+                        try {
+                            if (job->look_of(mi).ready())
+                                m = stand_model(*dat, job->look_of(mi), builder, words, job->textureSize, job->nextTexture, *claims, msg->textures);
+                        } catch (const std::exception&) {
+                            msg->textures.clear();
+                        }
+                        if (!m) m = std::make_shared<ModelPreview>();   // an empty stand, not a model that failed
+                        out.prep = castlemist::render::prepare_world_model_shared(*m, false);
+                        out.preview = std::move(m);
+                        msg->batch.push_back(std::move(out));
+                        post(wnd, WM_APP_MAPWIN_MODELS, gen, std::move(msg));
+                    }
+                }
+            } catch (...) {
+            }
+            if (--job->left > 0) return;
+            try {
+                auto done = std::make_unique<MapWinModelsMsg>();
+                done->gen = gen;
+                done->workerDone = true;
+                post(wnd, WM_APP_MAPWIN_MODELS, gen, std::move(done));
+            } catch (...) {
+            }
+        }).detach();
+}
+
+} // namespace
+
 int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std::shared_ptr<MapWinModelQueue> queue,
-                        std::shared_ptr<MapWinTextureClaims> claims) {
+                        std::shared_ptr<MapWinTextureClaims> claims, std::shared_ptr<const std::vector<castlemist::armor::StandLook>> stands,
+                        const std::string& datPath) {
     // One parsed dat for every worker (read-only lookups), the unique models
     // loaded in parallel:
     // load_dat_file closes the dat's own stream, read_entry_bytes opens a
@@ -568,6 +798,9 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
     // Workers hold the shared_ptrs, so the dat and the queue (and its scene)
     // outlive the window while any of them still runs.
     const int workers = mapwin_pool_size(std::thread::hardware_concurrency());
+    const auto& models = queue->scene->models;
+    const bool holds = std::any_of(models.begin(), models.end(), [](const auto& m) { return m.stand >= 0; });
+    if (holds) start_stands(wnd, gen, dat, queue->scene, claims, std::move(stands), datPath);
     // Each material file's blend state, read once for the whole map.
     const auto blendWords = std::make_shared<MaterialBlendWords>();
     for (int w = 0; w < workers; ++w) {
@@ -584,6 +817,7 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                 // pop() takes the model nearest the camera as of the window's
                 // last reorder(): the order follows the camera as it moves.
                 while (!cancelled(gen) && queue->queue.pop(mi)) {
+                    if (mi < scene.models.size() && scene.models[mi].stand >= 0) continue;   // start_stands
                     castlemist::render::WorldModelLoad out;
                     out.model = mi;
                     if (mi < scene.models.size()) {
@@ -597,7 +831,17 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                                 load_model_by_fileid(*dat, scene.models[mi].fileId, opts);
                             if (m) {
                                 castlemist::exportgltf::append_cloth_meshes(*m);
-                                castlemist::exportgltf::keep_placed_parts(*m, queue->clips_of(mi));
+                                std::vector<uint64_t> shows = queue->clips_of(mi);
+                                if (queue->decorations.count(mi)) {   // what it can be switched to stays too
+                                    out.states = castlemist::render::world_model_states(*m);
+                                    const auto also = [&](uint64_t seq) {
+                                        if (seq && std::find(shows.begin(), shows.end(), seq) == shows.end()) shows.push_back(seq);
+                                    };
+                                    also(out.states.rest);
+                                    if (out.states.list.size() >= 2)
+                                        for (const auto& state : out.states.list) also(state.token);
+                                }
+                                castlemist::exportgltf::keep_placed_parts(*m, shows);
                                 for (uint64_t seq : queue->clips_of(mi))
                                     if (auto h = castlemist::exportgltf::placed_hidden_parts(*m, seq); !h.empty())
                                         out.hidden.emplace(seq, std::move(h));
@@ -611,7 +855,14 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                                     for (uint64_t seq : queue->sequencesOf[mi])
                                         if (castlemist::world::resolve_prop_clip(m->animClipTokens, seq) >= 0)
                                             withSkin = true;
-                                if (!withSkin) {
+                                if (queue->decorations.count(mi)) {
+                                    withSkin = withSkin || out.states.list.size() >= 2;
+                                    for (uint64_t seq : queue->sequencesOf[mi])   // the clip may be in parts
+                                        withSkin = withSkin || !castlemist::world::resolve_prop_sequence(m->animClipTokens, seq).empty();
+                                }
+                                if (queue->resting.count(mi)) out.rest = castlemist::render::world_rest(*m);
+                                withSkin = withSkin || out.rest.bones;
+                                if (!withSkin && !out.rest.materials) {
                                     m->animClips.clear();
                                     m->animClips.shrink_to_fit();
                                     m->animClipTokens.clear();
@@ -621,7 +872,8 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                                 }
                                 // The CPU prep (flatten, AO, MatVtx, ranges) runs
                                 // here, so the window's add_models only uploads.
-                                auto prep = castlemist::render::prepare_world_model_shared(*m, withSkin);
+                                auto prep = castlemist::render::prepare_world_model_shared(
+                                    *m, withSkin || castlemist::extract::billboards_show(*m) || castlemist::extract::springs_show(*m));   // it turns to the camera or swings
                                 // Each diffuse texture once across the pool
                                 // (and the terrain thread): the first worker
                                 // to claim its fileId decodes it.
@@ -662,9 +914,10 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                 }
                 for (uint32_t id : layers) {
                     if (cancelled(gen)) break;
-                    if (!claims || !claims->claim(id)) continue;
                     // Small: near the camera WorldView::sharpen has them drawn at full size.
-                    auto t = decode_for_cache(*dat, id, castlemist::render::WorldMaterialSettings{}.layerTextureSize);
+                    const int small = castlemist::render::WorldMaterialSettings{}.layerTextureSize;
+                    if (!claims || !claims->claim(id, small)) continue;
+                    auto t = decode_for_cache(*dat, id, small);
                     texBytes += t->bytes();
                     batch->textures.push_back(std::move(t));
                     if (texBytes < kMapWinBatchTextureBytes && Clock::now() - lastPost < kInterval) continue;
@@ -688,7 +941,7 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
             }
         }).detach();
     }
-    return workers;
+    return workers + (holds ? 1 : 0);
 }
 
 } // namespace castlemist::ui

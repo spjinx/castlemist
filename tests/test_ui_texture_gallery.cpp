@@ -194,6 +194,40 @@ CM_TEST(texture_gallery, thumb_fits_box_over_checkerboard) {
     CHECK_EQ(t.bgra[0], 255);
 }
 
+CM_TEST(texture_gallery, shrunk_averages_and_keeps_alpha) {
+    Rgba img;
+    img.width = img.height = 128;
+    // Red and white in turns, and see-through green below.
+    for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 128; ++x) {
+            const uint8_t other = x % 2 ? 255 : 0;
+            const bool low = y >= 64;
+            img.px.insert(img.px.end(), {static_cast<uint8_t>(low ? 0 : 255), low ? uint8_t{255} : other, low ? uint8_t{0} : other, static_cast<uint8_t>(low ? 0 : 255)});
+        }
+    const Rgba t = shrunk(img, 64);
+    CHECK_EQ(t.width, 64);
+    CHECK_EQ(t.height, 64);
+    CHECK_EQ(t.px.size(), size_t{64} * 64 * 4);
+    CHECK_EQ(t.px[0], 255);
+    CHECK_EQ(t.px[1], 127);   // the mean of both, not one of them
+    CHECK_EQ(t.px[3], 255);
+    CHECK_EQ(t.px[size_t{40} * 64 * 4 + 3], 0);
+    CHECK_EQ(shrunk(img, 500).width, 128);   // never upscales
+    CHECK(shrunk(Rgba{}, 64).px.empty());
+}
+
+CM_TEST(texture_gallery, shrunk_takes_a_part_of_the_pixels_at_an_edge) {
+    Rgba img;
+    img.width = img.height = 3;
+    for (int y = 0; y < 3; ++y)
+        for (const uint8_t v : {0, 90, 240}) img.px.insert(img.px.end(), {v, v, v, 255});
+    const Rgba t = shrunk(img, 2);
+    CHECK_EQ(t.width, 2);
+    CHECK_EQ(t.px[0], 30);    // all of the first and half of the second
+    CHECK_EQ(t.px[4], 190);   // the other half and all of the third
+    CHECK_EQ(t.px[3], 255);
+}
+
 CM_TEST(texture_gallery, cache_evicts_least_recently_used) {
     auto thumb = [](int px) {
         Thumb t;

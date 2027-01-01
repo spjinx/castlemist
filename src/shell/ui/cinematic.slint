@@ -124,6 +124,8 @@ export global CineView {
     in property <string> stage-words;           // the line being said
     in property <bool> stage-free;
     in property <bool> stage-has-camera;
+    in property <int> stage-shading: 1;         // the look picked: 0 Geometry, 1 Materials, 2 Shader, 3 In-game
+    callback stage-shading-picked(int);
     callback stage-load();
     callback stage-cancel();
     callback stage-play();
@@ -1013,6 +1015,52 @@ component StageBar inherits Rectangle {
     }
 }
 
+// The looks, named and in the order of the Map window's.
+component LookRow inherits Rectangle {
+    callback picked(int);
+    height: 40px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        x: 0;
+        width: parent.width;
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 6px;
+        if root.width >= 330px : Text {
+            text: "Look";
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            width: looks.preferred-width;
+            looks := HorizontalLayout {
+                padding: 0;
+                for l[i] in [
+                    { name: "Geometry", tip: "Plain gray shapes (1)" },
+                    { name: "Materials", tip: "Textures in simple light (2)" },
+                    { name: "Shader", tip: "The game's own shaders (3)" },
+                    { name: "In-game", tip: "The game's shaders, light, haze and colors (4)" },
+                ] : ToolButton {
+                    text: l.name;
+                    tip: l.name + ": " + l.tip;
+                    checked: CineView.stage-shading == i;
+                    clicked => { root.picked(i); }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
 component StageView inherits Rectangle {
     property <bool> free: CineView.stage-free;
     function bit(t: string) -> int {
@@ -1026,11 +1074,18 @@ component StageView inherits Rectangle {
         return 0;
     }
     VerticalLayout {
+        LookRow {
+            picked(i) => { CineView.stage-shading-picked(i); keys.focus(); }
+        }
         keys := FocusScope {
             vertical-stretch: 1;
             key-pressed(e) => {
                 if e.modifiers.control || e.modifiers.alt { return reject; }
                 if e.text == " " { CineView.stage-play(); return accept; }
+                if e.text == "1" { CineView.stage-shading-picked(0); return accept; }
+                if e.text == "2" { CineView.stage-shading-picked(1); return accept; }
+                if e.text == "3" { CineView.stage-shading-picked(2); return accept; }
+                if e.text == "4" { CineView.stage-shading-picked(3); return accept; }
                 if root.bit(e.text) != 0 { CineView.stage-key(root.bit(e.text), true); return accept; }
                 reject
             }

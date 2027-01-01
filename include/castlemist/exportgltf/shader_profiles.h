@@ -46,7 +46,12 @@ enum class AlphaUse {
 enum class Channel : int8_t { None = -1, R = 0, G = 1, B = 2, A = 3 };
 
 /// A specular layer whose alpha carries gloss or exponent (weapon-spec / legacy-spec).
-enum class SpecLayer { None, GlossInAlpha, ExponentInAlpha };
+enum class SpecLayer {
+    None,
+    GlossInAlpha,
+    ExponentInAlpha,   ///< the highlight's Blinn-Phong power is 128 x the layer's alpha, at least 1
+    ExponentConstant,  ///< the power is the constant speccp.w; the layer's alpha is not read
+};
 
 /// How a shader blends its `decal` layer (usually on UV1) with the diffuse (UV0).
 /// docs/research/gw2-material-channels.md sections 4 (54632) and 8 (prop-decal, 57131).

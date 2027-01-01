@@ -24,7 +24,8 @@ The command takes a few seconds and prints a JSON summary with the output path,
 chunk and type counts, the client's PE timestamp, and `warnings`: records of the
 reflection table it had to leave out, the same ones the Ghidra and IDA scripts
 leave out silently. On today's client those are two `TOOL` records of the model
-format, which no model in today's archive uses.
+format. None of the 201,165 model files in today's archive has a `TOOL` chunk
+([how that was checked](research/filetypes.md#the-tool-chunk-of-model-files-no-file-has-one)).
 
 ---
 

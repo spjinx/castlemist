@@ -12,6 +12,7 @@
 /// @ingroup render
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -25,10 +26,16 @@ namespace castlemist::render {
 inline constexpr float kFoliageTileUnits = 1536.0f;
 /// castlemist's choice (spec D6 `foliageMaxVisible`): about 4x M6's max in view.
 inline constexpr uint32_t kFoliageMaxVisible = 20000;
+/// The client shows a layer's plants whole up to this far before its reach (fadeRange[1] x the quality
+/// factor) and fades them out over the rest (Gw2-64.exe 0x140cc3e67, 0x140cc67c0). fadeRange[0] is not read there.
+inline constexpr float kFoliageFadeWidth = 500.0f;
 
 /// @brief The distance fade (spec D6): 1 for @p d <= @p n, 0 for @p d >= @p f,
 ///        linear in between. With @p n >= @p f it is a step at @p f (1 below, 0 from f on).
 float foliage_fade(float d, float n, float f);
+/// @brief foliage_fade of a plant with reach @p f as the client has it: whole up to
+///        kFoliageFadeWidth before @p f; a reach no longer than that is a step at @p f.
+inline float foliage_fade(float d, float f) { return foliage_fade(d, f > kFoliageFadeWidth ? f - kFoliageFadeWidth : f, f); }
 
 /// @brief The screen-door threshold of pixel (@p px, @p py):
 ///        (M[py & 3][px & 3] + 0.5) / 16 with the 4x4 Bayer matrix
@@ -54,9 +61,9 @@ struct FoliageGrid {
     int tilesX = 0, tilesY = 0;
     std::vector<FoliageTile> tiles;    ///< ty * tilesX + tx
     std::vector<uint32_t> tileOf;      ///< per zone instance: its tile
-    /// Per instance, map units: its layer's fadeRange. An unresolved layer
-    /// takes the map's largest type-3 fadeRange (UNPROVEN `zoneFade`, spec D6).
-    std::vector<float> fadeNear, fadeFar;
+    /// Per instance, map units: its layer's fadeRange[1]. An unresolved layer
+    /// takes the map's largest type-3 one (UNPROVEN `zoneFade`, spec D6).
+    std::vector<float> fadeFar;
     std::vector<float> sphere;         ///< 4 per instance (cx, cy, cz, r); r < 0 until its model arrives
     std::vector<uint8_t> collider;     ///< per instance: 1 when its source is ZoneSource::Collider
     uint32_t colliders = 0;            ///< how many instances have collider == 1
@@ -71,6 +78,18 @@ struct FoliageGrid {
     uint32_t models = 0;               ///< the scene's model count the draw data was built for
     /// Model m's drawable instances, ascending: byModel[modelStart[m] .. modelStart[m + 1]).
     std::vector<uint32_t> modelStart, byModel;
+    /// 2 per model: its own LOD switch distances per unit of its sphere's radius
+    /// (foliage_set_lods); 0 until the model arrives.
+    std::vector<float> lodPerRadius;
+
+    /// Instance @p i's two switch distances in map units: its model's, grown by its own scale as its
+    /// sphere is. False when its model gave none.
+    bool lod_at(uint32_t i, float out[2]) const {
+        const size_t m = i < mesh.size() ? mesh[i] : SIZE_MAX;
+        if (m >= lodPerRadius.size() / 2 || static_cast<size_t>(i) * 4 + 3 >= sphere.size()) return false;
+        for (int k = 0; k < 2; ++k) out[k] = lodPerRadius[m * 2 + static_cast<size_t>(k)] * sphere[static_cast<size_t>(i) * 4 + 3];
+        return true;
+    }
 };
 
 /// @brief Builds the grid over @p s.zones.instances, tiles of @p tileUnits
@@ -83,6 +102,10 @@ FoliageGrid build_foliage_grid(const castlemist::world::WorldScene& s, float til
 ///        an out-of-range @p i, a negative or non-finite radius or a
 ///        non-finite centre is ignored.
 void foliage_set_sphere(FoliageGrid& g, uint32_t i, const float centre[3], float radius);
+
+/// @brief Sets model @p m's LOD switch distances @p at (model units) for a model of radius
+///        @p radius; an out-of-range @p m or a radius that is not above 0 is ignored.
+void foliage_set_lods(FoliageGrid& g, uint32_t m, const float at[2], float radius);
 
 /// @brief One instance that survived foliage_cull, with its fade.
 struct FoliageVisible {

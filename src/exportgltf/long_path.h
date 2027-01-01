@@ -30,40 +30,7 @@ namespace castlemist::exportgltf {
 /// so the shared atomic writer below exportgltf can use them.
 using core::kLongPathAt;
 using core::long_path;
-
-/// create_directories that also works past MAX_PATH: the levels that exist or
-/// are short are made as usual, the rest one at a time through long_path().
-inline bool make_dirs(const std::filesystem::path& p, std::error_code& ec) {
-    namespace fs = std::filesystem;
-    ec.clear();
-    fs::path a = fs::absolute(p, ec);
-    if (ec) return false;
-    if (a.native().size() < kLongPathAt) {
-        fs::create_directories(p, ec);
-        return !ec;
-    }
-    a = a.lexically_normal();
-    fs::path cur;
-    std::vector<fs::path> tail;
-    for (const fs::path& part : a) {
-        if (part.empty()) continue;
-        if (tail.empty() && (cur / part).native().size() < kLongPathAt) cur /= part;
-        else tail.push_back(part);
-    }
-    if (!cur.empty()) {
-        fs::create_directories(cur, ec);   // false with no error when it exists
-        if (ec) return false;
-    }
-    for (const fs::path& part : tail) {
-        cur /= part;
-        const fs::path lp = long_path(cur);
-        std::error_code e2;
-        if (fs::is_directory(lp, e2)) continue;
-        fs::create_directory(lp, ec);
-        if (ec) return false;
-    }
-    return true;
-}
+using core::make_dirs;
 
 /// Every regular file under @p dir (any depth): fn(path, bytes), the path in
 /// extended-length form. Reparse points (junctions, symlinks) are not followed.

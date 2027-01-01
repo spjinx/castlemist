@@ -4,8 +4,9 @@
 ///
 /// Threads: every public call runs on the UI thread. The reader takes the packs off the
 /// archive and posts a new ContentDb snapshot after the first pack, after the root pack
-/// and at the end; the lister runs one list at a time over the snapshot it was given. A
-/// list is dropped when a later one was asked for. ContentState is touched on the UI
+/// and at the end; the lister runs one list at a time over the snapshot it was given, and
+/// the texter reads the texts of the object on show. A list is dropped when a later one
+/// was asked for. ContentState is touched on the UI
 /// thread only.
 
 #include "castlemist/ui/shell_content.h"
@@ -29,8 +30,11 @@ namespace castlemist::ui::shell {
 
 namespace cs = castlemist::cschema;
 namespace cntc = castlemist::cntc;
+namespace cmap = castlemist::cmap;
 
 namespace {
+
+constexpr size_t kTextsKept = 20'000;   // more than that: only the last object's stay
 
 /// One thread that runs its jobs in order.
 class Worker {
@@ -128,7 +132,8 @@ struct ContentSession::Impl : std::enable_shared_from_this<ContentSession::Impl>
     bool asked = false;   // UI thread
     std::atomic<bool> canceled{false};
     std::atomic<uint64_t> list_gen{0};
-    std::unique_ptr<Worker> reader, lister;
+    std::unique_ptr<cmap::GameTexts> game_texts;   // the texter's, once load() made it
+    std::unique_ptr<Worker> reader, lister, texter;
 
     /// Runs @p f on the UI thread while the session lives.
     void post(std::function<void(Impl&)> f) {
@@ -216,12 +221,14 @@ ContentSession::ContentSession(Env env) : impl_(std::make_shared<Impl>()) {
     impl_->env = std::move(env);
     impl_->reader = std::make_unique<Worker>();
     impl_->lister = std::make_unique<Worker>();
+    impl_->texter = std::make_unique<Worker>();
 }
 
 ContentSession::~ContentSession() {
     cancel();
     impl_->reader.reset();
     impl_->lister.reset();
+    impl_->texter.reset();
 }
 
 const ContentState& ContentSession::state() const { return impl_->state; }
@@ -239,6 +246,7 @@ void ContentSession::load(std::unique_ptr<ContentSource> source, uint32_t first_
     impl_->state.progress = "Reading the content files";
     Impl* raw = impl_.get();   // the worker ends before impl_ does
     auto src = std::shared_ptr<ContentSource>(std::move(source));
+    impl_->game_texts = std::make_unique<cmap::GameTexts>(std::move(src->texts));
     impl_->reader->queue([raw, src, first_base] { raw->read_all(*src, first_base); }, false);
 }
 
@@ -264,21 +272,42 @@ void ContentSession::list(const ContentQuery& q) {
         true);
 }
 
+void ContentSession::texts(std::vector<uint32_t> ids) {
+    if (ids.empty() || !impl_->game_texts) return;
+    Impl* raw = impl_.get();
+    impl_->texter->queue(
+        [raw, ids = std::move(ids)] {
+            auto got = std::make_shared<ContentTexts>();
+            for (const uint32_t id : ids) {
+                if (raw->canceled) return;
+                got->emplace(id, raw->game_texts->read(id));
+            }
+            raw->post([got](Impl& i) {
+                if (i.state.texts && i.state.texts->size() < kTextsKept) got->insert(i.state.texts->begin(), i.state.texts->end());
+                i.state.texts = got;
+                ++i.state.text_serial;
+            });
+        },
+        true);
+}
+
 void ContentSession::cancel() {
     impl_->dead = true;
     impl_->canceled = true;
     if (impl_->reader) impl_->reader->stop();
     if (impl_->lister) impl_->lister->stop();
+    if (impl_->texter) impl_->texter->stop();
 }
 
-bool ContentSession::finished() const { return impl_->reader->ended() && impl_->lister->ended(); }
+bool ContentSession::finished() const { return impl_->reader->ended() && impl_->lister->ended() && impl_->texter->ended(); }
 
 void ContentSession::drain() {
     impl_->reader->drain();
     impl_->lister->drain();
+    impl_->texter->drain();
 }
 
-bool ContentSession::idle() const { return impl_->reader->idle() && impl_->lister->idle(); }
+bool ContentSession::idle() const { return impl_->reader->idle() && impl_->lister->idle() && impl_->texter->idle(); }
 
 // ---------------------------------------------------------------- source --
 
@@ -304,6 +333,7 @@ std::unique_ptr<ContentSource> content_dat_source(uint32_t base) {
     if (g_app->dat_loaded) {
         Gw2Dat& dat = g_app->data_gw2;
         src->path = dat.file_info.file_path;
+        src->texts = cmap::text_source_of(dat);
         std::vector<uint32_t> bases;
         if (g_app->index_loaded) bases = castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000);
         src->all_listed = !bases.empty();

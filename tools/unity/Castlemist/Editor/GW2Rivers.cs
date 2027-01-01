@@ -42,8 +42,8 @@ namespace Castlemist
     public static class GW2Rivers
     {
         public const string Prefix = "GW2 River ";
-        public const uint KeyKind = 3024587102u;         // river bag: 3 river, 2 shore strip, 0 Lowland Shore's (UNPROVEN names)
-        public const uint KeyReachWidth = 3491751234u;   // reach bag: full width, map units (UNPROVEN name, measured)
+        public const uint KeyKind = 3024587102u;         // river bag: 3 river, 2 shore strip, 0 Lowland Shore's (which textures the material takes, gw2-proofs-maps.md §5)
+        public const uint KeyReachWidth = 3491751234u;   // reach bag: full width, map units (as the game reads it)
         public const uint KeyMaterial = 1513445702u;     // river bag: strVal = the material's fileId (reported only)
         public const long RiverKind = 3;
         public const float SampleStep = 64f;     // map units between cross-sections and across (a look; 64 is also river key 2473653175 on Syntri)
@@ -94,6 +94,7 @@ namespace Castlemist
             GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) return "rivers: no GW2_" + m.MapFileId + " root";
             string res = Build(mapRoot, m, root);
+            MochieWater.Keep(mapRoot, m, root);
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
             return res;
         }

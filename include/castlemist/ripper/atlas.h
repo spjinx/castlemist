@@ -98,6 +98,8 @@ enum class BlitMode {
     Over,     // blend RGB by the texture's alpha, alpha = the larger of the two
               // (hair and scalp layers painted over the face, as the game
               // composites them; strands outside the face keep their coverage)
+    Colour,   // blend RGB by the texture's alpha, the atlas keeps its own (paint on skin in view: a mask changes
+              // colour, never alpha)
     Cutout,   // copy RGBA where the texture is solid, leave the rest (armor over the skin)
     Add,      // add RGB, alpha = the larger of the two (glow layers summing)
 };
@@ -135,6 +137,46 @@ const char* atlas_slot_name(size_t slot);
 /// fileData skinFlags / hideFlags bits (same layout: 9 face, 10 hair, 11 chest, 12 feet, 13 hands, 14 legs).
 constexpr uint32_t kSkinFlagFace = 0x200;
 constexpr uint32_t kHideFlagHair = 0x400;
+/// The bare chest; the feet, the hands and the legs follow.
+constexpr uint32_t kHideFlagChest = 0x800;
+/// The second mesh of the boots (the shaft) and of the gloves (the cuff), the ears, and the beard: a worn piece with
+/// one of these leaves that mesh out (read in the client's composite code).
+constexpr uint32_t kHideFlagBootShaft = 1u << 2;
+constexpr uint32_t kHideFlagGloveCuff = 1u << 5;
+constexpr uint32_t kHideFlagEars = 1u << 15;
+constexpr uint32_t kHideFlagBeard = 1u << 17;
+/// The bit that leaves out the second mesh of a piece of composite type @p type; 0 for a type without one.
+constexpr uint32_t overlap_hide_flag(uint8_t type) {
+    return type == 8 ? kHideFlagBootShaft : type == 10 ? kHideFlagGloveCuff : 0u;
+}
+
+/// The bit that leaves out a whole piece of composite type @p type; 0 for a type that is not worn.
+constexpr uint32_t own_hide_flag(uint8_t type) {
+    switch (type) {
+        case 9: return 1u << 0;    // coat
+        case 12: return 1u << 1;   // leggings
+        case 8: return 1u << 3;    // boots
+        case 10: return 1u << 4;   // gloves
+        case 11: return 1u << 6;   // helm
+        case 13: return 1u << 7;   // headgear that leaves the hair
+        case 14: return 1u << 8;   // shoulders
+        default: return 0;
+    }
+}
+
+/// What a worn piece says about the rest: its composite type and its hideFlags.
+struct WornFlags {
+    uint8_t type = 0;
+    uint32_t hide_flags = 0;
+};
+
+/// Which of @p worn hide something, in the game's order (coat, leggings, boots, gloves, helm, shoulders, other
+/// headgear): a piece an earlier one hides adds nothing. Places in @p worn.
+/// docs/research/gw2-engine-body-and-gear.md section 3.
+std::vector<size_t> hiding_order(const std::vector<WornFlags>& worn);
+
+/// The hideFlags of all of @p worn joined that way: a bare hand is drawn unless kHideFlagChest << 2 is in it.
+uint32_t joined_hide_flags(const std::vector<WornFlags>& worn);
 
 /// The rects of slot `slot`: rect_index holds each slot's first rect, then the rect count. Empty when out of range.
 std::vector<composite::BlitRect> slot_rects(const composite::BlitRectSet& set, size_t slot);
@@ -149,8 +191,7 @@ std::vector<size_t> armor_slots(uint8_t type, bool has_overlap = true);
 
 /// The slot a hideFlags / skinFlags bit names: bits 0..10 are slots 0..10, 11..14 the chest / feet / hands /
 /// legs skin (slots 12..15), 16 the ears/beard slot (11).
-/// Bit 17 hides beard geometry without naming an atlas slot. Bit 15 (set on 36-77% of helms in every race, e.g.
-/// 154 of 424 CharrFemale and 412 of 535 SylvariFemale) names no slot either; its meaning is not decoded.
+/// Bit 17 hides the beard's mesh and bit 15 the ears' (2,999 of 4,941 helms), without naming an atlas slot.
 /// kNoSlot for any other bit.
 size_t flag_slot(int bit);
 

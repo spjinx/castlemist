@@ -50,6 +50,7 @@ bool LookStore::load(const fs::path& file, std::string* error) {
         look.glow_color = l.value("glow_color", 0u);
         look.glow_intensity = l.value("glow_intensity", 1.0f);
         look.physique = l.value("physique", -1);
+        look.skin_style = l.value("skin_style", -1);
         if (l.contains("sliders") && l["sliders"].is_object())
             for (const auto& [k, v] : l["sliders"].items())
                 if (v.is_number()) look.sliders[k] = v.get<float>();
@@ -75,6 +76,7 @@ bool LookStore::save(const fs::path& file, std::string* error) const {
                        {"glow_color", l.glow_color},
                        {"glow_intensity", l.glow_intensity},
                        {"physique", l.physique},
+                       {"skin_style", l.skin_style},
                        {"sliders", l.sliders}};
     // The shared atomic writer (core/write_atomic.h, T09b-F05): a failed save leaves the previous
     // file whole instead of truncated.

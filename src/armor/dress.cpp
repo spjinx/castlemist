@@ -52,7 +52,7 @@ std::vector<ManifestDye> own_dyes(const DressSource& source, const CharacterMani
     if (skin.facts.type == SkinFacts::kBack) return source.assets ? source.assets->back_dyes(id) : out;
     const composite::CompositeFileData* fd = skin.facts.type == SkinFacts::kArmor ? race_piece(source, m, skin.token) : nullptr;
     for (int c = 0; fd && source.dye && c < 4; ++c) {
-        if (!fd->mask_dye[static_cast<size_t>(c)]) continue;
+        if (!fd->offers_dye(static_cast<size_t>(c))) continue;
         const int material = static_cast<int>((fd->dye_flags >> (2 * c)) & 3u);
         const uint32_t color = skin.default_dyes[static_cast<size_t>(c)];
         std::optional<ManifestDye> d = source.dye(color ? color : ripper::kDyeRemover, c, material);
@@ -297,6 +297,10 @@ Dressed dress(const CharacterManifest& worn, const DressLook& look, const DressS
         m.look_slots.push_back(kInfusionSlot);
         out.under.infusion = m.infusion;
         out.under.infusion_name = m.infusion_name;
+    }
+    if (look.emblem) {
+        out.under.emblem = m.emblem = *look.emblem;
+        m.look_slots.push_back(kEmblemSlot);
     }
     std::sort(out.notes.begin(), out.notes.end());
     out.notes.erase(std::unique(out.notes.begin(), out.notes.end()), out.notes.end());

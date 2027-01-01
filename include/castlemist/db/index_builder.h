@@ -84,11 +84,41 @@ uint32_t tag = 0;  ///< 0: AFNT glyph page; 1 + language: txtm string table; 33:
     bool operator==(const ClueLink& o) const { return file_id == o.file_id && tag == o.tag; }
 };
 
-/// One non-null material filename in permutation zero, the one the model viewer loads.
+/// One material of permutation zero, the one the model viewer loads, that names a shader.
 struct ModelMaterialClue {
     uint32_t slot = 0;
-    uint32_t material_file_id = 0;
-    uint32_t texture_count = 0;
+    uint32_t material_file_id = 0;   ///< the shader (AMAT) it names; the column keeps its first name
+    uint32_t texture_count = 0;      ///< its texture slots, the empty ones too
+    /// The same number for the same shader, textures and settings (castlemist::extract::
+    /// ModelMaterial::look()). 0: no row in model_looks and materials.
+    uint64_t look = 0;
+    uint32_t file_count = 0;         ///< its slots that name a texture file
+    int32_t setting_count = -1;      ///< -1: its settings could not be read
+    uint32_t main_texture = 0;
+    std::vector<uint8_t> data;       ///< its textures and settings (castlemist::extract::pack_material())
+};
+
+/// @brief What a model is, in numbers (model_facts), for the list's filters (fact_filter.h).
+///
+/// kUnread: the file has it, but it could not be read; that is not 0. The numbers of the
+/// meshes are those of what the model view draws: full detail, without far copies.
+struct ModelFactsClue {
+    static constexpr int64_t kUnread = -1;
+    int64_t meshes = kUnread;      ///< its parts; 0: a file without a mesh, whose next five say nothing
+    int64_t triangles = kUnread;
+    int64_t vertices = kUnread;    ///< the ones its triangles use, once for each part
+    float size[3] = {-1, -1, -1};  ///< along x, y and z, in game units (inches), as it stands in the file
+    int64_t glow = kUnread;        ///< parts whose material names a glow picture
+    int64_t shapes = kUnread;      ///< blend shapes (morph targets)
+    int64_t materials = kUnread;
+    int64_t clips = kUnread;       ///< in this file, without the rest pose
+    int64_t imports = kUnread;     ///< files it takes more clips from
+    int64_t particles = kUnread;   ///< particle clouds
+    int64_t lights = kUnread;
+    int64_t streaks = kUnread;
+    int64_t lightning = kUnread;
+    int64_t bones = kUnread;       ///< of its own skeleton; 0 beside a rig link: the rig has them
+    bool operator==(const ModelFactsClue&) const = default;
 };
 
 /// @brief One entry's rows in the clue tables.
@@ -123,6 +153,8 @@ struct EntryClues {
     /// MODL: the fingerprint similar models are found by (model_shapes;
     /// castlemist::extract::pack_model_print()). Empty: no row.
     std::vector<uint8_t> shape;
+    /// MODL: its row in model_facts. None: nothing of it could be read.
+    std::optional<ModelFactsClue> model;
 };
 
 /// @brief Reads the clue rows of one decompressed packfile.
@@ -132,12 +164,18 @@ struct EntryClues {
 ///     (is_clue_entry()) the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
 ///     its bytes had then, and the reader revision and template digest that read them;
 ///   - model_materials(base_id, slot, material_file_id, texture_count): one row per named slot;
+///   - model_looks(base_id, slot, look): which different material each of those slots holds,
+///     and materials(look, shader_file_id, texture_count, setting_count, main_texture, data):
+///     each different material once, whatever number of models wear it; both from clue
+///     revision 9;
 ///   - model_textures(base_id, texture_file_id): the textures each model's materials use;
 ///   - map_models(base_id, model_file_id, placements): the models each map places;
 ///   - manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path):
 ///     the paths and collision links from each manifest;
 ///   - model_shapes(base_id, shape): the fingerprint of each model with meshes
 ///     (EntryClues::shape), from clue revision 8;
+///   - model_facts(base_id, meshes, triangles, ...): what each model is, in numbers
+///     (ModelFactsClue; NULL: could not be read), from clue revision 10;
 ///   - entry_facts(base_id, kind, width, height): what the browser's category tree files
 ///     an entry by (EntryClues::kind), for the entries is_clue_entry() names;
 ///   - entry_links(base_id, file_id, tag): the files an entry lists (EntryClues::links):
@@ -153,6 +191,15 @@ using ClueReader = std::function<void(const std::string& type, const std::string
                                       const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
                                       EntryClues& out)>;
 
+/// @brief A kind of clue entry whose clues are the same since an older reader revision, so an
+/// update keeps its rows and reads only what a newer reader reads differently
+/// (BuildOptions::clue_kinds). One of the two names the kind: a packfile's container, or the type.
+struct ClueKind {
+    std::string container, type;
+    int since = 0;              ///< the reader has answered the same from this revision on
+    bool uses_template = true;  ///< false: the struct template has no part in it either
+};
+
 /// The packfile containers whose entries get clue rows: MODL, mapc, cmaC, and (from clue
 /// revision 4) ASND and AFNT.
 bool is_clue_container(const std::string& container);
@@ -163,6 +210,7 @@ bool is_clue_entry(const std::string& type, const std::string& container);
 /// Per-entry caps on clue rows: an entry over one gets ClueRead::Failed and no rows.
 /// (castlemist::extract::index_clue_limits() stops the read as soon as one is passed.)
 inline constexpr size_t kMaxClueMaterials = 4096;
+inline constexpr size_t kMaxClueMaterialBytes = 4u << 20;   ///< ModelMaterialClue::data, together
 inline constexpr size_t kMaxClueTextures = 4096;
 inline constexpr size_t kMaxCluePlacements = 65536;
 inline constexpr size_t kMaxClueManifestModels = 32768;
@@ -211,6 +259,14 @@ struct BuildOptions {
     /// clue row's provenance. Change it whenever the reader can answer differently for
     /// the same bytes and template.
     std::string clue_revision;
+    /// The kinds whose rows of an older revision are kept (castlemist::extract::index_clue_kinds()).
+    /// A row is kept only while its entry's bytes are the same and, for a kind that uses the
+    /// template, the template too. Empty: every row of another revision is read again.
+    std::vector<ClueKind> clue_kinds;
+    /// Called once on the calling thread when the new index is complete and checked, right
+    /// before it takes db_path's place: a program that has that index open closes it here, so
+    /// it can answer from the old one until then. It must return soon after a cancel.
+    std::function<void()> release_destination;
     const BuildTestHooks* hooks = nullptr;
     /// Destination identity captured when the user chose the output. Empty string
     /// expects a missing destination; nullopt allows the normal replacement policy.
@@ -220,6 +276,7 @@ struct BuildOptions {
 /// @brief What a build is doing (BuildProgress::phase), in order.
 enum class BuildPhase : uint8_t {
     LoadingMft,  ///< Loading the archive's MFT; no totals yet.
+    Preparing,   ///< Copying the rows of the old index and finding what must be read again.
     Reading,     ///< Reading entries: processed + skipped of total.
     /// Every row is written: rebuilding the file-id mapping and verifying every row
     /// against the archive (step of steps). Tens of seconds on a retail archive.
@@ -238,6 +295,9 @@ struct BuildProgress {
     bool publishing = false;   ///< True once every row is written: reconciling and publishing.
     BuildPhase phase = BuildPhase::Reading;
     size_t step = 0, steps = 0;  ///< Checking: rows and file ids checked, of steps.
+    /// Reading: how much of the work is done. Unlike the counts it leaves out the entries that
+    /// need no reading and weighs the others by their size, so the time left follows from it.
+    uint64_t work = 0, work_total = 0;
 };
 
 /// @brief How a build ended.
@@ -270,6 +330,11 @@ struct BuildResult {
 /// Where the resumable working generation of @p db_path lives: "<db_path>.working".
 /// Same directory, so publishing it is a single rename on the same volume.
 std::string working_index_path(const std::string& db_path);
+
+/// The bytes a build may need free on db_path's drive: the new index stands beside the old
+/// one until it is complete, and SQLite's log beside the new one. What a stopped build left
+/// there counts as room already taken. 0 when there is no index yet to judge by.
+uint64_t index_update_bytes(const std::string& db_path);
 
 /// Captures the current destination's file identity for a later build or retry.
 /// An empty string means the path is absent. An error returns nullopt and sets @p error.
@@ -329,6 +394,10 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 ///
 /// A crash at any step leaves either the old complete index or the new one at db_path,
 /// never a mixture; the next run resumes or publishes the working index.
+///
+/// Tables in db_path that are none of the builder's are copied into the new index as they are,
+/// with their indexes, right before it is completed; a table that cannot be copied fails the
+/// build. Files beside db_path (the history, the texture and particle caches) are not touched.
 ///
 /// @param on_progress Called periodically from the writer thread while entries are read,
 ///                    then from the calling thread for each later phase (BuildPhase), never

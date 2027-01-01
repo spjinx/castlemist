@@ -17,6 +17,9 @@
 #include <memory>
 #include <string>
 
+#include "castlemist/ui/character_view.h"
+#include "castlemist/ui/frame_pacer.h"
+
 namespace castlemist::gw2bgfxview {
 struct View;
 }
@@ -42,22 +45,31 @@ public:
     void changed();
     /// While held, the picture stays as it is, whatever the view goes through. Letting go draws it.
     void hold(bool on);
-    /// The whole character, turned a little.
+    /// The whole character: from the race's place, or turned a little with the free camera.
     void reset_view();
+    /// The game's camera before a character: while it is on it says where the camera is, and the
+    /// mouse goes to it. Call camera_changed() after its camera was picked.
+    void set_character_view(std::shared_ptr<CharacterView> view) { character_ = std::move(view); }
+    void camera_changed();
 
     /// As ModelSurface::save_frame.
     bool save_frame(const std::string& bmp_path, RECT& screen_rect);
     unsigned long long frames() const { return frames_; }
+    std::function<bool(WPARAM key)> on_key;   ///< a key pressed over this view; true: taken
 
 private:
     Game11Surface() = default;
     static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT handle(UINT msg, WPARAM wparam, LPARAM lparam);
     void sync_timer();
+    bool game_camera() const { return character_ && character_->on(); }
+    void place_camera();
 
     HWND hwnd_ = nullptr;
     gw2bgfxview::View* view_ = nullptr;
-    bool dragging_ = false, ticking_ = false, held_ = false;
+    std::shared_ptr<CharacterView> character_;
+    bool dragging_ = false, held_ = false;
+    FrameTicker ticker_{[this] { InvalidateRect(hwnd_, nullptr, FALSE); }};   ///< on only while something moves by itself
     POINT drag_last_{};
     unsigned long long frames_ = 0;
 };

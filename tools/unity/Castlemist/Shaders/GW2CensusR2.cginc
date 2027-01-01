@@ -120,9 +120,9 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
     float ndv = dot(Nw, Vw);
     float3 Pw = float3(i.worldPos.x, i.worldPos.z, -i.worldPos.y) / us;            // GW2 world (x, y, z down), GW2 units
     float3 NwG = float3(Nw.x, Nw.z, -Nw.y);
-    // tangent-space view (x along the tangent, y the bitangent; GW2's viewTS: UNPROVEN signs, as GW2Core mode 7)
+    // tangent-space view, as GW2Core's Vts: y runs down the texture
     float3 Tt = normalize(i.worldTangent.xyz + 1e-6), Bt = cross(Nw, Tt) * (i.worldTangent.w < 0 ? -1 : 1);
-    float2 vTS = float2(dot(Vw, Tt), dot(Vw, Bt));
+    float2 vTS = float2(dot(Vw, Tt), -dot(Vw, Bt));
 
     // nesting group: the exact union of the branches inside (keeps fxc under its flow-control depth; see the note above fragBaseInner, GW2Core.cginc)
     if (_CxMode < 204.5)
@@ -191,7 +191,7 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
             if (rm > 0.5)
             {
                 float f = (rm > 1.5 && rm < 2.5) || rm > 3.5 ? saturate(ndv * (facing > 0 ? 1 : -1)) : abs(ndv);
-                R = CM_TEX_CLAMP(_FrRamp, f.xx);
+                R = CM_TEX_CLAMP(_FrRamp, CM_NN(f));
             }
             half sf = sceneD >= 0 && _CxD.y > 0 ? CM_Smooth01(saturate(dGap / _CxD.y)) : 1;
             if (CM_R2Bit(fl, 4096)) x *= CM_R2Win(distance(_WorldSpaceCameraPos, i.worldPos) / us, _R2B.z, _R2B.w);   // 1482469: x win(z; disfade)
@@ -206,7 +206,7 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
             half4 X = 0;
             if (xm > 0.5) X = CM_FIRE_TEX(_DetailMod, gX + P * _CxC.z);
             if (xm > 0.5 && xm < 1.5) C *= 2 * CM_VdG(X).rgb;                                  // 1: x 2 mod
-            else if (xm > 1.5 && xm < 2.5) C *= 2 * CM_TEX_CLAMP(_RampTex, abs(ndv).xx).rgb;   // 2: x 2 a second (colour) ramp (53720)
+            else if (xm > 1.5 && xm < 2.5) C *= 2 * CM_TEX_CLAMP(_RampTex, CM_NN(abs(ndv))).rgb;   // 2: x 2 a second (colour) ramp (53720)
             else if (xm > 2.5 && xm < 3.5)
             {
                 // 3: 55274's premultiplied screen layer: c = T.rgb T.a, s = X.rgb X.a, C = c + s - c s (the alpha leaves T.a out: flag 64)
@@ -273,7 +273,7 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
                 C = CM_R2Dye(C, half4(CM_FIRE_TEX(_DyeMask, gY).rg, 0, 0), _CxC.w);
             }
             if (_CxD.y > 0.5) C *= saturate(4 * CM_R2Lum(Tp.rgb));
-            half4 R = CM_TEX_CLAMP(_FrRamp, abs(ndv).xx);
+            half4 R = CM_TEX_CLAMP(_FrRamp, CM_NN(abs(ndv)));
             half k = _CxC.x * M.g;
             half sf = sceneD >= 0 && _CxC.y > 0 ? CM_Smooth01(saturate(dGap / _CxC.y)) : 1;
             float om = _CxC.z;
@@ -312,28 +312,28 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
         {
             // 203: B16-SUNSHEET (_VdSub 0: 2406928 / 2433118, straight + AlphaRef; 1: 2406929 / 2433117, premultiplied-like). The sun is the
             // main light's direction, read only (no light is added). hx = sat((|2 light sat(N.L)| - htstpmn) / (htstpmx - htstpmn));
-            // P = _FrPerturb(uv0); s1 / s2 = linstep of noise (_SwB) .r / .a at uv0 + t flotim.xy / .zw + P nsefla / nseflb over step.xy / .zw;
+            // P = _FrPerturb(uv2); s1 / s2 = linstep of noise (_SwB) .r / .a at uv2 + t flotim.xy / .zw + P nsefla / nseflb over step.xy / .zw;
             // k = smooth01(hx) + smooth01(s1); R = colour ramp _RampTex(k) rgba; C = R.rgb lerp(diffush, diffusl, k), dyed (sum, no sat;
-            // _DyeMask at uv1); Q = flow _FlowTex(uv0 flbsc + (0, t prefltm)).rg x 2 - 1; D = diffuse _MainTex((uv1.u + t difscrl, uv1.v) +
-            // Q preflow).r; M = _MaskTex(uv2 + Q mskflow); W = smooth01(s2) M D overlay(_DetailMod uv1) ramp6(_FrRamp |N.V|) diffade.
+            // _DyeMask at uv0); Q = flow _FlowTex(uv2 flbsc + (0, t prefltm)).rg x 2 - 1; D = diffuse _MainTex((uv0.u + t difscrl, uv0.v) +
+            // Q preflow).r; M = _MaskTex(uv1 + Q mskflow); W = smooth01(s2) M D overlay(_DetailMod uv0) ramp6(_FrRamp |N.V|) diffade.
             // mode 0: discard R.a < AlphaRef, out (W.rgb C, R.a) fogged rgb; mode 1 (scalars .r): out (C, R.a) W, all four fogged.
             // _CxA (light, htstpmn, htstpmx, diffade), _CxB step, _CxC flotim, _CxD (nsefla, nseflb, difscrl, 0), _CxE diffush, _CxF diffusl,
             // _CxG (flbsc, prefltm, preflow, mskflow)
             float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g2 = CM_R2G(i, 2);
             float3 L = normalize(_WorldSpaceLightPos0.xyz + 1e-6);
             half hx = saturate((abs(2 * _CxA.x * saturate(dot(Nw, L))) - _CxA.y) / max(_CxA.z - _CxA.y, 1e-4));
-            float2 P = CM_FIRE_TEX(_FrPerturb, g0).rg * 2 - 1;
-            half s1 = saturate((CM_FIRE_TEX(_SwB, g0 + t * _CxC.xy + P * _CxD.x).r - _CxB.x) / (max(_CxB.y, 0.001) - _CxB.x));
-            half s2 = saturate((CM_FIRE_TEX(_SwB, g0 + t * _CxC.zw + P * _CxD.y).a - _CxB.z) / (max(_CxB.w, 0.001) - _CxB.z));
+            float2 P = CM_FIRE_TEX(_FrPerturb, g2).rg * 2 - 1;
+            half s1 = saturate((CM_FIRE_TEX(_SwB, g2 + t * _CxC.xy + P * _CxD.x).r - _CxB.x) / (max(_CxB.y, 0.001) - _CxB.x));
+            half s2 = saturate((CM_FIRE_TEX(_SwB, g2 + t * _CxC.zw + P * _CxD.y).a - _CxB.z) / (max(_CxB.w, 0.001) - _CxB.z));
             half k = CM_Smooth01(hx) + CM_Smooth01(s1);
             half4 R = CM_TEX_CLAMP(_RampTex, float2(k, 1 - k));
             half3 C = R.rgb * lerp(_CxE.rgb, _CxF.rgb, k);
-            C = CM_R2Dye(C, CM_FIRE_TEX(_DyeMask, g1), 1);
-            float2 Q = CM_FIRE_TEX(_FlowTex, g0 * _CxG.x + float2(0, t * _CxG.y)).rg * 2 - 1;
-            half D = CM_FIRE_TEX(_MainTex, float2(g1.x + t * _CxD.z, g1.y) + Q * _CxG.z).r;
-            half4 M = CM_FIRE_TEX(_MaskTex, g2 + Q * _CxG.w);
-            half4 Ov = CM_FIRE_TEX(_DetailMod, g1);
-            half4 R6 = CM_TEX_CLAMP(_FrRamp, abs(ndv).xx);
+            C = CM_R2Dye(C, CM_FIRE_TEX(_DyeMask, g0), 1);
+            float2 Q = CM_FIRE_TEX(_FlowTex, g2 * _CxG.x + float2(0, t * _CxG.y)).rg * 2 - 1;
+            half D = CM_FIRE_TEX(_MainTex, float2(g0.x + t * _CxD.z, g0.y) + Q * _CxG.z).r;
+            half4 M = CM_FIRE_TEX(_MaskTex, g1 + Q * _CxG.w);
+            half4 Ov = CM_FIRE_TEX(_DetailMod, g0);
+            half4 R6 = CM_TEX_CLAMP(_FrRamp, CM_NN(abs(ndv)));
             if (_VdSub < 0.5)
             {
                 half3 W = CM_Smooth01(s2) * M.rgb * D * Ov.rgb * R6.rgb * _CxA.w;
@@ -360,7 +360,7 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
             half3 c = T.rgb * _CxC.rgb;
             if (_CxB.z > 0.5) c = CM_R2Dye(c, CM_FIRE_TEX(_DyeMask, g0), 1);
             half sf = sceneD >= 0 && _CxB.y > 0 ? CM_Smooth01(saturate(dGap / _CxB.y)) : 1;
-            half a = T.a * CM_TEX_CLAMP(_FrRamp, abs(ndv).xx).r * _CxB.x * sf;
+            half a = T.a * CM_TEX_CLAMP(_FrRamp, CM_NN(abs(ndv))).r * _CxB.x * sf;
             return CM_R2Out(i, c * a, a, false, fogColor);
         }
     }
@@ -369,24 +369,24 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
     {
         if (_CxMode < 205.5)
         {
-            // 205: B16-NOISEDYE (2508306 / 2508307; straight + AlphaRef, fog to colour; the blend UNPROVEN). Transcribed from batch_16.md:
+            // 205: B16-NOISEDYE (2508306 / 2508307; straight + AlphaRef, fog to colour; stored blend SrcAlpha / InvSrcAlpha). Transcribed from batch_16.md:
             // t0 base _MainTex, t1 glow layer _DetailMod, t2 perturb A _PerturbTex, t3 perturb B _FrPerturb, t4 mask _MaskTex, t5 emissive
-            // _EmissionMap, t6 dye mask _DyeMask (uv1), t7 noise _DissolveTex. UVs: uv0, uv1, the two mask UVs uv2 / uv3 (UNPROVEN sets).
+            // _EmissionMap, t6 dye mask _DyeMask, t7 noise _DissolveTex. UVs: the layers and the dye uv0, the mask's two reads uv2 (.ba) and uv1 (.rg), perturbs and noise uv3.
             // _CxA nsscrsc, _CxB (noisest.xy, stepodi.xy), _CxC scrptrd, _CxD (ptrbsca, distscl, maskscl.x, maskscl.y), _CxE perturb,
             // _CxF pertglo, _CxG scrmsk, _CxH (nsestpo.xyz, ripanim); _R2A (difbmul, mskbglo, mskaglo, mincol), _R2B (maskov.xy, glofade, diffade),
             // _R2C difcol (gamma), _R2D modtwox (gamma)
             float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g2 = CM_R2G(i, 2), g3 = CM_R2G(i, 3);
-            float2 nUV = frac(t * _CxA.xy) + _CxA.z * g0;
+            float2 nUV = frac(t * _CxA.xy) + _CxA.z * g3;
             float4 sc = frac(-t * _CxC);
-            float2 PA = CM_FIRE_TEX(_PerturbTex, _CxD.x * g0 + sc.xy).rg * 2 - 1;
-            float2 PB = CM_FIRE_TEX(_FrPerturb, _CxD.y * g0 + sc.zw).rg * 2 - 1;
+            float2 PA = CM_FIRE_TEX(_PerturbTex, _CxD.x * g3 + sc.xy).rg * 2 - 1;
+            float2 PB = CM_FIRE_TEX(_FrPerturb, _CxD.y * g3 + sc.zw).rg * 2 - 1;
             half N = CM_FIRE_TEX(_DissolveTex, nUV + PA * _CxE.x).r;
             half ns = CM_Smooth01(saturate((N - _CxB.x) / max(_CxB.y - _CxB.x, 1e-4)));
             half nx = max(ns, _CxH.x), ny = max(ns, _CxH.y), nz = max(ns, _CxH.z);
             float2 uvMA = g2 * _CxD.w + frac(t * _CxG.zw) + PA * _CxE.x + PB * _CxE.y;
-            float2 uvMB = g3 * _CxD.z + frac(t * _CxG.xy) + PA * _CxE.z + PB * _CxE.w - 0.5 * (_CxE.z + _CxE.w);
+            float2 uvMB = g1 * _CxD.z + frac(t * _CxG.xy) + PA * _CxE.z + PB * _CxE.w - 0.5 * (_CxE.z + _CxE.w);
             half2 MA = CM_FIRE_TEX(_MaskTex, uvMA).ba, MB = CM_FIRE_TEX(_MaskTex, uvMB).rg;
-            float2 uvB = g1 + PB * _CxF.w + PA * _CxF.z, uvG = g1 + PB * _CxF.y + PA * _CxF.x;
+            float2 uvB = g0 + PB * _CxF.w + PA * _CxF.z, uvG = g0 + PB * _CxF.y + PA * _CxF.x;
             half4 B = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(uvB.x, 1 - uvB.y)));
             half4 G = CM_VdG(CM_FIRE_TEX(_DetailMod, uvB));
             half3 E = CM_VdG(CM_FIRE_TEX(_EmissionMap, uvG)).rgb;
@@ -402,23 +402,22 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
             half3 C1 = lerp(C0, _R2A.y * ny * MA.x * _R2C.rgb, ny * MA.y);
             half3 C2 = lerp(C1, _R2A.z * nz * MB.x * _R2C.rgb, MB.y * nz * nz);
             half3 C3 = min(2 * C2 * _R2D.rgb, _R2A.w) + E * _R2B.z;
-            half3 D = CM_R2Dye(C3, CM_FIRE_TEX(_DyeMask, g1), 1);
+            half3 D = CM_R2Dye(C3, CM_FIRE_TEX(_DyeMask, g0), 1);
             return CM_R2Out(i, D * S, w * S, true, fogColor);
         }
         if (_CxMode < 206.5)
         {
-            // 206: B19-cutglow (3805123; opaque, unlit). P = _PerturbTex(uv1).rg x 2 - 1; M = _MaskTex(uv0'); G = glow _DetailMod(uv1' + P M.a
-            // gloptrb).rgb; C = cutout _SwB(uv0' + P M.g cutptrb), discard C.r cutout < 0.5; Q = (_FrPerturb(uv1).rg x 2 - 1) M.r; D = _MainTex(
+            // 206: B19-cutglow (3805123; opaque, unlit). P = _PerturbTex(uv2).rg x 2 - 1; M = _MaskTex(uv1); G = glow _DetailMod(uv3 + P M.a
+            // gloptrb).rgb; C = cutout _SwB(uv1 + P M.g cutptrb), discard C.r cutout < 0.5; Q = (_FrPerturb(uv2).rg x 2 - 1) M.r; D = _MainTex(
             // uv0 + Q prxptrb - viewTS pardist).rgb; e = step(C.g + sat(1 - edgeoff); stepmin, stepmax); rgb = D + G + 2 e edgecol M.b, fog.
-            // uv0' / uv1' are the second TexTransforms of UV0 / UV1: read as uv2 / uv3 here (UNPROVEN).
             // _CxA (prxptrb, pardist, gloptrb, cutptrb), _CxB (cutout, stepmin, stepmax, edgeoff), _CxC edgecol (gamma)
-            float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g0b = CM_R2G(i, 2), g1b = CM_R2G(i, 3);
-            float2 P = CM_FIRE_TEX(_PerturbTex, g1).rg * 2 - 1;
-            half4 M = CM_FIRE_TEX(_MaskTex, g0b);
-            half3 G = CM_VdG(CM_FIRE_TEX(_DetailMod, g1b + P * M.a * _CxA.z)).rgb;
-            half4 Cc = CM_FIRE_TEX(_SwB, g0b + P * M.g * _CxA.w);
+            float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g2 = CM_R2G(i, 2), g3 = CM_R2G(i, 3);
+            float2 P = CM_FIRE_TEX(_PerturbTex, g2).rg * 2 - 1;
+            half4 M = CM_FIRE_TEX(_MaskTex, g1);
+            half3 G = CM_VdG(CM_FIRE_TEX(_DetailMod, g3 + P * M.a * _CxA.z)).rgb;
+            half4 Cc = CM_FIRE_TEX(_SwB, g1 + P * M.g * _CxA.w);
             clip(Cc.r * _CxB.x - 0.5);
-            float2 Q = (CM_FIRE_TEX(_FrPerturb, g1).rg * 2 - 1) * M.r;
+            float2 Q = (CM_FIRE_TEX(_FrPerturb, g2).rg * 2 - 1) * M.r;
             float2 ud = g0 + Q * _CxA.x - vTS * _CxA.y;
             half3 D = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(ud.x, 1 - ud.y))).rgb;
             half e = CM_R2Win(Cc.g + saturate(1 - _CxB.w), _CxB.y, _CxB.z);
@@ -426,30 +425,30 @@ half4 CM_CensusR2(v2f i, fixed facing, fixed4 fogColor, float sceneD)
         }
         if (_CxMode < 207.5)
         {
-            // 207: B19-parascreen (3711325; opaque, unlit). r = (1 - sat(N.V))^max(rimpow, 1); P = _PerturbTex(uv0').rg x 2 - 1; A / B =
-            // _MainTex / _DetailMod at uv1 + P difptrb / decptrb - viewTS pardist; c = 2 lerp(A, B, blend _MaskTex(uv1').r) mod(_SwB uv0).rgb;
-            // rgb = c + rimc r (1 - c) (the normal map t4 is not read: the geometric normal stands in). uv0' / uv1' as uv2 / uv3 (UNPROVEN).
+            // 207: B19-parascreen (3711325; opaque, unlit). r = (1 - sat(N.V))^max(rimpow, 1); P = _PerturbTex(uv1).rg x 2 - 1; A / B =
+            // _MainTex / _DetailMod at uv0 + P difptrb / decptrb - viewTS pardist; c = 2 lerp(A, B, blend _MaskTex(uv2).r) mod(_SwB uv3).rgb;
+            // rgb = c + rimc r (1 - c) (the normal map t4 is not read: the geometric normal stands in).
             // _CxA (difptrb, decptrb, pardist, rimpow), _CxB rimc (gamma)
-            float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g0b = CM_R2G(i, 2), g1b = CM_R2G(i, 3);
+            float2 g0 = CM_R2G(i, 0), g1 = CM_R2G(i, 1), g2 = CM_R2G(i, 2), g3 = CM_R2G(i, 3);
             half r = pow(max(1 - saturate(ndv), 1e-5), max(_CxA.w, 1));
-            float2 P = CM_FIRE_TEX(_PerturbTex, g0b).rg * 2 - 1;
-            float2 ua = g1 + P * _CxA.x - vTS * _CxA.z, ub = g1 + P * _CxA.y - vTS * _CxA.z;
+            float2 P = CM_FIRE_TEX(_PerturbTex, g1).rg * 2 - 1;
+            float2 ua = g0 + P * _CxA.x - vTS * _CxA.z, ub = g0 + P * _CxA.y - vTS * _CxA.z;
             half3 A = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(ua.x, 1 - ua.y))).rgb;
             half3 B = CM_VdG(CM_FIRE_TEX(_DetailMod, ub)).rgb;
-            half3 c = 2 * lerp(A, B, CM_FIRE_TEX(_MaskTex, g1b).r) * CM_VdG(CM_FIRE_TEX(_SwB, g0)).rgb;
+            half3 c = 2 * lerp(A, B, CM_FIRE_TEX(_MaskTex, g2).r) * CM_VdG(CM_FIRE_TEX(_SwB, g3)).rgb;
             return CM_R2Out(i, c + _CxB.rgb * r * (1 - c), 1, true, fogColor);
         }
         if (_CxMode < 208.5)
         {
-            // 208: B17 triedge (2149778; One / One, fog to black). col = tri(_MainTex, P, texscal, uv0 + t scroll) txcolor; pp = uv0 +
+            // 208: B17 triedge (2149778; One / One, fog to black). col = _MainTex(P.x texscal, -P.y texscal) + uv0 + t scroll) txcolor; pp = uv0 +
             // (_PerturbTex(uv0 pscale + t pscroll).rg x 2 - 1) 0.104124; N = normal(_BumpMap pp) in the tangent frame; e = step((1 - sat(V.N))
             // ^fresnel; edgemin, edgemax); rgb = 2 col + 2 e egcolor; s = max(N_geo . H, 1e-4)^specpow 0.5, H = normalize(V + sun direction (main
-            // light, read only)); out ((rgb diffade + 4 speccol sunColor s), diffade). P: GW2 world position (UNPROVEN: world vs model)
+            // light, read only)); out ((rgb diffade + 4 speccol sunColor s), diffade). P: the object position (GW2 weighs its three planes by the tangent-frame normal, always (0, 0, 1))
             // _CxA (scrollu, scrollv, pscrolu, pscrolv), _CxB (texscal, pscale, fresnel, specpow), _CxC (edgemin, edgemax, diffade),
             // _CxD txcolor, _CxE egcolor, _CxF speccol (all gamma)
             float2 g0 = CM_R2G(i, 0);
-            float3 w = CM_R2TriW(NwG);
-            half3 col = CM_VdG(CM_R2TRI(_MainTex, Pw, _CxB.x, g0 + t * _CxA.xy, w)).rgb * _CxD.rgb;
+            float3 Po = CM_ObjG(i);
+            half3 col = CM_VdG(CM_FIRE_TEX(_MainTex, float2(Po.x, -Po.y) * _CxB.x + g0 + t * _CxA.xy)).rgb * _CxD.rgb;
             float2 pp = g0 + (CM_FIRE_TEX(_PerturbTex, g0 * _CxB.y + t * _CxA.zw).rg * 2 - 1) * 0.104124;
             float3 nt = UnpackNormal(CM_FIRE_TEX(_BumpMap, pp));
             float3 N = normalize(nt.x * Tt + nt.y * Bt + nt.z * Nw);

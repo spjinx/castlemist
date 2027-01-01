@@ -18,14 +18,33 @@
 
 #include "shell_tools.h"
 
+#include "piece_window.h"
 #include "shell_app.h"
+#include "shell_map_compare.h"
+#include "shell_map_flight.h"
+#include "shell_map_markers.h"
 #include "shell_map_props.h"
+#include "shell_map_states.h"
+#include "shell_map_tools.h"
 #include "shell_win32.h"
+#include "shown_text.h"
+#include "wiki_hook.h"
+#include "tool_windows.h"
 
 #include "map_window_ui.h"  // generated from ui/map_window_ui.slint
 
+#include "castlemist/core/env.h"
+#include "castlemist/ui/shell_map_flight.h"
+#include "castlemist/ui/shell_map_live.h"
+#include "castlemist/ui/shell_map_markers.h"
+#include "castlemist/ui/frame_pacer.h"
+#include "castlemist/ui/theme.h"
 #include "castlemist/ui/shell_map_names.h"
+#include "castlemist/ui/shell_map_states.h"
+#include "castlemist/ui/shell_map_paths.h"
+#include "castlemist/ui/shell_map_tools.h"
 #include "castlemist/ui/shell_map_window.h"
+#include "shell_swap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,13 +60,20 @@ namespace mui = castlemist_map_ui;
 using std::chrono::milliseconds;
 using MC = cm::MapControl;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 slint::SharedString ss(const std::wstring& s) { return ss(to_utf8(s)); }
+
+void read_map_pictures_again();
 
 struct MapTool {
     App& app;
     slint::ComponentHandle<mui::MapWindow> win = mui::MapWindow::create();
+    WikiHook<mui::Wiki> wiki;
     MapPropsList props{win};     ///< the prop list beside the view
+    MapMarkerList markers{win};  ///< the markers' switches and their list, in the same place
+    MapStatesList on_map{win};   ///< what is on the map: a normal day, a festival; in the same place
+    MapComparePanel compare{win};   ///< screenshots of the game beside the view, and their list there too
+    MapToolsPanel tools{win};    ///< the ground by kind, the measuring tape, the search for a place; there too
     slint::ComponentHandle<mui::MapPrompt> prompt = mui::MapPrompt::create();
     std::shared_ptr<slint::VectorModel<mui::MapItem>> controls = std::make_shared<slint::VectorModel<mui::MapItem>>();
     std::shared_ptr<slint::VectorModel<slint::SharedString>> warnings = std::make_shared<slint::VectorModel<slint::SharedString>>();
@@ -88,14 +114,23 @@ struct MapTool {
                  ids.get_water() == static_cast<int>(MC::Water) && ids.get_foliage() == static_cast<int>(MC::Foliage) &&
                  ids.get_foliage_colliders() == static_cast<int>(MC::FoliageColliders) &&
                  ids.get_foliage_all() == static_cast<int>(MC::FoliageAll) && ids.get_effects() == static_cast<int>(MC::Effects) &&
-                 ids.get_sounds() == static_cast<int>(MC::Sounds) &&
+                 ids.get_sounds() == static_cast<int>(MC::Sounds) && ids.get_echo() == static_cast<int>(MC::Echo) &&
                  ids.get_warnings() == static_cast<int>(MC::Warnings) &&
                  ids.get_warnings_text() == static_cast<int>(MC::WarningsText) && ids.get_status() == static_cast<int>(MC::Status) &&
                  ids.get_help() == static_cast<int>(MC::Help) && ids.get_homestead() == static_cast<int>(MC::Homestead) &&
                  ids.get_homestead_open() == static_cast<int>(MC::HomesteadOpen) &&
                  ids.get_homestead_frame() == static_cast<int>(MC::HomesteadFrame) &&
                  ids.get_homestead_off() == static_cast<int>(MC::HomesteadOff) &&
-                 ids.get_homestead_text() == static_cast<int>(MC::HomesteadText);
+                 ids.get_homestead_text() == static_cast<int>(MC::HomesteadText) && ids.get_markers() == static_cast<int>(MC::Markers) &&
+                 ids.get_filter() == static_cast<int>(MC::Filter) &&
+                 ids.get_event_weather() == static_cast<int>(MC::EventWeather) &&
+                 ids.get_shadows() == static_cast<int>(MC::Shadows) &&
+                 ids.get_follow() == static_cast<int>(MC::Follow) &&
+                 ids.get_game_view() == static_cast<int>(MC::GameView) &&
+                 ids.get_travel() == static_cast<int>(MC::Travel) &&
+                 ids.get_wind() == static_cast<int>(MC::Wind) &&
+                 ids.get_walls() == static_cast<int>(MC::Walls) &&
+                 ids.get_picture() == static_cast<int>(MC::Picture) && ids.get_who() == static_cast<int>(MC::Who);
         for (int i = 0; i < cm::kMapControlCount; ++i) {
             mui::MapItem it{};
             it.label = cm::map_control_label(static_cast<MC>(i));
@@ -109,9 +144,30 @@ struct MapTool {
             cm::map_control_click(static_cast<MC>(id));
             refresh();
             // The keys (WASD, Tab, F) belong to the view again, not to the button.
-            cm::map_focus_view();
+            if (!compare.covers_view()) cm::map_focus_view();
         });
-        props.wire([this] { return hwnd; });
+        win->on_sky_menu([this](float x, float y) { sky_menu(x, y); });
+        win->on_show_on_world_map([] { slint::invoke_from_event_loop([] { open_world_map_window(true); }); });
+        win->on_export_piece([this] { slint::invoke_from_event_loop([this] { open_piece_window(hwnd, cm::map_file_id()); }); });
+        win->on_travel_menu([this](float x, float y) { travel_menu(x, y); });
+        win->on_who_menu([this](float x, float y) { who_menu(x, y); });
+        win->on_live_picked([this](int how) {
+            cm::map_live_pick(how);
+            refresh();
+            if (!compare.covers_view()) cm::map_focus_view();
+        });
+        win->on_live_open_map([] { cm::map_live_open(); });
+        props.wire([this] { return hwnd; }, [this] { markers.show(false), on_map.show(false), compare.show(false), tools.show(false); });
+        wiki.join(win->global<mui::Wiki>());
+        markers.on_chosen([this](const cm::MapMarkerChoice& c) { show_wiki(c); });
+        wire_map_flight(win);
+        markers.wire([this] { return hwnd; }, [this] { props.show(false), on_map.show(false), compare.show(false), tools.show(false); });
+        on_map.wire([this] { return hwnd; }, [this] { props.show(false), markers.show(false), compare.show(false), tools.show(false); });
+        compare.wire([this] { return hwnd; }, [this] { props.show(false), markers.show(false), on_map.show(false), tools.show(false); });
+        tools.wire([this] { return hwnd; }, [this] { props.show(false), markers.show(false), on_map.show(false), compare.show(false); });
+        win->global<mui::Theme>().on_rescaled([] {
+            slint::invoke_from_event_loop([] { read_map_pictures_again(); });
+        });
         win->window().on_close_requested([this] {
             close_view();
             return slint::CloseRequestResponse::HideWindow;
@@ -146,6 +202,49 @@ struct MapTool {
         });
     }
 
+    /// The sky's other switches, under its button. A native menu: Slint cannot draw over the view.
+    void sky_menu(float x, float y) {
+        if (!hwnd || !cm::map_is_open()) return;
+        const MC which[] = {MC::SkyApprox, MC::EventWeather};
+        std::vector<MenuSwitch> items;
+        for (MC c : which) {
+            const cm::MapControlState s = cm::map_control_state(c);
+            std::string text = cm::map_control_label(c);
+            if (c == MC::EventWeather && !s.enabled) text += s.tip.empty() ? " (still loading)" : " (this map has none)";
+            items.push_back({text, s.checked && s.enabled, s.enabled});
+        }
+        const int pick = pick_from_menu(hwnd, items, tool_to_screen(hwnd, win->window().scale_factor(), x, y));
+        // The menu ran its own message loop: the window or its view may be gone.
+        if (pick >= 0 && !app.quitting && cm::map_is_open()) cm::map_control_click(which[pick]);
+        refresh();
+        cm::map_focus_view();
+    }
+
+    /// Whose body walks: under its button.
+    void who_menu(float x, float y) {
+        if (!hwnd) return;
+        std::vector<MenuSwitch> items;
+        for (const cm::MapTravelChoice& c : cm::map_who()) items.push_back({c.text, c.on, c.enabled});
+        if (items.empty()) return;
+        const int pick = pick_from_menu(hwnd, items, tool_to_screen(hwnd, win->window().scale_factor(), x, y));
+        if (pick >= 0 && !app.quitting && cm::map_is_open()) cm::map_who_pick(pick);
+        refresh();
+        cm::map_focus_view();
+    }
+
+    /// On foot, or which mount: under its button.
+    void travel_menu(float x, float y) {
+        if (!hwnd) return;
+        const cm::MapTravel t = cm::map_travel();
+        std::vector<MenuSwitch> items;
+        for (const cm::MapTravelChoice& c : t.choices) items.push_back({c.text, c.on, c.enabled});
+        if (items.empty()) return;
+        const int pick = pick_from_menu(hwnd, items, tool_to_screen(hwnd, win->window().scale_factor(), x, y));
+        if (pick >= 0 && !app.quitting && cm::map_is_open()) cm::map_travel_pick(pick);
+        refresh();
+        cm::map_focus_view();
+    }
+
     void theme() {
         const cm::Palette p = cm::palette();
         if (palette_set && same_palette(p, palette)) return;
@@ -170,6 +269,7 @@ struct MapTool {
         head(file_id);
         win->set_map_open(false);
         win->set_stage("Opening the map…");
+        (void)win->window().set_rendering_notifier([](slint::RenderingState state, slint::GraphicsAPI) { swap_without_waiting(state); });
         win->show();
         // The native window exists once the event loop has made it.
         open_timer.start(slint::TimerMode::Repeated, milliseconds(10), [this] {
@@ -181,11 +281,17 @@ struct MapTool {
             // show the desktop through the window (shell_win32.h, make_window_opaque).
             SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_CLIPCHILDREN);
             make_window_opaque(hwnd);
+            castlemist::ui::pace_paints(hwnd);
             cm::map_accept_drops(hwnd);   // on the view the drop lands on its own window (map_window.cpp)
             dress_tool_window(hwnd, app.top, hwnd != placed);
             placed = hwnd;
             host_pending();
         });
+    }
+
+    /// The Wiki button: the chosen marker's page, else the map's.
+    void show_wiki(const cm::MapMarkerChoice& c) {
+        wiki.pick(c.marker >= 0 ? c.wiki : cm::WikiThing{cm::WikiKind::Map, 0, shown_id ? cm::map_names().file_name(shown_id) : std::string()});
     }
 
     /// The heading and the caption: the map's name and its file id.
@@ -195,6 +301,7 @@ struct MapTool {
         const std::string title = cm::map_file_title(cm::map_names(), file_id);
         win->set_heading(ss("Map " + title));
         win->set_caption(ss("Map Window - " + title));
+        show_wiki(cm::map_marker_choice());
     }
 
     /// Map names came: the heading and the prompt's list show them.
@@ -223,10 +330,11 @@ struct MapTool {
         line_seen.clear();
         warnings_seen.clear();
         head(file_id);
-        raise_tool_window(hwnd);
+        const bool asked = !compare.opens_map();   // else a new screenshot did, and the user is in the game
+        if (asked) raise_tool_window(hwnd);
         refresh();
         place();
-        cm::map_focus_view();
+        if (asked && !compare.covers_view()) cm::map_focus_view();
         poll_timer.start(slint::TimerMode::Repeated, milliseconds(100), [this] { refresh(); });
         place_timer.start(slint::TimerMode::Repeated, milliseconds(16), [this] { place(); });
     }
@@ -280,9 +388,25 @@ struct MapTool {
         const std::wstring opens = L"click a prop to open it";
         if (const size_t at = help.find(opens); props.is_open() && at != std::wstring::npos)
             help.replace(at, opens.size(), L"click a prop to choose it, N next one, P previous one, Esc take it off");
+        if (cm::map_control_state(MC::Markers).checked) help += L", click a marker for its name";
+        if (tools.measuring()) help = L"Measure: click a point, then the next one, Esc end it   |   " + help;
+        if (cm::map_path_drawing()) help = L"Path: click a point, then the next one, Esc end it   |   " + help;
+        if (compare.covers_view()) help = L"drag to measure a box, wheel closer, right-drag move, double-click see all, hold Space the game's picture (Flip)";
         const slint::SharedString keys = ss(help);
         if (win->get_keys() != keys) win->set_keys(keys);
+        const cm::MapTravel travel = cm::map_travel();
+        if (win->get_energy() != travel.energy[0]) win->set_energy(travel.energy[0]);
+        if (win->get_height_left() != travel.energy[1]) win->set_height_left(travel.energy[1]);
+        const cm::MapLive live = cm::map_live();
+        if (const slint::SharedString words = ss(live.words); win->get_live_words() != words) win->set_live_words(words);
+        if (win->get_live_follow() != live.follow) win->set_live_follow(live.follow);
+        if (const slint::SharedString other = ss(live.other); win->get_live_open() != other) win->set_live_open(other);
         props.tick();
+        markers.tick();
+        tick_map_flight(win);
+        on_map.tick();
+        compare.tick();
+        tools.tick();
     }
 
     /// The native view over its Slint placeholder.
@@ -303,14 +427,20 @@ struct MapTool {
 
     /// Destroys the hosted view (its "closed" report is ours, not a surprise).
     void close_view() {
+        wiki.pick({});
         poll_timer.stop();
         place_timer.stop();
         open_timer.stop();
         pending = 0;
         closing = true;
+        close_piece_window();
         cm::map_close();
         closing = false;
         props.forget();
+        markers.forget();
+        on_map.forget();
+        compare.forget();
+        tools.forget();
         hwnd = nullptr;   // asked for again at the next show
     }
 
@@ -380,6 +510,7 @@ struct MapTool {
         const std::string text = initial ? std::to_string(initial) : std::string();
         prompt->set_value(ss(text));
         cm::want_map_names();
+        cm::map_prepare();
         list_choices(text, false);
         prompt->set_error("");
         prompt->show();
@@ -388,6 +519,7 @@ struct MapTool {
             if (!h) return;
             prompt_timer.stop();
             prompt_hwnd = h;
+            castlemist::ui::pace_paints(h);
             // Owned by the browser (it stays above it and leaves the taskbar alone), with
             // a dialog's frame, and modal: the browser takes no input until it closes.
             SetWindowLongPtrW(h, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(app.top));
@@ -437,6 +569,11 @@ struct MapTool {
 
 std::unique_ptr<MapTool> g_map;
 
+// The screen scale changed: its small pictures are drawn at another size now.
+void read_map_pictures_again() {
+    if (g_map) g_map->props.rescaled(), g_map->markers.rescaled();
+}
+
 } // namespace
 
 void install_map_tool(App& app) {
@@ -458,20 +595,31 @@ void install_map_tool(App& app) {
     host.prop_step = [](int by) {
         if (g_map) g_map->props.step(by);
     };
+    host.find_place = [] {
+        if (g_map && !g_map->compare.covers_view()) g_map->tools.find_place();
+    };
     cm::set_map_host(std::move(host));
 }
+
+MapComparePanel* map_compare_panel() { return g_map ? &g_map->compare : nullptr; }
+MapPropsList* map_props_list() { return g_map ? &g_map->props : nullptr; }
 
 void map_tool_names_changed() {
     if (g_map) g_map->names_changed();
 }
 
+HWND map_tool_window() { return g_map ? g_map->hwnd : nullptr; }
+
 bool save_map_controls(const std::string& path, RECT& screen) {
-    if (!g_map || !g_map->hwnd) return false;
-    const auto px = g_map->win->window().take_snapshot();
+    return g_map && g_map->hwnd && save_window_controls(g_map->win->window(), g_map->hwnd, path, screen);
+}
+
+bool save_window_controls(const slint::Window& window, HWND hwnd, const std::string& path, RECT& screen) {
+    const auto px = window.take_snapshot();
     if (!px) return false;
     const LONG w = static_cast<LONG>(px->width()), h = static_cast<LONG>(px->height());
     POINT at{0, 0};
-    ClientToScreen(g_map->hwnd, &at);
+    ClientToScreen(hwnd, &at);
     screen = {at.x, at.y, at.x + w, at.y + h};
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
     size_t i = 0;
@@ -533,7 +681,7 @@ struct MapTour : std::enable_shared_from_this<MapTour> {
         };
         (*poll)();
     }
-    void shot(const char* name, std::function<void()> then) {
+    void shot(const std::string& name, std::function<void()> then) {
         auto self = shared_from_this();
         after(700, [self, name, then] {
             const HWND w = g_map ? g_map->hwnd : nullptr;
@@ -640,7 +788,245 @@ struct MapTour : std::enable_shared_from_this<MapTour> {
             self->log << "  pictures made: " << (g_map ? g_map->props.picture_count() : 0) << "\n";
             self->shot("04-map-props.png", [self] {
                 if (g_map) g_map->props.show(false);
-                self->finish();
+                self->states_list();
+            });
+        });
+    }
+    /// What is on the map: the list, on a normal day and with its first festival (CASTLEMIST_SHELL_TOUR_MAP_STATE names another
+    /// row); then a normal day again.
+    void states_list() {
+        auto self = shared_from_this();
+        if (cm::map_control_state(MC::Warnings).checked) cm::map_control_click(MC::Warnings);   // room for the picture
+        g_map->on_map.show(true);
+        if (!g_map->on_map.is_open()) {
+            log << "on the map: nothing to pick here\n";
+            return marker_list();
+        }
+        shot("04-map-states.png", [self] {
+            const std::string want = castlemist::core::env::text("CASTLEMIST_SHELL_TOUR_MAP_STATE");
+            const bool ok = g_map && g_map->on_map.pick(want.empty() ? "Halloween" : want);
+            self->log << "on the map: " << (want.empty() ? "Halloween" : want) << (ok ? " picked" : " NOT found") << "\n";
+            self->after(3000, [self] {   // the textures of what came
+                self->shot("04-map-states-picked.png", [self] {
+                    cm::map_state_normal_day();
+                    // As small as the window goes (min-width in map_window_ui.slint): the buttons still fit.
+                    RECT was{}, in{};
+                    if (g_map && g_map->hwnd && GetWindowRect(g_map->hwnd, &was) && GetClientRect(g_map->hwnd, &in))
+                        SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left - in.right + static_cast<int>(960 * g_map->win->window().scale_factor()), was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    self->after(1000, [self, was] {
+                        self->shot("04-map-states-narrow.png", [self, was] {
+                            if (g_map && g_map->hwnd && was.right > was.left) SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left, was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            if (g_map) g_map->on_map.show(false);
+                            self->marker_list();
+                        });
+                    });
+                });
+            });
+        });
+    }
+    /// The markers: switched on (as they were again after it), their list open, one flown to.
+    void marker_list() {
+        auto self = shared_from_this();
+        const bool was = cm::map_control_state(MC::Markers).checked;
+        if (!was) cm::map_control_click(MC::Markers);
+        until([] { return cm::map_markers_stamp() != 0 || !cm::map_control_state(MC::Markers).enabled; }, 30000, [self, was](bool) {
+            if (!g_map) return self->done();
+            g_map->refresh();
+            g_map->markers.show(true);
+            const bool chosen = g_map->markers.choose_first("waypoint");
+            self->log << "marker list: " << g_map->markers.row_count() << " rows, first marker " << (chosen ? "chosen" : "NOT chosen") << ", \""
+                      << cm::map_marker_choice().title << "\" " << cm::map_marker_choice().link << "\n";
+            self->after(3000, [self, was] {   // the textures round the new place
+                self->shot("04-map-markers.png", [self, was] {
+                    if (g_map) g_map->markers.show(false);
+                    self->vista_flight([self, was] {
+                        if (!was) cm::map_control_click(MC::Markers);
+                        self->ground_tool();
+                    });
+                });
+            });
+        });
+    }
+    /// The window as it is, in the light theme, and as small as it goes (dark after it; nothing is saved).
+    void both_themes(const std::string& name, std::function<void()> then) {
+        auto self = shared_from_this();
+        shot(name + ".png", [self, name, then] {
+            castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);
+            RECT was{}, in{};
+            const bool narrow = g_map && g_map->hwnd && GetWindowRect(g_map->hwnd, &was) && GetClientRect(g_map->hwnd, &in);
+            if (narrow) SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left - in.right + static_cast<int>(960 * g_map->win->window().scale_factor()), was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            self->after(700, [self, name, then, was, narrow] {
+                self->shot(name + "-light-narrow.png", [self, then, was, narrow] {
+                    if (narrow && g_map && g_map->hwnd) SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left, was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Dark);
+                    self->after(500, then);
+                });
+            });
+        });
+    }
+    /// The first vista: its card, then its flight for a few seconds, and back.
+    void vista_flight(std::function<void()> then) {
+        auto self = shared_from_this();
+        if (!g_map || !g_map->markers.choose_first("vista") || !cm::map_flight().vista) {
+            log << "vista: none here\n";
+            return then();
+        }
+        until([] { return cm::map_flight().can_play; }, 20000, [self, then](bool found) {
+            if (!g_map) return self->done();
+            g_map->refresh();
+            self->log << "vista: its flight was " << (found ? "found" : "NOT found") << " " << cm::map_flight().word << "\n";
+            self->both_themes("04-map-vista", [self, then] {
+                uint32_t file = 0;
+                float was[3] = {}, ahead[3] = {};
+                cm::map_camera(file, was, ahead);
+                cm::map_flight_play();
+                self->until([] { return cm::map_flight().time > 5; }, 60000, [self, then, x = was[0], y = was[1], z = was[2]](bool flew) {
+                    if (!g_map) return self->done();
+                    g_map->refresh();
+                    const cm::MapFlight f = cm::map_flight();
+                    self->log << "  flight: " << (flew ? "flies" : "does NOT fly") << ", " << f.clock << ", \"" << f.note << "\"\n";
+                    self->both_themes("04-map-flight", [self, then, x, y, z] {
+                        cm::map_flight_stop();
+                        uint32_t file = 0;
+                        float now[3] = {}, ahead[3] = {};
+                        cm::map_camera(file, now, ahead);
+                        self->log << "  after it the view is " << (now[0] == x && now[1] == y && now[2] == z ? "back" : "NOT back") << "\n";
+                        then();
+                    });
+                });
+            });
+        });
+    }
+    /// A click in the view, at that part of it.
+    void click_view(float x, float y) {
+        struct Seen { HWND view = nullptr; LONG best = 0; } seen;
+        EnumChildWindows(g_map->hwnd, [](HWND h, LPARAM to) -> BOOL {
+            RECT r{};
+            GetClientRect(h, &r);
+            Seen& s = *reinterpret_cast<Seen*>(to);
+            if (r.right * r.bottom >= s.best) s.best = r.right * r.bottom, s.view = h;   // the surface fills its window
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&seen));
+        RECT r{};
+        if (!seen.view || !GetClientRect(seen.view, &r)) return;
+        const LPARAM at = MAKELPARAM(static_cast<int>(static_cast<float>(r.right) * x), static_cast<int>(static_cast<float>(r.bottom) * y));
+        SendMessageW(seen.view, WM_LBUTTONDOWN, MK_LBUTTON, at);
+        SendMessageW(seen.view, WM_LBUTTONUP, 0, at);
+    }
+    /// The Tools: the collision by kind and the walls you can not see.
+    void ground_tool() {
+        auto self = shared_from_this();
+        g_map->tools.show_tab(MapToolsPanel::Ground);
+        cm::map_ground_look(cm::MapGroundLook::Kinds);
+        shot("04-map-tools-ground.png", [self] {
+            const cm::MapToolsView v = cm::map_tools_view();
+            self->log << "tools: " << v.kinds.size() << " kinds, " << v.triangles << " triangles, " << v.wall_count << " walls\n";
+            for (const cm::MapGroundRow& k : v.kinds) self->log << "  " << k.name << ": " << k.triangles << "\n";
+            cm::map_ground_look(cm::MapGroundLook::Off);
+            cm::map_walls(true);
+            cm::map_control_click(MC::ResetView);   // they stand round the whole map
+            self->shot("04-map-tools-walls.png", [self] {
+                cm::map_walls(false);
+                self->measure_tool();
+            });
+        });
+    }
+    /// The tape from one waypoint to the next: flown to, and a click in the middle of the view for each. Then a short way.
+    void measure_tool() {
+        auto self = shared_from_this();
+        g_map->tools.show_tab(MapToolsPanel::Measure);
+        cm::map_measure(true);
+        std::vector<cm::MapPlace> two;
+        for (const cm::MapPlace& p : cm::map_places())
+            if (p.kind == castlemist::format::MarkerKind::Waypoint && two.size() < 2) two.push_back(p);
+        for (const cm::MapPlace& p : two) {
+            const bool there = cm::map_place_go(p.marker);
+            click_view(0.5f, 0.5f);
+            log << "measure: at " << p.name << (there ? "" : " NOT reached") << "\n";
+        }
+        for (const auto& [name, value] : cm::map_tools_view().measure) log << "  " << name << ": " << value << "\n";
+        for (const auto& p : cm::map_tools_view().points) log << "  point " << p[0] << ", " << p[1] << ", " << p[2] << "\n";
+        cm::map_measure_clear();
+        after(3000, [self] {
+            if (!g_map) return self->done();
+            for (const auto& [x, y] : {std::pair{0.35f, 0.75f}, std::pair{0.55f, 0.55f}, std::pair{0.75f, 0.7f}}) self->click_view(x, y);
+            self->shot("04-map-tools-measure.png", [self] {
+                cm::map_measure(false);
+                self->log << "  measured in one view: " << cm::map_tools_view().points.size() << " points left after it ended\n";
+                self->paths_tool();
+            });
+        });
+    }
+    /// A wolf on a path of three points in the same view: while it is drawn, and on its way.
+    void paths_tool() {
+        auto self = shared_from_this();
+        g_map->tools.show_tab(MapToolsPanel::Paths);
+        cm::map_path_who({});
+        cm::map_path_draw(true);
+        for (const auto& [x, y] : {std::pair{0.4f, 0.75f}, std::pair{0.55f, 0.6f}, std::pair{0.7f, 0.72f}}) click_view(x, y);
+        both_themes("04-map-tools-paths-draw", [self] {
+            cm::map_path_draw(false);
+            self->until([] { return !cm::map_paths_view().rows.empty() && !cm::map_paths_view().rows[0].words.starts_with("Loading"); }, 60000, [self](bool) {
+                self->after(4000, [self] {
+                    if (!g_map) return self->done();
+                    for (const cm::MapPathRow& r : cm::map_paths_view().rows) self->log << "paths: " << r.name << ": " << r.words << "\n";
+                    self->both_themes("04-map-tools-paths", [self] {
+                        cm::map_paths_clear();
+                        self->go_tool();
+                    });
+                });
+            });
+        });
+    }
+    /// Ctrl+G: the search, a place and a point flown to; then as small as the window goes.
+    void go_tool() {
+        auto self = shared_from_this();
+        g_map->tools.find_place();
+        after(500, [self] {
+            const auto say = [](const std::string& why) { return why.empty() ? std::string("there") : "\"" + why + "\""; };
+            self->log << "go to: three numbers " << say(g_map->tools.go("0, 0, 0")) << "; far off " << say(g_map->tools.go("9999999, 0, 0")) << "; no such place "
+                      << say(g_map->tools.go("zzzz")) << "; \"way\" " << say(g_map->tools.go("way")) << ", " << g_map->tools.ui().get_places()->row_count() << " found\n";
+            RECT was{}, in{};
+            if (GetWindowRect(g_map->hwnd, &was) && GetClientRect(g_map->hwnd, &in))
+                SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left - in.right + static_cast<int>(960 * g_map->win->window().scale_factor()), was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            self->after(3000, [self, was] {
+                self->shot("04-map-tools-go-narrow.png", [self, was] {
+                    if (!g_map) return self->done();
+                    if (was.right > was.left) SetWindowPos(g_map->hwnd, nullptr, 0, 0, was.right - was.left, was.bottom - was.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    cm::map_place_clear();
+                    g_map->tools.show(false);
+                    self->follow_me();
+                });
+            });
+        });
+    }
+    /// Follow me: what it says with the game that runs, a made-up one (CASTLEMIST_MUMBLE_LINK) or none.
+    void follow_me() {
+        auto self = shared_from_this();
+        const bool was = cm::map_control_state(MC::Follow).checked;
+        if (!was) cm::map_control_click(MC::Follow);
+        after(3000, [self, was] {
+            if (!g_map) return self->done();
+            g_map->refresh();
+            self->log << "follow me: " << cm::map_live().words << "\n";
+            self->shot("04-map-follow.png", [self, was] {
+                const auto end = [self, was] {
+                    if (!was) cm::map_control_click(MC::Follow);
+                    self->finish();
+                };
+                if (cm::map_live().other.empty()) return end();
+                // The character is on another map: the row's button opens that one.
+                const uint32_t before = cm::map_file_id();
+                cm::map_live_open();
+                self->until([before] { return cm::map_is_open() && cm::map_file_id() != before && !cm::map_status().loading; }, 240000,
+                            [self, end](bool open) {
+                                self->after(3000, [self, end, open] {
+                                    self->log << "  its map: " << (open ? "opened" : "NOT opened") << ", " << cm::map_file_id() << "; "
+                                              << cm::map_live().words << "\n";
+                                    self->log.flush();
+                                    end();
+                                });
+                            });
             });
         });
     }

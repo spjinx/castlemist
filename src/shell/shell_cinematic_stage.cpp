@@ -4,8 +4,10 @@
 #include "shell_cinematic_stage.h"
 
 #include "shell_app.h"
+#include "shown_text.h"
 
 #include "castlemist/extract/movie_subtitles.h"
+#include "castlemist/ui/shell_cinematic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +25,7 @@ namespace rn = castlemist::render;
 constexpr float kMostWidth = 1920.0f;   // physical px drawn; a wider pane scales it up
 constexpr float kLook = 0.0045f;        // radians a pixel of drag
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 std::string clock_text(double s) {
     char b[32];
@@ -40,6 +42,7 @@ CinematicStage::~CinematicStage() { shutdown(); }
 void CinematicStage::shutdown() {
     alive_.reset();
     timer_.stop();
+    music_.close();
     if (!player_) return;
     player_.reset();
     // The program ends: no thread may outlive it.
@@ -57,6 +60,7 @@ void CinematicStage::wire() {
         if (player_) seek(static_cast<double>(at) * player_->play().length);
     });
     v.on_stage_camera([this](bool free) { set_free(free); });
+    v.on_stage_shading_picked([this](int look) { set_look(cm::cinematic_look_from(look)); });
     v.on_stage_look([this](float dx, float dy) {
         if (!free_) set_free(true);
         yaw_ -= dx * kLook;
@@ -94,6 +98,7 @@ void CinematicStage::wire() {
 void CinematicStage::set_scene(std::shared_ptr<const ex::CinematicView> view, int sequence, const std::string& dat_path) {
     if (view == view_ && sequence == sequence_ && dat_path == dat_path_) return;
     stop_voice();
+    music_.close();
     playing_ = false;
     timer_.stop();
     if (player_) player_->close();
@@ -151,12 +156,14 @@ void CinematicStage::load() {
             app_.ui->global<CineView>().set_stage_picture(slint::Image(buf));
         };
         player_ = std::make_unique<cm::CinematicPlayer>(std::move(env));
+        player_->set_look(cm::cinematic_look());
     }
     loaded_ = true;
     drawing_ = false;
     dirty_ = true;
     content_ = 0;
     player_->open(view_, sequence_);
+    music_.open(view_, sequence_, dat_path_);
     sync();
 }
 
@@ -169,10 +176,13 @@ void CinematicStage::sync() {
     v.set_stage_ready(s.ready && s.error.empty());
     v.set_stage_phase(ss(s.phase));
     v.set_stage_error(ss(s.error));
-    v.set_stage_missing(ss(s.missing));
+    const std::string note = rn::world_shading_uses_game(s.look) ? s.look_note : std::string();
+    v.set_stage_missing(ss(note.empty() ? s.missing : s.missing.empty() ? note : s.missing + " " + note));
+    v.set_stage_shading(static_cast<int>(cm::cinematic_look()));
     v.set_stage_has_camera(player_ && loaded_ && !player_->play().cameras.empty());
     // Also while it loads again after a reset of the graphics card.
     if (!s.error.empty() || !s.ready) {
+        if (playing_) stop_music(false);
         playing_ = false;
         drawing_ = false;  // a shot asked of a scene that is gone gets no answer
         stop_voice();
@@ -202,20 +212,18 @@ void CinematicStage::push_time() {
 
 void CinematicStage::wake() {
     if (!shown_ || !alive_ || !player_ || !player_->state().ready) return;
-    if (timer_.running() && !slow_) return;
-    slow_ = false;
+    if (timer_.running()) return;
     last_ = Clock::now();
-    timer_.start(slint::TimerMode::Repeated, std::chrono::milliseconds(16), [this] { tick(); });
+    timer_.run(app_.top);
 }
 
 void CinematicStage::tick() {
     const Clock::time_point now = Clock::now();
     // A long stall (a menu, a drag of the window) does not skip a piece of the scene.
-    const double dt = std::min(0.25, std::chrono::duration<double>(now - last_).count());
+    const double real = std::chrono::duration<double>(now - last_).count(), dt = std::min(0.25, real);
     last_ = now;
     if (!player_ || !player_->state().ready || !player_->state().error.empty()) return timer_.stop();
     const bool hidden = IsIconic(app_.top) != FALSE;
-    if (slow_ && !hidden) return wake();
     if (playing_) {
         const double before = time_, length = player_->play().length;
         time_ = std::min(length, time_ + dt);
@@ -224,7 +232,13 @@ void CinematicStage::tick() {
                 voice_.play(c.voice);
                 voiced_ = true;
             }
-        if (time_ >= length) playing_ = false;
+        if (real > dt + 0.1) music_.jumped();   // it played on in the stall
+        const bool speaking = std::any_of(cues_.begin(), cues_.end(), [&](const Cue& c) { return c.voice && c.from <= time_ && time_ < c.to; });
+        music_.follow(time_, speaking, static_cast<float>(dt));
+        if (time_ >= length) {
+            playing_ = false;
+            stop_music(true);
+        }
         dirty_ = true;
         push_time();
     }
@@ -248,18 +262,16 @@ void CinematicStage::tick() {
         shot.width = width_;
         // The scenes are framed for a wide screen: a narrower pane keeps the sides and gets bars.
         shot.height = free_ ? height_ : std::min(height_, std::max(8, width_ * 9 / 16));
+        // Most scenes begin all white or black: until the first play the picture shows what is there. Who looks around sees too.
+        shot.fades = (playing_ || time_ > 0.0) && (!free_ || player_->play().cameras.empty());
         dirty_ = false;
         drawing_ = true;
         player_->want(shot);
     }
     if (playing_ || (free_ && (keys_ & 63))) return;
-    // A drawn picture and a new size wake it again; nobody says that the window is back.
-    if (!dirty_ || drawing_ || !room) {
-        timer_.stop();
-    } else if (hidden && !slow_) {
-        slow_ = true;
-        timer_.start(slint::TimerMode::Repeated, std::chrono::milliseconds(250), [this] { tick(); });
-    }
+    // A drawn picture and a new size wake it again. Nobody says that a minimized window is back:
+    // it goes on asking, a few times a second (frame_pacer.h).
+    if (!dirty_ || drawing_ || !room) timer_.stop();
 }
 
 rn::WorldCamera CinematicStage::camera() const {
@@ -300,6 +312,12 @@ void CinematicStage::set_free(bool free) {
     wake();
 }
 
+void CinematicStage::set_look(rn::WorldShading look) {
+    cm::set_cinematic_look(look);
+    if (player_) player_->set_look(look);  // sync() follows
+    else sync();
+}
+
 void CinematicStage::toggle_play() {
     if (playing_) return pause();
     if (!player_ || !player_->state().ready || !player_->state().error.empty()) return;
@@ -317,6 +335,7 @@ void CinematicStage::pause() {
     stop_voice();  // the last line may be heard past the scene's end
     if (!playing_) return;
     playing_ = false;
+    stop_music(false);
     push_time();
 }
 
@@ -326,10 +345,19 @@ void CinematicStage::stop_voice() {
     if (voice_.stop) voice_.stop();
 }
 
+void CinematicStage::stop_music(bool ended) {
+    music_.pause(ended);
+    // The sound device is let go once it faded out.
+    slint::Timer::single_shot(std::chrono::seconds(12), [this, alive = std::weak_ptr<bool>(alive_)] {
+        if (!alive.expired() && !playing_) music_.rest();
+    });
+}
+
 void CinematicStage::seek(double seconds) {
     if (!player_ || !loaded_) return;
     time_ = std::clamp(std::isfinite(seconds) ? seconds : 0.0, 0.0, player_->play().length);
     stop_voice();
+    music_.jumped();
     dirty_ = true;
     push_time();
     wake();

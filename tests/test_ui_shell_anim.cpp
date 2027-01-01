@@ -12,6 +12,7 @@
 #include "anim_view_fixture.h"
 
 #include "castlemist/ui/shell_anim.h"
+#include "castlemist/ui/shell_anim_skill.h"
 #include "castlemist/ui/shell_viewers.h"
 
 #include <nlohmann/json.hpp>
@@ -818,7 +819,7 @@ CM_TEST(shell_anim, session_plays_a_graph_sequence_on_the_machines_model) {
         steps += e.kind == ex::AnimEventKind::Step;
         triggers += e.kind == ex::AnimEventKind::SequenceTrigger;
         charges += e.kind == ex::AnimEventKind::ChargeStage;
-        if (e.kind == ex::AnimEventKind::Step || e.kind == ex::AnimEventKind::SequenceTrigger) CHECK_FALSE(e.proven);
+        if (e.kind == ex::AnimEventKind::SequenceTrigger) CHECK_FALSE(e.proven);  // numbers 7 and 3
     }
     CHECK_EQ(steps, 2);
     CHECK_EQ(triggers, 2);
@@ -826,6 +827,20 @@ CM_TEST(shell_anim, session_plays_a_graph_sequence_on_the_machines_model) {
     for (size_t i = 1; i < h.s().events.size(); ++i) CHECK(h.s().events[i - 1].time <= h.s().events[i].time);
     CHECK_EQ(h.archive.hosts_built, built);        // the same model stays on show
     CHECK_EQ(h.s().host_serial, host_serial);
+    CHECK(h.s().skill == nullptr);                 // a machine's state plays its clip plainly
+
+    // The same from the list of sequences: a skill, with the clip and what it keys.
+    h.session->play_sequence(tok("idle"), -1, true, 'u', 0);
+    h.settle();
+    CHECK(h.s().clip != nullptr);
+    CHECK(h.s().skill != nullptr);
+    if (h.s().skill) {
+        CHECK_EQ(h.s().skill->data.steps.size(), size_t(2));
+        CHECK_NEAR(h.s().skill->clip.length, h.s().duration, 0.051);
+        CHECK_EQ(h.s().skill->clip_events.size(), size_t(6));
+    }
+    h.session->clear_clip();
+    CHECK(h.s().skill == nullptr);
 
     // A sequence the model has no clip for: said, and the model stays.
     h.session->play_sequence(tok("zzzz"), 0, true, 'u', -1);
@@ -1062,6 +1077,34 @@ CM_TEST(shell_anim, session_builds_the_tree_of_a_file_and_plays_from_it) {
     CHECK(h.s().blend == nullptr);
     h.settle();
     CHECK(h.s().blend == nullptr);
+}
+
+// "spin" is three clips in a row: they come together, and what they key moves along.
+CM_TEST(shell_anim, session_plays_a_skill_whose_clip_comes_in_parts) {
+    Harness h;
+    h.archive.files.files[kModelFile] = parts_file();
+    const std::vector<uint8_t> anic = make_packfile(
+        "anic", {{"mach", 1, mach_payload()}, {"seqn", 0, seqn_payload("spin")}, {"fall", 0, fall_payload()}, {"cnfg", 0, cnfg_payload()}});
+    h.session->open_graph(500, Harness::bytes(anic), 0);
+    h.settle();
+    h.session->pick_host(kModelFile);
+    h.settle();
+    h.session->play_sequence(tok("spin"), -1, true, 'u', 0);
+    h.settle();
+    CHECK_EQ(h.s().error, std::string());
+    CHECK(h.s().skill != nullptr);
+    CHECK(h.s().clip != nullptr);
+    if (!h.s().skill || !h.s().clip) return;
+    CHECK_EQ(h.s().skill->data.steps.size(), size_t(2));
+    CHECK_EQ(h.s().clip->animClips.size(), size_t(3));
+    CHECK_EQ(h.s().parts.size(), size_t(3));
+    if (h.s().parts.size() != 3) return;
+    CHECK_NEAR(h.s().parts[0] + h.s().parts[1] + h.s().parts[2], h.s().duration, 1e-5);
+    CHECK_NEAR(h.s().skill->clip.start, h.s().parts[0], 1e-5);
+    CHECK_NEAR(h.s().skill->clip.loop, h.s().parts[1], 1e-5);
+    CHECK_NEAR(h.s().skill->clip.length, h.s().duration, 1e-5);
+    h.session->clear_clip();
+    CHECK(h.s().parts.empty());
 }
 
 // The host map takes a minute on the real archive: what waits for it must not hold up

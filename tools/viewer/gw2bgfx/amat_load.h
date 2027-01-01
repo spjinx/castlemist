@@ -15,7 +15,7 @@
 #include <algorithm>
 #include "amat_effect.h"
 
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace gw2bgfx {
 

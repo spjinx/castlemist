@@ -1,6 +1,9 @@
 #include "castlemist/skillfx/effects.h"
 
+#include "detail/content_reader.h"
+
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <utility>
@@ -121,6 +124,13 @@ Effect read_effect(const cntc::PackSet& s, size_t pack, const cntc::Object& o, c
         e.attach = token_letters(e.attach_token);
         e.clip = token_letters(e.clip_token);
     }
+    if (!is_compound_kind(o.data_id)) {
+        const SkillPart leaf = detail::read_leaf(detail::Reader(s), {pack, o.begin});
+        e.size = effect_size(leaf);
+        e.speed = leaf.speed;
+        e.delay_ms = leaf.delay_ms;
+        e.decal = leaf.size;
+    }
     const std::vector<uint32_t>& refs = s.shared_file_refs();
     for (const auto& [field, idx] : o.files) {
         const uint32_t fid = idx < refs.size() ? refs[idx] : 0;
@@ -130,6 +140,32 @@ Effect read_effect(const cntc::PackSet& s, size_t pack, const cntc::Object& o, c
         if (c == "AMSP" && !e.sound) e.sound = fid;
     }
     return e;
+}
+
+namespace {
+
+/// What the list's preview plays of an effect, or of a group as a friend sees it.
+void add_show(const detail::Reader& r, detail::At at, EffectRow& row) {
+    SkillPart friends;
+    friends.side = kFriends;
+    const std::vector<SkillPart> leaves = detail::read_effect(r, at, friends);
+    row.plays = row.model;
+    float start = 0;
+    for (const SkillPart& p : leaves)
+        if (!row.plays && p.model) row.plays = p.model, start = static_cast<float>(p.delay_ms) / 1000.f;
+    for (const SkillPart& p : leaves)
+        if (p.shake) row.shakes.emplace_back(*p.shake, static_cast<float>(p.delay_ms) / 1000.f - start);
+}
+
+}  // namespace
+
+std::string size_text(const EffectRow& row) {
+    if (row.decal[0] > 0 && row.decal[1] > 0) {
+        char text[64];
+        std::snprintf(text, sizeof text, "%.4g x %.4g", static_cast<double>(row.decal[0]), static_cast<double>(row.decal[1]));
+        return text;
+    }
+    return row.model ? row.size.text() : std::string();
 }
 
 std::vector<EffectRow> effect_rows(const cntc::PackSet& s, const ContainerOf& container) {
@@ -145,6 +181,9 @@ std::vector<EffectRow> effect_rows(const cntc::PackSet& s, const ContainerOf& co
             r.model = e.model;
             r.sound = e.sound;
             r.codename = e.codename;
+            r.size = e.size;
+            r.decal = e.decal;
+            add_show(detail::Reader(s), {pi, o.begin}, r);
             for (const cntc::Ref& ref : o.refs) {
                 auto [tp, to] = s.resolve(pi, ref);
                 if (tp && to && to->type == kEffectType) ++r.children;

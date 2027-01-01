@@ -18,6 +18,7 @@
 #include "castlemist/exportgltf/world_foliage.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_probe.h"
+#include "castlemist/exportgltf/world_splats.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/format/struct_template.h"
@@ -27,6 +28,7 @@
 #include "castlemist/exportgltf/world_looks.h"
 #include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/surface_rules.h"
+#include "castlemist/world/map_piece.h"
 #include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/walk.h"
@@ -543,7 +545,8 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
                      const std::unordered_map<int64_t, size_t>& chunkAt, const fs::path& dir,
                      const WorldFolderOptions& opts, const FoliageCtx& fol, const std::vector<char>& ownCollider,
                      Fatal& fatal, CellOut& out, const std::vector<CellDecal>* decals = nullptr) {
-    const CellMesh terrain = build_cell_terrain(s.terrain, c, &out.warnings);
+    CellMesh terrain = build_cell_terrain(s.terrain, c, &out.warnings);
+    cut_cell_ground(terrain, s, c);
     const CellMesh water = build_cell_water(s, c, opts.waterTexelsPerChunk);
     // 2026-10-25: a prop whose model can be demolished (@p ownCollider, by scene.models index)
     // gets its own collision (PropCollider_<prop>), so the Unity importer can switch it off.
@@ -591,6 +594,9 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
                     std::copy_n(chunk.begin() + ptrdiff_t(size_t(j) * T * 3), size_t(T) * 3,
                                 rgb.begin() + ptrdiff_t(((size_t(y - c.cy0) * T + j) * W + size_t(x - c.cx0) * T) * 3));
             }
+        // A piece of a map: the ground outside is not in the pictures either.
+        static constexpr uint8_t kNoGround[3] = {128, 128, 128}, kFlatGround[3] = {128, 128, 255}, kDryGround[1] = {0};
+        if (s.piece) cw::blank_outside(s.bounds, c.rect, W, H, 3, kNoGround, rgb);
         const std::vector<uint8_t> png = encode_png_pixels(W, H, 3, rgb);
         const std::string name = c.id + "_albedo.png";
         if (png.empty() || !write_bytes(cellsDir / name, png)) {
@@ -619,6 +625,11 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
                         std::copy_n(chunkWet.begin() + ptrdiff_t(size_t(j) * T), size_t(T), wet.begin() + ptrdiff_t(row));
                     }
                 }
+            if (s.piece) {
+                cw::blank_outside(s.bounds, c.rect, W, H, 3, kFlatGround, nrm);
+                cw::blank_outside(s.bounds, c.rect, W, H, 1, kDryGround, spec);
+                cw::blank_outside(s.bounds, c.rect, W, H, 1, kDryGround, wet);
+            }
             out.normalRgb = std::move(nrm);
             out.specMask = std::move(spec);
             out.wetMask = std::move(wet);
@@ -629,6 +640,8 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
         const int WT = opts.waterTexelsPerChunk;
         std::vector<uint8_t> rgba;
         if (cw::bake_cell_water(s, c.rect, c.w * WT, c.h * WT, opts.srgbColour, rgba)) {
+            static constexpr uint8_t kNoWater[4] = {0, 0, 0, 0};
+            if (s.piece) cw::blank_outside(s.bounds, c.rect, c.w * WT, c.h * WT, 4, kNoWater, rgba);
             const std::string name = c.id + "_water.png";
             const std::vector<uint8_t> png = encode_png_pixels(c.w * WT, c.h * WT, 4, rgba);
             if (png.empty() || !write_bytes(cellsDir / name, png)) {
@@ -1090,6 +1103,10 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     if (!prepare_dir(dir, dirUtf8, opts.overwrite, rep.error)) return rep;
     lap("world-cells");
 
+    if (scene.piece) {   // it may hold no model at all, and the manifest names the folder
+        std::error_code ec;
+        make_dirs(dir / "textures" / "gen", ec);
+    }
     // 2. The model stage; dat textures go once into the shared pool (W8).
     Pools pools;
     pools.dat = std::make_shared<SharedImagePool>(utf8(dir / "textures"));
@@ -1316,6 +1333,14 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             if (couts[k].written) couts[k].records = std::move(recs[k]);
         }
         lap("unity-terrain");
+        if (opts.groundLayers && unityTerrain.is_object()) {
+            TerrainSplatOptions so;
+            so.groundRepeats = opts.groundRepeats;
+            const TerrainSplatReport sr = export_terrain_splats(scene, src, utf8(dir / "terrain-splats~"), so);
+            for (const std::string& w : sr.warnings) warnings.push_back("ground layers: " + w);
+            if (!sr.ok) warnings.push_back("ground layers: not written: " + sr.error);
+            lap("ground-layers");
+        }
     }
 
     // 5c. Each written cell's foliage records (world-foliage spec D7), only when it has any.
@@ -1417,7 +1442,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             lo[0] = std::min(lo[0], c.rect[0]); lo[1] = std::min(lo[1], c.rect[1]);
             hi[0] = std::max(hi[0], c.rect[2]); hi[1] = std::max(hi[1], c.rect[3]);
         }
-        if (!any && scene.hasBounds) { lo[0] = scene.bounds[0]; lo[1] = scene.bounds[1]; hi[0] = scene.bounds[2]; hi[1] = scene.bounds[3]; }
+        if ((!any || scene.piece) && scene.hasBounds) { lo[0] = scene.bounds[0]; lo[1] = scene.bounds[1]; hi[0] = scene.bounds[2]; hi[1] = scene.bounds[3]; }
         const cw::CollisionIndex ci = cw::CollisionIndex::build(scene, true);
         if (!ci.empty()) {
             float blo[3], bhi[3];
@@ -1688,7 +1713,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             if (!o || !o->mm.ok) continue;
             // The clip, or the suffixed sequence ("on04+on08": intro then loop, played in order).
             std::string names;
-            for (int c : cw::resolve_prop_sequence(o->clipTokens, p.animSequence))
+            for (int c : cw::resolve_prop_sequence(o->clipTokens, p.animSequence, (p.flags & cw::kPropPlayOnce) != 0))
                 if (static_cast<size_t>(c) < o->mm.clips.size())
                     names += (names.empty() ? "" : "+") + o->mm.clips[static_cast<size_t>(c)];
             if (!names.empty()) {

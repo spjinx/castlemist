@@ -5,6 +5,7 @@
 /// CASTLEMIST_SHELL_TOUR_VIEWS=<dir>: once the archive and its index are open, opens
 /// a few images and texts and photographs each in the preview pane: an image fitted,
 /// its red channel alone, on white; a texture with transparency, its alpha alone; a
+/// world map picture with the game's water, as stored and its depth alone; a
 /// text as it comes, then with wrapped lines. Writes the PNGs and tour.txt (what was
 /// opened and what each viewer said) into <dir> and closes the application. Driven
 /// from timers, never by blocking the event loop.
@@ -31,6 +32,7 @@
 #include <sstream>
 
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_map_pictures.h"
 #include "castlemist/ui/theme.h"
 
 namespace castlemist::shell {
@@ -376,10 +378,43 @@ private:
         log << "\n";
     }
     void look_image(std::function<void()> done) {
+        if (!cm::map_pictures_status().empty()) {   // first run: what the map pictures are is still being read
+            const uint32_t before = app.applied_serial;
+            log << "  " << cm::map_pictures_status() << "\n";
+            return shot("image-before-names", [this, before, done] {
+                wait_until([] { return cm::map_pictures_status().empty(); }, [this, before, done] {
+                    wait_until([this, before] { return app.applied_serial != before; }, [this, before, done] {
+                        log << "  names are here, drawn again: " << (app.applied_serial != before ? "yes" : "no") << "\n";
+                        wait_settled([this, done] { look_image(done); });
+                    }, 20000);
+                }, 120000);
+            });
+        }
         report_image();
         const auto& views = app.ui->global<ImageViews>();
         ImageHub& h = app.pane_viewers->images();
         const bool alpha = h.pixels(0).valid() && cm::image_has_alpha(h.pixels(0));
+        const auto paged = h.paged_map(0);
+        if (paged ? paged->water : h.pixels(0).water) {   // a world map picture: the other button too
+            const bool inspector = app.ui->get_inspector_open();
+            return shot("image-game-water", [this, &h, inspector, done] {
+                app.ui->set_inspector_open(false);   // the wide toolbar
+                h.set_game_water(false);
+                wait_settled([this, &h, inspector, done] {
+                    shot("image-as-stored", [this, &h, inspector, done] {
+                        h.set_game_water(true);
+                        h.render(0, cm::kImageA, 0);
+                        wait_settled([this, &h, inspector, done] {
+                            shot("image-depth", [this, &h, inspector, done] {
+                                app.ui->set_inspector_open(inspector);
+                                h.render(0, cm::kImageAll, 0);
+                                wait_settled(done);
+                            });
+                        });
+                    });
+                });
+            });
+        }
         shot("image-fit", [this, &views, &h, alpha, done] {
             // Alpha alone for a transparent image, else red alone.
             h.render(0, alpha ? cm::kImageA : cm::kImageR, 0);
@@ -494,11 +529,10 @@ private:
     }
     // The same bar in the light theme (never saved), then in the pane a 1080 px window leaves.
     void look_find_light(std::function<void()> done) {
-        const auto mode = castlemist::ui::g_theme_mode;
         castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);
         app.apply_palette();
-        shot("text-find-light", [this, mode, done] {
-            castlemist::ui::apply_theme(mode, castlemist::ui::g_theme_custom_accent);
+        shot("text-find-light", [this, done] {
+            castlemist::ui::load_theme_preference();   // the saved one, with its own colour
             app.apply_palette();
             const float width = app.ui->get_preview_width();
             const bool inspector = app.ui->get_inspector_open();

@@ -4,6 +4,7 @@
 #include "castlemist/format/content_text_names.h"
 
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/content_type_names.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
@@ -21,63 +22,63 @@ namespace {
 /// The first 19 are Ridwan Hidayatullah's (upstream tools/asset_names). Checked 2026-12-20
 /// against the web API: every plain text at these offsets is the object's name there.
 constexpr TextNameField kFields[] = {
-    {0, 104, "Achievement"},
-    {1, 68, "Achievement category"},
-    {9, 72, "Color"},
-    {14, 64, "Currency"},
-    {23, 44, "Glider"},
-    {27, 48, "Guild upgrade"},
-    {30, 144, "Homestead decoration"},
-    {35, 128, "Item"},
-    {44, 88, "Mail carrier"},
-    {51, 60, "Outfit"},
-    {54, 64, "PvP amulet"},
-    {64, 52, "Skill"},
-    {66, 104, "Skin"},
-    {75, 80, "Mastery"},
-    {77, 100, "Trait"},
-    {81, 56, "WvW ability"},
-    {302, 76, "Mount skin"},
-    {386, 44, "Specialization"},
-    {410, 44, "Novelty"},
+    {0, 104},         // Achievement
+    {1, 68},          // Achievement Category
+    {9, 72},          // Color
+    {14, 64},         // Currency
+    {23, 44},         // Glider
+    {27, 48},         // Guild Upgrade
+    {30, 144},        // Homestead Decoration
+    {35, 128},        // Item
+    {44, 88},         // Mail Carrier
+    {51, 60},         // Outfit
+    {54, 64},         // PvP Amulet
+    {64, 52},         // Skill
+    {66, 104},        // Skin
+    {75, 80},         // Mastery
+    {77, 100},        // Trait
+    {81, 56},         // WvW Ability
+    {302, 76},        // Mount Skin
+    {386, 44},        // Specialization
+    {410, 44},        // Novelty
     // Found by us on 2026-12-22 (docs/research/asset-names.md). Type 43, mail, is left out:
     // one letter's subject would name 712 icons that are not its own.
-    {199, 240, "Gadget", true},
-    {67, 404, "Creature", true},
-    {24, 48, "Activity goal", true},
-    {411, 56, "Mastery level", true},
-    {353, 44, "Reward or training track", true},
-    {213, 80, "Guild mission", true},
-    {300, 64, "Mount unlock", true},
-    {299, 80, "Mount action", true},
-    {42, 44, "Doorway", true},
-    {38, 128, "Jade bot skin", true},
-    {56, 56, "Mist champion skin", true},
-    {328, 56, "Mist champion", true},
-    {340, 52, "Match role", true},
-    {368, 40, "Wizard's Vault season", true},
-    {389, 44, "Story season", true},
-    {74, 44, "Expansion", true},
-    {59, 60, "Game edition", true},
-    {331, 48, "PvP event", true},
-    {330, 88, "PvP rank", true},
-    {39, 44, "Match notice", true},
-    {338, 48, "Capture notice", true},
-    {336, 40, "Match score", true},
-    {293, 112, "Map marker", true},
-    {29, 48, "Tip", true},
+    {199, 240, true}, // Gadget
+    {67, 404, true},  // Creature
+    {24, 48, true},   // Guild Mission Goal
+    {411, 56, true},  // Mastery Level
+    {353, 44, true},  // Reward Track
+    {213, 80, true},  // Guild Mission
+    {300, 64, true},  // Splash Screen
+    {299, 80, true},  // Mount Action
+    {42, 44, true},   // Magic Door Skin
+    {38, 128, true},  // Jade Bot Skin
+    {56, 56, true},   // Mist Champion Skin
+    {328, 56, true},  // Mist Champion
+    {340, 52, true},  // Match Role
+    {368, 40, true},  // Wizard's Vault Season
+    {389, 44, true},  // Story Season
+    {74, 44, true},   // Mastery Region
+    {59, 60, true},   // Game Edition
+    {331, 48, true},  // PvP Event
+    {330, 88, true},  // PvP Rank
+    {39, 44, true},   // Match Notice
+    {338, 48, true},  // Capture Notice
+    {336, 40, true},  // PvP Stat
+    {293, 112, true}, // Map Marker
+    {29, 48, true},   // Hint
     // Ridwan Hidayatullah's again (upstream 072e3ef, 2026-12-29), each read here in the real file.
-    {73, 44, "Title", true},
-    {52, 64, "Point of interest", true},
-    {63, 48, "Map area", true},
-    {60, 96, "Region", true},
-    {82, 64, "WvW objective", true},
-    {68, 44, "Story", true},
-    {57, 44, "Quest", true},
-    {62, 44, "Wizard's Vault objective", true},
-    {8, 80, "Collection category", true},
-    {11, 44, "Continent", true},
-    {25, 56, "Guild permission", true},
+    {73, 44, true},   // Title
+    {52, 64, true},   // Point of Interest
+    {63, 48, true},   // Map Area
+    {60, 96, true},   // Region
+    {82, 64, true},   // WvW Objective
+    {68, 44, true},   // Story
+    {57, 44, true},   // Quest
+    {62, 44, true},   // Wizard's Vault Objective
+    {8, 80, true},    // Collection Category
+    {11, 44, true},   // Continent
+    {25, 56, true},   // Guild Permission
 };
 
 /// {type, first half of the GUID, text number, id} of five objects of each type (Gw2.dat of 2026-12-20).
@@ -142,10 +143,9 @@ std::span<const TextNameField> text_name_fields() { return kFields; }
 std::span<const TextNameAnchor> text_name_anchors() { return kAnchors; }
 
 const char* named_kind(uint32_t content_type) {
-    if (const ContentKind* k = content_kind(content_type)) return k->name;
-    for (const TextNameField& f : kFields)
-        if (f.type == content_type) return f.kind;
-    return nullptr;
+    const bool named = content_kind(content_type) ||
+                       std::any_of(std::begin(kFields), std::end(kFields), [&](const TextNameField& f) { return f.type == content_type; });
+    return named ? cschema::known_content_type_name(content_type) : nullptr;
 }
 
 bool minor_kind(uint32_t content_type) {
@@ -154,7 +154,13 @@ bool minor_kind(uint32_t content_type) {
     return false;
 }
 
-std::string clean_text_name(const std::string& stored) {
+namespace {
+
+/// What becomes of a text: a name for a list, a text to read in one run, or one with its lines.
+enum class Clean { Name, Whole, Lines };
+
+std::string clean_text(const std::string& stored, Clean how) {
+    const bool whole = how != Clean::Name, lines = how == Clean::Lines;
     const std::string_view in = stored;
     std::string s;
     bool cut = false;
@@ -165,6 +171,7 @@ std::string clean_text_name(const std::string& stored) {
             while (end < rest.size() && ((rest[end] >= 'a' && rest[end] <= 'z') || (rest[end] >= '0' && rest[end] <= '9'))) ++end;
             if (end < rest.size() && rest[end] == '%') {
                 if (end == 1) s += '%';   // "+3%% Damage"
+                else if (whole) s += "…";
                 else cut = true;          // "%str1%": the game fills it in
                 i += end + 1;
                 continue;
@@ -184,7 +191,8 @@ std::string clean_text_name(const std::string& stored) {
         } else if (rest[0] == '<') {
             if (const size_t end = rest.find('>'); end != std::string_view::npos) {
                 const std::string_view tag = rest.substr(0, end + 1);
-                if (tag.starts_with("<br") || tag == "<c=@flavor>") {   // what follows describes it
+                if (whole && tag.starts_with("<br")) { s += lines ? "  \n" : " "; i += end + 1; continue; }
+                if (!whole && (tag.starts_with("<br") || tag == "<c=@flavor>")) {   // what follows describes it
                     if (s.find_first_not_of(" \t\r\n") != std::string::npos) break;
                     i += end + 1;
                     continue;
@@ -193,25 +201,91 @@ std::string clean_text_name(const std::string& stored) {
             }
         }
         const char c = rest[0];
+        if (lines && c == '\r') { ++i; continue; }
+        if (lines && c == '\n') { s += c; ++i; continue; }
         s += c == '\t' || c == '\r' || c == '\n' ? ' ' : c;
         ++i;
     }
     if (cut)
         for (size_t at; (at = s.find("()")) != std::string::npos;) s.erase(at, 2);
     std::string out;
+    if (lines) {
+        const size_t from = s.find_first_not_of(" \n");
+        if (from != std::string::npos) out = s.substr(from, s.find_last_not_of(" \n") + 1 - from);
+        s.clear();
+    }
     for (char c : s)
         if (c != ' ' || (!out.empty() && out.back() != ' ')) out += c;
     const auto edge = [cut](char c) { return c == ' ' || (cut && c == '-'); };
     while (!out.empty() && edge(out.back())) out.pop_back();
     while (!out.empty() && edge(out.front())) out.erase(0, 1);
-    // "((1203710))", "[[968934]]", "(())": no text yet.
-    if (out.size() >= 4 && ((out.starts_with("((") && out.ends_with("))")) || (out.starts_with("[[") && out.ends_with("]]"))) &&
-        std::all_of(out.begin() + 2, out.end() - 2, [](char c) { return c >= '0' && c <= '9'; }))
-        return {};
-    return out.size() > kLongestName ? std::string() : out;
+    if (is_missing_text(out)) return {};
+    return !whole && out.size() > kLongestName ? std::string() : out;
 }
 
-TextSource text_source_of(Gw2Dat& dat) {
+} // namespace
+
+bool is_missing_text(std::string_view t) {
+    return t.size() >= 4 && ((t.starts_with("((") && t.ends_with("))")) || (t.starts_with("[[") && t.ends_with("]]"))) &&
+           std::all_of(t.begin() + 2, t.end() - 2, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+std::string clean_text_name(const std::string& stored) { return clean_text(stored, Clean::Name); }
+std::string clean_game_text(const std::string& stored) { return clean_text(stored, Clean::Whole); }
+std::string clean_lines_text(const std::string& stored) { return clean_text(stored, Clean::Lines); }
+
+struct GameTexts::File {
+    std::vector<uint8_t> bytes;
+    StrsRecords records{bytes};
+};
+
+GameTexts::GameTexts(TextSource source, size_t files_kept) : source_(std::move(source)), files_kept_(std::max<size_t>(files_kept, 1)) {}
+GameTexts::~GameTexts() = default;
+
+GameText GameTexts::read(uint32_t text) {
+    GameText out = stored(text);
+    out.text = clean_game_text(out.text);
+    return out;
+}
+
+GameText GameTexts::read_lines(uint32_t text) {
+    GameText out = stored(text);
+    out.text = clean_lines_text(out.text);
+    return out;
+}
+
+/// As the file has it, with all its marks.
+GameText GameTexts::stored(uint32_t text) {
+    const uint32_t per_file = source_.manifest.per_file;
+    if (!text || !source_.read || !per_file) return {};
+    const uint32_t first = text / per_file * per_file;
+    auto it = files_.find(first);
+    if (it == files_.end()) {
+        if (files_.size() >= files_kept_) files_.clear();
+        auto f = std::make_unique<File>();
+        const uint32_t id = source_.manifest.file_of(first, source_.language);
+        try {
+            if (id) f->bytes = source_.read(id);
+        } catch (const std::exception&) {
+            return {};   // not kept: another try may read it
+        }
+        f->records = StrsRecords(f->bytes);
+        it = files_.emplace(first, std::move(f)).first;
+    }
+    const File& f = *it->second;
+    const uint32_t at = text - first;
+    if (at >= f.records.at.size()) return {};
+    std::wstring wide;
+    GameText out;
+    if (!f.records.plain(at, wide)) {   // locked: only with a key the user's game gave
+        wide = castlemist::skeys::decode_record_text(castlemist::skeys::snapshot(), f.bytes.data(), f.bytes.size(), first, at);
+        out.locked = wide.empty();
+    }
+    out.text = utf8(wide);
+    return out;
+}
+
+TextSource text_source_of(Gw2Dat& dat, uint32_t language) {
     const auto entry_of = [&](uint32_t file) -> const MftData* {
         const uint32_t base = get_by_base_id(dat, file);
         return base && base - 1 < dat.mft_data_list.size() ? &dat.mft_data_list[base - 1] : nullptr;
@@ -221,6 +295,7 @@ TextSource text_source_of(Gw2Dat& dat) {
         return raw.empty() ? raw : castlemist::cmp::decode_entry(raw, e.compression_flag != 0);
     };
     TextSource out;
+    out.language = language;
     const MftData* manifest = entry_of(castlemist::format::kTextManifestFile);
     if (!manifest) return out;
     try {

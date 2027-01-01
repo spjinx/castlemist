@@ -107,7 +107,7 @@ Textures: 3560858 (4×4 frames), 188545 (8×8), 191224, 52952.
 ## Amendment 2026-12-29: rain and snow, type 0, and a gate that was read wrong
 
 Read from Gw2-64.exe's shaders and counted over all 289 maps (`gw2dat_cli world --particle-fields`); nothing run.
-`src/render/world_weather.cpp` draws the fields named rain or snow in the Map window: 55 maps have some.
+55 maps have a field named rain or snow in the map's own list.
 
 - **The lifetime / period gate.** With both 0 the client divides by 0. The result goes through a saturate, which makes
   the not-a-number 0, so the particle is **always on**. 1,293 of the 1,506 global fields store 0 and 0, all the rain and
@@ -117,12 +117,47 @@ Read from Gw2-64.exe's shaders and counted over all 289 maps (`gw2dat_cli world 
   angle + rotation x time as the other types.
 - **Day and night.** Flag 0x2 is day, 0x4 night: of the 164 fields with "night" in their name 155 have 0x4 and 9 have
   neither; the 5 with "day" have 0x2 alone. (A field with neither: see the next part.)
-- **Blend.** 0x20 is on glows, bubbles and light rays (it adds), 0x40 on snow, rain, clouds and pollen (taken as plain
-  alpha: LIKELY), 0x80 on smoke, ash and "Dark" ones (not read, not drawn).
+- **Blend.** 0x20 is on glows, bubbles and light rays (it adds), 0x40 on snow, rain, clouds and pollen (plain
+  alpha), 0x80 on smoke, ash and "Dark" ones (it takes away).
 - **Cutouts.** The point goes through the box's three rows, x 0.85. If any of the three is 1 or more in size the particle
   stays; else its alpha takes the largest one to the 16th power. At most 6 boxes.
-- **Not done:** the zones' own lists (rain of one area), flag 0x10's shaders, the part of the visibility that comes from
-  the camera's height. We draw no rain while the camera is under the map's water.
+- We draw no rain while the camera is under the map's water. The zones' lists, flag 0x10 and 0x80: next part.
+
+## Amendment 2026-12-29: ground mist, zones, and every field in the Map window
+
+Read from the client of 2026-12-20 and counted over all 289 maps (`gw2dat_cli world --particle-fields`, which now lists the
+zones too). The field functions are at `0x140cb0190` (mesh and material) and `0x140cb17e0` (per frame) there; the shader
+tables at `0x1425b1fa0` and, with flag 0x10, `0x1425b1fe0`. All types share one pixel shader. It takes no light: a field is as
+bright at night as by day.
+
+- **Flag 0x10 is a layer at a fixed height**: ground mist, low glowbugs. The height is folded into the layer:
+  z = mod(tile z, `depth`) - `altitude`. Alpha is times saturate((depth / 2 - |m - depth / 2|) / `fade`) with m the place in
+  the layer. The height factor of the visibility is off.
+- **Type 3** is light rays: they stay, sway along the level part of `fieldDirection`, lie along it like rain, twinkle by
+  wave^4, and go out with (1 - (distance / extent)^4).
+- **Blends**, by the names of the client's states: 0x20 "add" (source alpha, one), 0x40 "base" (source alpha, one minus
+  source alpha), 0x80 "subtract" (source alpha, one, reverse subtract). Tested in the order 0x20, 0x80, 0x40. PROVEN.
+- **Zones.** 3,989 zones on 241 maps have a list of their own, with their own cutouts. Each list shows at most as much as its
+  zone counts at the camera (the weights of [gw2-colour-filter.md](gw2-colour-filter.md)): v = min(v, share).
+  Types over all zone fields: 1,629 / 3,758 / 4,966 / 761 of type 0 / 1 / 2 / 3. 3,608 have flag 0x10.
+
+**Ground mist.** The cemetery of Shaemoor is zone 6 of map 192711. Its own list has only under-water fields. Its `bindTarget`
+names zone 7 (type 3, no shape), a second block with three layers of mist: flags 0x56, `altitude` 2230, 2060 and 1920,
+`depth` 17.8, texture 187549. That block is laid over the zone while something is going on.
+
+- What switches it is **OPEN**. Nothing in the map file says when, and the layers have both the day and the night bit. LIKELY the
+  server, as for the storms and battles.
+- That this one comes with the night: the game's wiki says so, and pictures of 2017 and 2026 show it at night and not by
+  day. So `laid_over` in `world_weather.cpp` has a table with this one zone, at full night only. **The table is ours.**
+- 885 zones on 182 maps name such a block. 651 change haze, filter and light together: events. 18 change only the
+  particles, and only this one just adds mist. The others are left out. One that a picture shows: the fog over the lake
+  of Venlin Vale (map 293307, zone 9 with block 10); nothing says when it is there.
+
+`world_weather.cpp` draws every field now, whatever its name: mist, dust, pollen, glowbugs, petals, rain, snow.
+Checked against pictures of the game: the cemetery by night and by day, the petals and glowbugs of the Bitterfrost ledge
+(map 1605211, zone 10, a round zone), and the "Stars" under the ceiling of the Garden of Night (map 198076, zone 0, night only).
+
+Not done: the zones' lists in the exports and in Unity.
 
 ## Amendment 2026-12-29: when a field shows, and Unity
 
@@ -137,7 +172,7 @@ Read from `0x140ca5de0` of the client of 2026-09-19 (the build this note's addre
   594 of the 1,112 fields that have particles and not 0x10 are like that, 45 more have 0x8 beside day or night.
 - **No field has none of the three**, so "neither day nor night" is not "always".
 - "The water" is the height the caller hands over, compared with the camera's z: LIKELY the map's water plane.
-- `world_weather.cpp`'s `field_visibility` does the same for the rain and snow it draws (above the water only).
+- `world_weather.cpp`'s `field_visibility` does the same. The Map Window asks `world::WaterBody` where the camera is, so a pool at
+  another height and a dry room in the sea count too: 190 maps have fields that show only under water.
 - **Unity** (`ParticleFields.cs`, `GW2 Particle Field.shader`) now does all of this, with types 0 to 2, the 0x20 and 0x40
-  blends and the first 6 cutouts. Left out, with a warning: flag 0x10 (its shaders are not read) and 0x80 (its blend is
-  not read). A material made before keeps drawing as it did until the map is imported again: it does not know its flags.
+  blends and the first 6 cutouts. Left out, with a warning: flag 0x10 and 0x80. Both are read now (the part above), so they can be added. A material made before keeps drawing as it did until the map is imported again: it does not know its flags.

@@ -2,12 +2,15 @@
 /// @brief The views' shaders compiled ahead of time are the ones compiled in place.
 
 #include "test_framework.h"
+#include "render_view_device.h"
 
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/render/world_view.h"
 #include "detail/shader_compile.h"
 #include "detail/shaders.h"
 
 #include <cstring>
+#include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -42,4 +45,16 @@ CM_TEST(shader_compile, a_shader_that_does_not_compile_says_so) {
     CHECK(FAILED(r::compile_shader("nonsense", "VSMain", "vs_5_0", &code)));
     CHECK(FAILED(r::compile_shader("nonsense", "VSMain", "vs_5_0", &code)));
     CHECK_FALSE(static_cast<bool>(code));
+}
+
+// A shader nobody made ahead stops the window while it compiles: 0.1 to 0.5 seconds each.
+CM_TEST(shader_compile, a_new_view_of_a_map_finds_all_its_shaders_made_ahead) {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (!dev) SKIP_NO_DEVICE("no WARP device");
+    const size_t before = r::shaders_made_late();
+    r::WorldView v;
+    CHECK(v.create_offscreen(dev.Get(), ctx.Get(), 64, 64));   // with the pass for who walks on the map
+    CHECK_EQ(r::shaders_made_late(), before);
 }

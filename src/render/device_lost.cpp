@@ -1,5 +1,5 @@
 /// @file
-/// @brief Making a device, and the model view's start-over after its device was taken away.
+/// @brief The model view's start-over after its device was taken away.
 
 #include "castlemist/render/device_maker.h"
 
@@ -7,104 +7,109 @@
 
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/render/model_view.h"
-
-#include <dxgi1_2.h>
-#include <wrl/client.h>
+#include "castlemist/render/riders.h"
 
 #include <algorithm>
-#include <chrono>
-#include <future>
 #include <iterator>
-#include <system_error>
 #include <utility>
 
 namespace castlemist::render {
 
-namespace {
-DeviceMaker g_maker;
-std::future<Microsoft::WRL::ComPtr<ID3D11Device>> g_warm;   // prepare_device()'s, until the first make_device()
-} // namespace
-
-void set_device_maker(DeviceMaker maker) { g_maker = std::move(maker); }
-const DeviceMaker& device_maker() { return g_maker; }
-
-void prepare_device() {
-    if (g_warm.valid()) return;
-    try {
-        g_warm = std::async(std::launch::async, [] {
-            Microsoft::WRL::ComPtr<ID3D11Device> d;
-            D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d, nullptr, nullptr);
-            return d;
-        });
-    } catch (const std::system_error&) {   // no thread to be had: the first view loads it
-    }
-}
-
-bool device_prepared() {
-    return !g_warm.valid() || g_warm.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-}
-
-HRESULT make_device(const DXGI_SWAP_CHAIN_DESC& desc, IDXGISwapChain** swap, ID3D11Device** device,
-                    ID3D11DeviceContext** context) {
-    if (g_maker) return g_maker(&desc, swap, device, context);
-    // Kept until the real one is made, so the driver stays loaded.
-    Microsoft::WRL::ComPtr<ID3D11Device> warm;
-    if (g_warm.valid()) warm = g_warm.get();
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    HRESULT hr = E_FAIL;
-    for (const D3D_DRIVER_TYPE type : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
-        D3D_FEATURE_LEVEL got{};
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, type, nullptr, 0, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &desc,
-                                           swap, device, &got, context);
-        if (SUCCEEDED(hr)) break;
-    }
-    return hr;
-}
-
-bool device_gone(ID3D11Device* device) { return device && FAILED(device->GetDeviceRemovedReason()); }
-
-bool software_device(ID3D11Device* device) {
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    DXGI_ADAPTER_DESC d{};
-    if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
-        FAILED(adapter->GetDesc(&d)))
-        return false;
-    return d.VendorId == 0x1414 && d.DeviceId == 0x8c;   // Microsoft Basic Render Driver, which WARP names too
-}
-
-bool card_ready() {
-    Microsoft::WRL::ComPtr<ID3D11Device> device;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    if (g_maker) return SUCCEEDED(g_maker(nullptr, nullptr, &device, &context)) && !software_device(device.Get());
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    return SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, ARRAYSIZE(levels),
-                                       D3D11_SDK_VERSION, &device, nullptr, &context)) &&
-           !software_device(device.Get());
-}
-
 bool device_lost() { return device_gone(g_dev.Get()); }
 bool drawn_in_software() { return software_device(g_dev.Get()); }
 
+namespace {
+
+/// How the model stands before the camera: what set_model() starts afresh and the user has set.
+struct Standing {
+    Mat4 rot = g_rot, home_rot = g_home_rot;
+    Vec3 focus{g_focus[0], g_focus[1], g_focus[2]};
+    float fov = g_fov_y, shift = g_shift_y;
+    float dist = g_dist, home_dist = g_home_dist;
+    bool home_fitted = g_home_fitted;
+    PortraitLight portrait = g_portrait;
+    Camera portrait_at = g_portrait_at;
+    float pos[3], turn[3], scale[3];
+    Standing() {
+        std::copy(std::begin(g_obj_pos), std::end(g_obj_pos), pos);
+        std::copy(std::begin(g_obj_rot), std::end(g_obj_rot), turn);
+        std::copy(std::begin(g_obj_scale), std::end(g_obj_scale), scale);
+    }
+    void put_back() const {
+        std::copy(std::begin(pos), std::end(pos), g_obj_pos);
+        std::copy(std::begin(turn), std::end(turn), g_obj_rot);
+        std::copy(std::begin(scale), std::end(scale), g_obj_scale);
+        g_rot = rot;
+        g_focus[0] = focus.x; g_focus[1] = focus.y; g_focus[2] = focus.z;
+        g_dist = dist;
+        g_fov_y = fov;
+        g_shift_y = shift;
+        g_home_rot = home_rot;
+        g_home_dist = home_dist;
+        g_home_fitted = home_fitted;
+        g_portrait = portrait;
+        g_portrait_at = portrait_at;
+    }
+};
+
+} // namespace
+
+void swap_model(const ModelPreview& model) {
+    const Standing standing;
+    const ClipRun run = g_clip_run;
+    const int clip = g_clip_index, level = g_lod_level;
+    const float time = g_anim_time;
+    const bool playing = g_anim_playing, cloth = g_cloth_enabled, side_by_side = g_lod_side_by_side;
+    const size_t subs = g_subs.size(), clips = g_clips.size(), bones = g_joints.size();
+    const std::vector<castlemist::extract::HeldShape> held = g_shapes.model.held();
+    ByHand by_hand = std::move(g_by_hand);
+    auto parts = g_parts;
+
+    set_model(model);
+    if (g_subs.size() != subs || g_clips.size() != clips || g_joints.size() != bones) {   // another file after all
+        home_view(static_cast<float>(g_w) / static_cast<float>(g_h));
+        return;
+    }
+    g_shapes.model.set_held(held);
+    g_aim_at_once = g_aim.on();
+    set_animation(clip);
+    g_clip_run = run;
+    g_parts = std::move(parts);
+    for (size_t i = 0; i < g_subs.size(); ++i) {
+        g_subs[i].partShown = g_parts.shown(i);
+        g_subs[i].tickedOn = g_parts.ticked_on(i) && g_parts.far_copy(i);
+    }
+    set_anim_time(time);
+    set_playing(playing);
+    g_by_hand = std::move(by_hand);
+    if (level < lod_level_count()) set_lod_level(level);
+    g_lod_side_by_side = side_by_side;
+    if (cloth) set_cloth_enabled(true);
+    standing.put_back();
+}
+
 bool recover_device(HWND window, const ModelPreview* on_show) {
-    // What set_model() starts afresh and the user has set: none of it is on the device.
-    const Mat4 rot = g_rot, home_rot = g_home_rot;
-    const Vec3 focus{g_focus[0], g_focus[1], g_focus[2]};
-    const float dist = g_dist, home_dist = g_home_dist, cutoff = g_alpha_cutoff, time = g_anim_time;
-    const bool home_fitted = g_home_fitted, playing = g_anim_playing, cloth = g_cloth_enabled, side_by_side = g_lod_side_by_side;
+    // None of it is on the device.
+    const Standing standing;
+    const float cutoff = g_alpha_cutoff, time = g_anim_time;
+    const bool playing = g_anim_playing, cloth = g_cloth_enabled, side_by_side = g_lod_side_by_side;
+    const ClipRun run = g_clip_run;
     const int clip = g_clip_index, highlight = g_highlight_submesh, level = g_lod_level;
     const uint64_t generation = g_model_generation;
-    float pos[3], turn[3], scale[3];
-    std::copy(std::begin(g_obj_pos), std::end(g_obj_pos), pos);
-    std::copy(std::begin(g_obj_rot), std::end(g_obj_rot), turn);
-    std::copy(std::begin(g_obj_scale), std::end(g_obj_scale), scale);
     auto subs = g_subs;
     auto parts = g_parts;
+    GroundPicture ground{g_ground_picture.side, std::move(g_ground_picture.rgba), {}};
     auto clips = g_clips;
+    auto ground_pass = g_ground_pass;
+    auto mix = g_mix;
+    ByHand by_hand = std::move(g_by_hand);
     auto uvs = g_clip_uvs;
     auto consts = g_clip_consts;
-    const std::vector<GVertex> verts = g_cloth_rest;   // as update_vertices left them
+    auto aims = g_clip_aims;
+    const std::vector<GVertex> verts = vertices_without_shapes();   // as update_vertices left them
+    const std::vector<castlemist::extract::HeldShape> held = g_shapes.model.held();
     const bool had_model = g_has_model;
+    const auto people = riders();
 
     shutdown();
     if (!initialize(window)) {
@@ -120,15 +125,23 @@ bool recover_device(HWND window, const ModelPreview* on_show) {
     }
 
     if (verts.size() == g_cloth_rest.size()) update_vertices(0, verts.data(), verts.size());
+    g_shapes.model.set_held(held);
     g_model_generation = generation;
+    set_ground_picture(ground.side, std::move(ground.rgba));
     g_clips = std::move(clips);
+    g_ground_pass = std::move(ground_pass);
+    g_mix = std::move(mix);
     g_clip_uvs = std::move(uvs);
     g_clip_consts = std::move(consts);
+    g_clip_aims = std::move(aims);
+    g_aim_at_once = g_aim.on();
     set_animation(clip);
+    g_clip_run = run;
     g_parts = std::move(parts);
     g_subs = std::move(subs);
     set_anim_time(time);
     set_playing(playing);
+    g_by_hand = std::move(by_hand);
     for (int i = 0; i < static_cast<int>(g_subs.size()); ++i)
         if (g_subs[static_cast<size_t>(i)].texReduced) set_submesh_tex_reduced(i, true);   // makes the half-size copies
     g_lod_level = level;
@@ -136,15 +149,8 @@ bool recover_device(HWND window, const ModelPreview* on_show) {
     g_highlight_submesh = highlight;
     g_alpha_cutoff = cutoff;
     set_cloth_enabled(cloth);
-    std::copy(std::begin(pos), std::end(pos), g_obj_pos);
-    std::copy(std::begin(turn), std::end(turn), g_obj_rot);
-    std::copy(std::begin(scale), std::end(scale), g_obj_scale);
-    g_rot = rot;
-    g_focus[0] = focus.x; g_focus[1] = focus.y; g_focus[2] = focus.z;
-    g_dist = dist;
-    g_home_rot = home_rot;
-    g_home_dist = home_dist;
-    g_home_fitted = home_fitted;
+    standing.put_back();
+    set_riders(people);
     return true;
 }
 

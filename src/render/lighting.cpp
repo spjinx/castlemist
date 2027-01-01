@@ -2,6 +2,7 @@
 /// @brief The deferred light pre-pass, tone mapping and the light-rig controls.
 
 #include "detail/state.h"
+#include "world_plants.h"
 
 #include "detail/preview_rig.h"
 
@@ -153,8 +154,64 @@ bool copy_scene_behind() {
     g_ctx->PSSetShaderResources(0, 1, g_sceneSRV.GetAddressOf());
     g_ctx->Draw(3, 0);
     g_ctx->PSSetShaderResources(0, 1, none);
+    D3D11_MAPPED_SUBRESOURCE m;
+    float p[8] = {};
+    if (ground_shown(p + 4) && g_standsPS && g_blendAlphaOnly && g_dssBehind && SUCCEEDED(g_ctx->Map(g_postCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        std::memcpy(m.pData, p, sizeof p);
+        g_ctx->Unmap(g_postCB.Get(), 0);
+        g_ctx->OMSetRenderTargets(1, to, g_dsv.Get());
+        g_ctx->OMSetBlendState(g_blendAlphaOnly.Get(), bf, 0xffffffff);
+        g_ctx->OMSetDepthStencilState(g_dssBehind.Get(), 0);
+        g_ctx->PSSetConstantBuffers(0, 1, g_postCB.GetAddressOf());
+        g_ctx->PSSetShader(g_standsPS.Get(), nullptr, 0);
+        g_ctx->Draw(3, 0);
+    }
     ID3D11RenderTargetView* back[] = {g_sceneRTV.Get()};
     g_ctx->OMSetRenderTargets(1, back, g_dsv.Get());
+    return true;
+}
+
+// The depth buffer so far, turned into what the game's shaders read as the scene's depth
+// (shaders.h PSDepth). Leaves the same targets bound; the caller binds its own vertex buffer.
+bool capture_scene_depth(float near_plane, float far_plane) {
+    if (!g_sceneDepthPS || !g_sampPoint || !g_postVS || !g_postCB || !copy_depth()) return false;
+    if (!g_sceneDepthSRV) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = static_cast<UINT>(g_w);
+        d.Height = static_cast<UINT>(g_h);
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R32_FLOAT;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(g_dev->CreateTexture2D(&d, nullptr, g_sceneDepthTex.ReleaseAndGetAddressOf())) ||
+            FAILED(g_dev->CreateRenderTargetView(g_sceneDepthTex.Get(), nullptr, g_sceneDepthRTV.ReleaseAndGetAddressOf())) ||
+            FAILED(g_dev->CreateShaderResourceView(g_sceneDepthTex.Get(), nullptr, &g_sceneDepthSRV)))
+            return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(g_ctx->Map(g_postCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+    float p[8] = {near_plane, far_plane, kFarSceneDepth, 0.0f};
+    ground_shown(p + 4);
+    std::memcpy(m.pData, p, sizeof p);
+    g_ctx->Unmap(g_postCB.Get(), 0);
+
+    ComPtr<ID3D11RenderTargetView> shown;
+    ComPtr<ID3D11DepthStencilView> depth;
+    g_ctx->OMGetRenderTargets(1, &shown, &depth);
+    ID3D11ShaderResourceView* none[16] = {};
+    g_ctx->PSSetShaderResources(0, 16, none);
+    g_ctx->OMSetRenderTargets(1, g_sceneDepthRTV.GetAddressOf(), nullptr);
+    const float bf[4] = {0, 0, 0, 0};
+    g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+    g_ctx->RSSetState(g_rsSolid.Get());
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->VSSetShader(g_postVS.Get(), nullptr, 0);
+    g_ctx->PSSetShader(g_sceneDepthPS.Get(), nullptr, 0);
+    g_ctx->PSSetConstantBuffers(0, 1, g_postCB.GetAddressOf());
+    g_ctx->PSSetShaderResources(0, 1, g_nvDepthSRV.GetAddressOf());
+    g_ctx->Draw(3, 0);
+    g_ctx->PSSetShaderResources(0, 1, none);
+    g_ctx->OMSetRenderTargets(1, shown.GetAddressOf(), depth.Get());
     return true;
 }
 
@@ -224,11 +281,13 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
     // write the normal/depth buffer -- they SAMPLE the light buffer of the opaque
     // surface behind them. Writing them here just corrupts the light with z-fight.
     // Side by side: every copy at its own offset, all into the one buffer.
-    for_each_lod_copy([&](int) {
+    const auto draw_normals = [&] { for_each_lod_copy([&](int) {
         cb.model = model_matrix();
         cb.mvp = mul(cb.model, mul(view, proj));
         for (const auto& s : g_subs) {
             if (!s.drawn()) continue;
+            if (s.matIndex < g_mats.size() && g_mats[s.matIndex].hidden && !(s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok))
+                continue;   // not drawn either (draw_stand_ins)
             if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].blend)
                 continue;
             // Glass that reads no light buffer itself only spoils the light of what shows through it.
@@ -262,9 +321,22 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
             g_ctx->PSSetShaderResources(0, 1, dsrv);
             // The same copy of a double-sided surface as the material pass keeps, or it reads the other's light.
             const bool game = s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok;
+            const bool sways = bind_plant(PlantPass::Normals, s.matIndex);
             draw_game_geometry(s, game ? g_game_mats[s.matIndex].passFlags : 0);
+            if (sways) {
+                g_ctx->VSSetShader(g_nrmVs.Get(), nullptr, 0);
+                g_ctx->IASetInputLayout(g_il.Get());
+            }
         }
-    });
+    }); };
+    draw_normals();
+    const auto draw_guest = [&](ID3D11Buffer* posed) {
+        g_ctx->IASetVertexBuffers(0, 1, &posed, &stride, &off);
+        g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        draw_normals();
+    };
+    for_each_rider(draw_guest);
+    for_each_worn(draw_guest);
     ID3D11ShaderResourceView* nodif[] = {nullptr};
     g_ctx->PSSetShaderResources(0, 1, nodif); // t0 becomes an RTV again in pass 2
 

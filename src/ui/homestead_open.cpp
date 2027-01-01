@@ -8,7 +8,10 @@
 #include "detail/popup_host.h"
 #include "detail/tool_worker.h"
 
+#include "castlemist/ripper/character_export.h"
+#include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_windows.h"
 
 #include <commdlg.h>
 #include <ole2.h>
@@ -30,11 +33,12 @@ std::unique_ptr<ToolWorker> g_worker;
 uint64_t g_ask = 0;                            // the layout being opened; a newer one drops the older
 std::shared_ptr<HomesteadPlan> g_needs_map;    // read, waiting for the content map
 std::optional<HomesteadForWindow> g_waiting;   // for the next window
+std::wstring g_last;                           // the layout file opened last
 
 /// Tells the user: in the Map Window when it is open, else in the main window (a refusal in a box).
 void say(const std::wstring& text, bool refused) {
     if (mapwin_say_homestead(text, refused ? 20 : 0)) return;
-    if (refused) popup_notice(g_app ? g_app->hwnd_main : nullptr, text, L"Homestead layout", MB_ICONINFORMATION);
+    if (refused) popup_notice(g_app ? g_app->hwnd_main : nullptr, text, L"Decoration layout", MB_ICONINFORMATION);
     else if (g_app && g_app->hwnd_status_label) SetWindowTextW(g_app->hwnd_status_label, text.c_str());
 }
 void refuse(const std::wstring& why) {
@@ -42,14 +46,14 @@ void refuse(const std::wstring& why) {
     say(why, true);
 }
 
-void show(std::shared_ptr<HomesteadPlan> plan) {
+void show(std::shared_ptr<HomesteadPlan> plan, std::shared_ptr<const HomesteadStandLooks> stands) {
     MapWinParts p;
     const uint32_t open = mapwin_parts(p) ? p.mapFileId : 0;
     const bool same = open && plan->mapFileId && shell::base_of_file_id(open) == shell::base_of_file_id(plan->mapFileId);
     const HomesteadTarget t = homestead_target(*plan, open, same);
     if (!t.mapFileId) return refuse(t.text);
     if (g_app && !open) SetWindowTextW(g_app->hwnd_status_label, L"");
-    g_waiting = HomesteadForWindow{std::move(plan), t.mapFileId, archive_generation(), t.text};
+    g_waiting = HomesteadForWindow{std::move(plan), std::move(stands), t.mapFileId, archive_generation(), t.text};
     if (t.mapFileId == open) mapwin_keep_look(false);   // the same map again: its switches stay
     open_map_window_at(g_app ? g_app->hwnd_main : nullptr, t.mapFileId);
 }
@@ -59,24 +63,26 @@ void resolve(std::shared_ptr<HomesteadPlan> plan) {
     acquire_content_map_reader();
     std::shared_ptr<void> reader(nullptr, [](void*) { release_content_map_reader(); });   // also when the job never runs
     const uint64_t ask = g_ask, archive = archive_generation();
-    // Its own table of the archive, gone with the job: the worker would keep one for good.
+    // Opened for the job alone: the worker would keep the tables after the last window let go of them.
     g_worker->post(kJob, {},
                    [plan = std::move(plan), reader = std::move(reader), ask, archive,
                     path = g_app->data_gw2.file_info.file_path](Gw2Dat*) mutable -> ToolWorker::Done {
                        std::wstring why;
+                       std::shared_ptr<const HomesteadStandLooks> stands;
                        try {
                            auto dat = std::make_unique<Gw2Dat>();
                            load_dat_file(*dat, path);
                            castlemist::world::resolve_homestead(*dat, *plan);
+                           stands = find_stand_looks(*dat, *plan);
                        } catch (const std::exception&) {
                            why = L"The game's files could not be read.";
                        }
                        reader.reset();
-                       return [plan = std::move(plan), why, ask, archive] {
+                       return [plan = std::move(plan), stands = std::move(stands), why, ask, archive] {
                            if (ask != g_ask) return;
                            if (archive != archive_generation()) return refuse(L"Another game file was opened meanwhile. Open the layout again.");
                            if (!why.empty()) return refuse(why);
-                           show(plan);
+                           show(plan, stands);
                        };
                    });
 }
@@ -94,7 +100,7 @@ void look_up(std::shared_ptr<HomesteadPlan> plan) {
     case CmapEnsure::NeedDat:
         return refuse(L"Open the game's Gw2.dat first, then the layout.");
     case CmapEnsure::NeedIndex:
-        return refuse(L"A layout needs the file list to find its decorations. Make it with Tools > Set up castlemist, then open the layout again.");
+        return refuse(L"A layout needs the file list to find its decorations. Make it with " + castlemist::ui::shell::menu_place_w("tools.setup") + L", then open the layout again.");
     default:
         return refuse(L"The game's list of decorations is in use. Try again in a moment.");
     }
@@ -109,7 +115,7 @@ ToolWorker& worker() {
             g_needs_map = nullptr;
             // Built, or the build failed: asked again it would start over, so that is the end.
             if (content_map_usable()) resolve(std::move(plan));
-            else refuse(L"The game's list of decorations could not be read. See Tools > Data status.");
+            else refuse(L"The game's list of decorations could not be read. See " + castlemist::ui::shell::menu_place_w("tools.data-status") + L".");
         };
     }
     return *g_worker;
@@ -122,6 +128,44 @@ void later(std::function<void()> f) {
 }
 
 } // namespace
+
+std::shared_ptr<const HomesteadStandLooks> find_stand_looks(Gw2Dat& dat, const HomesteadPlan& plan) {
+    if (plan.stands.empty()) return nullptr;
+    const std::optional<castlemist::composite::Composite> comp = castlemist::ripper::load_composite(dat);
+    const auto sliders = castlemist::ripper::face_slider_sets(dat);
+    castlemist::armor::StandSource source;
+    source.comp = comp ? &*comp : nullptr;
+    source.sliders = sliders.get();
+    source.skins = castlemist::armor::dress_source(source.comp, [](uint32_t type, uint32_t id) {
+        return content_name_copy(type, id).value_or(std::string());
+    });
+    auto out = std::make_shared<HomesteadStandLooks>();
+    for (const castlemist::world::HomesteadStand& s : plan.stands) {
+        out->push_back(castlemist::armor::find_stand(s.payload, source));
+        out->back().display = s.model;
+    }
+    return out;
+}
+
+std::string stand_text(const castlemist::armor::StandLook& look) {
+    std::string s;
+    for (const auto& [label, what] : look.lines) s += (s.empty() ? "" : "\n") + label + ": " + what;
+    for (const std::string& n : look.notes) s += (s.empty() ? "" : "\n") + n;
+    return s;
+}
+
+std::string payload_text(const castlemist::world::HomesteadProp& prop) {
+    const castlemist::look::StandPayload p =
+        castlemist::look::read_stand_payload(prop.payloadType, prop.payloadVersion, prop.payload);
+    switch (p.kind) {
+    case castlemist::look::StandKind::Text: return "It says: " + prop.payload;
+    case castlemist::look::StandKind::Unknown: return p.problem;
+    case castlemist::look::StandKind::Armor:
+    case castlemist::look::StandKind::Weapon:
+        return p.shows() ? "Not shown: this layout has too many different figures and weapons." : "Nothing is on it.";
+    default: return prop.payloadType > 1 ? "Nothing is on it." : "";
+    }
+}
 
 HomesteadTarget homestead_target(const HomesteadPlan& plan, uint32_t open, bool same) {
     std::wstring name = utf8_to_wide(plan.layout.mapName);
@@ -139,6 +183,7 @@ HomesteadTarget homestead_target(const HomesteadPlan& plan, uint32_t open, bool 
 void open_homestead_layout(const std::wstring& path) {
     if (!g_app || !g_app->dat_loaded) return refuse(L"Open the game's Gw2.dat first, then the layout.");
     worker();
+    g_last = path;
     const uint64_t ask = ++g_ask;
     g_needs_map.reset();
     say(L"Reading the layout\u2026", false);
@@ -162,6 +207,12 @@ void open_homestead_layout(const std::wstring& path) {
     });
 }
 
+bool open_homestead_again() {
+    if (g_last.empty()) return false;
+    open_homestead_layout(std::wstring(g_last));
+    return true;
+}
+
 void ask_homestead_layout(HWND owner) {
     if (!g_app || !g_app->dat_loaded) return refuse(L"Open the game's Gw2.dat first, then the layout.");
     later([owner] {
@@ -169,8 +220,8 @@ void ask_homestead_layout(HWND owner) {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = IsWindow(owner) ? GetAncestor(owner, GA_ROOT) : nullptr;
-        ofn.lpstrTitle = L"Open a homestead layout";
-        ofn.lpstrFilter = L"Homestead layout (*.xml)\0*.xml\0All files\0*.*\0";
+        ofn.lpstrTitle = L"Open a homestead or guild hall layout";
+        ofn.lpstrFilter = L"Decoration layout (*.xml)\0*.xml\0All files\0*.*\0";
         ofn.lpstrFile = path;
         ofn.nMaxFile = 2048;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
@@ -184,7 +235,7 @@ void remove_homestead_layout() {
     later([] {
         MapWinParts p;
         if (!mapwin_parts(p) || !mapwin_homestead()) return;
-        g_waiting = HomesteadForWindow{nullptr, p.mapFileId, archive_generation(), {}};
+        g_waiting = HomesteadForWindow{nullptr, nullptr, p.mapFileId, archive_generation(), {}};
         mapwin_keep_look(true);
         open_map_window_at(g_app ? g_app->hwnd_main : nullptr, p.mapFileId);
     });
@@ -223,7 +274,7 @@ void open_dropped_layout(const std::vector<std::wstring>& files) {
         if (!xml.empty()) return refuse(L"Drop one layout at a time.");
         xml = f;
     }
-    if (xml.empty()) return refuse(L"Only homestead layouts (.xml files) can be dropped here.");
+    if (xml.empty()) return refuse(L"Only homestead and guild hall layouts (.xml files) can be dropped here.");
     open_homestead_layout(xml);
 }
 

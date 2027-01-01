@@ -1,0 +1,550 @@
+// The materials on models: the list the tree's "Materials" branch shows in place of the
+// files, and the page of one material, which covers the preview.
+//
+// A shader is a file of the game (amat_view.slint). A material sits on a model: it names
+// one shader and fills in its textures and settings.
+//
+// Everything shown comes from the MaterialsView global, which C++ fills
+// (src/shell/shell_material_list.cpp over castlemist/ui/shell_material_list.h); every
+// click goes back through its callbacks.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, TextButton, IconButton } from "widgets.slint";
+import { MaterialPicture, PreviewModelList } from "amat_view.slint";
+
+export struct MaterialRowItem {
+    name: string,       // the best known model that wears it
+    guess: bool,
+    more: string,       // "+12"
+    shader: string,
+    textures: string,
+    settings: string,
+    models: string,
+    picture: image,
+}
+
+export struct MaterialTextureItem {
+    slot: string,
+    tip: string,
+    file: int,          // 0: none
+    note: string,       // why there is none
+    picture: image,
+}
+
+export struct MaterialSettingItem {
+    name: string,
+    value: string,
+    start: string,
+    changed: bool,
+}
+
+export global MaterialsView {
+    // How large the pictures are drawn; they are read as large (../drawn_side.h).
+    out property <length> row-side: 40px;
+    out property <length> page-side: 56px;
+    // ---- in place of the file list ----
+    in property <int> list-mode;                // 0 the files, 1 the materials, 2 the shaders in the game program
+    in property <[MaterialRowItem]> rows;
+    in-out property <int> current: -1;
+    in-out property <length> list-scroll-y;
+    in property <int> sort-column: 4;           // ui::shell::MaterialColumn: 1 shader, 2 textures, 3 settings, 4 models
+    in property <bool> sort-ascending;
+    in property <string> status;                // "92,127 materials"
+    in property <string> shader-filter;         // "Shader 12345"; "" for every shader
+    in property <string> empty-text;
+    in property <string> notice-title;          // there is no list, or none is needed
+    in property <string> notice-text;
+    in property <string> notice-button;
+    callback sort-by(int);
+    callback activated(int, bool);              // row, at once (click) or after the keys rest
+    callback every-shader();
+    callback notice-clicked();
+
+    // ---- the page ----
+    in property <bool> page-on;
+    in property <bool> page-loading;
+    in property <string> page-error;
+    in property <string> page-title;            // "Material on Skullpile"
+    in property <bool> page-guess;
+    in property <string> page-line;             // "Worn by 12 models"
+    in property <string> shader-name;           // "Shader 12345"
+    in property <string> shader-line;
+    in property <[MaterialTextureItem]> textures;
+    in property <[MaterialSettingItem]> settings;
+    in property <string> settings-note;
+    in property <bool> has-starts;
+    in property <[string]> models;
+    in property <int> preview-row: -1;
+    in property <bool> has-models;
+    in property <bool> can-preview;
+    in property <int> shape;
+    in property <image> picture;
+    in property <string> picture-label;
+    in property <string> picture-note;
+    in-out property <length> page-scroll-y;
+    callback close-page();
+    callback open-shader();
+    callback same-shader();                     // the list, of this shader's materials
+    callback open-texture(int);                 // a file id
+    callback open-model(int);
+    callback preview-model(int);
+    callback pick-shape(int);
+}
+
+// ---------------------------------------------------------------- the list --
+
+component HeaderCell inherits Rectangle {
+    in property <string> label;
+    in property <int> column;
+    in property <bool> right: true;
+    property <bool> active: MaterialsView.sort-column == root.column;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.column == 0 ? root.label : "Sort by " + root.label;
+    accessible-action-default => { if root.column > 0 { MaterialsView.sort-by(root.column); } }
+    touch := TouchArea { enabled: root.column > 0; clicked => { MaterialsView.sort-by(root.column); } }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: root.right ? end : start;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text : Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        if root.active : Text {
+            text: MaterialsView.sort-ascending ? Glyph.sort-up : Glyph.sort-down;
+            font-family: Theme.icons;
+            font-size: 8px;
+            color: Theme.accent;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.body;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component BranchNotice inherits Rectangle {
+    VerticalLayout {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        alignment: center;
+        spacing: 10px;
+        Text { text: MaterialsView.notice-title; color: Theme.text; font-size: Theme.title; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
+        Text { text: MaterialsView.notice-text; color: Theme.muted; font-size: Theme.body; horizontal-alignment: center; wrap: word-wrap; }
+        if MaterialsView.notice-button != "" : HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: ask.width + 2px;
+                height: 30px;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.edge(45%);
+                background: Theme.raised;
+                ask := TextButton {
+                    y: 1px;
+                    text: MaterialsView.notice-button;
+                    clicked => { MaterialsView.notice-clicked(); }
+                }
+            }
+        }
+    }
+}
+
+component MaterialTable inherits Rectangle {
+    in property <length> outer-width;
+    property <length> row-h: 48px;
+    property <bool> roomy: root.outer-width >= 460px;     // narrow: no Textures and Settings
+    property <length> shader-w: 78px;
+    property <length> count-w: root.roomy ? 78px : 0px;
+    property <length> models-w: 74px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if MaterialsView.rows.length == 0 { return; }
+        MaterialsView.current = clamp(row, 0, MaterialsView.rows.length - 1);
+        if MaterialsView.current * root.row-h < -list.content-y {
+            list.content-y = -MaterialsView.current * root.row-h;
+        } else if (MaterialsView.current + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((MaterialsView.current + 1) * root.row-h - list.visible-height);
+        }
+        MaterialsView.activated(MaterialsView.current, false);
+    }
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            height: 30px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                HeaderCell { horizontal-stretch: 1; label: "Material on"; column: 0; right: false; }
+                HeaderCell { width: root.shader-w; label: "Shader"; column: 1; }
+                if root.roomy : HeaderCell { width: root.count-w; label: "Textures"; column: 2; }
+                if root.roomy : HeaderCell { width: root.count-w; label: "Settings"; column: 3; }
+                HeaderCell { width: root.models-w; label: "Models"; column: 4; }
+            }
+        }
+        Rectangle {
+            height: 28px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 6px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: MaterialsView.status; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                if MaterialsView.shader-filter != "" : Rectangle {
+                    width: only.preferred-width + 20px;
+                    accessible-role: button;
+                    accessible-label: "Only " + MaterialsView.shader-filter + ". Show every shader";
+                    accessible-action-default => { MaterialsView.every-shader(); }
+                    Rectangle {
+                        y: 4px;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: Theme.selected;
+                        only := Text {
+                            x: 10px;
+                            height: parent.height;
+                            text: "Only " + MaterialsView.shader-filter + "  \u{00D7}";
+                            color: Theme.accent;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { mouse-cursor: pointer; clicked => { MaterialsView.every-shader(); } }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(MaterialsView.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(MaterialsView.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(MaterialsView.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(MaterialsView.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(MaterialsView.rows.length - 1); return accept; }
+                    if e.text == Key.Return { if MaterialsView.current >= 0 { MaterialsView.activated(MaterialsView.current, true); } return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Materials";
+                    content-y <=> MaterialsView.list-scroll-y;
+                    for row[i] in MaterialsView.rows : Rectangle {
+                        height: root.row-h;
+                        background: i == MaterialsView.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: "Material on " + row.name + ", shader " + row.shader + ", " + row.textures + " textures, " + row.settings + " settings, " + row.models + " models";
+                        accessible-item-selected: i == MaterialsView.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                MaterialsView.current = i;
+                                MaterialsView.activated(i, true);
+                            }
+                        }
+                        Rectangle { x: 0; width: 2px; background: i == MaterialsView.current ? Theme.accent : transparent; }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            Rectangle {
+                                width: MaterialsView.row-side;
+                                Rectangle {
+                                    y: 4px;
+                                    height: MaterialsView.row-side;
+                                    border-radius: 3px;
+                                    clip: true;
+                                    background: Theme.raised;
+                                    Image {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        source: row.picture;
+                                        image-fit: contain;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                HorizontalLayout {
+                                    x: 10px;
+                                    width: parent.width - 14px;
+                                    height: parent.height;
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Text {
+                                        max-width: parent.width - (row.more == "" ? 0px : more.preferred-width + 6px);
+                                        text: row.guess ? "~ " + row.name : row.name;
+                                        color: row.guess ? Theme.muted : Theme.text;
+                                        font-italic: row.guess;
+                                        font-size: Theme.body;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    more := Text {
+                                        text: row.more;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Cell { width: root.shader-w - 10px; text: row.shader; color: Theme.text; }
+                            Rectangle { width: 10px; }
+                            if root.roomy : Cell { width: root.count-w - 10px; text: row.textures; }
+                            if root.roomy : Rectangle { width: 10px; }
+                            if root.roomy : Cell { width: root.count-w - 10px; text: row.settings; }
+                            if root.roomy : Rectangle { width: 10px; }
+                            Cell { width: root.models-w - 10px; text: row.models; }
+                            Rectangle { width: 10px; }
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: MaterialsView.rows.length == 0;
+                x: 24px;
+                width: parent.width - 48px;
+                text: MaterialsView.empty-text;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// Covers the file list (shell.slint, FileList).
+export component MaterialListPane inherits Rectangle {
+    in property <length> outer-width;
+    background: Theme.bg;
+    TouchArea { }      // nothing under it is clicked
+    if MaterialsView.notice-title != "" : BranchNotice { x: 0; y: 0; width: parent.width; height: parent.height; }
+    if MaterialsView.notice-title == "" : MaterialTable { x: 0; y: 0; width: parent.width; height: parent.height; outer-width: root.outer-width; }
+}
+
+// ---------------------------------------------------------------- the page --
+
+component Heading inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    font-weight: 600;
+}
+
+component Link inherits Rectangle {
+    in property <string> text;
+    in property <length> size: Theme.body;
+    callback clicked();
+    height: 22px;
+    width: label.preferred-width + 8px;
+    border-radius: Theme.badge-radius;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Open " + root.text;
+    accessible-action-default => { root.clicked(); }
+    label := Text { x: 4px; height: parent.height; text: root.text; color: Theme.accent; font-size: root.size; vertical-alignment: center; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component PageBody inherits Rectangle {
+    property <length> inner-w: root.width - 36px;
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: col.preferred-height;
+        content-y <=> MaterialsView.page-scroll-y;
+        col := VerticalLayout {
+            width: root.width;
+            alignment: start;
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 14px;
+            padding-bottom: 18px;
+            spacing: 8px;
+
+            // Its shader.
+            Heading { text: "Shader"; }
+            HorizontalLayout {
+                spacing: 6px;
+                Link { text: MaterialsView.shader-name; clicked => { MaterialsView.open-shader(); } }
+                Text { horizontal-stretch: 1; min-width: 0px; text: MaterialsView.shader-line; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                TextButton { height: 22px; text: "Materials with this shader"; clicked => { MaterialsView.same-shader(); } }
+            }
+
+            // How it looks.
+            if MaterialsView.can-preview : MaterialPicture {
+                height: clamp(root.width * 0.55, 220px, 360px);
+                has-models: MaterialsView.has-models;
+                shape: MaterialsView.shape;
+                picture: MaterialsView.picture;
+                label: MaterialsView.picture-label;
+                note: MaterialsView.picture-note;
+                pick(i) => { MaterialsView.pick-shape(i); }
+            }
+            if !MaterialsView.can-preview && MaterialsView.picture-note != "" : Text { text: MaterialsView.picture-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+
+            // The texture in each slot.
+            Rectangle { height: 4px; }
+            Heading { text: "Textures"; }
+            if MaterialsView.textures.length == 0 : Text { text: "None: this shader asks for no textures."; color: Theme.muted; font-size: Theme.small; }
+            for t in MaterialsView.textures : Rectangle {
+                height: 60px;
+                background: hover.has-hover && t.file > 0 ? Theme.hover : transparent;
+                border-radius: Theme.badge-radius;
+                accessible-role: button;
+                accessible-label: t.slot + ": " + (t.file > 0 ? "open texture " + t.file : t.note);
+                accessible-action-default => { if t.file > 0 { MaterialsView.open-texture(t.file); } }
+                hover := TouchArea {
+                    enabled: t.file > 0;
+                    mouse-cursor: t.file > 0 ? pointer : default;
+                    clicked => { MaterialsView.open-texture(t.file); }
+                }
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: MaterialsView.page-side;
+                        border-radius: 3px;
+                        clip: true;
+                        background: Theme.raised;
+                        Image { width: parent.width; height: parent.height; source: t.picture; image-fit: contain; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text { min-width: 0px; text: t.slot + (t.tip == "" || t.tip == t.slot ? "" : "  \u{00B7}  " + t.tip); color: Theme.text; font-size: Theme.body; overflow: elide; }
+                        Text { min-width: 0px; text: t.file > 0 ? "Texture " + t.file : t.note; color: t.file > 0 ? Theme.accent : Theme.muted; font-size: Theme.small; overflow: elide; }
+                    }
+                }
+            }
+
+            // Its settings, beside the shader's own start values.
+            Rectangle { height: 4px; }
+            Heading { text: "Settings"; }
+            if MaterialsView.settings-note != "" : Text { text: MaterialsView.settings-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+            if MaterialsView.settings.length > 0 && MaterialsView.has-starts : HorizontalLayout {
+                spacing: 10px;
+                Text { width: root.inner-w * 0.36; text: ""; }
+                Text { horizontal-stretch: 1; text: "This material"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                Text { width: root.inner-w * 0.28; text: "Shader's start value"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+            }
+            for s in MaterialsView.settings : HorizontalLayout {
+                height: 20px;
+                spacing: 10px;
+                Text { width: root.inner-w * 0.36; text: s.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                Text { horizontal-stretch: 1; min-width: 0px; text: s.value; color: s.changed ? Theme.accent : Theme.text; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; overflow: elide; }
+                if MaterialsView.has-starts : Text { width: root.inner-w * 0.28; text: s.start == "" ? "\u{2013}" : s.start; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; overflow: elide; }
+            }
+
+            // Who wears it.
+            Rectangle { height: 4px; }
+            Heading { text: MaterialsView.page-line; }
+            PreviewModelList {
+                height: clamp(MaterialsView.models.length * 28px, 28px, 224px);
+                name: "Models that wear this material";
+                models: MaterialsView.models;
+                preview-row: MaterialsView.preview-row;
+                open(i) => { MaterialsView.open-model(i); }
+                preview(i) => { MaterialsView.preview-model(i); }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+// Covers the preview (shell.slint, PreviewPane) while a material is open.
+export component MaterialPage inherits Rectangle {
+    background: Theme.bg;
+    TouchArea { }      // nothing under it is clicked
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            height: 62px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 10px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        min-width: 0px;
+                        text: MaterialsView.page-title == "" ? "Material" : MaterialsView.page-title;
+                        color: Theme.text;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        font-italic: MaterialsView.page-guess;
+                        overflow: elide;
+                    }
+                    Text {
+                        min-width: 0px;
+                        text: "A material names one shader and fills in its textures and settings.";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton { glyph: Glyph.dismiss; tip: "Close this material (Alt+Left)"; clicked => { MaterialsView.close-page(); } }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if MaterialsView.page-loading || MaterialsView.page-error != "" : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                height: parent.height;
+                text: MaterialsView.page-loading ? "Reading..." : MaterialsView.page-error;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if !MaterialsView.page-loading && MaterialsView.page-error == "" : PageBody { x: 0; y: 0; width: parent.width; height: parent.height; }
+        }
+    }
+}

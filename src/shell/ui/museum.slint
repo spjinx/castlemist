@@ -1,0 +1,397 @@
+// Tools > Museum: what the game's makers left behind, as cards in rooms
+// (castlemist/ui/shell_museum.h).
+//
+// Left the rooms, in the middle the cards, on the right the one picked, large. A model is shown by
+// a native 3D window over `host`; C++ (src/shell/museum_window.cpp) keeps it in place.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton, SideStop } from "widgets.slint";
+import { PButton, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> card-w: 176px;
+    out property <length> card-h: 124px;
+}
+
+export struct MuSide {
+    room: int,         // -1: all
+    label: string,
+    count: string,
+    current: bool,
+    empty: bool,
+}
+
+export struct MuRoom {
+    name: string,
+    about: string,
+    first: int,        // its cards in `cards`
+    count: int,
+}
+
+export struct MuCard {
+    title: string,
+    sure: string,
+    picture: image,
+    state: int,        // 0 drawing, 1 there, 2 none
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+export component MuseumWindow inherits Window {
+    title: "Museum";
+    preferred-width: 1320px;
+    preferred-height: 800px;
+    min-width: 980px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[MuSide]> side;
+    in property <[MuRoom]> rooms;
+    in property <[MuCard]> cards;
+    in property <int> card-rows;         // of all rooms, at `cols` in a row
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-about;
+    in property <string> picked-sure;
+    in property <string> picked-sure-text;
+    in property <string> picked-line;
+    in property <string> picked-open;
+    in property <int> files;
+    in property <string> file-step;      // "2 of 8"
+    in property <string> view-text;
+    in property <bool> view-there;       // the 3D view
+    in property <image> large;
+    in property <bool> large-there;
+    in property <bool> large-pixels;     // a small one: its pixels stay sharp
+
+    in property <string> status;
+    in property <bool> busy;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+    out property <int> cols: max(1, floor((wall.width - 28px) / root.cell-w));
+
+    // The wall behind every piece: black stamps and white letters are both to be seen on it.
+    property <color> wall-colour: #767680;
+    property <length> cell-w: 192px;
+    property <length> cell-h: 190px;
+    property <length> head-h: wall.width < 700px ? 76px : 58px;   // narrow: the line about a room takes two
+
+    callback room-picked(int);
+    callback search-edited(string);
+    callback card-picked(int);
+    callback card-opened(int);
+    callback moved(int, int);            // along, down
+    callback cols-moved();
+    callback file-stepped(int);
+    callback view-reset();
+    callback open-it();
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    changed cols => { root.cols-moved(); }
+
+    public function to-top() { wall.content-y = 0; }
+    // Scrolls until the card below so many headings and rows is on show.
+    public function reveal(heads: int, rows: int) {
+        if -wall.content-y > heads * root.head-h + rows * root.cell-h - root.head-h {
+            wall.content-y = -max(0px, heads * root.head-h + rows * root.cell-h - root.head-h);
+        } else if -wall.content-y + wall.height < heads * root.head-h + (rows + 1) * root.cell-h + 8px {
+            wall.content-y = wall.height - (heads * root.head-h + (rows + 1) * root.cell-h + 8px);
+        }
+    }
+
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow { root.moved(-1, 0); return accept; }
+            if e.text == Key.RightArrow { root.moved(1, 0); return accept; }
+            if e.text == Key.UpArrow { root.moved(0, -1); return accept; }
+            if e.text == Key.DownArrow { root.moved(0, 1); return accept; }
+            if e.text == Key.PageUp { root.moved(0, -3); return accept; }
+            if e.text == Key.PageDown { root.moved(0, 3); return accept; }
+            if e.text == Key.Home { root.moved(-10000, 0); return accept; }
+            if e.text == Key.End { root.moved(10000, 0); return accept; }
+            if e.text == Key.Return && root.current >= 0 { root.open-it(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // The rooms.
+                Rectangle {
+                    width: 196px;
+                    background: Theme.panel;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 8px;
+                        for s[i] in root.side : Rectangle {
+                            height: 32px;
+                            background: s.current ? Theme.selected : side-touch.has-hover ? Theme.hover : transparent;
+                            opacity: s.empty && !s.current ? 0.5 : 1;
+                            accessible-role: tab;
+                            accessible-label: s.label + ", " + s.count;
+                            accessible-item-selected: s.current;
+                            accessible-action-default => { root.room-picked(s.room); }
+                            side-touch := TouchArea { clicked => { root.room-picked(s.room); } }
+                            SideStop { current: s.current; step(d) => { if i + d < 0 || i + d >= root.side.length { return false; } root.room-picked(root.side[i + d].room); return true; } }
+                            Rectangle { x: 0; width: 2px; background: s.current ? Theme.accent : transparent; }
+                            Text {
+                                x: 14px;
+                                width: parent.width - self.x - 50px;
+                                height: parent.height;
+                                text: s.label;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 50px;
+                                width: 36px;
+                                height: parent.height;
+                                text: s.count;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                Line { width: 1px; }
+                // The cards.
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Rectangle {
+                        height: 48px;
+                        HorizontalLayout {
+                            padding: 9px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            search-box := SearchBox {
+                                horizontal-stretch: 1;
+                                text <=> root.search-text;
+                                placeholder: "Search the museum";
+                                name: "Search the museum";
+                                key(e) => {
+                                    if e.text == Key.DownArrow { keys.focus(); root.moved(0, 1); return accept; }
+                                    reject
+                                }
+                                edited(t) => { root.search-edited(t); }
+                            }
+                        }
+                        Line { y: parent.height - 1px; height: 1px; }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        wall := PScroll {
+                            width: parent.width;
+                            height: parent.height;
+                            content-height: root.rooms.length * root.head-h + root.card-rows * root.cell-h + 12px;
+                            VerticalLayout {
+                                width: parent.width;
+                                alignment: start;
+                                for r in root.rooms : Rectangle {
+                                    height: root.head-h + ceil(r.count / root.cols) * root.cell-h;
+                                    Text {
+                                        x: 18px;
+                                        y: 14px;
+                                        width: parent.width - 36px;
+                                        text: r.name;
+                                        color: Theme.text;
+                                        font-size: 17px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        x: 18px;
+                                        y: 37px;
+                                        width: parent.width - 36px;
+                                        height: root.head-h - 42px;
+                                        text: r.about;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                        wrap: word-wrap;
+                                        overflow: elide;
+                                    }
+                                    for i in r.count : Rectangle {
+                                        property <int> at: r.first + i;
+                                        property <MuCard> card: root.cards[self.at];
+                                        x: 14px + mod(i, root.cols) * root.cell-w;
+                                        y: root.head-h + floor(i / root.cols) * root.cell-h;
+                                        width: root.cell-w - 8px;
+                                        height: root.cell-h - 8px;
+                                        border-radius: 6px;
+                                        border-width: self.at == root.current ? 2px : 1px;
+                                        border-color: self.at == root.current ? Theme.accent : Theme.hairline;
+                                        background: self.at == root.current ? Theme.selected : card-touch.has-hover ? Theme.raised : Theme.panel;
+                                        accessible-role: list-item;
+                                        accessible-label: self.card.title + ", " + self.card.sure;
+                                        accessible-item-selected: self.at == root.current;
+                                        accessible-item-index: self.at;
+                                        accessible-action-default => { root.card-picked(self.at); }
+                                        card-touch := TouchArea {
+                                            clicked => {
+                                                keys.focus();
+                                                root.card-picked(parent.at);
+                                            }
+                                            double-clicked => { root.card-opened(parent.at); }
+                                        }
+                                        Rectangle {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: Drawn.card-w;
+                                            height: Drawn.card-h;
+                                            border-radius: 4px;
+                                            clip: true;
+                                            background: root.wall-colour;
+                                            if card.state == 1 : Image {
+                                                width: Drawn.card-w;
+                                                height: Drawn.card-h;
+                                                source: card.picture;
+                                                image-fit: contain;
+                                            }
+                                            if card.state != 1 : Text {
+                                                text: card.state == 0 ? "\u{2026}" : "No picture";
+                                                color: #e6e8ee;
+                                                font-size: Theme.small;
+                                            }
+                                        }
+                                        Text {
+                                            x: 9px;
+                                            y: 134px;
+                                            width: parent.width - 18px;
+                                            text: card.title;
+                                            color: Theme.text;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            x: 9px;
+                                            y: 155px;
+                                            width: parent.width - 18px;
+                                            text: card.sure;
+                                            color: Theme.muted;
+                                            font-size: Theme.small;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.rooms.length == 0 : Text {
+                            width: parent.width - 48px;
+                            text: root.empty-text;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                Line { width: 1px; }
+                // The one picked.
+                VerticalLayout {
+                    width: max(400px, root.width * 0.38);
+                    host := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 160px;
+                        clip: true;
+                        background: root.large-there ? root.wall-colour : Theme.panel;
+                        if root.large-there : Image {
+                            width: parent.width - 24px;
+                            height: parent.height - 24px;
+                            source: root.large;
+                            image-fit: contain;
+                            image-rendering: root.large-pixels ? ImageRendering.pixelated : ImageRendering.smooth;
+                        }
+                        if !root.view-there && !root.large-there : Text {
+                            width: parent.width - 48px;
+                            text: root.view-text;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Line { height: 1px; }
+                    HorizontalLayout {
+                        height: 42px;
+                        padding: 6px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        PButton { text: "Back"; enabled: root.current > 0; clicked => { root.moved(-1, 0); } }
+                        PButton { text: "Next"; enabled: root.current >= 0 && root.current + 1 < root.cards.length; clicked => { root.moved(1, 0); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.view-there : PButton { text: "Reset view"; clicked => { root.view-reset(); } }
+                        if root.files > 1 : HorizontalLayout {
+                            spacing: 4px;
+                            IconButton { glyph: Glyph.chevron-left; tip: "The picture before"; clicked => { root.file-stepped(-1); } }
+                            Text {
+                                text: root.file-step;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                            }
+                            IconButton { glyph: Glyph.chevron-right; tip: "The next picture"; clicked => { root.file-stepped(1); } }
+                        }
+                    }
+                    Line { height: 1px; }
+                    if root.picked : VerticalLayout {
+                        padding: 16px;
+                        spacing: 8px;
+                        Text { text: root.picked-title; color: Theme.text; font-size: 19px; font-weight: 600; wrap: word-wrap; }
+                        Text { text: root.picked-about; color: Theme.text; font-size: 15px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: root.picked-sure + "."; color: Theme.accent; font-weight: 600; horizontal-stretch: 0; vertical-alignment: TextVerticalAlignment.top; }
+                            Text { text: root.picked-sure-text; color: Theme.muted; horizontal-stretch: 1; wrap: word-wrap; }
+                        }
+                        Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        HorizontalLayout {
+                            padding-top: 4px;
+                            alignment: start;
+                            PButton { text: root.picked-open; primary: true; clicked => { root.open-it(); } }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 32px;
+                background: Theme.panel;
+                Line { y: 0; height: 1px; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.busy : VerticalLayout {
+                        alignment: center;
+                        ProgressBar { progress: -1; }
+                    }
+                }
+            }
+        }
+    }
+}

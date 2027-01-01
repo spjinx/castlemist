@@ -14,6 +14,7 @@
 
 #include "detail/app_state.h"
 #include "detail/particle_browser.h"
+#include "detail/posted_result.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +40,7 @@
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui {
 namespace {
@@ -272,7 +274,7 @@ void set_columns() {
             col(i++, n, w);
     } else {
         int i = 0;
-        for (auto [n, w] : {std::pair{L"uid", 64}, {L"class", 76}, {L"kind", 36}, {L"model", 70}, {L"sound", 64},
+        for (auto [n, w] : {std::pair{L"uid", 64}, {L"class", 76}, {L"kind", 36}, {L"model", 70}, {L"size", 70}, {L"sound", 64},
                             {L"children", 54}, {L"codename", 96}})
             col(i++, n, w);
     }
@@ -294,9 +296,10 @@ std::wstring cell_text(int row, int sub) {
         case 1: return widen(skillfx::effect_class_name(skillfx::effect_class_of_kind(r.kind)));
         case 2: return n(r.kind);
         case 3: return r.model ? n(r.model) : L"";
-        case 4: return r.sound ? n(r.sound) : L"";
-        case 5: return r.children ? n(r.children) : L"";
-        case 6: return widen(r.codename);
+        case 4: return widen(skillfx::size_text(r));
+        case 5: return r.sound ? n(r.sound) : L"";
+        case 6: return r.children ? n(r.children) : L"";
+        case 7: return widen(r.codename);
         default: return {};
     }
 }
@@ -654,9 +657,9 @@ LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         render::set_effect_speed(1.0f);
         repaint_main_view();
         MSG m;
-        while (PeekMessageW(&m, hwnd, WM_APP_PB_EFFECTS, WM_APP_PB_EFFECTS, PM_REMOVE))
+        while (take_posted(m, hwnd, WM_APP_PB_EFFECTS, WM_APP_PB_EFFECTS))
             delete reinterpret_cast<EffectsDone*>(m.lParam);
-        while (PeekMessageW(&m, hwnd, WM_APP_PB_STATS, WM_APP_PB_STATS, PM_REMOVE))
+        while (take_posted(m, hwnd, WM_APP_PB_STATS, WM_APP_PB_STATS))
             delete reinterpret_cast<StatsDone*>(m.lParam);
         delete g_pb;
         g_pb = nullptr;
@@ -706,7 +709,7 @@ void open_particle_browser(HWND owner) {
         return;
     }
     if (!g_app || !g_app->index_loaded || !castlemist::db::is_open() || !g_app->dat_loaded) {
-        MessageBoxW(owner, L"Open Gw2.dat and its index first: the browser scans the dat's models and content.",
+        MessageBoxW(owner, utf8_to_wide(g_app && g_app->dat_loaded ? shell::needs_index() : shell::needs_dat()).c_str(),
                     L"Particle Browser", MB_ICONINFORMATION);
         return;
     }

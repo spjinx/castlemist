@@ -40,6 +40,19 @@ enum class DecalAlpha : uint8_t {
     Step,    ///< saturate(3 (step - 1 + saturate(2 a))) smoothed (uniform `stepfad`, AMAT 189893)
 };
 
+/// @brief How a decal moves its picture (flag 0x2 and the anim* numbers), all the time and in the same way for ever.
+struct DecalMotion {
+    bool colour = false, mask = false;           ///< which of its two pictures the material moves
+    float slide[2] = {0, 0};                     ///< pictures a second
+    float sizeU[2] = {1, 1}, sizeV[2] = {1, 1};  ///< it breathes about the second number, by how far the first is from it
+    float sizeSpeed[2] = {0, 0};
+    float turn = 0;                              ///< radians a second, about the picture's middle
+    bool any() const { return colour || mask; }
+    bool operator==(const DecalMotion&) const = default;
+    /// @brief After @p seconds: u' = m[0] u + m[1] v + m[2], v' = m[3] u + m[4] v + m[5].
+    void at(double seconds, float m[6]) const;
+};
+
 /// @brief One decal's look. Opacity = (alpha rule on the colour's alpha) x (mask's red) x fade.
 struct DecalLook {
     bool ok = false;
@@ -51,6 +64,7 @@ struct DecalLook {
     bool lit = true;                 ///< false: the shader shows the colour as it is
     float tint[3] = {1, 1, 1};       ///< times the stored (sRGB) colour; the game doubles it, so up to 2
     float fade = 1, step = 1;
+    DecalMotion motion;
     uint8_t sortOrder = 0;           ///< the AMAT header's `sortOrder`: lower is drawn first
 };
 

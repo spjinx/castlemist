@@ -160,18 +160,17 @@ which pieces follow the rig.
   states, their transitions, and the `models[]` list binding a modelFileId to
   `machines[machineIndex]`, with each action decoded (see
   [[gw2-anim-blend-trees]]). The only such file is base id 98781. The `anic` container
-  also carries `fall`/`seqn`/`cnfg` chunks (fallbacks, sequences, IK config)
-  that this tool does not parse yet.
+  also carries `fall`/`seqn`/`cnfg` chunks: `animevents` reads the fallbacks and
+  sequences, `aimik` the aim and leg settings ([[gw2-aim-ik]]).
 
 ## Open
 
-- Clip *blending* and the state machine that picks a clip: continued in
-  [[gw2-anim-blend-trees]]. `actionData` turned out to be a tagged variant
-  (play a sequence / a blend tree / set options / set rotation), not a
-  bitfield, and `animmach` now decodes it.
+- (Settled) Clip *blending* and the state machine that picks a clip:
+  [gw2-anim-blend-trees.md](gw2-anim-blend-trees.md) and, for what is proven,
+  [gw2-proofs-movement.md](gw2-proofs-movement.md).
 - `ModelAnimBankDir_*` beyond the import-sequence setter.
-- Whether anything reads `modelReference` at runtime, or whether it is authoring
-  metadata that V22+ dropped for that reason.
+- `modelReference`: LIKELY (95 %) not used by the client. The newest bank layout has no such
+  field ([gw2-proofs-movement.md](gw2-proofs-movement.md)).
 
 See also: [[gw2-skeleton]], [[gw2-granny-64bit]], [[gw2-render-asset-pipeline]],
 [[castlemist-app]].

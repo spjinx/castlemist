@@ -29,6 +29,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/echo_settings.h"
 #include "castlemist/media/audio_player.h"
 
 namespace castlemist::ui::shell {
@@ -109,14 +110,15 @@ std::string bank_playable_label(const castlemist::extract::BankView& bank);
 
 // ---------------------------------------------------------- sound script --
 
-enum class ScriptTab { Sounds, Triggers, Handlers, References, Properties, Playlists };
+enum class ScriptTab { Sounds, Triggers, Handlers, References, Properties, Playlists, Quieter, Mixes, Echo };
 
 struct ScriptTabInfo {
     ScriptTab tab = ScriptTab::Sounds;
     std::string label;   ///< "Sounds"
     size_t count = 0;
 };
-/// The tabs of @p script with their counts; Playlists only when it has some.
+/// The tabs of @p script with their counts; Quieter (what it turns down while it plays), and the audio settings'
+/// Playlists, Mixes and Echo (places, grounds and mixing groups) only when it has some.
 std::vector<ScriptTabInfo> script_tabs(const castlemist::extract::SoundScriptView& script);
 /// "31 sounds, 147 files, 79 triggers, 33 handlers"
 std::string script_summary(const castlemist::extract::SoundScriptView& script);
@@ -135,12 +137,13 @@ enum class ScriptRowKind {
     Trigger,    ///< a trigger key
     Marker,     ///< one marker of a trigger: cue, time
     Handler,    ///< a handler: name, flags, size of its byte code
-    Code,       ///< 16 bytes of a handler's byte code
+    Code,       ///< a line of what an open handler does
     Reference,  ///< a script reference: name and file
     Property,   ///< a property: name, token, number
     Heading,    ///< a heading inside the Properties tab
     Playlist,   ///< a music playlist of the global audio settings
     SharedScript, ///< a shared script this one uses; its sounds are the rows below it
+    Mix,        ///< a mix of the global audio settings: what it does to each kind of sound is below it
 };
 
 /// One line of the script viewer's list.
@@ -198,6 +201,8 @@ ScriptSoundAt script_sound_at(const castlemist::extract::SoundScriptView* own, c
 /// "Also uses the shared script rootanims  ·  155 sounds"
 std::string shared_script_label(const SharedScript& shared);
 
+struct ScriptPrograms;   // sound_programs.h
+
 struct ScriptRowOptions {
     ScriptTab tab = ScriptTab::Sounds;
     std::string filter;                 ///< name or category contains (case ignored)
@@ -206,6 +211,10 @@ struct ScriptRowOptions {
     /// Sounds tab: the shared scripts, each a group after the script's own sounds (not
     /// while a ground is chosen). Their rows' `item` and `sound` are shared_sound_id's.
     std::vector<SharedScript> shared;
+    /// Every script this one uses, the shared ones first, and their programs ready to run:
+    /// a marker then says which sound its cue starts. Null = only what the names tell.
+    std::vector<SharedScript> uses;
+    std::shared_ptr<const ScriptPrograms> programs;
     /// What is known of a file; null function or null result = not looked up yet.
     std::function<const ScriptFileFacts*(uint32_t fileId)> facts;
     /// An archive name for a file ("" = none); null function = file ids only.
@@ -247,6 +256,9 @@ struct AudioTuning {
     float fadeIn = 0.0f;   ///< seconds, at the start
     float fadeOut = 0.0f;  ///< seconds, at the end: only a loop gets one (kPreviewLoops)
     int plays = 1;         ///< how often the file plays in a row: a loop's repeats
+    /// The echo it plays with (castlemist::snd::apply_reverb): how much of it goes there; 0 = none.
+    float echoSend = 0.0f;
+    castlemist::audio::ReverbNumbers echo;
     bool operator==(const AudioTuning&) const = default;
 };
 
@@ -299,6 +311,24 @@ std::string script_enum_label(const castlemist::extract::ScriptEnum& e);
 /// The gain file @p fileId of sound @p sound plays with at volume @p volume: times the
 /// file's own volume in the sound and the script's volume (UNPROVEN that they multiply).
 float tune_file_gain(const castlemist::extract::SoundScriptView& script, int sound, uint32_t fileId, float volume);
+
+// ------------------------------------------------------------------ echo --
+
+/// A place whose echo the viewer can play a sound with.
+struct EchoChoice {
+    uint64_t name = 0;      ///< its token in the audio settings
+    std::string label;      ///< "Cave"; "Cave (from this script)" for the one the script turns on
+    bool own = false;       ///< the script turns it on
+};
+/// The places of the audio settings, in their order; the one @p script turns on comes first.
+std::vector<EchoChoice> echo_choices(const castlemist::extract::EchoSettings& settings, const castlemist::extract::SoundScriptView& script);
+/// How much of @p sound the viewer sends into the echo: as heard from the middle of its
+/// curve (extract::echo_listen_distance). 0 = the game plays it dry.
+float echo_send(const castlemist::extract::EchoSettings& settings, const castlemist::extract::ScriptSound& sound);
+/// The line beside the Echo switch: what the place @p place sounds like, or what the switch does.
+/// @p send: echo_send.
+std::string echo_note(const castlemist::extract::EchoSettings& settings, const castlemist::extract::SoundScriptView& script, uint64_t place,
+                      float send, bool on);
 
 // --------------------------------------------------------------- session --
 
@@ -365,9 +395,13 @@ struct AudioState {
     // ---- kind 2 ----
     std::shared_ptr<const castlemist::extract::SoundScriptView> script;
     std::vector<SharedScript> shared;   ///< the shared scripts it uses, once read; one that did not read is left out
-    uint64_t shared_serial = 0; ///< grows when `shared` changes
+    std::vector<SharedScript> uses;     ///< every script it uses, `shared` first
+    std::shared_ptr<const ScriptPrograms> programs;   ///< its handlers and theirs, ready to run; null until read
+    uint64_t shared_serial = 0; ///< grows when `shared`, `uses` and `programs` change
     uint64_t facts_serial = 0;  ///< grows when `facts` gains entries
     std::unordered_map<uint32_t, ScriptFileFacts> facts;
+    /// The game's echoes, read once a script is open; null until then, or when they did not read.
+    std::shared_ptr<const castlemist::extract::EchoSettings> echo;
 
     // ---- both ----
     AudioPlayback playback;

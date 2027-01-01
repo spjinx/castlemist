@@ -5,7 +5,7 @@
 
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/dxbc_slice.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <bit>

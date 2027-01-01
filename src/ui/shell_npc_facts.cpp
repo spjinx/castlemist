@@ -109,7 +109,8 @@ NpcFacts NpcFactScan::finish() {
 }
 
 std::optional<NpcFacts> scan_npc_facts(const NpcFileReader& read, const std::vector<uint32_t>& scene_files,
-                                       const PackCancel& cancel, const std::function<void(size_t, size_t)>& progress) {
+                                       const PackCancel& cancel, const std::function<void(size_t, size_t)>& progress,
+                                       npc::CreatureBookScan* book) {
     NpcFactScan scan;
     // The content packs sit at consecutive file ids from the root, and references across
     // packs count from it: one that does not read keeps its number.
@@ -123,9 +124,11 @@ std::optional<NpcFacts> scan_npc_facts(const NpcFileReader& read, const std::vec
         if (!pack) {
             if (bytes.empty() && read(file + 1).empty()) break;   // nothing more
             scan.failed();
+            if (book) book->failed();
             continue;
         }
         scan.add_pack(i, *pack);
+        if (book) book->add_pack(i, *pack, bytes);
     }
     for (size_t i = 0; i < scene_files.size(); ++i) {
         if (cancel()) return std::nullopt;

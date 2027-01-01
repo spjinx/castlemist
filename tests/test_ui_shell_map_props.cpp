@@ -361,3 +361,15 @@ CM_TEST(shell_map_props, real_prop_has_a_picture) {
     CHECK(coloured > solid / 4);   // textured, not the plain grey of a missing texture
     CHECK_EQ(sh::make_map_prop_picture(dat, {0, 4294967295u, nullptr}, 96).size, 0);
 }
+
+CM_TEST(shell_map_props, what_a_stand_holds_is_no_prop_of_its_own) {
+    world::WorldScene s = scene_of({2, 1});
+    s.models.push_back(world::PropModel{0, 0, 0});
+    world::PropInstance held = s.props[1];
+    held.model = 2;
+    held.on = 1;
+    s.props.push_back(held);
+    const std::vector<sh::MapPropModel> all = sh::map_prop_models(s, nullptr);
+    CHECK_EQ(all.size(), size_t{2});
+    for (const sh::MapPropModel& m : all) CHECK(m.file_id != 0);
+}

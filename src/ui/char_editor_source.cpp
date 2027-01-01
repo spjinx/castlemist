@@ -202,10 +202,11 @@ Pasted parse_pasted(std::string_view utf8) {
             if (b.size() < 6) return reject("truncated item link");
             const uint8_t qty = b[1], flags = b[5];
             if (!qty) return reject("quantity 0");
-            if (flags & 0x07) return reject("unknown item link flags");
             const int ids = std::popcount((unsigned)(flags & 0xE0));
-            const int keys = std::popcount((unsigned)(flags & 0x18));
-            if (b.size() != 6 + 4 * (size_t)ids + 8 * (size_t)keys) return reject("item link length does not match its flags");
+            // Keys of locked texts, not used here. One for a text the item does not have is left out.
+            const int keys = std::popcount((unsigned)(flags & 0x1F));
+            const size_t head = 6 + 4 * (size_t)ids;
+            if (b.size() < head || (b.size() - head) % 8 || b.size() - head > 8 * (size_t)keys) return reject("item link length does not match its flags");
             p.id = le(b, 2, 3);
             if (!p.id) return reject("item id 0");
             for (int i = 0; i < ids; ++i) {

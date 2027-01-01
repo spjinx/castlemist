@@ -1,0 +1,697 @@
+// Tools > All chat links: every link the archive can give (castlemist/ui/shell_chat_links.h).
+//
+// Left the kinds, in the middle the links, on the right the one picked with the item
+// builder. A link without a list (coins, a build, a template) has its lines in the middle, and
+// the one picked is changed on the right. The list asks C++ (src/shell/chat_links_window.cpp) for a row when it comes into
+// view, so 238,000 rows cost what the rows on show cost.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, Badge, ProgressBar, SideStop, TabStop } from "widgets.slint";
+import { PButton, PCheck, PFooter, PScroll, PField, PLabel } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { TipView, TipLine, TipCard } from "tooltip_card.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, TipView, TipLine, Wiki, Star }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> icon: 22px;   // of a row and of a part
+    out property <length> preview-w: 274px;
+    out property <length> preview-h: 128px;
+}
+
+export struct ClKind {
+    kind: int,         // -1: all
+    label: string,
+    count: string,
+}
+
+export struct ClMark {
+    mark: int,         // -1: all
+    label: string,
+    count: string,
+}
+
+export struct ClLink {
+    name: string,      // "" for none
+    kind: string,
+    glyph: string,     // while it has no picture
+    icon: image,
+    has-icon: bool,
+    about: string,
+    id: string,
+    link: string,
+    users: string,
+    mark: string,
+    tone: int,
+}
+
+export struct ClDye {
+    name: string,
+    known: bool,       // it has a colour to show
+    colour: color,
+}
+
+export struct ClPart {
+    label: string,
+    value: string,
+    empty: bool,
+    hidden: bool,
+    can-change: bool,
+    depth: int,
+    icon: image,
+    has-icon: bool,
+    dyes: [ClDye],
+    dye-names: string,
+}
+
+component Heading inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> ascending;
+    in property <bool> right;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label + (root.current ? (root.ascending ? " \u{2191}" : " \u{2193}") : "");
+        color: tap.has-hover || root.current ? Theme.accent : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    TabStop { pressed => { root.clicked(); } }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    callback clicked;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: 12px;
+    background: root.current ? Theme.accent.with-alpha(0.22) : touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: tab;
+    accessible-label: root.label + ", " + root.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        Text { text: root.label; color: root.current ? Theme.accent : Theme.text; font-size: Theme.small; vertical-alignment: center; }
+        Text { text: root.count; color: root.current ? Theme.accent : Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    TabStop { round: 12px; pressed => { root.clicked(); } }
+}
+
+component EmptyText inherits Rectangle {
+    in property <string> text;
+    Text {
+        x: 24px;
+        width: parent.width - 48px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component LinkTable inherits Rectangle {
+    in property <[ClLink]> rows;
+    in property <int> current: -1;
+    in property <int> column;          // as LinkColumn numbers them
+    in property <bool> ascending;
+    in property <string> empty-text;
+    in-out property <length> list-y <=> list.content-y;
+    out property <length> list-h: list.visible-height;
+    callback picked(int);
+    callback copied(int);
+    callback sorted(int);
+    property <length> id-w: 64px;
+    property <length> link-w: 104px;
+    property <length> used-w: 62px;
+    property <length> mark-w: 106px;
+    property <length> gap: 10px;
+    property <length> icon-w: 28px;
+    property <length> free: max(200px, root.width - 26px - root.icon-w - root.id-w - root.link-w - root.used-w - root.mark-w - 5 * root.gap);
+    property <length> name-w: root.free * 0.56;
+    property <length> about-w: root.free * 0.44;
+    property <length> name-x: 12px + root.icon-w;
+    property <length> about-x: root.name-x + root.name-w + root.gap;
+    property <length> id-x: root.about-x + root.about-w + root.gap;
+    property <length> link-x: root.id-x + root.id-w + root.gap;
+    property <length> used-x: root.link-x + root.link-w + root.gap;
+    property <length> mark-x: root.used-x + root.used-w + root.gap;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    public function reveal(row: int) {
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+
+    // Down in the search box.
+    public function from-box() { keys.focus(); root.move-to(root.current + 1); }
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            Heading { x: root.name-x; width: root.name-w; label: "Name"; current: root.column == 0; ascending: root.ascending; clicked => { root.sorted(0); } }
+            Cell { x: root.about-x; width: root.about-w; height: parent.height; text: "What it is"; font-size: 11px; font-weight: 600; }
+            Heading { x: root.id-x; width: root.id-w; right: true; label: "Number"; current: root.column == 1; ascending: root.ascending; clicked => { root.sorted(1); } }
+            Cell { x: root.link-x; width: root.link-w; height: parent.height; text: "Link"; font-size: 11px; font-weight: 600; }
+            Heading { x: root.used-x; width: root.used-w; right: true; label: "Used by"; current: root.column == 2; ascending: root.ascending; clicked => { root.sorted(2); } }
+            Cell { x: root.mark-x; width: root.mark-w; height: parent.height; text: "Game files say"; font-size: 11px; font-weight: 600; }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    if e.text == Key.Return || (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+                        if root.current >= 0 { root.copied(root.current); }
+                        return accept;
+                    }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Chat links";
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.kind + " " + row.id + ", " + row.name + ", " + row.mark;
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => { keys.focus(); root.picked(i); }
+                            double-clicked => { root.copied(i); }
+                        }
+                        Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                        if row.has-icon : Image { x: 12px; y: 2px; width: Drawn.icon; height: Drawn.icon; source: row.icon; image-fit: contain; }
+                        if !row.has-icon : Text {
+                            x: 12px;
+                            width: 22px;
+                            height: parent.height;
+                            text: row.glyph;
+                            color: Theme.muted;
+                            font-family: Theme.icons;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            x: root.name-x;
+                            width: root.name-w;
+                            height: parent.height;
+                            text: row.name == "" ? row.kind + " " + row.id : row.name;
+                            color: row.name == "" ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-italic: row.name == "";
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Cell { x: root.about-x; width: root.about-w; height: parent.height; text: row.about; }
+                        Cell { x: root.id-x; width: root.id-w; height: parent.height; text: row.id; color: Theme.text; horizontal-alignment: right; }
+                        Cell { x: root.link-x; width: root.link-w; height: parent.height; text: row.link; font-family: "Consolas"; }
+                        Cell { x: root.used-x; width: root.used-w; height: parent.height; text: row.users; horizontal-alignment: right; }
+                        Badge { x: root.mark-x; y: 4px; text: row.mark; cat: row.tone; }
+                    }
+                }
+            }
+            if root.rows.length == 0 : EmptyText { text: root.empty-text; }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// The lines of a link without a list.
+component PartTable inherits Rectangle {
+    in property <[ClPart]> rows;
+    in property <int> current: -1;
+    callback picked(int);
+    property <length> label-w: min(240px, root.width * 0.34);
+    property <length> value-x: 14px + root.label-w + 34px;
+    property <length> rest: max(120px, root.width - root.value-x - 14px);
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.step(-1); return accept; }
+            if e.text == Key.DownArrow { root.step(1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "What the link holds";
+            for row[i] in root.rows : Rectangle {
+                height: 28px;
+                background: i == root.current ? Theme.selected : touch.has-hover && row.can-change ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.label + ": " + row.value + (row.dye-names == "" ? "" : ", dyes " + row.dye-names) + (row.hidden ? ", hidden" : "");
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => { keys.focus(); root.picked(i); }
+                }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                Cell { x: 14px + row.depth * 16px; width: root.label-w - row.depth * 16px - 8px; height: parent.height; text: row.label; }
+                if row.has-icon : Image { x: 14px + root.label-w; y: 3px; width: Drawn.icon; height: Drawn.icon; source: row.icon; image-fit: contain; }
+                Text {
+                    x: root.value-x;
+                    width: row.dyes.length > 0 ? root.rest * 0.52 : root.rest;
+                    height: parent.height;
+                    text: row.value + (row.hidden ? " (hidden)" : "");
+                    color: row.empty || row.hidden ? Theme.muted : Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if row.dyes.length > 0 : HorizontalLayout {
+                    x: root.value-x + root.rest * 0.52 + 10px;
+                    width: root.rest * 0.48 - 10px;
+                    height: parent.height;
+                    spacing: 4px;
+                    for dye in row.dyes : VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 3px;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            background: dye.known ? dye.colour : transparent;
+                        }
+                    }
+                    Cell { horizontal-stretch: 1; text: row.dye-names; }
+                }
+            }
+        }
+    }
+    function step(by: int) {
+        if root.rows.length > 0 { root.picked(clamp(root.current + by, 0, root.rows.length - 1)); }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+export component ChatLinksWindow inherits Window {
+    title: "All chat links";
+    preferred-width: 1280px;
+    preferred-height: 760px;
+    min-width: 1200px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[ClKind]> kinds;
+    in property <int> kind: -1;
+    in property <[ClMark]> marks;
+    in property <int> mark: -1;
+    in property <[ClLink]> links;
+    in property <int> link-at: -1;
+    in property <int> column: 1;             // as LinkColumn numbers them
+    in property <bool> ascending: true;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+
+    in property <bool> picked;
+    in property <bool> picked-item;          // it has the item builder
+    in property <string> picked-title;
+    in property <string> picked-line;
+    in property <string> picked-about;
+    in property <string> picked-mark;
+    in property <int> picked-tone;
+    in property <string> picked-meaning;
+    in property <string> picked-used-by;
+    in property <string> picked-link;
+    in property <string> picked-parts;
+    in property <string> picked-wrong;
+    in property <int> picture-state;         // 0 none, 1 loading, 2 there
+    in property <image> picture;
+    in property <string> picked-notes;       // what to know before using it
+    in property <bool> can-model;
+    in property <bool> can-picture;
+    in property <bool> can-map;
+    in property <bool> can-look;             // a wardrobe template to put on a character
+    in property <bool> copied;               // for a moment, after Copy link
+
+    in-out property <string> quantity: "1";
+    in-out property <string> skin;
+    in-out property <string> upgrade1;
+    in-out property <string> upgrade2;
+
+    // A link without a list.
+    in property <[string]> starts;           // the kinds to make by hand
+    in property <bool> other;
+    in property <[ClPart]> parts;
+    in property <int> part-at: -1;
+    in property <string> edit-label;         // the line picked
+    in property <string> edit-hint;
+    in property <bool> edit-dyes;
+    in property <bool> edit-can-hide;
+    in property <bool> edit-shown;
+    in-out property <string> edit-text;
+    in-out property <string> edit-dye-names;
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    // The tour scrolls the list and reads where it is.
+    in-out property <length> list-y <=> table.list-y;
+    out property <length> list-h: table.list-h;
+
+    callback kind-picked(int);
+    callback mark-picked(int);
+    callback search-edited(string);
+    callback link-picked(int);
+    callback link-copied(int);
+    callback sorted(int);
+    callback copy-link();
+    callback show-model();
+    callback show-picture();
+    callback show-object();
+    callback show-map();
+    callback show-look();
+    callback build-edited();
+    callback start-picked(int);
+    callback part-picked(int);
+    callback part-changed();
+    callback part-shown(bool);
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    public function to-top() { table.to-top(); }
+    public function reveal(row: int) { table.reveal(row); }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The kinds.
+            Rectangle {
+                width: 190px;
+                background: Theme.panel;
+                PScroll {
+                content-height: kinds-box.preferred-height;
+                kinds-box := VerticalLayout {
+                    width: parent.width;
+                    alignment: start;
+                    padding-top: 8px;
+                    padding-bottom: 6px;
+                    for k[i] in root.kinds : Rectangle {
+                        height: 29px;
+                        background: k.kind == root.kind ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: tab;
+                        accessible-label: k.label + ", " + k.count;
+                        accessible-item-selected: k.kind == root.kind;
+                        accessible-action-default => { root.kind-picked(k.kind); }
+                        touch := TouchArea { clicked => { root.kind-picked(k.kind); } }
+                        SideStop { current: k.kind == root.kind; step(d) => { if i + d < 0 || i + d >= root.kinds.length { return false; } root.kind-picked(root.kinds[i + d].kind); return true; } }
+                        Rectangle { x: 0; width: 2px; background: k.kind == root.kind ? Theme.accent : transparent; }
+                        Text { x: 14px; width: parent.width - 90px; height: parent.height; text: k.label; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                        Cell { x: parent.width - 76px; width: 62px; height: parent.height; text: k.count; horizontal-alignment: right; }
+                    }
+                    Rectangle {
+                        height: 31px;
+                        Line { y: 5px; height: 1px; }
+                        Text { x: 14px; y: 8px; height: parent.height - 8px; text: "Make a link"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    }
+                    for s[i] in root.starts : Rectangle {
+                        height: 25px;
+                        background: make.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: "Make a link: " + s;
+                        accessible-action-default => { root.start-picked(i); }
+                        make := TouchArea { clicked => { root.start-picked(i); } }
+                        TabStop { pressed => { root.start-picked(i); } }
+                        Text { x: 14px; width: parent.width - 28px; height: parent.height; text: s; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                    }
+                }
+                }
+            }
+            Line { width: 1px; }
+            // The links.
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 200px;   // not as wide as a long link in the search box
+                preferred-width: 0px;
+                clip: true;
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 12px;
+                        padding-bottom: 6px;
+                        search-box := SearchBox {
+                            text <=> root.search-text;
+                            placeholder: "Name, number or chat link";
+                            name: "Find a link";
+                            key(e) => {
+                                if e.text == Key.DownArrow { table.from-box(); return accept; }
+                                reject
+                            }
+                            edited(t) => { root.search-edited(t); }
+                        }
+                    }
+                    if !root.other : FlexboxLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 6px;
+                        spacing: 6px;
+                        for m in root.marks : Chip {
+                            label: m.label;
+                            count: m.count;
+                            current: root.mark == m.mark;
+                            clicked => { root.mark-picked(m.mark); }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 6px;
+                        Text {
+                            text: root.other ? "Click a line to change it. The new link is on the right." : "These links come from the game files. The game may not show some of them.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        if root.other : PartTable {
+                            rows: root.parts;
+                            current: root.part-at;
+                            picked(i) => { root.part-picked(i); }
+                        }
+                        table := LinkTable {
+                            visible: !root.other;
+                            rows: root.links;
+                            current: root.link-at;
+                            column: root.column;
+                            ascending: root.ascending;
+                            empty-text: root.empty-text;
+                            picked(i) => { root.link-picked(i); }
+                            copied(i) => { root.link-copied(i); }
+                            sorted(c) => { root.sorted(c); }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The link picked.
+            Rectangle {
+                width: 310px;
+                background: Theme.panel;
+                if !root.picked : EmptyText { text: "Pick a link to see what it is."; }
+                if root.picked : PScroll {
+                    content-height: side.preferred-height;
+                    side := VerticalLayout {
+                        width: parent.width;
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            TitleStar { }
+                            Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                        }
+                        if root.picked-line != root.picked-title : Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        if root.picked-about != "" : Text { text: root.picked-about; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        if root.picture-state != 0 : Rectangle {
+                            height: Drawn.preview-h + 8px;
+                            border-radius: Theme.radius;
+                            background: Theme.raised;
+                            clip: true;
+                            if root.picture-state == 2 : Image {
+                                x: 4px;
+                                y: 4px;
+                                width: parent.width - 8px;
+                                height: parent.height - 8px;
+                                source: root.picture;
+                                image-fit: contain;
+                            }
+                            if root.picture-state != 2 : EmptyText { text: "Loading..."; }
+                        }
+                        Rectangle {
+                            height: link-text.preferred-height + 16px;
+                            border-radius: Theme.radius;
+                            background: Theme.raised;
+                            link-text := Text {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                text: root.picked-link == "" ? "No link" : root.picked-link;
+                                color: root.picked-link == "" ? Theme.muted : Theme.text;
+                                font-family: "Consolas";
+                                font-size: Theme.body;
+                                wrap: char-wrap;
+                                accessible-label: "Chat link: " + self.text;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            PButton {
+                                text: root.copied ? "Copied" : "Copy link";
+                                primary: true;
+                                enabled: root.picked-link != "";
+                                clicked => { root.copy-link(); }
+                            }
+                            WikiButton { }
+                        }
+                        if TipView.state != 0 : TipCard { }
+                        if root.picked-notes != "" : Text { text: root.picked-notes; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        if root.edit-label != "" : VerticalLayout {
+                            spacing: 6px;
+                            padding-top: 4px;
+                            Text { text: "Change: " + root.edit-label; color: Theme.text; font-size: Theme.body; font-weight: 600; wrap: word-wrap; }
+                            PField { text <=> root.edit-text; label: "New value"; placeholder: root.edit-hint; accepted(t) => { root.part-changed(); } }
+                            if root.edit-dyes : PField { text <=> root.edit-dye-names; label: "Dyes"; placeholder: "Dyes, like Abyss, Gold"; accepted(t) => { root.part-changed(); } }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 12px;
+                                PButton { text: "Change"; clicked => { root.part-changed(); } }
+                                if root.edit-can-hide : PCheck { text: "Shown"; checked: root.edit-shown; toggled => { root.part-shown(!root.edit-shown); } }
+                            }
+                        }
+                        if root.picked-wrong != "" : Text { text: root.picked-wrong; color: Theme.warning; font-size: Theme.small; wrap: word-wrap; }
+                        if root.picked-item : VerticalLayout {
+                            spacing: 6px;
+                            padding-top: 4px;
+                            Text { text: "Add to the link"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PLabel { width: 72px; text: "How many"; }
+                                PField { horizontal-stretch: 1; text <=> root.quantity; label: "How many"; placeholder: "1 to 250"; edited(t) => { root.build-edited(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PLabel { width: 72px; text: "Skin"; }
+                                PField { horizontal-stretch: 1; text <=> root.skin; label: "Skin"; placeholder: "Number or link"; edited(t) => { root.build-edited(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PLabel { width: 72px; text: "Upgrade 1"; }
+                                PField { horizontal-stretch: 1; text <=> root.upgrade1; label: "Upgrade 1"; placeholder: "Number or link"; edited(t) => { root.build-edited(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PLabel { width: 72px; text: "Upgrade 2"; }
+                                PField { horizontal-stretch: 1; text <=> root.upgrade2; label: "Upgrade 2"; placeholder: "Number or link"; edited(t) => { root.build-edited(); } }
+                            }
+                            if root.picked-parts != "" : Text { text: root.picked-parts; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        }
+                        if root.can-look : HorizontalLayout {
+                            alignment: start;
+                            PButton { text: "Show on a character"; clicked => { root.show-look(); } }
+                        }
+                        if root.can-model || root.can-picture || root.can-map : HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            if root.can-model : PButton { text: "Show model"; clicked => { root.show-model(); } }
+                            if root.can-picture : PButton { text: "Show icon"; clicked => { root.show-picture(); } }
+                            if root.can-map : PButton { text: "Show map"; clicked => { root.show-map(); } }
+                        }
+                        if !root.other : HorizontalLayout {
+                            alignment: start;
+                            PButton { text: "Show in object tree"; clicked => { root.show-object(); } }
+                        }
+                        if !root.other : HorizontalLayout {
+                            alignment: start;
+                            padding-top: 4px;
+                            Badge { text: root.picked-mark; cat: root.picked-tone; }
+                        }
+                        if !root.other : Text { text: root.picked-meaning; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        if root.picked-used-by != "" : Text { text: "Used by"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                        if root.picked-used-by != "" : Text { text: root.picked-used-by; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: root.progress; }
+        }
+        PFooter {
+            status: root.status;
+            PButton { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+}

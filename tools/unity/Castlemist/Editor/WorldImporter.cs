@@ -146,6 +146,8 @@ namespace Castlemist
             b.Timed("probe", b.Probe);
             b.Timed("environment", () => b.Environment(unityScale));
             b.Timed("demolish", () => b.Demolish(b.MapRootObject, unityScale));
+            if (eff.water == WaterMode.Mochie && MochieWater.Find() == null) sum.warnings.Add("water: Mochie's water shader is not in this project: Castlemist's own water is used");
+            else if (eff.water == WaterMode.Mochie) MochieWater.Stamp(b.MapRootObject, true);
             b.Timed("water", () => sum.waterGW2 = GW2Water.Apply(b.MapRootObject, m, root, unityScale, sum.warnings));
             b.Timed("holes", () => b.Holes(b.MapRootObject));   // WP09: the holes report
             b.Timed("waterReport", b.WaterReport);   // WP09: water props per kind
@@ -160,6 +162,7 @@ namespace Castlemist
             b.Timed("waypoints", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) Waypoints.Setup(b.MapRootObject, m, root, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("waypoints: " + (ex.InnerException ?? ex).Message); } });
             b.Timed("underwater", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) sum.warnings.Add(Underwater.Apply(root, m, b.MapRootObject)); } catch (Exception ex) { sum.warnings.Add("underwater: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });   // WP09: sea plane + water volumes
 
+            if (eff.weather) b.Timed("weather", () => sum.warnings.Add(RedSimWeather.Apply()));
             b.Timed("occlusion", () => sum.report.Section("occlusion").AddRange(Occlusion.ImportStep()));   // WP12: last before the save
             StampShaderMode(b.MapRootObject, eff.shader);
             sum.report.Section("cells").Add(CellRecords.Write(b.MapRootObject, m.MapFileId, b.ManifestCells(), "import"));   // 2026-12-05: the refresh tells hand edits apart with it
@@ -183,6 +186,8 @@ namespace Castlemist
                 Debug.LogError("CASTLEMIST import: could not save " + scenePath);
                 return sum;
             }
+            // Mochie's sea makes its waves in the saved scene's folder.
+            if (MochieWater.Uses(b.MapRootObject)) b.Timed("waterWaves", () => sum.warnings.Add(MochieWater.Keep(b.MapRootObject, m, root) ?? "water: this map has no water"));
             // 2026-10-26: unanimated skinned meshes as plain ones (needs the saved scene's folder).
             b.Timed("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert()));
             b.Timed("propLooks", () => sum.warnings.Add(PropLooks.Apply()));   // 2026-12-22: the placements' textures and shader values
@@ -654,17 +659,21 @@ namespace Castlemist
 
         public const string ImportSettingsName = "GW2 Import Settings";
 
+        /// The map root's "GW2 Import Settings" child, made when missing.
+        internal static Transform ImportSettings(GameObject mapRoot)
+        {
+            Transform st = mapRoot.transform.Find(ImportSettingsName);
+            if (st != null) return st;
+            var g = new GameObject(ImportSettingsName) { tag = "EditorOnly" };
+            g.SetActive(false);
+            g.transform.SetParent(mapRoot.transform, false);
+            return g.transform;
+        }
+
         public static void StampShaderMode(GameObject mapRoot, ShaderMode mode)
         {
             if (mapRoot == null) return;
-            Transform st = mapRoot.transform.Find(ImportSettingsName);
-            if (st == null)
-            {
-                var g = new GameObject(ImportSettingsName) { tag = "EditorOnly" };
-                g.SetActive(false);
-                g.transform.SetParent(mapRoot.transform, false);
-                st = g.transform;
-            }
+            Transform st = ImportSettings(mapRoot);
             foreach (Transform c in st.Cast<Transform>().Where(c => c.name.StartsWith("shader=", StringComparison.Ordinal)).ToList())
                 Object.DestroyImmediate(c.gameObject);
             var s = new GameObject("shader=" + mode) { tag = "EditorOnly" };
@@ -914,6 +923,14 @@ namespace Castlemist
                 sum.terrainCheckOk = TerrainBuilder.CheckFrame(r.Tiles, m.UnityTerrain.Check, unityScale, out line);
                 sum.terrainCheckLine = line;
                 if (!sum.terrainCheckOk) sum.errors.Add("terrain frame check failed: " + line);
+                if (opts.ground == GroundMode.MicroSplat)
+                {
+                    var notes = new List<string>();
+                    string done = WorldTools.MicroSplat != null ? WorldTools.MicroSplat.Apply(root, m, r.Tiles, notes) : null;
+                    if (WorldTools.MicroSplat == null) notes.Add("MicroSplat is not in this project");
+                    sum.warnings.Add("ground: " + (done ?? "kept Castlemist's own ground"));
+                    foreach (string n in notes) sum.warnings.Add("ground: " + n);
+                }
             }
 
             /// Runs one step and records its report row (ImportReport). 2026-11-19 (exhaustive importer WP03): a
@@ -1043,9 +1060,9 @@ namespace Castlemist
                 if (m.FrameProbe != null && m.FrameProbe.Fbx != null) yield return P(m.FrameProbe.Fbx);
             }
 
-            /// GW2 materials the client never draws (2026-10-25): AMAT 46230 ("PlacementDiffuse", the
-            /// placement shells of fish schools and emitters, 81370 / 343537) has 40 pixel shaders, no
-            /// vertex shader, and its technique selects none (`amat` psIndex -1).
+            /// GW2 helper shapes left out on purpose: AMAT 46230 ("PlacementDiffuse", the placement shells of
+            /// fish schools and emitters, 81370 / 343537) paints one flat lit colour and has no texture. Whether
+            /// the client hides those meshes is not read (gw2-proofs-materials.md, "Materials without a pass").
             internal static readonly HashSet<long> UndrawnAmats = new HashSet<long> { 46230 };
 
             /// Each renderer's materials from the glb it came from (2026-10-25): the node of its name lists a
@@ -1263,10 +1280,19 @@ namespace Castlemist
             }
             unityScale = EditorGUILayout.FloatField(new GUIContent("Unity scale",
                 "Unity units per map unit, on the GW2_<fileId> root. Default from the manifest: 0.0254, which is real size: one map unit is one inch."), unityScale);
-            opts.terrain = (TerrainMode)EditorGUILayout.Popup(new GUIContent("Terrain",
+            bool ms = WorldTools.MicroSplat != null;
+            int ground = EditorGUILayout.Popup(new GUIContent("Terrain",
                 "Mesh: the cells' terrain meshes and MeshColliders. Unity Terrain: one Terrain per 4 x 4-chunk tile with the baked " +
-                "albedo as its one layer, Unity details and Terrain trees (world-foliage D8). Quest stays on Mesh."),
-                (int)opts.terrain, new[] { "Mesh", "Unity Terrain (baked layer)" });
+                "albedo as its one layer, Unity details and Terrain trees (world-foliage D8). Quest stays on Mesh." +
+                (ms ? " MicroSplat: the same Unity Terrain with the game's own ground textures, sharp up close. PC only." : "")),
+                opts.terrain == TerrainMode.UnityTerrain && ms && opts.ground == GroundMode.MicroSplat ? 2 : (int)opts.terrain,
+                ms ? new[] { "Mesh", "Unity Terrain (baked layer)", "Unity Terrain (MicroSplat)" } : new[] { "Mesh", "Unity Terrain (baked layer)" });
+            opts.terrain = ground == 0 ? TerrainMode.Mesh : TerrainMode.UnityTerrain;
+            opts.ground = ground == 2 ? GroundMode.MicroSplat : GroundMode.Castlemist;
+            if (MochieWater.Find() != null)
+                opts.water = (WaterMode)EditorGUILayout.Popup(new GUIContent("Water",
+                    "Castlemist: the map's water, made to look like the game. Mochie: the same water on Mochie's water shader, in the map's colours. PC only."),
+                    (int)opts.water, new[] { "Castlemist", "Mochie" });
             opts.foliage = (FoliageMode)EditorGUILayout.Popup(new GUIContent("Foliage",
                 "Off; Collider trees (the zone trees that have a havk collider); Trees (every tree); All (trees, grass and plants)."),
                 (int)opts.foliage, new[] { "Off", "Collider trees", "Trees", "All" });
@@ -1289,6 +1315,9 @@ namespace Castlemist
             EditorGUILayout.LabelField("Scene look (manifest.environment; UNPROVEN readings)", EditorStyles.boldLabel);
             opts.tessellateCloth = EditorGUILayout.Toggle(new GUIContent("Tessellate cloth (PC)",
                 "GW2 cloth (banners) on Castlemist/GW2 Tessellated: the wave subdivided on the GPU, smoother. Not on Quest."), opts.tessellateCloth);
+            if (RedSimWeather.Found())
+                opts.weather = EditorGUILayout.Toggle(new GUIContent("RedSim rain and snow",
+                    "Puts your RED_SIM rain, snow and fog over the whole map, with Castlemist's weather controls. PC only."), opts.weather);
             opts.propSounds = EditorGUILayout.Toggle(new GUIContent("Prop and weather sounds",
                 "Torches, waterfalls, machines and rain play their sound where they stand. Turn off for a quiet map."), opts.propSounds);
             opts.haze = EditorGUILayout.Toggle(new GUIContent("Haze volume (GW2 height fog)",

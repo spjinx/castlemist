@@ -8,7 +8,7 @@
 
 #include "castlemist/extract/clip_material_anim.h"
 #include "castlemist/native/granny_anim.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <cmath>
 #include <string>

@@ -37,18 +37,33 @@ bool prop_lod_override(float lod1, float lod2, uint32_t flags, float out[2]) {
 
 bool mesh_drawable(const ModelMeshCPU& m) { return !m.vertices.empty() && m.indices.size() >= 3; }
 
-std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequence) {
-    namespace ex = castlemist::extract;
+namespace {
+
+/// The parts @p shown says no to: (place in m.meshes, visBone) -> whether it shows.
+template <class Shown>
+std::vector<int> parts_not(const ModelPreview& m, Shown shown) {
     std::vector<int> out;
-    if (m.animClipVis.empty()) return out;
-    const std::vector<int> clips = castlemist::world::resolve_prop_sequence(m.animClipTokens, animSequence);
-    ex::PartVisibility rest;
-    if (clips.empty()) {
-        for (const ModelMeshCPU& mesh : m.meshes) rest.add(0, mesh.visBone, mesh_is_lod_proxy(mesh));
-        rest.set_clips(m.animClipVis, ex::rest_visibility_clip(std::min(m.animClips.size(), m.animClipVis.size()),
-                                                               [&](size_t c) { return m.animClips[c].name; }));
-        rest.update(-1, 0.0f);
+    for (size_t i = 0; i < m.meshes.size(); ++i) {
+        const ModelMeshCPU& mesh = m.meshes[i];
+        if (mesh.visBone == 0 || mesh.sourceIndex < 0 || mesh_is_lod_proxy(mesh)) continue;
+        if (!shown(i, mesh.visBone)) out.push_back(mesh.sourceIndex);
     }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+} // namespace
+
+std::vector<int> clip_hidden_parts_at(const ModelPreview& m, int clip, float seconds) {
+    if (clip < 0 || static_cast<size_t>(clip) >= m.animClipVis.size()) return {};
+    return parts_not(m, [&](size_t, uint64_t bone) {
+        return castlemist::extract::bone_visible_at(m.animClipVis[static_cast<size_t>(clip)], bone, seconds);
+    });
+}
+
+std::vector<int> clips_hidden_parts(const ModelPreview& m, const std::vector<int>& clips) {
+    namespace ex = castlemist::extract;
     // Shown at some time of clip c: visible at its start, or a key inside it shows it.
     auto shows = [&](size_t c, uint64_t bone) {
         if (c >= m.animClipVis.size() || ex::bone_visible_at(m.animClipVis[c], bone, 0.0f)) return true;
@@ -58,16 +73,22 @@ std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequenc
                 return std::any_of(keys.begin(), keys.end(), [&](float k) { return k > ex::kVisKeyEps && k < end - ex::kVisKeyEps; });
         return true;
     };
-    for (size_t i = 0; i < m.meshes.size(); ++i) {
-        const ModelMeshCPU& mesh = m.meshes[i];
-        if (mesh.visBone == 0 || mesh.sourceIndex < 0 || mesh_is_lod_proxy(mesh)) continue;
-        const bool shown = clips.empty() ? rest.shown(i)
-                                         : std::any_of(clips.begin(), clips.end(), [&](int c) { return shows(static_cast<size_t>(c), mesh.visBone); });
-        if (!shown) out.push_back(mesh.sourceIndex);
-    }
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+    return parts_not(m, [&](size_t, uint64_t bone) {
+        return std::any_of(clips.begin(), clips.end(), [&](int c) { return shows(static_cast<size_t>(c), bone); });
+    });
+}
+
+std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequence) {
+    namespace ex = castlemist::extract;
+    if (m.animClipVis.empty()) return {};
+    const std::vector<int> clips = castlemist::world::resolve_prop_sequence(m.animClipTokens, animSequence);
+    if (!clips.empty()) return clips_hidden_parts(m, clips);
+    ex::PartVisibility rest;
+    for (const ModelMeshCPU& mesh : m.meshes) rest.add(0, mesh.visBone, mesh_is_lod_proxy(mesh));
+    rest.set_clips(m.animClipVis, ex::rest_visibility_clip(std::min(m.animClips.size(), m.animClipVis.size()),
+                                                           [&](size_t c) { return m.animClips[c].name; }));
+    rest.update(-1, 0.0f);
+    return parts_not(m, [&](size_t i, uint64_t) { return rest.shown(i); });
 }
 
 int keep_placed_parts(ModelPreview& m, const std::vector<uint64_t>& sequences) {
@@ -283,6 +304,23 @@ std::vector<uint64_t> model_lod_triangles(const ModelPreview& m, int levels) {
     return t;
 }
 
+bool named_far_copies_cover(const ModelPreview& m) {
+    float lo[2][3], hi[2][3];
+    for (int s = 0; s < 2; ++s) std::fill_n(lo[s], 3, INFINITY), std::fill_n(hi[s], 3, -INFINITY);
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        if (!mesh_drawable(mesh)) continue;
+        const bool far = mesh_is_lod_proxy(mesh);
+        if (far && !castlemist::extract::mesh_flags_lod_by_name(mesh.meshFlags)) return true;   // the file's own marks
+        for (const GVertex& v : mesh.vertices)
+            for (int k = 0; k < 3; ++k) lo[far][k] = std::min(lo[far][k], (&v.px)[k]), hi[far][k] = std::max(hi[far][k], (&v.px)[k]);
+    }
+    if (!(lo[0][0] <= hi[0][0]) || !(lo[1][0] <= hi[1][0])) return true;   // only one of the two kinds
+    const float slack = 0.1f * std::hypot(hi[0][0] - lo[0][0], hi[0][1] - lo[0][1], hi[0][2] - lo[0][2]);
+    for (int k = 0; k < 3; ++k)
+        if (lo[1][k] > lo[0][k] + slack || hi[1][k] < hi[0][k] - slack) return false;
+    return true;
+}
+
 json model_lods_json(const ModelPreview& m, const std::string& stem) {
     float d[2];
     bool file[2];
@@ -291,11 +329,12 @@ json model_lods_json(const ModelPreview& m, const std::string& stem) {
     bool anyFlag4 = false;
     for (const ModelMeshCPU& mesh : m.meshes)
         anyFlag4 = anyFlag4 || (mesh_drawable(mesh) && (mesh.meshFlags & kMeshFlagLodProxy));
+    const bool covers = named_far_copies_cover(m);
     json far = json::array(), hidden = json::array();
     uint64_t farTriangles = 0;
     for (size_t i = 0; i < m.meshes.size(); ++i) {
         if (!mesh_drawable(m.meshes[i]) || !mesh_is_lod_proxy(m.meshes[i])) continue;
-        if (anyFlag4 && !(m.meshes[i].meshFlags & kMeshFlagLodProxy)) {
+        if (!covers || (anyFlag4 && !(m.meshes[i].meshFlags & kMeshFlagLodProxy))) {
             hidden.push_back(mesh_node_name(m, i, stem));
             continue;
         }

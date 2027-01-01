@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace castlemist::world {
@@ -25,6 +26,8 @@ struct RayHit {
     float point[3]{};               ///< hit position, map space
     float normal[3]{};              ///< unit geometric normal, facing the ray origin
     HitSource source = HitSource::Collision;
+    uint16_t surface = kNoSurface;  ///< what a collision triangle is made of (CollisionMesh::surfaces)
+    uint32_t thing = 0;             ///< which thing was hit (CollisionIndex::thing)
 };
 
 /// @brief Triangles of a map in map space (+X east, +Y north, up = -Z), bucketed
@@ -36,13 +39,27 @@ public:
     static CollisionIndex build(const WorldScene& scene, bool includeTerrain);
 
     /// @brief Build from raw map-space triangles (9 floats each), for tests and tools.
+    ///        @p things: thing() of each; without it all collision is one and all terrain another.
     static CollisionIndex from_triangles(const std::vector<float>& collisionTris,
-                                         const std::vector<float>& terrainTris);
+                                         const std::vector<float>& terrainTris,
+                                         const std::vector<uint32_t>& things = {});
 
     /// @brief Nearest hit within `maxT`; `dir` need not be unit (t is in units of the
-    ///        normalised direction). Triangles are hit from both faces.
+    ///        normalised direction). Triangles are hit from both faces. @p through: things this one ray
+    ///        goes through, by their number (1 = through), beside those hide_things put away.
     std::optional<RayHit> raycast(const float origin[3], const float dir[3], float maxT,
-                                  uint8_t mask = kHitAll) const;
+                                  uint8_t mask = kHitAll, const std::vector<uint8_t>* through = nullptr) const;
+
+    /// @brief The triangles whose box meets the box @p lo..@p hi, each once.
+    void triangles_in(const float lo[3], const float hi[3], std::vector<uint32_t>& out) const;
+    /// @brief The 9 floats of one of them.
+    const float* triangle(uint32_t i) const { return &tris_[static_cast<size_t>(i) * 9]; }
+    /// @brief Which thing it is part of: one prop or one terrain chunk has one number.
+    uint32_t thing(uint32_t i) const { return i < things_.size() ? things_[i] : i < collisionCount_ ? 0 : 1; }
+
+    /// @brief Things no query finds from now on, by their number (1 = away): a prop that is not on the map
+    ///        now. Nothing is built again. Do not call it while another thread asks.
+    void hide_things(std::vector<uint8_t> away) { away_ = std::move(away); }
 
     size_t triangle_count(uint8_t mask = kHitAll) const;
     bool empty() const { return triangle_count() == 0; }
@@ -53,6 +70,10 @@ public:
 private:
     std::vector<float> tris_;           ///< collision triangles first, then terrain; 9 floats each
     size_t collisionCount_ = 0;         ///< triangles in the collision set
+    std::vector<uint16_t> surfaces_;    ///< per collision triangle; empty from raw triangles
+    std::vector<uint32_t> things_;      ///< per triangle; empty from raw triangles without numbers
+    std::vector<uint8_t> away_;         ///< per thing: 1 = no query finds it; empty = none
+    bool away(uint32_t tri) const { return !away_.empty() && thing(tri) < away_.size() && away_[thing(tri)]; }
     float lo_[3] = {0, 0, 0}, hi_[3] = {0, 0, 0};
     float cell_ = 1;                    ///< grid cell edge
     int nx_ = 0, ny_ = 0;
@@ -60,45 +81,6 @@ private:
     std::vector<uint32_t> cellTris_;
 
     void finish();                      ///< compute bounds and fill the grid
-};
-
-/// @brief Tunables for the Walker; defaults follow T3D's PhysicsController.
-struct WalkParams {
-    float gravity = 2800, jumpVelocity = 900, eyeHeight = 120, padding = 18,
-          groundSnap = 6, maxFall = 8000;
-    float probeBelowEye[3] = {0, 60, 108};   ///< wall probes, distance below the eye
-    float maxDt = 0.1f;                      ///< frame time clamp
-};
-
-/// @brief Outcome of one Walker step.
-struct StepResult {
-    bool grounded = false;
-    bool recovered = false;   ///< fell too far and was returned to a safe position
-    bool gaveUp = false;      ///< recovery failed: no ground at the safe/fallback position
-};
-
-/// @brief First-person walk controller over a CollisionIndex (up = -Z). `pos` is
-///        the eye position. Behaviour re-derived from T3D's PhysicsController
-///        (explorer/src/scene/physics-controller.ts, commit b3428b2).
-class Walker {
-public:
-    explicit Walker(const CollisionIndex* index, WalkParams p = {});
-    void reset(const float pos[3]);          ///< fallback = pos; clears motion
-    bool snap_to_ground(float pos[3]);       ///< highest surface under XY; eye = ground - eyeHeight
-    void jump() { jumpRequested_ = true; }   ///< honoured on the next step only if grounded
-    StepResult step(float pos[3], const float horizontalDelta[2], float dt);
-    bool grounded() const { return grounded_; }
-    float vertical_velocity() const { return vy_; }   ///< positive = moving up (toward -Z)
-
-private:
-    const CollisionIndex* index_;
-    WalkParams p_;
-    bool grounded_ = false, jumpRequested_ = false, hasSafe_ = false;
-    float vy_ = 0;
-    float fallback_[3] = {0, 0, 0}, safe_[3] = {0, 0, 0};
-
-    bool blocked(const float pos[3], float mx, float my) const;
-    bool ground_check(float pos[3], float prevZ);   ///< snaps pos z when within groundSnap
 };
 
 } // namespace castlemist::world

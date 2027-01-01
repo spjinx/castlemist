@@ -17,16 +17,19 @@
 #include "detail/setup_locations.h"
 #include "detail/unity_export.h"
 #include "detail/map_window.h"
+#include "detail/map_window_live.h"
 #include "detail/map_window_loader.h"
 
 #include <ole2.h>
 
+#include "castlemist/core/end_process.h"
 #include "castlemist/core/env.h"
 #include "castlemist/core/text.h"
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/world_sky.h"
 #include "castlemist/ui/application.h"
 #include "castlemist/ui/shell_emote_play.h"
+#include "castlemist/ui/shell_new_version.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1220,7 +1223,11 @@ int run(HINSTANCE hInstance, int cmd_show) {
         }
         // GW2_MAPWIN_FOG=on|off: the Fog toggle (on otherwise; the saved preference is not read).
         h.fog = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_FOG"));
-        // GW2_MAPWIN_SKY=day|night|off and/or approx|proven, e.g. "night,proven":
+        h.filter = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_FILTER"));   // the Filter toggle, as fog
+        h.wind = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_WIND"));       // and the Wind toggle
+        // GW2_MAPWIN_PICTURE=low|medium|high[,-<step>...]: the last picture steps (high otherwise; the saved choice is not read).
+        castlemist::ui::mapwin_picture_from_text(castlemist::core::env::text("GW2_MAPWIN_PICTURE"), h.picture, h.pictureOff);
+        // GW2_MAPWIN_SKY=day|dusk|night|off and/or approx|proven, e.g. "night,proven":
         // the sky's time of day (Day otherwise) and bake (the approximate sky otherwise).
         castlemist::render::parse_world_sky(castlemist::core::env::text("GW2_MAPWIN_SKY"), h.sky, h.skyKind);
         // Minimum below 0 so that GW2_MAPWIN_TIME=0 is honoured (real() ignores values <= minimum).
@@ -1228,6 +1235,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
             h.fixedTime = true;
             h.time = std::max(0.0f, castlemist::core::env::real("GW2_MAPWIN_TIME", 0.0f, -1e9f));
         }
+        // GW2_MAPWIN_RUN=<seconds>: what flies has that long to do so before the shot (at most ten minutes).
+        if (castlemist::core::env::is_set("GW2_MAPWIN_RUN"))
+            h.run = std::min(castlemist::core::env::real("GW2_MAPWIN_RUN", 0.0f, -1e-9f), 600.0f);
         h.focusAnimated = castlemist::core::env::text("GW2_MAPWIN_FOCUS") == "animated";
         h.focusProps = castlemist::core::env::text("GW2_MAPWIN_FOCUS") == "props";
         h.focusZoneTree = castlemist::core::env::text("GW2_MAPWIN_FOCUS") == "zonetree";
@@ -1237,10 +1247,24 @@ int run(HINSTANCE hInstance, int cmd_show) {
         if (castlemist::core::env::text("GW2_MAPWIN_FOCUS") == "forest") { h.focusFoliage = 1.0f; h.focusForest = true; }
         if (castlemist::core::env::is_set("GW2_MAPWIN_FOLIAGE_SCALE"))
             h.foliageScale = castlemist::core::env::real("GW2_MAPWIN_FOLIAGE_SCALE", 0.0f, 0.0f);
-        // GW2_MAPWIN_FOLIAGE=off|colliders|all: the Foliage layer (on, Colliders otherwise).
+        // GW2_MAPWIN_FOLIAGE=off|colliders|all: the Foliage layer (else as a new window's; the saved preference is not read).
         h.foliage = castlemist::ui::mapwin_foliage_from_text(castlemist::core::env::text("GW2_MAPWIN_FOLIAGE"));
         // GW2_MAPWIN_EFFECTS=on: the props' particles (off otherwise).
         h.effects = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_EFFECTS")) == 1;
+        // GW2_MAPWIN_EFFECTS_MAX=<n>: what a lower limit of particles would save.
+        if (castlemist::core::env::is_set("GW2_MAPWIN_EFFECTS_MAX"))
+            h.effectsMost = static_cast<int>(castlemist::core::env::real("GW2_MAPWIN_EFFECTS_MAX", 0.0f, 0.0f));
+        // GW2_MAPWIN_EVENT=on: the second kind of weather some zones name (off otherwise).
+        h.event = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_EVENT")) == 1;
+        // GW2_MAPWIN_MARKERS=on: the world map's markers (off otherwise); =routes: only the routes.
+        h.routes = castlemist::core::env::text("GW2_MAPWIN_MARKERS") == "routes";
+        h.markers = h.routes || castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_MARKERS")) == 1;
+        // GW2_MAPWIN_STATE=normal|all|<name>[=<state>][,...]: what is on the map (a normal day otherwise).
+        h.state = castlemist::core::env::text("GW2_MAPWIN_STATE");
+        // GW2_MAPWIN_SHADOWS=on: the map's baked sun shadows (off otherwise).
+        h.shadows = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_SHADOWS")) == 1;
+        // GW2_MAPWIN_FOLLOW=show|along|camera: Follow me (off otherwise).
+        if (const auto how = castlemist::ui::mapwin_follow_from_text(castlemist::core::env::text("GW2_MAPWIN_FOLLOW"))) h.follow = static_cast<int>(*how);
         if (castlemist::core::env::is_set("GW2_MAPWIN_SHADER_RANGE"))
             h.shaderRange = castlemist::core::env::real("GW2_MAPWIN_SHADER_RANGE", 0.0f, -1.0f);
         if (castlemist::core::env::is_set("GW2_MAPWIN_SHADER_MAX"))
@@ -1336,6 +1360,7 @@ int shutdown_tail(int exit_code) {
     finish_index_worker_on_shutdown();
     cancel_names_download();
     stop_map_names();
+    stop_map_pictures();
     // Map window threads stop once the window's WM_DESTROY bumps the
     // generation (model workers between models); give them a moment so none
     // is still running into process teardown.
@@ -1348,13 +1373,15 @@ int shutdown_tail(int exit_code) {
     for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);;) {
         // Nor can an emote's race body being built (shell_emote_session.cpp) be interrupted.
         shared_jobs_done = !content_map_worker_running() && !names_download_running() && !map_names_worker_running() &&
+                           !map_pictures_worker_running() &&
                            shell::emote_wait_workers(0);
         if (shared_jobs_done || std::chrono::steady_clock::now() >= until) break;
         Sleep(10);
     }
     // The entry read and the Structure tab's read use the struct template and the archive.
     const bool reads_done = finish_entry_reads(2000);
-    const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done && reads_done;
+    // A look for a new version (shell_new_version.h) is not waited for.
+    const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done && reads_done && shell::new_version_idle();
     // A world or skybox export is cancelled (WM_CLOSE asked first) and given a
     // moment to stop. Unity worlds wait through their marker update even
     // past this deadline. An ordinary world export still inside
@@ -1382,12 +1409,8 @@ int shutdown_tail(int exit_code) {
     if (!workers_done || !export_done) {
         // A Map window thread is still inside load_world (or one model load),
         // or a shared job still runs (a content map build or a name request).
-        // Returning would run the CRT's static
-        // destructors under it (the struct template, the theme, ...); end the
-        // process without that teardown instead, after flushing what was
-        // written.
-        std::fflush(nullptr);
-        ExitProcess(static_cast<UINT>(exit_code));
+        // Returning would destroy what it uses; end the process here instead.
+        castlemist::core::end_process(exit_code);
     }
     return exit_code;
 }

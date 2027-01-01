@@ -30,8 +30,11 @@ struct NpcAssembly {
 std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index,
                                         const composite::Composite& composite, std::string* why = nullptr);
 
+/// The player's race whose body look @p look_index of @p npc has ("NornMale"); "" for any other body or no such look.
+std::string player_race(const NpcRecord& npc, size_t look_index);
+
 /// Note added when variant colours were applied.
-inline constexpr const char* kColorsNote = "colours: measured mapping (79.3% exact palette match)";
+inline constexpr const char* kColorsNote = "the colors are close, not exact";
 
 /// A variant colour as a dye shift: the measured mapping of candidate_color_shift, for every tuple (the
 /// identity tuple {128,128,0,128,128} gives the neutral shift). See the spec's "Colour bytes".

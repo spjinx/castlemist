@@ -1,3 +1,4 @@
+#include "castlemist/native/gw2model.hpp"
 #include "castlemist/ripper/animator.h"
 
 #include "castlemist/db/index_db.h"
@@ -23,7 +24,19 @@ namespace {
 
 constexpr int kSlots = 12;  // token64 name packing: 12 five-bit letters, then a 4-bit variant
 
+constexpr uint64_t kNameBits = ~(0xFull << 60);  // the letters, without the variant
+
 uint64_t slot(uint64_t token, int i) { return (token >> (5 * i)) & 0x1Full; }
+
+// Within a name, the variant decides: 0 the plain clip, else 4 / 8 / 12 an intro / loop /
+// outro (as GW2's emotes are split). A looping state wants the loop part, a one-shot the intro.
+int variant_rank(uint64_t token, bool loops) {
+    const uint64_t v = token >> 60;
+    if (v == 0) return 0;
+    if (v == (loops ? 8u : 4u)) return 1;
+    if (v == (loops ? 4u : 8u)) return 2;
+    return 3;
+}
 
 // The template with empty slots shown as '_' (the decoded form the research note uses).
 std::string template_name(uint64_t sequence) {
@@ -37,6 +50,12 @@ std::string template_name(uint64_t sequence) {
 }
 
 }  // namespace
+
+std::string clip_name_of(uint64_t name) {
+    std::string s = template_name(name);
+    std::replace(s.begin(), s.end(), '_', ' ');
+    return clean_clip_name(s);
+}
 
 uint64_t fill_stance(uint64_t sequence, char stance) {
     if (slot(sequence, 0) != 0 || stance < 'a' || stance > 'z') return sequence;
@@ -53,20 +72,15 @@ bool sequence_matches(uint64_t sequence, uint64_t token) {
 
 int find_clip(uint64_t sequence, const std::vector<uint64_t>& tokens, char stance, bool loops) {
     if (sequence == 0) return -1;
-    // Within a name, the variant decides: 0 the plain clip, else 4 / 8 / 12 an intro / loop /
-    // outro (as GW2's emotes are split). A looping state wants the loop part, a one-shot the intro.
-    auto rank = [&](uint64_t token) {
-        const uint64_t v = token >> 60;
-        if (v == 0) return 0;
-        if (v == (loops ? 8u : 4u)) return 1;
-        if (v == (loops ? 4u : 8u)) return 2;
-        return 3;
-    };
     const bool open = slot(sequence, 0) == 0;
     const char tries[] = {stance, 'u', 0};
     for (char s : tries) {
         if (!open && s != 0 && s != stance) continue;  // a named stance only has one try
         const uint64_t want = s ? fill_stance(sequence, s) : sequence;
+        // The empty letters of a template are part of the name ("_amjump" is not "_amjump   f").
+        auto rank = [&](uint64_t token) {
+            return variant_rank(token, loops) + (((token ^ want) & kNameBits) == 0 ? 0 : 4);
+        };
         int best = -1;
         for (size_t i = 0; i < tokens.size(); ++i) {
             if (!sequence_matches(want, tokens[i])) continue;
@@ -75,6 +89,67 @@ int find_clip(uint64_t sequence, const std::vector<uint64_t>& tokens, char stanc
         if (best >= 0) return best;
     }
     return -1;
+}
+
+int named_clip(uint64_t name, const std::vector<uint64_t>& tokens, bool loops) {
+    if (name == 0) return -1;
+    int best = -1;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (name >> 60 ? tokens[i] != name : (tokens[i] & kNameBits) != name) continue;
+        if (best < 0 || variant_rank(tokens[i], loops) < variant_rank(tokens[static_cast<size_t>(best)], loops))
+            best = static_cast<int>(i);
+    }
+    return best;
+}
+
+ClipMatch match_clip(uint64_t sequence, const std::vector<uint64_t>& tokens, char stance, bool loops,
+                     const std::vector<model::AnimFallback>& fallbacks) {
+    if (sequence == 0) return {};
+    const uint64_t want = fill_stance(sequence, stance);
+    if (const int c = named_clip(want, tokens, loops); c >= 0) return {c, ClipFrom::Own, 0};
+    const auto f = std::find_if(fallbacks.begin(), fallbacks.end(), [&](const model::AnimFallback& x) { return x.source == want; });
+    if (f != fallbacks.end())
+        for (uint64_t target : f->targets)
+            if (const int c = named_clip(target, tokens, loops); c >= 0) return {c, ClipFrom::Game, target};
+    const int c = find_clip(sequence, tokens, stance, loops);
+    return {c, c >= 0 ? ClipFrom::Guess : ClipFrom::None, 0};
+}
+
+int find_clip(uint64_t sequence, const std::vector<uint64_t>& tokens, char stance, bool loops,
+              const std::vector<model::AnimFallback>& fallbacks, uint64_t* stand_in) {
+    const ClipMatch m = match_clip(sequence, tokens, stance, loops, fallbacks);
+    if (stand_in) *stand_in = m.standIn;
+    return m.clip;
+}
+
+const char* clip_from_word(ClipFrom from) {
+    switch (from) {
+        case ClipFrom::Own: return "own";
+        case ClipFrom::Game: return "game";
+        case ClipFrom::Guess: return "guess";
+        case ClipFrom::None: break;
+    }
+    return "";
+}
+
+std::vector<std::pair<uint64_t, std::vector<int>>> stand_ins_for(const std::vector<std::string>& prefixes,
+                                                                 const std::vector<uint64_t>& tokens,
+                                                                 const std::vector<model::AnimFallback>& fallbacks) {
+    std::vector<std::pair<uint64_t, std::vector<int>>> out;
+    for (const model::AnimFallback& f : fallbacks) {
+        const std::string name = clip_name_of(f.source);
+        if (std::none_of(prefixes.begin(), prefixes.end(), [&](const std::string& p) { return name.rfind(p, 0) == 0; })) continue;
+        if (named_clip(f.source, tokens) >= 0) continue;
+        for (uint64_t target : f.targets) {
+            if (named_clip(target, tokens) < 0) continue;
+            std::vector<int> clips;
+            for (size_t i = 0; i < tokens.size(); ++i)
+                if (target >> 60 ? tokens[i] == target : (tokens[i] & kNameBits) == target) clips.push_back(static_cast<int>(i));
+            out.emplace_back(f.source, std::move(clips));
+            break;
+        }
+    }
+    return out;
 }
 
 bool is_locomotion_state(const std::string& name) {
@@ -111,18 +186,40 @@ std::string emote_label(const std::string& clip_name) {
     return {};
 }
 
+namespace {
+
+void note_stand_in(AnimatorPlan& plan, uint64_t wanted, const ClipMatch& c, const std::string& state) {
+    auto it = std::find_if(plan.standIns.begin(), plan.standIns.end(),
+                           [&](const ClipStandIn& s) { return s.wanted == wanted && s.clip == c.clip; });
+    if (it == plan.standIns.end()) {
+        ClipStandIn s;
+        s.wanted = wanted;
+        s.clip = c.clip;
+        s.from = c.from;
+        it = plan.standIns.insert(it, std::move(s));
+    }
+    if (state.empty()) ++it->transitions;
+    else if (std::find(it->states.begin(), it->states.end(), state) == it->states.end()) it->states.push_back(state);
+}
+
+}  // namespace
+
 AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<uint64_t>& tokens, char stance,
-                           const std::function<bool(const std::string&)>& keep) {
+                           const std::function<bool(const std::string&)>& keep,
+                           const std::vector<model::AnimFallback>& fallbacks) {
     using Action = model::AnimMachineAction;
     AnimatorPlan plan;
     plan.stance = stance;
     std::set<std::string> kept;
     std::set<int> used;
     std::set<std::string> missing;
-    auto resolve = [&](uint64_t sequence, bool loops) {
-        const int c = find_clip(sequence, tokens, stance, loops);
-        if (c >= 0) used.insert(c);
+    // `state` = the state that plays it; "" = a transition.
+    auto resolve = [&](uint64_t sequence, bool loops, const std::string& state) {
+        const ClipMatch c = match_clip(sequence, tokens, stance, loops, fallbacks);
+        if (c.clip >= 0) used.insert(c.clip);
         else if (sequence) missing.insert(template_name(sequence));
+        if (c.from == ClipFrom::Game || c.from == ClipFrom::Guess)
+            note_stand_in(plan, fill_stance(sequence, stance), c, state);
         return c;
     };
 
@@ -135,7 +232,9 @@ AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<
                 s.sequence = a.sequence;
                 s.blendIn = a.blendInTime;
                 s.flags = a.flags;
-                s.clip = resolve(a.sequence, (a.flags & 0x10) == 0);
+                const ClipMatch c = resolve(a.sequence, (a.flags & 0x10) == 0, st.name);
+                s.clip = c.clip;
+                s.from = c.from;
             } else if (a.kind == Action::SetRotation) {
                 // a quaternion about +Z: (0, 0, sin(t/2), cos(t/2))
                 s.yawDegrees = static_cast<float>(2.0 * std::atan2(a.rotation[2], a.rotation[3]) * 180.0 / 3.14159265358979);
@@ -161,7 +260,10 @@ AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<
                 if (a.kind == Action::PlayAnimation && a.sequence) {
                     t.sequence = a.sequence;
                     t.playFlags = a.flags;
-                    t.clip = resolve(a.sequence, false);
+                    const ClipMatch c = resolve(a.sequence, false, {});
+                    t.clip = c.clip;
+                    t.clipFrom = c.from;
+                    t.flagClip = (a.flags & 0x10) ? c.clip : match_clip(a.sequence, tokens, stance, true, fallbacks).clip;
                 }
             }
             plan.transitions.push_back(std::move(t));
@@ -173,12 +275,24 @@ AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<
     return plan;
 }
 
+namespace {
+
+// The name of a stance's draw or stow clip.
+uint64_t stance_extra(const std::string& role, char stance) {
+    return fill_stance(model::tokenizeBoneName("_gm" + role), stance);
+}
+
+}  // namespace
+
 std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens) {
     static const char* kFlagSource =
-        "PlayAnimation flags (0x10 = plays once; inferred from the data, docs/research/gw2-anim-blend-trees.md)";
+        "PlayAnimation flags (0x10 = plays once; docs/research/gw2-proofs-movement.md)";
     std::vector<AnimatorClipUse> out;
     auto token_of = [&](int clip) -> const uint64_t* {
         return clip >= 0 && static_cast<size_t>(clip) < tokens.size() ? &tokens[static_cast<size_t>(clip)] : nullptr;
+    };
+    auto exact = [&](uint64_t sequence, uint64_t token, ClipFrom from) {
+        return from != ClipFrom::Game && from != ClipFrom::Guess && sequence_matches(fill_stance(sequence, plan.stance), token);
     };
     for (const AnimatorState& s : plan.states) {
         const uint64_t* t = token_of(s.clip);
@@ -186,7 +300,8 @@ std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const 
         AnimatorClipUse u;
         u.token = *t;
         u.stance = plan.stance;
-        u.exactStance = sequence_matches(fill_stance(s.sequence, plan.stance), *t);
+        u.from = s.from;
+        u.exactStance = exact(s.sequence, *t, s.from);
         u.role = "state";
         u.name = s.name;
         u.loop = (s.flags & 0x10) ? 0 : 1;
@@ -197,13 +312,14 @@ std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const 
         // The variant its own PlayAnimation flag asks for, as a state's (plan_animator's
         // tr.clip is always the one-shot choice, which the ordinary exports keep).
         const bool loops = (tr.playFlags & 0x10) == 0;
-        const int clip = tr.sequence ? find_clip(tr.sequence, tokens, plan.stance, loops) : tr.clip;
+        const int clip = tr.sequence ? tr.flagClip : tr.clip;
         const uint64_t* t = token_of(clip);
         if (!t) continue;
         AnimatorClipUse u;
         u.token = *t;
         u.stance = plan.stance;
-        u.exactStance = sequence_matches(fill_stance(tr.sequence, plan.stance), *t);
+        u.from = tr.clipFrom;
+        u.exactStance = exact(tr.sequence, *t, tr.clipFrom);
         u.role = "transition";
         u.name = tr.from + " -> " + tr.to;
         u.loop = loops ? 1 : 0;  // the playing action's flags, not a later options action's
@@ -213,7 +329,7 @@ std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const 
         // it is played here too, but what it does there the data does not say.
         if (const uint64_t* p = clip != tr.clip ? token_of(tr.clip) : nullptr) {
             u.token = *p;
-            u.exactStance = sequence_matches(fill_stance(tr.sequence, plan.stance), *p);
+            u.exactStance = exact(tr.sequence, *p, tr.clipFrom);
             u.loop = -1;
             u.loopSource.clear();
             u.loopReason = "the animator plan plays this one-shot variant on the transition, but its PlayAnimation "
@@ -221,13 +337,14 @@ std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const 
             out.push_back(std::move(u));
         }
     }
-    for (const auto& [role, clip] : plan.extras) {  // matched on the stance's own letter
+    for (const auto& [role, clip] : plan.extras) {
         const uint64_t* t = token_of(clip);
         if (!t) continue;
         AnimatorClipUse u;
         u.token = *t;
         u.stance = plan.stance;
-        u.exactStance = true;
+        u.from = ((*t ^ stance_extra(role, plan.stance)) & kNameBits) == 0 ? ClipFrom::Own : ClipFrom::Game;
+        u.exactStance = u.from == ClipFrom::Own;
         u.role = role;
         u.name = role;
         out.push_back(std::move(u));  // no machine action: no flags, loop unknown
@@ -235,12 +352,27 @@ std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const 
     return out;
 }
 
-std::vector<int> research_extra_clips(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens) {
+void add_stance_extras(AnimatorPlan& plan, const std::vector<uint64_t>& tokens,
+                       const std::vector<model::AnimFallback>& fallbacks) {
+    for (const char* role : {"draw", "stow"}) {
+        // No guess here. A stand-in that is no draw or stow is the pose the stance goes to anyway.
+        const uint64_t want = stance_extra(role, plan.stance);
+        ClipMatch m = match_clip(want, tokens, plan.stance, false, fallbacks);
+        const bool same_move = m.clip >= 0 && ((tokens[static_cast<size_t>(m.clip)] ^ want) & kNameBits & ~0x1Full) == 0;
+        if (m.from == ClipFrom::Guess || !same_move) m = {};
+        plan.extras.emplace_back(role, m.clip);
+        if (m.clip < 0) continue;
+        if (m.from == ClipFrom::Game) note_stand_in(plan, want, m, role);
+        if (!std::binary_search(plan.clips.begin(), plan.clips.end(), m.clip))
+            plan.clips.insert(std::upper_bound(plan.clips.begin(), plan.clips.end(), m.clip), m.clip);
+    }
+}
+
+std::vector<int> research_extra_clips(const AnimatorPlan& plan) {
     std::vector<int> out;
     for (const AnimatorTransition& tr : plan.transitions) {
         if (!tr.sequence) continue;
-        // The variant animator_clip_uses names for this transition (the same find_clip call).
-        const int c = find_clip(tr.sequence, tokens, plan.stance, (tr.playFlags & 0x10) == 0);
+        const int c = tr.flagClip;  // the variant animator_clip_uses names for this transition
         if (c < 0 || c == tr.clip || std::find(plan.clips.begin(), plan.clips.end(), c) != plan.clips.end()) continue;
         out.push_back(c);
     }
@@ -340,6 +472,7 @@ void select_clips(ModelPreview& model, const std::vector<std::pair<uint64_t, std
         if (i < model.animClipBank.size()) kept.animClipBank.push_back(model.animClipBank[i]);
         if (i < model.animClipMoveSpeed.size()) kept.animClipMoveSpeed.push_back(model.animClipMoveSpeed[i]);
         if (i < model.animClipVis.size()) kept.animClipVis.push_back(std::move(model.animClipVis[i]));
+        if (i < model.animClipAims.size()) kept.animClipAims.push_back(model.animClipAims[i]);
         if (i < model.animClipConsts.size()) kept.animClipConsts.push_back(std::move(model.animClipConsts[i]));
         if (i < model.animClipUvs.size()) kept.animClipUvs.push_back(std::move(model.animClipUvs[i]));
     }
@@ -348,6 +481,7 @@ void select_clips(ModelPreview& model, const std::vector<std::pair<uint64_t, std
     model.animClipBank = std::move(kept.animClipBank);
     model.animClipMoveSpeed = std::move(kept.animClipMoveSpeed);
     model.animClipVis = std::move(kept.animClipVis);
+    model.animClipAims = std::move(kept.animClipAims);
     model.animClipConsts = std::move(kept.animClipConsts);
     model.animClipUvs = std::move(kept.animClipUvs);
 }
@@ -564,30 +698,34 @@ void keep_clips(ModelPreview& model, const std::vector<char>& keep) {
     filter(model.animClipTokens);
     filter(model.animClipMoveSpeed);
     filter(model.animClipVis);
+    filter(model.animClipAims);
     filter(model.animClipConsts);
     filter(model.animClipUvs);
     filter(model.animClipEffectTracks);
     filter(model.animClips);
 }
 
+double clip_ground_speed(float inches, bool metres) { return inches * (metres ? 0.0254 : 1.0); }
+
 nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::string>& clipNames,
                              const std::vector<float>& durations, const std::vector<float>& moveSpeeds,
                              bool metres) {
     using nlohmann::json;
-    const double scale = metres ? 0.0254 : 1.0;
     auto clipName = [&](int c) { return c >= 0 && static_cast<size_t>(c) < clipNames.size() ? json(clipNames[c]) : json(nullptr); };
+    auto source = [](ClipFrom from) { return from == ClipFrom::None ? json(nullptr) : json(clip_from_word(from)); };
     json clips = json::array();
     for (int c : plan.clips) {
         const size_t i = static_cast<size_t>(c);
         clips.push_back({{"name", clipName(c)},
                          {"duration", i < durations.size() ? durations[i] : 0.0f},
-                         {"moveSpeed", i < moveSpeeds.size() ? moveSpeeds[i] * scale : 0.0}});
+                         {"moveSpeed", i < moveSpeeds.size() ? clip_ground_speed(moveSpeeds[i], metres) : 0.0}});
     }
     json states = json::array();
     for (const AnimatorState& s : plan.states)
         states.push_back({{"name", s.name},
                           {"clip", clipName(s.clip)},
                           {"template", template_name(s.sequence)},
+                          {"source", source(s.from)},
                           {"blendIn", s.blendIn},
                           {"flags", s.flags},
                           {"yawDegrees", s.yawDegrees}});
@@ -598,11 +736,16 @@ nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::st
                                {"event", t.event},
                                {"clip", clipName(t.clip)},
                                {"template", t.sequence ? json(template_name(t.sequence)) : json(nullptr)},
+                               {"source", source(t.clipFrom)},
                                {"blendIn", t.blendIn},
                                {"blendOut", t.blendOut},
                                {"flags", t.flags}});
     json extras = json::object();
     for (const auto& [role, c] : plan.extras) extras[role] = clipName(c);
+    json game = json::array(), guesses = json::array();
+    for (const ClipStandIn& s : plan.standIns)
+        (s.from == ClipFrom::Game ? game : guesses)
+            .push_back({{"wanted", clip_name_of(s.wanted)}, {"clip", clipName(s.clip)}, {"states", s.states}, {"transitions", s.transitions}});
     return {{"format", "castlemist-animator"},
             {"version", 1},
             {"extras", extras},
@@ -611,7 +754,62 @@ nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::st
             {"clips", clips},
             {"states", states},
             {"transitions", transitions},
+            {"standIns", game},
+            {"guesses", guesses},
             {"missing", plan.missing}};
+}
+
+nlohmann::json animator_stance_report(const nlohmann::json& animator) {
+    using nlohmann::json;
+    json out = json::array();
+    if (!animator.is_object() || !animator.contains("stances") || !animator["stances"].is_array()) return out;
+    for (const json& s : animator["stances"])
+        out.push_back({{"stance", s.value("stance", json())},
+                       {"states", s.contains("states") ? s["states"].size() : 0},
+                       {"clips", s.contains("clips") ? s["clips"].size() : 0},
+                       {"missing", s.value("missing", json())},
+                       {"extras", s.value("extras", json())},
+                       {"game_stand_ins", s.contains("standIns") ? s["standIns"].size() : 0},
+                       {"guesses", s.value("guesses", json::array())}});
+    return out;
+}
+
+namespace {
+
+// The one anic file: every machine, which model each drives, and the game's stand-in list.
+std::vector<uint8_t> read_anic(Gw2Dat& dat, std::string& error) {
+    const std::vector<uint32_t> hits = db::is_open() ? db::query_base_ids("", "anic", 0, false, false, 4) : std::vector<uint32_t>{};
+    if (hits.empty() || hits[0] > dat.mft_data_list.size()) {
+        error = "no anic (animation machine) file in the index";
+        return {};
+    }
+    try {
+        std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, dat.mft_data_list[hits[0] - 1]);
+        if (bytes.empty()) error = "the anic (animation machine) file is empty";
+        return bytes;
+    } catch (const std::exception& ex) {
+        error = std::string("anic: ") + ex.what();
+        return {};
+    }
+}
+
+}  // namespace
+
+std::vector<model::AnimFallback> read_clip_fallbacks(Gw2Dat& dat, std::string* error) {
+    std::string why;
+    std::vector<model::AnimFallback> out;
+    const std::vector<uint8_t> bytes = read_anic(dat, why);
+    if (!bytes.empty()) {
+        try {
+            if (auto tpl = tpl::get_or_auto_load()) out = model::Extractor(bytes, *tpl).parseAnimGraphExtras().fallbacks;
+            else why = "no packfile template";
+            if (why.empty() && out.empty()) why = "the anic file has no stand-in list";
+        } catch (const std::exception& ex) {
+            why = std::string("anic: ") + ex.what();
+        }
+    }
+    if (error) *error = why;
+    return out;
 }
 
 CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres,
@@ -626,22 +824,19 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
     }
     out.skeletonFile = race->skeleton_file;
 
-    // The one anic file: every machine and which model each drives.
-    std::vector<uint32_t> hits = db::is_open() ? db::query_base_ids("", "anic", 0, false, false, 4) : std::vector<uint32_t>{};
-    if (hits.empty() || hits[0] > dat.mft_data_list.size()) {
-        out.error = "no anic (animation machine) file in the index";
-        return out;
-    }
+    const std::vector<uint8_t> anic = read_anic(dat, out.error);
+    if (anic.empty()) return out;
     auto tpl = tpl::get_or_auto_load();
     if (!tpl) {
         out.error = "no packfile template";
         return out;
     }
     model::AnimMachineSet set;
+    std::vector<model::AnimFallback> fallbacks;  // the game's stand-ins; none = every stand-in is a guess
     try {
-        const MftData& e = dat.mft_data_list[hits[0] - 1];
-        const std::vector<uint8_t> bytes = read_entry(dat.file_info.file_path, e);
-        set = model::Extractor(bytes, *tpl).parseAnimMachines();
+        model::Extractor ex(anic, *tpl);
+        set = ex.parseAnimMachines();
+        fallbacks = ex.parseAnimGraphExtras().fallbacks;
     } catch (const std::exception& ex) {
         out.error = std::string("anic: ") + ex.what();
         return out;
@@ -672,20 +867,11 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
         out.clipSelect.emplace_back(rig->animClipTokens[static_cast<size_t>(c)], name);
     };
     out.json = {{"format", "castlemist-animator"}, {"version", 2}, {"race", race_key}, {"machine", out.machine},
-                {"skeletonFile", out.skeletonFile}, {"units", metres ? "metres" : "gw2"}, {"stances", nlohmann::json::array()}};
+                {"skeletonFile", out.skeletonFile}, {"units", metres ? "metres" : "gw2"}, {"standInList", fallbacks.size()}, {"stances", nlohmann::json::array()}};
     for (char stance : stances) {
         if (stance < 'a' || stance > 'z') continue;
-        AnimatorPlan plan = plan_animator(machine, rig->animClipTokens, stance, is_character_state);
-        // Draw and stow belong to the stance, not the machine: only its own letter counts.
-        for (const char* role : {"draw", "stow"}) {
-            const uint64_t want = fill_stance(model::tokenizeBoneName(std::string("_gm") + role), stance);
-            int c = -1;
-            for (size_t i = 0; i < rig->animClipTokens.size() && c < 0; ++i)
-                if (sequence_matches(want, rig->animClipTokens[i])) c = static_cast<int>(i);
-            plan.extras.emplace_back(role, c);
-            if (c >= 0 && !std::binary_search(plan.clips.begin(), plan.clips.end(), c))
-                plan.clips.insert(std::upper_bound(plan.clips.begin(), plan.clips.end(), c), c);
-        }
+        AnimatorPlan plan = plan_animator(machine, rig->animClipTokens, stance, is_character_state, fallbacks);
+        add_stance_extras(plan, rig->animClipTokens, fallbacks);
         for (int c : plan.clips) exportName(c);
         for (AnimatorClipUse& u : animator_clip_uses(plan, rig->animClipTokens)) out.uses.push_back(std::move(u));
         out.plans.push_back(std::move(plan));
@@ -757,7 +943,7 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
     std::set<std::string> research_taken = taken;
     std::set<int> research_named;
     for (const AnimatorPlan& plan : out.plans)
-        for (int c : research_extra_clips(plan, rig->animClipTokens)) {
+        for (int c : research_extra_clips(plan)) {
             if (!names[static_cast<size_t>(c)].empty() || !research_named.insert(c).second) continue;
             const std::string base = clean_clip_name(rig->animClips[static_cast<size_t>(c)].name);
             std::string name = base;

@@ -12,7 +12,7 @@
 #include "test_framework.h"
 
 #include "castlemist/exportgltf/gltf_export.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/research.h"
 
@@ -91,6 +91,7 @@ std::string text_of(const json& j) { return j.dump(); }
 
 }  // namespace
 
+// The clips' first and last time stand in the file since 0.7, so the .glb files with clips were recorded again.
 // Recorded at 135d054 (before G2-T10) by compiling src/ripper/assemble.cpp into a scratch program
 // and calling its write_glb on tr::research_model() with these options; deterministic over two runs.
 // A change here means the default character .glb changed: re-record only on purpose.
@@ -100,11 +101,11 @@ CM_TEST(research, default_glb_is_byte_identical_to_before) {
     CHECK_EQ(plain.size(), size_t{8964});
     CHECK_EQ(fnv1a(plain), uint64_t{0x6a1cfcdc535425f9ull});
     const std::string anim = default_glb(d, "anim.glb", true, false);
-    CHECK_EQ(anim.size(), size_t{28016});
-    CHECK_EQ(fnv1a(anim), uint64_t{0x175b96d3956b5c44ull});
+    CHECK_EQ(anim.size(), size_t{28088});
+    CHECK_EQ(fnv1a(anim), uint64_t{0xa8d6e24df6f65541ull});
     const std::string metres = default_glb(d, "anim_metres.glb", true, true);
-    CHECK_EQ(metres.size(), size_t{28048});
-    CHECK_EQ(fnv1a(metres), uint64_t{0xa75bd4b73c30d33dull});
+    CHECK_EQ(metres.size(), size_t{28120});
+    CHECK_EQ(fnv1a(metres), uint64_t{0x1974abd316c8d1c0ull});
 }
 
 // The edge-case character (duplicate and empty joint names, duplicate clip names, a clip that
@@ -119,8 +120,8 @@ CM_TEST(research, default_glb_of_the_edge_model_is_byte_identical_to_before) {
     const fs::path p = d / "edge.glb";
     CHECK(write_character_glb(tr::research_model_edge(), p.string(), o, &err));
     const std::string bytes = slurp(p);
-    CHECK_EQ(bytes.size(), size_t{47808});
-    CHECK_EQ(fnv1a(bytes), uint64_t{0x273fdba331a8c335ull});
+    CHECK_EQ(bytes.size(), size_t{47952});
+    CHECK_EQ(fnv1a(bytes), uint64_t{0x009daf38fc49c1c7ull});
 }
 
 CM_TEST(research, sha256_known_answers) {
@@ -143,7 +144,7 @@ CM_TEST(research, research_glb_equals_the_default_glb_and_the_sidecar_is_bound_t
     for (int pass = 0; pass < 2; ++pass) {  // the second pass replaces both files in place
         CHECK(write_research_export(tr::research_model(), glb.string(), o, json{{"race", "Human"}}, &err));
         const std::string bytes = slurp(glb);
-        CHECK_EQ(fnv1a(bytes), uint64_t{0x175b96d3956b5c44ull});
+        CHECK_EQ(fnv1a(bytes), uint64_t{0xa8d6e24df6f65541ull});
         CHECK_EQ(research_sidecar_path(glb.string()), (d / "char.research.json").string());
         const json s = json::parse(slurp(d / "char.research.json"));
         CHECK_EQ(s["version"].get<int>(), kResearchSidecarVersion);
@@ -355,7 +356,7 @@ CM_TEST(research, clip_playback_from_animator_uses) {
     tr.from = "Air Fall";
     tr.to = "Ground Idle";
     tr.sequence = tokenizeBoneName("_gmjump");
-    tr.clip = 2;
+    tr.clip = tr.flagClip = 2;
     tr.playFlags = 0x10;  // the PlayAnimation: plays once
     tr.flags = 0;         // what a SetAnimationOptions after it left in `flags`
     tp.transitions.push_back(tr);
@@ -582,14 +583,14 @@ CM_TEST(research, combined_policy_keeps_what_research_needs) {
     CHECK_FALSE(p.hair_under_helm_scalp_only);
     CHECK(p.pre_armor_body_atlas);
     CHECK(p.named_body_parts);
-    CHECK(p.drop_shared_holster);
+    CHECK(p.only_worn_set);
     CHECK_FALSE(p.dat_clip_names);
     CHECK_FALSE(p.vrchat_prepare);
     plain.hide_covered_body = true;  // the in-game look
     const CombinedPolicy h = combined_policy(plain);
     CHECK(h.hide_body_under_armor);
     CHECK(h.hair_under_helm_scalp_only);
-    CHECK(h.drop_shared_holster);
+    CHECK(h.only_worn_set);
     CHECK_FALSE(h.pre_armor_body_atlas);
     CHECK_FALSE(h.named_body_parts);
     AssemblyOptions research;
@@ -599,7 +600,7 @@ CM_TEST(research, combined_policy_keeps_what_research_needs) {
     CHECK_FALSE(r.named_body_parts);
     CHECK_FALSE(r.hide_body_under_armor);       // the hidden body kept
     CHECK_FALSE(r.hair_under_helm_scalp_only);  // the full hair kept
-    CHECK_FALSE(r.drop_shared_holster);         // weapons sharing a holster kept
+    CHECK_FALSE(r.only_worn_set);               // every weapon of the kit kept
     CHECK(r.pre_armor_body_atlas);
     CHECK(r.dat_clip_names);
     CHECK_FALSE(r.vrchat_prepare);
@@ -609,7 +610,7 @@ CM_TEST(research, combined_policy_keeps_what_research_needs) {
     const CombinedPolicy v = combined_policy(vr);
     CHECK_FALSE(v.named_body_parts);
     CHECK_FALSE(v.hide_body_under_armor);
-    CHECK(v.drop_shared_holster);  // VRChat still drops a second weapon on one holster
+    CHECK(v.only_worn_set);
     CHECK(v.vrchat_prepare);
     CHECK_FALSE(v.dat_clip_names);
 }
@@ -728,7 +729,7 @@ CM_TEST(research, transition_use_follows_its_play_flag) {
         CHECK_EQ(plan.transitions[0].clip, 0);  // unchanged: the intro, whatever the flag
         // R6 BR4: the research export adds the variant the flag prefers when the plan does not
         // select it (the loop here), so the clip the metadata names is in the file.
-        CHECK(research_extra_clips(plan, tokens) == (flags ? std::vector<int>{} : std::vector<int>{1}));
+        CHECK(research_extra_clips(plan) == (flags ? std::vector<int>{} : std::vector<int>{1}));
         const std::vector<AnimatorClipUse> uses = animator_clip_uses(plan, tokens);
         CHECK_EQ(uses.size(), flags ? size_t{1} : size_t{2});
         CHECK_EQ(uses[0].loop, flags ? 0 : 1);

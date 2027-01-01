@@ -282,7 +282,7 @@ std::string swf_playback_note(const web::SwfMovie& m) {
         s = "Frame 1 places nothing on the stage: everything this movie shows is drawn by its ActionScript";
         if (!m.symbol_classes.empty()) s += " (class " + m.symbol_classes.front() + ")";
         s += " when a Flash runtime runs it. Castlemist does not run ActionScript, so only the stage and its "
-             "background colour are drawn here.";
+             "background color are drawn here.";
         if (std::find(m.abc_packages.begin(), m.abc_packages.end(), "flash.external") != m.abc_packages.end())
             s += " The script expects a host page to call it through ExternalInterface, so a Flash runtime such as "
                  "Ruffle may show little when given the exported file on its own.";

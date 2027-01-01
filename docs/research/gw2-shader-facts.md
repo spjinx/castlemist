@@ -110,7 +110,7 @@ None of these enter `key_input`: a material's key is the same with or without th
   "psHash": "16 hex",                // FNV-1a 64 of the PS bgfx blob = gw2dat_cli amat-census psHash
   "psNormHash": "16 hex",            // FNV-1a 64 of dxbc::normalizedListing (twin matching, below)
   "vsHash": "16 hex",
-  "psIndex": 59, "vsIndex": 0,       // -1 = the AMAT has no colour PS (46230, 1465535, 3413450): nothing derivable
+  "psIndex": 59, "vsIndex": 0,       // -1 = the AMAT has no colour PS (1465535, 3413450): nothing derivable
   "decoded": true,                   // PS and VS decoded completely
   "effect": {
     "tokenMatched": true, "quality": 3,

@@ -18,7 +18,7 @@ half3 CensusR3DyeStub(half3 c, half4 mask) { return CM_DyeG(c, mask, _VdMode < 3
 
 half CensusR3Lum(half3 c) { return dot(c, half3(0.3, 0.59, 0.11)); }
 
-// GW2's tangent-space view vector (x, y in GW2 uv: v down); UNPROVEN sign of y (the mesh tangent frame, mirrored UVs not handled)
+// GW2's tangent-space view vector (x, y in GW2 uv: v down); y sign as the game's (757435 gives the same colours; mirrored UVs not handled)
 float2 CensusR3ViewTS(v2f i, float3 Vw)
 {
     float3 wt = i.worldTangent.xyz;
@@ -52,13 +52,13 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         if (_CxMode < 300.5)
         {
             // 300: 757435 (batch 22, SrcAlpha / One, fog to black): fx-parallax-layer (842652) with a second signed offset map.
-            // uv = uv2 - Vts pardist + (t2(uv1).rg x 2 - 1) ptrbb + (t1(uv0).rg x 2 - 1) perturb; T = t0(uv); discard T.a < AlphaRef;
-            // out (T.rgb opacity, T.a). The register -> uv set mapping (v1.xy uv2, v0.zw uv1, v0.xy uv0) is UNPROVEN.
+            // uv = uv0 - Vts pardist + (t2(uv2).rg x 2 - 1) ptrbb + (t1(uv1).rg x 2 - 1) perturb; T = t0(uv); discard T.a < AlphaRef;
+            // out (T.rgb opacity, T.a).
             // t0 _MainTex, t1 _PerturbTex, t2 _FlowTex; _CxA = (pardist, perturb, ptrbb, opacity)
             float2 vt = CensusR3ViewTS(i, Vw);
-            float2 p1 = CM_FIRE_TEX(_PerturbTex, g0).rg * 2 - 1;
-            float2 p2 = CM_FIRE_TEX(_FlowTex, g1).rg * 2 - 1;
-            float2 u = g2 - vt * _CxA.x + p2 * _CxA.z + p1 * _CxA.y;
+            float2 p1 = CM_FIRE_TEX(_PerturbTex, g1).rg * 2 - 1;
+            float2 p2 = CM_FIRE_TEX(_FlowTex, g2).rg * 2 - 1;
+            float2 u = g0 - vt * _CxA.x + p2 * _CxA.z + p1 * _CxA.y;
             half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(u.x, 1 - u.y)));
             clip(T.a - _Cutoff);
             o = half4(CM_VdL(T.rgb * _CxA.w), T.a);
@@ -122,13 +122,13 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         if (_CxMode < 306.5)
         {
             // 306: B22-REVEAL (batch 22; 42915 / 44366 rep, unlit, no fog): a noise wipe of the base by amount (consta.x, or MC.w for 46146).
-            // T = t0(uv0), M = t1 (_MaskTex, uv2), N = t2 (_VdTex, uv1) (register -> uv set UNPROVEN); w = smooth01(sat((N.r 0.8 + amount -
+            // T = t0(uv0), M = t1 (_MaskTex, uv1), N = t2 (_VdTex, uv2); w = smooth01(sat((N.r 0.8 + amount -
             // 0.8) 5)) M.r. _CxA = (mode, amount, grain, amount from MC.w). Modes: 0 per channel (One / InvSrcColor; 42940 / 42953 / 44518),
             // 1 alpha (SrcAlpha / InvSrcAlpha; 42915 / 44366 / 44752 / 46146), 2 multiply (DstColor / Zero; 43249), 3 2x multiply (DstColor /
             // SrcColor; 43038 / 965616 / 44695). 44695 / 44752's bicubic taps are bilinear here
             half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, i.uv01.xy));
-            half4 M = CM_TEX(_MaskTex, i.uv23.xy);
-            half4 Nz = CM_TEX(_VdTex, i.uv01.zw);
+            half4 M = CM_TEX(_MaskTex, i.uv01.zw);
+            half4 Nz = CM_TEX(_VdTex, i.uv23.xy);
             bool fromMC = _CxA.w > 0.5;
             half amount = fromMC ? MC.a : _CxA.y;
             half3 C = 2 * T.rgb * MC.rgb;
@@ -169,7 +169,7 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         if (_CxMode < 307.5)
         {
             // 307: B23-SCR (batch 23): t0 at the screen uv x control.x (_CxA.x, a runtime value: 1, UNPROVEN), rgb x MC. _CxA.y: 0 2709084
-            // (out T (1 - f), alpha fogged too; blend UNPROVEN), 1 2247724 (discard control T.a < AlphaRef, fog to black), 2 2140704 (as 1,
+            // (out T (1 - f), alpha fogged too; stored blend One / InvSrcAlpha), 1 2247724 (discard control T.a < AlphaRef, fog to black), 2 2140704 (as 1,
             // fog to colour)
             float2 scr = i.screenPos.xy / max(i.screenPos.w, 1e-6);
             half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, scr)) * _CxA.x;
@@ -188,7 +188,7 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         }
         if (_CxMode < 308.5)
         {
-            // 308: B24-ENVDISSOLVE 1676077 (batch 24; One / InvSrcAlpha premultiplied, UNPROVEN). t0 _MainTex, t1 _BumpMap (normal), t2 the cube
+            // 308: B24-ENVDISSOLVE 1676077 (batch 24; the glow pass, stored blend One / InvSrcColor; the pass before it, which darkens, is not ported). t0 _MainTex, t1 _BumpMap (normal), t2 the cube
             // (_EnvCube, GW2 axes), t3 _FlowTex (add normal), t4 _MaskTex, t5 _PerturbTex. _CxA = (anscale, anspeed, addnorm, pscale),
             // _CxB = (pspeed, perturb, maskani, bref), _CxC = envcr, _CxD = glowcol
             float2 uA = g1 + _CxA.x * (_CxA.x - g1); uA.y += t * _CxA.y;
@@ -221,15 +221,13 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         }
         if (_CxMode < 309.5)
         {
-            // 309: B25-curlmask modes 0 (1983295: SrcAlpha / InvSrcAlpha) / 1 (1983281: opaque, cut sat(2 T.a) at 0.5; _CxF.w). Triplanar in GW2
-            // world units (v1.yzw: world or object position UNPROVEN; world here). Slots: t0 palette (_MainTex, read at dyedot / dyedotb: a
+            // 309: B25-curlmask modes 0 (1983295: SrcAlpha / InvSrcAlpha) / 1 (1983281: opaque, cut sat(2 T.a) at 0.5; _CxF.w). Triplanar in
+            // object space, position and normal. Slots: t0 palette (_MainTex, read at dyedot / dyedotb: a
             // runtime composite, white when unbound, UNPROVEN), t2 mask perturb (_PerturbTex), t3 base (_VdTex), t4 flow (_FlowTex), t5 mask
             // (_MaskTex), t6 fade (_RampTex), mask colour (_SwB), curl (_DissolveTex); the rim uses the vertex normal (GW2: the t1 normal, its
             // two-phase flow not ported). _CxA = (curlscl, curlspd.xy, curlstr), _CxB = (maskscl, fadepow, flowspd, baseopc), _CxC = (rimpowr,
             // rimstr, mskprtb, mskpowr), _CxD = (mskpscl, mskpspd.xy, mskscal), _CxE = (dyedot.xy, dyedotb.xy), _CxF = (fstdyem, scddyem, dfade, mode)
-            float3 Pg = float3(i.worldPos.x, i.worldPos.z, -i.worldPos.y) / us;
-            float3 tw = max((abs(float3(Nw.x, Nw.z, -Nw.y)) - 0.2) * 7, 0);
-            tw /= max(tw.x + tw.y + tw.z, 1e-4);
+            float3 Pg = CM_ObjG(i), tw = CM_TriW(CM_ToGW2(CM_ObjNormal(i, Nw)));
             float2 cs = t * _CxA.yz;
             float2 cv = (CM_FIRE_TEX(_DissolveTex, Pg.yz * _CxA.x + cs).rg * 2 - 1) * tw.x + (CM_FIRE_TEX(_DissolveTex, Pg.xz * _CxA.x + cs).rg * 2 - 1) * tw.y
                       + (CM_FIRE_TEX(_DissolveTex, float2(Pg.x, -Pg.y) * _CxA.x + cs).rg * 2 - 1) * tw.z;
@@ -268,17 +266,17 @@ half4 CensusR3Mesh(v2f i, fixed4 fogColor)
         }
         if (_CxMode < 310.5)
         {
-            // 310: 3772449 (batch 21, SrcAlpha / InvSrcAlpha, fog to colour): parallax + step + an edge glow. uvT = uv0 + paraper t1(uv1).rg (raw) -
-            // Vts pardist; T = t0(uvT); r = ramp(|N.V|).r; m = t2(uv2 + mskptrb t3(uv3).rg).r (TEXCOORD1.xy / .zw read as uv2 / uv3: UNPROVEN);
+            // 310: 3772449 (batch 21, SrcAlpha / InvSrcAlpha, fog to colour): parallax + step + an edge glow. uvT = uv0 + paraper t1(uv3).rg (raw) -
+            // Vts pardist; T = t0(uvT); r = ramp(|N.V|).r; m = t2(uv1 + mskptrb t3(uv2).rg).r;
             // a = step(T.a r m; stepmin, stepcol.w) stepcol.x, AlphaRef; rgb = lerp(edgeglo, T.rgb, smooth01(sat((m - edgemin) / (edgemax - edgemin)))).
             // t1 _FlowTex, t2 _MaskTex, t3 _PerturbTex, t4 _RampTex. _CxA = (paraper, pardist, mskptrb, stepmin), _CxB = stepcol,
             // _CxC = edgeglo, _CxD = (edgemin, edgemax)
             float2 vt = CensusR3ViewTS(i, Vw);
-            float2 uT = g0 + _CxA.x * CM_FIRE_TEX(_FlowTex, g1).rg - vt * _CxA.y;
-            half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(uT.x, 1 - uT.y)));
-            half r = CM_TEX(_RampTex, abs(dot(Nw, Vw)).xx).r;
             float2 g3 = CM_FireG(i.uv23.zw);
-            half m = CM_FIRE_TEX(_MaskTex, g2 + _CxA.z * CM_FIRE_TEX(_PerturbTex, g3).rg).r;
+            float2 uT = g0 + _CxA.x * CM_FIRE_TEX(_FlowTex, g3).rg - vt * _CxA.y;
+            half4 T = CM_VdG(UNITY_SAMPLE_TEX2D(_MainTex, float2(uT.x, 1 - uT.y)));
+            half r = CM_TEX(_RampTex, CM_NN(abs(dot(Nw, Vw)))).r;
+            half m = CM_FIRE_TEX(_MaskTex, g1 + _CxA.z * CM_FIRE_TEX(_PerturbTex, g2).rg).r;
             float s = _CxA.w;
             half a = CM_Smooth01(saturate((s * T.a * r * m + s * _CxB.w - s) / max(1 - s, 1e-4))) * _CxB.x;
             clip(a - _Cutoff);
@@ -335,7 +333,7 @@ half4 CensusR3VolDecal(v2f i, float3 q, half inside, float2 uv, fixed4 fogColor)
     }
     if (_VdMode < 304.5)
     {
-        // 304: 2565294 (batch 24, DstColor / SrcColor UNPROVEN, fog to grey): c = T.rgb volcolo.rgb; s = mode 8's step of T.a x inside (no
+        // 304: 2565294 (batch 24, DstColor / SrcColor as stored, fog to grey): c = T.rgb volcolo.rgb; s = mode 8's step of T.a x inside (no
         // volcolo.w); out 0.5 + s (dye(2 c) - 0.5, -0.5). The sum dye with its mask at the box mesh's uv0 (UNPROVEN): shared:dye-forms (owner r4)
         half s = CM_Smooth01(saturate((sm * T.a + _VdStepcol.w * sm - sm) / max(1 - sm, 1e-4))) * _VdStepcol.x * inside;
         half3 cd = CensusR3DyeStub(2 * T.rgb * _VdVolcolo.rgb, CM_TEX(_VdTex, i.uv01.xy));
@@ -348,7 +346,7 @@ half4 CensusR3VolDecal(v2f i, float3 q, half inside, float2 uv, fixed4 fogColor)
     }
     if (_VdMode < 305.5)
     {
-        // 305: B24-StepGlowDye 2659968 (batch 24; additive UNPROVEN, fog to black, no AlphaRef): s = smooth01(sat((T.a - stepmin) / (stepmax -
+        // 305: B24-StepGlowDye 2659968 (batch 24; the second pass, One / One as stored; the first, DstColor / SrcColor, is not ported; fog to black, no AlphaRef): s = smooth01(sat((T.a - stepmin) / (stepmax -
         // stepmin))) inside volcolo.w; c = s 4 t1.rgb glowcol.rgb (t1 _MaskTex, gamma); rgb = dye(c, t2 at the box mesh's uv0); a = glowcol.w.
         // The sum dye: shared:dye-forms (owner r4). glowcol in _SwColor
         half s = CM_Smooth01(saturate((T.a - _VdStepmin.x) / max(_VdStepmin.y - _VdStepmin.x, 1e-4))) * inside * _VdVolcolo.w;

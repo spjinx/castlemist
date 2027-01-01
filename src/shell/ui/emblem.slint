@@ -1,0 +1,423 @@
+// Tools > Guild emblem: two lists of pictures, three dyes, one large picture
+// (castlemist/ui/shell_emblem.h; src/shell/emblem_window.cpp fills it in).
+
+import { Theme, ScaleWatch } from "theme.slint";
+import { TabStop, RowStop } from "widgets.slint";
+import { PButton, PCheck, PCombo, PField, PScroll } from "popup_widgets.slint";
+
+export { Theme }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> tile: 60px;
+}
+
+export struct EmTile { id: int, name: string, picture: image, ready: bool }
+export struct EmDye { swatch: color, name: string }
+
+component Head inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component Say inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+// A list of pictures: its name, a search by number, and the pictures with their numbers.
+component PictureList inherits VerticalLayout {
+    in property <string> name;
+    in property <string> count;
+    in property <[EmTile]> tiles;
+    in property <int> current;
+    in property <bool> ready;
+    callback searched(string);
+    callback picked(int);
+    property <int> at;                  // where the keys are
+    spacing: 6px;
+    HorizontalLayout {
+        height: 30px;
+        spacing: 8px;
+        Head { text: root.name; }
+        Say { text: root.count; vertical-alignment: center; horizontal-stretch: 1; }
+        PField { width: 116px; placeholder: "Find a number"; label: root.name + ": find a number"; edited(t) => { root.searched(t); } }
+    }
+    frame := Rectangle {
+        vertical-stretch: 1;
+        min-height: 90px;
+        background: Theme.panel;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        clip: true;
+        property <int> columns: max(1, floor((self.width - 18px) / 68px));
+        property <length> cell-w: (self.width - 18px) / self.columns;
+        property <length> cell-h: 82px;
+        PScroll {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            content-height: ceil(root.tiles.length / frame.columns) * frame.cell-h + 8px;
+            for t[i] in root.tiles : Rectangle {
+                x: 4px + Math.mod(i, frame.columns) * frame.cell-w;
+                y: 4px + floor(i / frame.columns) * frame.cell-h;
+                width: frame.cell-w - 2px;
+                height: frame.cell-h - 2px;
+                border-radius: 5px;
+                border-width: t.id == root.current ? 2px : 0px;
+                border-color: Theme.accent;
+                background: t.id == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: root.name + " " + t.name;
+                accessible-checked: t.id == root.current;
+                accessible-action-default => { root.picked(t.id); }
+                RowStop { index: i; picked: t.id == root.current; count: root.tiles.length; across: frame.columns; at <=> root.at; round: 5px; pressed => { root.picked(t.id); } }
+                if t.ready : Image {
+                    x: (parent.width - self.width) / 2;
+                    y: 3px;
+                    width: Drawn.tile;
+                    height: Drawn.tile;
+                    source: t.picture;
+                }
+                Text {
+                    y: 63px;
+                    width: parent.width;
+                    height: 15px;
+                    text: t.name;
+                    color: t.id == root.current ? Theme.text : Theme.muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                touch := TouchArea { clicked => { root.at = i; root.picked(t.id); } }
+            }
+        }
+        if root.ready && root.tiles.length == 0 : Say { text: "No such number."; }
+    }
+}
+
+component DyeRow inherits Rectangle {
+    in property <string> what;
+    in property <EmDye> dye;
+    in property <bool> current;
+    callback clicked;
+    height: 36px;
+    border-radius: 5px;
+    background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.what + ": " + root.dye.name;
+    accessible-checked: root.current;
+    accessible-action-default => { root.clicked(); }
+    TabStop { pressed => { root.clicked(); } }
+    HorizontalLayout {
+        padding: 5px;
+        spacing: 10px;
+        Rectangle {
+            width: 40px;
+            border-radius: 5px;
+            border-width: root.current ? 2px : 1px;
+            border-color: root.current ? Theme.accent : Theme.edge(30%);
+            background: root.dye.swatch;
+        }
+        Text { width: 92px; text: root.what; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.dye.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component DyeGrid inherits Rectangle {
+    in property <[EmDye]> dyes;
+    in property <int> current: -1;
+    in property <bool> few;             // the game's 26: larger
+    in property <bool> ready;
+    callback picked(int);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.bg;
+    clip: true;
+    property <int> at;                  // where the keys are
+    property <int> columns: root.few ? 9 : 14;
+    property <length> cell: max(8px, floor((self.width - 18px) / self.columns / 1px) * 1px);
+    property <int> hover: touch.has-hover && touch.mouse-x >= 0 && touch.mouse-x < self.cell * self.columns
+        ? floor(touch.mouse-y / self.cell) * self.columns + floor(touch.mouse-x / self.cell) : -1;
+    PScroll {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 22px;
+        content-height: ceil(root.dyes.length / root.columns) * root.cell + 8px;
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: root.cell * root.columns;
+            height: ceil(root.dyes.length / root.columns) * root.cell;
+            for d[i] in root.dyes : Rectangle {
+                property <bool> on: i == root.current;
+                x: Math.mod(i, root.columns) * root.cell + 1px;
+                y: floor(i / root.columns) * root.cell + 1px;
+                width: root.cell - 2px;
+                height: root.cell - 2px;
+                background: d.swatch;
+                border-radius: 3px;
+                border-width: self.on ? 2px : i == root.hover ? 1px : 0px;
+                border-color: Theme.text;
+                RowStop { index: i; picked: i == root.current; count: root.dyes.length; across: root.columns; at <=> root.at; round: 3px; pressed => { root.picked(i); } }
+            }
+            touch := TouchArea {
+                clicked => {
+                    if root.hover >= 0 && root.hover < root.dyes.length { root.picked(root.hover); }
+                }
+            }
+        }
+    }
+    Text {
+        x: 7px;
+        y: parent.height - 21px;
+        width: parent.width - 14px;
+        height: 20px;
+        text: root.hover >= 0 && root.hover < root.dyes.length ? root.dyes[root.hover].name
+            : root.current >= 0 && root.current < root.dyes.length ? root.dyes[root.current].name : "";
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.ready && root.dyes.length == 0 : Say { text: "No dye has this name."; }
+}
+
+export component EmblemWindow inherits Window {
+    title: "Guild emblem";
+    preferred-width: 1120px;
+    preferred-height: 720px;
+    min-width: 960px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <bool> ready;
+    in property <[EmTile]> backgrounds;
+    in property <[EmTile]> emblems;
+    in property <string> background-count;
+    in property <string> emblem-count;
+    in property <int> background-id: -1;
+    in property <int> emblem-id: -1;
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <image> checker;
+    in property <int> under;            // 0 clear, 1 white, 2 black, 3 grey
+    in property <bool> solid;
+    in property <int> flips;            // castlemist/ripper/guild_emblem.h: 1 2 the background, 4 8 the emblem
+    in property <[EmDye]> colors;       // the three picked
+    in property <int> channel;
+    in property <[EmDye]> dyes;
+    in property <int> dye-current: -1;
+    in property <bool> every-dye;
+    in property <bool> can-go-back;
+    in property <bool> looking;
+    in property <[string]> places;      // "Picture", then the models
+    in property <int> place;
+    in property <bool> model-ready;
+    in property <string> status;
+    in-out property <string> guild <=> guild-field.text;
+
+    // Where the native 3D view goes.
+    out property <length> host-x: frame.absolute-position.x;
+    out property <length> host-y: frame.absolute-position.y;
+    out property <length> host-w: frame.width;
+    out property <length> host-h: frame.height;
+
+    callback close-window();
+    callback place-picked(int);
+    callback searched(bool, string);    // the emblems?, the text
+    callback picked(bool, int);
+    callback flip(int);
+    callback channel-picked(int);
+    callback dye-picked(int);
+    callback dye-searched(string);
+    callback every-dye-toggled();
+    callback solid-toggled();
+    callback under-picked(int);
+    callback random();
+    callback back();
+    callback save();
+    callback copy();
+    callback look-up(string);
+    callback use();
+    ScaleWatch { }
+    in property <bool> can-use;            // a character waits for the emblem
+
+    pure function flipped(bit: int) -> bool { return Math.mod(floor(root.flips / bit), 2) == 1; }
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close-window(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding: 14px;
+                spacing: 16px;
+                VerticalLayout {
+                    min-width: 236px;
+                    preferred-width: 372px;
+                    max-width: 372px;
+                    spacing: 12px;
+                    PictureList {
+                        height: 236px;
+                        name: "Background";
+                        count: root.background-count;
+                        tiles: root.backgrounds;
+                        current: root.background-id;
+                        ready: root.ready;
+                        searched(t) => { root.searched(false, t); }
+                        picked(id) => { root.picked(false, id); }
+                    }
+                    PictureList {
+                        vertical-stretch: 1;
+                        name: "Emblem";
+                        count: root.emblem-count;
+                        tiles: root.emblems;
+                        current: root.emblem-id;
+                        ready: root.ready;
+                        searched(t) => { root.searched(true, t); }
+                        picked(id) => { root.picked(true, id); }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    stage := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 200px;
+                        property <length> side: min(self.width, self.height);
+                        frame := Rectangle {
+                            // With a place of its own it does not count for the size of the stage, which it follows.
+                            x: (stage.width - self.width) / 2;
+                            y: (stage.height - self.height) / 2;
+                            width: root.place > 0 ? stage.width : stage.side;
+                            height: root.place > 0 ? stage.height : stage.side;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            clip: true;
+                            background: Theme.panel;
+                            accessible-role: image;
+                            accessible-label: "The emblem";
+                            if root.under == 0 && root.place == 0 : Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.checker;
+                                horizontal-tiling: repeat;
+                                vertical-tiling: repeat;
+                                image-rendering: pixelated;
+                            }
+                            if root.has-picture && root.place == 0 : Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.picture;
+                            }
+                            if root.place > 0 && !root.model-ready : Say { text: root.status; }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 10px;
+                        Text { width: 82px; text: "Background"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        PCheck { text: "Mirror"; checked: root.flipped(1); enabled: root.ready; toggled => { root.flip(1); } }
+                        PCheck { text: "Upside down"; checked: root.flipped(2); enabled: root.ready; toggled => { root.flip(2); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        PButton { text: "Random"; enabled: root.ready; clicked => { root.random(); } }
+                    }
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 10px;
+                        Text { width: 82px; text: "Emblem"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        PCheck { text: "Mirror"; checked: root.flipped(4); enabled: root.ready; toggled => { root.flip(4); } }
+                        PCheck { text: "Upside down"; checked: root.flipped(8); enabled: root.ready; toggled => { root.flip(8); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        PButton { text: "Back"; enabled: root.can-go-back; clicked => { root.back(); } }
+                    }
+                }
+                VerticalLayout {
+                    min-width: 268px;
+                    preferred-width: 286px;
+                    max-width: 286px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 8px;
+                        Head { text: "Show it on"; width: 80px; }
+                        PCombo { horizontal-stretch: 1; label: "Show it on"; items: root.places; current: root.place; enabled: root.ready; selected(i) => { root.place-picked(i); } }
+                    }
+                    Head { text: "Colors"; height: 24px; }
+                    VerticalLayout {
+                        for c[i] in root.colors : DyeRow {
+                            what: i == 0 ? "Background" : i == 1 ? "Emblem, first" : "Emblem, second";
+                            dye: c;
+                            current: i == root.channel;
+                            clicked => { root.channel-picked(i); }
+                        }
+                    }
+                    PField { placeholder: "Find a dye by name"; label: "Find a dye"; edited(t) => { root.dye-searched(t); } }
+                    DyeGrid {
+                        vertical-stretch: 1;
+                        min-height: 96px;
+                        dyes: root.dyes;
+                        current: root.dye-current;
+                        few: !root.every-dye;
+                        ready: root.ready;
+                        picked(i) => { root.dye-picked(i); }
+                    }
+                    PCheck { text: "Show every dye, not only the game's 26"; checked: root.every-dye; enabled: root.ready; toggled => { root.every-dye-toggled(); } }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    Head { text: "Look up a guild"; height: 24px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        guild-field := PField {
+                            horizontal-stretch: 1;
+                            placeholder: "Full guild name";
+                            label: "Guild name";
+                            enabled: root.ready && !root.looking;
+                            accepted(t) => { root.look-up(t); }
+                        }
+                        PButton { text: root.looking ? "Asking\u{2026}" : "Look up"; enabled: root.ready && !root.looking; clicked => { root.look-up(guild-field.text); } }
+                    }
+                    Say { text: "This goes online: it asks the game's website for this one guild. Nothing is kept."; }
+                }
+            }
+            Rectangle {
+                height: 50px;
+                background: Theme.panel;
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    PCheck { text: "Strong, as on banners and armor"; checked: root.solid; enabled: root.ready; toggled => { root.solid-toggled(); } }
+                    Text { text: "Behind it"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    PCombo { width: 96px; label: "Behind it"; items: ["Clear", "White", "Black", "Gray"]; current: root.under; selected(i) => { root.under-picked(i); } }
+                    PButton { text: "Copy picture"; enabled: root.has-picture; clicked => { root.copy(); } }
+                    if root.can-use : PButton { text: "Put it on"; primary: true; enabled: root.ready; clicked => { root.use(); } }
+                    PButton { text: "Save as PNG\u{2026}"; primary: !root.can-use; enabled: root.has-picture; clicked => { root.save(); } }
+                }
+            }
+        }
+    }
+}

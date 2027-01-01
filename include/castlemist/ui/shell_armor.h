@@ -37,6 +37,7 @@
 #include "castlemist/format/composite.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ui/char_wardrobe.h"
+#include "castlemist/ui/favorite_things.h"
 #include "castlemist/ui/list_anchor.h"
 
 namespace castlemist::ui {
@@ -89,7 +90,7 @@ public:
         std::function<void()> get_names;             ///< starts the download of the game's names
         std::function<bool()> getting_names;
         std::function<std::vector<uint32_t>(uint32_t skin)> icon_files;   ///< asked while map_ready() only
-        std::function<Icon(Gw2Dat* dat, const std::vector<uint32_t>& files)> read_icon;   ///< runs on a worker
+        std::function<Icon(Gw2Dat* dat, const std::vector<uint32_t>& files, int side)> read_icon;   ///< runs on a worker
         bool needs_view = true;                      ///< no preview without a 3D view
     };
     static Host app_host();
@@ -132,6 +133,7 @@ public:
     void start();
     /// Shows these sets as if they had been read (the tests' way in). @p comp: which race
     /// has which piece; null = every race has them all.
+    void archive_changed();
     void set_catalogue(std::shared_ptr<const armor::Catalogue> sets, std::shared_ptr<const composite::Composite> comp);
     bool loaded() const;
 
@@ -150,10 +152,17 @@ public:
     int weight() const { return weight_; }
     void set_full_only(bool on);
     bool full_only() const { return full_only_; }
+    const std::string& filter() const { return filter_; }
     /// @p at_once: a click; otherwise the preview waits for kRestMs of rest.
     void select_set(int row, bool at_once);
     /// The first row whose set has this name (any case) and weight (-1: any); -1: none listed.
     int find_row(const std::string& name, int weight = -1) const;
+    /// What the star is of. A set has no number: the one kept is made of its key.
+    std::optional<character::FavoriteThing> picked_thing() const;
+    /// Picks a favorite again, as soon as the sets are read (favorite_things.h). The filters go
+    /// when they leave it out; on_shown gets its row.
+    void show_favorite(const std::string& kind, int64_t id);
+    std::function<void(int row)> on_shown;
 
     // ---- the set on show
     const armor::ArmorSet* current() const;
@@ -161,6 +170,8 @@ public:
     const std::vector<PieceRow>& pieces() const { return pieces_; }
     /// The game's icon of the piece; null while it is being read, without pixels when it has none.
     const Icon* piece_icon(int row) const;
+    /// They are read at most this many pixels wide and high (picture_side.h); another side than before reads them again.
+    void set_icon_side(int side);
     void set_piece_on(int row, bool on);
     std::vector<std::string> piece_options(int row) const;
     int piece_option(int row) const;
@@ -222,10 +233,13 @@ private:
     struct Entry;
     void emit(unsigned changes);
     void set_status(std::string s);
+    void show_waiting();
+    static int64_t id_of(const Entry& e);
     void load();
     void refill();
     void fill_page();
     void ask_icons();
+    int icon_side_ = char_editor::CharWardrobe::kIconSide;
     void fill_dyes();
     void filter_dyes();
     void changed_look();
@@ -244,7 +258,9 @@ private:
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<ModelSurface> surface_;
     Host host_;
+    FavoriteWait wait_;
     std::string filter_, dye_filter_, status_, preview_note_, why_empty_;
+    std::string kept_key_, kept_variant_;   ///< the set on show in the archive before; "": none
     int weight_ = -1, row_ = -1, race_ = 2, wanted_race_ = 2, physique_ = -1, channel_ = -1, busy_ = 0;
     bool full_only_ = true, female_ = false, wanted_female_ = false, preview_busy_ = false, aquatic_ = false;
     int64_t scroll_ = 0;

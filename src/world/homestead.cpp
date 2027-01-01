@@ -99,14 +99,17 @@ uint32_t whole(std::string_view s) {
     return r.ec == std::errc{} && r.ptr == s.data() + s.size() ? v : 0;
 }
 
-/// One `<prop>`'s attributes. False when its id, place, turn or size is not usable.
-bool prop_of(std::unordered_map<std::string, std::string>& a, HomesteadProp& p) {
+enum class Entry { Usable, Broken, Unplaced };
+
+/// One `<prop>`'s attributes. Broken when its id, place, turn or size is not usable.
+Entry prop_of(std::unordered_map<std::string, std::string>& a, HomesteadProp& p) {
     p.name = a["name"];
     p.decoration = whole(a["id"]);
-    if (p.decoration == 0 || !numbers(a["pos"], p.pos, 3, kFarthest)) return false;
-    if (a.count("rot") && !numbers(a["rot"], p.rot, 3, kFarthest)) return false;
-    if (a.count("scl") && !(numbers(a["scl"], &p.scale, 1, kLargest) && p.scale > 0)) return false;
-    return true;
+    // The game places no piece whose entry lacks one of the two (gw2-engine-gadgets.md).
+    if (!a.count("pos") || !a.count("rot")) return Entry::Unplaced;
+    if (p.decoration == 0 || !numbers(a["pos"], p.pos, 3, kFarthest) || !numbers(a["rot"], p.rot, 3, kFarthest)) return Entry::Broken;
+    if (a.count("scl") && !(numbers(a["scl"], &p.scale, 1, kLargest) && p.scale > 0)) return Entry::Broken;
+    return Entry::Usable;
 }
 
 /// The '>' closing the tag that starts at @p from, skipping quoted attribute values: a decoration's name may
@@ -134,18 +137,20 @@ bool parse_homestead_xml(const std::string& text, HomesteadLayout& out, std::str
         err = std::move(why);
         return false;
     };
-    const char* const kForeign = "This is not a homestead decoration layout.";
+    const char* const kForeign = "This is not a homestead or guild hall layout.";
     const char* const kDamaged = "The layout file is damaged or cut off.";
-    if (text.size() > kHomesteadMaxBytes) return refuse("The file is too large for a homestead layout.");
+    if (text.size() > kHomesteadMaxBytes) return refuse("The file is too large for a layout.");
     const std::string_view xml(text);
     std::vector<std::string_view> open;   // the elements the reader is in, outermost first
     bool started = false, finished = false;
     size_t index = 0;
     HomesteadProp prop;
-    bool usable = false;
+    Entry entry = Entry::Broken;
     const auto keep = [&] {
-        if (usable) {
+        if (entry == Entry::Usable) {
             out.props.push_back(std::move(prop));
+        } else if (entry == Entry::Unplaced) {
+            ++out.unplaced;
         } else {
             ++out.broken;
             if (warnings && out.broken <= 100)
@@ -191,10 +196,10 @@ bool parse_homestead_xml(const std::string& text, HomesteadLayout& out, std::str
             out.mapId = whole(a["mapId"]);
             out.mapName = a["mapName"];
             out.version = static_cast<int>(whole(a["version"]));
-            out.type = static_cast<int>(whole(a["type"]));
-            if (out.type != 0)
+            if (a.count("type")) out.type = static_cast<int>(std::min(whole(a["type"]), 255u));
+            if (out.type > kLayoutAny)
                 return refuse("This is a layout of another kind (type " + std::to_string(out.type) +
-                              "). Castlemist can show homestead layouts only.");
+                              "). Castlemist can show homestead and guild hall layouts only.");
             if (empty) finished = true;
             else open.push_back(name);
             continue;
@@ -205,10 +210,13 @@ bool parse_homestead_xml(const std::string& text, HomesteadLayout& out, std::str
                 return refuse("The layout has more than " + std::to_string(kHomesteadMaxProps) + " decorations.");
             prop = HomesteadProp{};
             auto a = attributes(body);
-            usable = prop_of(a, prop);
+            entry = prop_of(a, prop);
             if (empty) keep();
         } else if (open.size() == 2 && open.back() == "prop" && name == "payload" && !empty) {
+            auto a = attributes(body);
             prop.payload = unescape(xml.substr(i, xml.substr(i).find('<')));
+            prop.payloadType = a.count("pt") ? static_cast<int>(std::min(whole(a["pt"]), 255u)) : 1;
+            prop.payloadVersion = a.count("v") ? static_cast<int>(std::min(whole(a["v"]), 255u)) : 1;
         }
         if (!empty) {
             if (open.size() >= 32) return refuse(kDamaged);
@@ -230,7 +238,7 @@ bool read_homestead_file(const std::filesystem::path& path, HomesteadLayout& out
     }
     const auto size = std::filesystem::file_size(path, ec);
     if (!ec && size > kHomesteadMaxBytes) {
-        err = "The file is too large for a homestead layout.";
+        err = "The file is too large for a layout.";
         return false;
     }
     std::ifstream in(path, std::ios::binary);
@@ -276,7 +284,8 @@ size_t append_homestead(const HomesteadLayout& layout, const std::function<uint3
 HomesteadReport homestead_report(const HomesteadLayout& layout, const std::function<uint32_t(uint32_t)>& modelOf) {
     HomesteadReport r;
     r.broken = layout.broken;
-    r.total = layout.props.size() + layout.broken;
+    r.unplaced = layout.unplaced;
+    r.total = layout.props.size() + layout.broken + layout.unplaced;
     std::unordered_map<uint32_t, size_t> at;   // decoration -> its place in missing, or npos when it has a model
     constexpr size_t kFound = static_cast<size_t>(-1);
     for (const HomesteadProp& h : layout.props) {
@@ -333,6 +342,9 @@ std::string homestead_summary(const HomesteadReport& r) {
         if (r.missing.size() > kNamed) s += " and " + grouped(r.missing.size() - kNamed) + " more kinds";
         s += ".";
     }
+    if (r.unplaced)
+        s += r.unplaced == 1 ? " 1 has no place or no turn in the file: the game leaves it out too."
+                             : " " + grouped(r.unplaced) + " have no place or no turn in the file: the game leaves them out too.";
     if (r.broken) s += r.broken == 1 ? " 1 entry in the file is damaged." : " " + grouped(r.broken) + " entries in the file are damaged.";
     return s;
 }

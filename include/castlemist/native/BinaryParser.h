@@ -1,6 +1,7 @@
 #pragma once
 #include "castlemist/native/ParsedNode.h"
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
@@ -49,6 +50,23 @@ public:
     // last open().
     size_t expand(ParsedNode& node, size_t limit = SIZE_MAX);
 
+    // How the elements of an array lie in the file, when they lie one after the
+    // other, all of one size and all inside the file. Nothing for any other node.
+    struct Elements {
+        size_t at = 0, each = 0, count = 0;
+        const void* def = nullptr;  // what they are: the same for the same field of the same template
+        size_t leaves = 0;          // values in one element; 0 when it points to something else
+        bool numbers = false;       // each element is one value
+    };
+    std::optional<Elements> elements(const ParsedNode& node);
+
+    // Child `i`, null when there is none. An element of an array is made alone, a new
+    // one each time, and not kept in the node; a struct's field goes through expand().
+    ParsedNodePtr childAt(ParsedNode& node, size_t i);
+
+    // Its children are the elements of an array (not the fields of a struct).
+    static bool isArray(const ParsedNode& node);
+
 private:
     const std::vector<uint8_t>* m_buffer = nullptr;
     size_t m_cursor = 0;
@@ -72,6 +90,7 @@ private:
     const nlohmann::json* m_types = nullptr;  // -> templateJson["types"]
     int m_ptrBytes = 8;                       // 4 (32-bit) or 8 (64-bit)
     std::unordered_map<const nlohmann::json*, size_t> m_typeSize;  // a type's fixed size, by its definition
+    std::unordered_map<const nlohmann::json*, size_t> m_leaves;    // plainLeaves(), by an element's definition
 
     ParsedNodePtr parseGw2Packfile(const nlohmann::json& tpl, std::string& error);
     std::string   gwScalar(const std::string& kind);   // reads + advances m_cursor
@@ -91,6 +110,7 @@ private:
     size_t endOfField(const nlohmann::json& f, size_t c, int depth);
     size_t endOfElem(const nlohmann::json& el, size_t c, int depth);
     size_t elementsAt(const nlohmann::json& el, size_t start, int64_t count);
+    size_t plainLeaves(const nlohmann::json& el, int depth);  // values in one element, 0 with a pointer in it
     static int64_t arrayCount(const nlohmann::json& f);
     static const nlohmann::json& elementOf(const nlohmann::json& f, const char* key);
 
@@ -110,6 +130,9 @@ public:
 
     const ParsedNodePtr& root() const { return m_root; }
     size_t expand(ParsedNode& node, size_t limit = SIZE_MAX) { return m_parser.expand(node, limit); }
+    std::optional<BinaryParser::Elements> elements(const ParsedNode& node) { return m_parser.elements(node); }
+    ParsedNodePtr childAt(ParsedNode& node, size_t i) { return m_parser.childAt(node, i); }
+    const std::vector<uint8_t>& bytes() const { return *m_bytes; }
 
 private:
     ParsedFile() = default;

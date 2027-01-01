@@ -1,0 +1,608 @@
+// Tools > World map: the game's own map of the world (castlemist/ui/shell_world_map.h).
+//
+// Everything on the map hangs in `sheet` at its place in world units times `ppu`, so a drag moves
+// one element only. C++ (src/shell/world_map_window.cpp) fills the lists; a row that is not `used`
+// waits for the next tile, name or sign.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar } from "widgets.slint";
+import { ToolButton, ToolSep } from "viewer.slint";
+import { PButton, PCombo, PScroll } from "popup_widgets.slint";
+import { KindSwitch, MarkerKindItem } from "map_markers.slint";
+
+export { Theme }
+
+export struct WmTile { used: bool, x: float, y: float, side: float, picture: image }
+export struct WmText { used: bool, kind: int, text: string, sub: string, x: float, y: float, size: length, strength: float }
+export struct WmFloor { name: string, more: string, index: int }
+export struct WmFound { name: string, line: string }
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+// A button that lies on the map.
+component MapButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> active;
+    callback clicked;
+    width: 62px;
+    height: 30px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.hairline;
+    background: touch.pressed || touch.has-hover ? Theme.raised : Theme.panel;
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+    Text { text: root.text; color: root.active ? Theme.accent : Theme.text; font-size: Theme.body; font-weight: root.active ? 700 : 400; }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component FloorRow inherits Rectangle {
+    in property <string> name;
+    in property <string> more;
+    in property <bool> current;
+    callback clicked;
+    height: 26px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.selected : transparent;
+    accessible-role: button;
+    accessible-label: root.name + " " + root.more;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        Text { text: root.name; color: root.current ? Theme.accent : Theme.text; font-size: Theme.body; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; min-width: 0px; text: root.more; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component WorldMapWindow inherits Window {
+    title: "World map";
+    preferred-width: 1320px;
+    preferred-height: 860px;
+    min-width: 1140px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // The view: the spot (at-x, at-y) of the world lies at pixel (pin-x, pin-y); ppu pixels are a unit.
+    in property <float> at-x;
+    in property <float> at-y;
+    in property <length> pin-x;
+    in property <length> pin-y;
+    in property <float> ppu: 0.01;
+    in property <bool> glide;
+
+    in property <[[WmTile]]> levels;        // the coarsest first
+    in property <[WmText]> texts;
+    in property <image> signs;              // all of them in one picture, and where it lies, in units
+    in property <bool> signs-any;
+    in property <float> signs-x;
+    in property <float> signs-y;
+    in property <float> signs-w;
+    in property <float> signs-h;
+    in property <string> pointed;           // the name of the sign under the mouse
+
+    in property <[string]> worlds;
+    in property <int> world;
+    in property <[WmFloor]> main-floors;    // the highest first
+    in property <[WmFloor]> more-floors;
+    in property <int> floor: -1;            // WmFloor.index
+    in property <string> floor-name;
+
+    in property <[MarkerKindItem]> kinds;
+    in property <bool> names-on;
+    in property <bool> insides-on;
+    in property <bool> borders-on;
+    in property <bool> shapes-on;
+
+    in-out property <string> search-text;
+    in-out property <bool> found-open;
+    in property <[WmFound]> found;
+
+    in property <bool> card;
+    in property <bool> card-spot;           // it is one spot, to mark on the map
+    in property <string> card-title;
+    in property <string> card-line;
+    in property <string> card-more;
+    in property <bool> card-link;
+    in property <bool> card-open;           // it has a map to open
+    in property <bool> card-vista;          // a vista on such a map
+    in property <bool> copied;
+    in property <float> card-x;
+    in property <float> card-y;
+
+    in property <string> spots;             // "41 places of Palm tree in Queensdale", or ""
+
+    in property <bool> here;                // the Map Window's camera is on this floor
+    in property <bool> here-elsewhere;
+    in property <float> here-x;
+    in property <float> here-y;
+    in property <angle> here-angle;
+
+    in property <string> status;
+    in property <bool> busy;
+
+    out property <length> map-w: area.width;
+    out property <length> map-h: area.height;
+
+    callback resized();
+    callback dragged(length, length);
+    callback wheeled(length, length, length);
+    callback zoom-step(int);
+    callback pointed-at(length, length, bool);
+    callback picked-at(length, length);
+    callback opened-at(length, length);
+    callback show-all();
+    callback world-picked(int);
+    callback floor-picked(int);
+    callback floor-step(int);
+    callback kind-clicked(int);
+    callback layer-clicked(int);            // 0 names, 1 insides, 2 borders, 3 floor shapes
+    callback search-edited(string);
+    callback found-picked(int);
+    callback open-3d();
+    callback fly-vista();
+    callback copy-link();
+    callback close-card();
+    callback clear-spots();
+    callback show-camera();
+    callback close-window();
+    changed map-w => { root.resized(); }
+    changed map-h => { root.resized(); }
+
+    property <length> kind-tip-x;
+    property <string> kind-tip;
+
+    VerticalLayout {
+        // Where: the world, its floor, the search.
+        Rectangle {
+            height: 46px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+                PCombo {
+                    width: 190px;
+                    label: "World";
+                    items: root.worlds;
+                    current: root.world;
+                    selected(i) => { root.world-picked(i); }
+                }
+                floor-box := Rectangle {
+                    width: 300px;
+                    PButton {
+                        width: 100%;
+                        text: root.floor-name;
+                        glyph: Glyph.chevron-down;
+                        enabled: root.floor >= 0;
+                        clicked => { floor-list.show(); }
+                    }
+                    floor-list := PopupWindow {
+                        x: 0;
+                        y: 32px;
+                        width: 380px;
+                        height: min(root.height - 90px, floor-rows.preferred-height + 2px);
+                        Rectangle {
+                            background: Theme.panel;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.edge(30%);
+                            PScroll {
+                                x: 1px;
+                                y: 1px;
+                                width: parent.width - 2px;
+                                height: parent.height - 2px;
+                                content-height: floor-rows.preferred-height;
+                                floor-rows := VerticalLayout {
+                                    width: parent.width;
+                                    alignment: start;
+                                    padding: 4px;
+                                    for f in root.main-floors : FloorRow { name: f.name; more: f.more; current: f.index == root.floor; clicked => { root.floor-picked(f.index); } }
+                                    if root.main-floors.length > 0 && root.more-floors.length > 0 : Text {
+                                        height: 28px;
+                                        text: "  Floors made for one place";
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                        vertical-alignment: center;
+                                    }
+                                    for f in root.more-floors : FloorRow { name: f.name; more: f.more; current: f.index == root.floor; clicked => { root.floor-picked(f.index); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                PButton { text: "Show all"; clicked => { root.show-all(); } }
+                PButton { text: "Where the Map Window is"; enabled: root.here || root.here-elsewhere; clicked => { root.show-camera(); } }
+                Rectangle { horizontal-stretch: 1; }
+                search := SearchBox {
+                    width: 320px;
+                    height: 30px;
+                    text <=> root.search-text;
+                    placeholder: "Find a map, a place or a waypoint";
+                    edited(t) => { root.search-edited(t); }
+                    key(e) => {
+                        if e.text == Key.Return && root.found.length > 0 { root.found-picked(0); map-keys.focus(); return accept; }
+                        if e.text == Key.Escape { root.found-open = false; map-keys.focus(); return accept; }
+                        reject
+                    }
+                }
+            }
+        }
+        // What to show.
+        kind-row := Rectangle {
+            height: 38px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 4px;
+                alignment: start;
+                for k in root.kinds : kind-switch := KindSwitch {
+                    item: k;
+                    clicked => { root.kind-clicked(k.kind); }
+                    changed hovered => {
+                        root.kind-tip = self.hovered ? k.name : "";
+                        root.kind-tip-x = self.absolute-position.x;
+                    }
+                }
+                ToolSep { }
+                ToolButton { text: "Names"; checked: root.names-on; clicked => { root.layer-clicked(0); } }
+                ToolButton { text: "Building insides"; checked: root.insides-on; tip: "Rooms as the game draws them, when you are close"; clicked => { root.layer-clicked(1); } }
+                ToolButton { text: "Borders"; checked: root.borders-on; tip: "Borders of maps and areas"; clicked => { root.layer-clicked(2); } }
+                ToolButton { text: "Floor shapes"; checked: root.shapes-on; tip: "Where a map has floors and buildings, when you are close. Yellow: this floor, pink: above, blue: below"; clicked => { root.layer-clicked(3); } }
+            }
+        }
+        Line { height: 1px; }
+
+        area := Rectangle {
+            vertical-stretch: 1;
+            background: black;
+            clip: true;
+
+            property <float> k: root.ppu;
+            animate k { duration: root.glide ? 160ms : 0ms; easing: ease-out; }
+
+            sheet := Rectangle {
+                x: round((root.pin-x - root.at-x * area.k * 1px) / 1phx) * 1phx;
+                y: round((root.pin-y - root.at-y * area.k * 1px) / 1phx) * 1phx;
+                width: 0px;
+                height: 0px;
+
+                // Each tile from its own edge to the next one's, on whole pixels: no seams.
+                for level in root.levels : Rectangle {
+                    x: 0; y: 0; width: 0px; height: 0px;
+                    // `if`, not `visible`: a hidden picture would keep its place on the graphics card.
+                    for t in level : Rectangle {
+                        x: round(t.x * area.k * 1px / 1phx) * 1phx;
+                        y: round(t.y * area.k * 1px / 1phx) * 1phx;
+                        width: round((t.x + t.side) * area.k * 1px / 1phx) * 1phx - self.x;
+                        height: round((t.y + t.side) * area.k * 1px / 1phx) * 1phx - self.y;
+                        if t.used : Image {
+                            width: 100%;
+                            height: 100%;
+                            source: t.picture;
+                            image-fit: fill;
+                        }
+                    }
+                }
+
+                for t in root.texts : Rectangle {
+                    visible: t.used;
+                    x: t.x * area.k * 1px;
+                    y: t.y * area.k * 1px;
+                    width: 0px;
+                    height: 0px;
+                    opacity: t.strength;
+                    animate opacity { duration: 150ms; }
+                    name := Text {
+                        x: -self.width / 2;
+                        y: -self.height / 2;
+                        width: t.kind >= 3 ? min(self.preferred-width, 190px) : self.preferred-width;
+                        text: t.text;
+                        color: t.kind <= 2 ? #e0c170 : white;
+                        font-size: t.size;
+                        font-weight: t.kind <= 2 ? 600 : 500;
+                        letter-spacing: t.kind <= 1 ? t.size * 0.08 : 0px;
+                        horizontal-alignment: center;
+                        wrap: t.kind >= 3 ? word-wrap : no-wrap;
+                        stroke: #000000d0;
+                        stroke-width: min(2.5px, t.size * 0.17);
+                    }
+                    if t.sub != "" : Text {
+                        x: -self.width / 2;
+                        y: name.height / 2 - 2px;
+                        text: t.sub;
+                        color: #e0c170;
+                        font-size: t.size * 0.72;
+                        stroke: #000000d0;
+                        stroke-width: min(2px, t.size * 0.12);
+                    }
+                }
+
+                if root.signs-any : Image {
+                    x: round(root.signs-x * area.k * 1px / 1phx) * 1phx;
+                    y: round(root.signs-y * area.k * 1px / 1phx) * 1phx;
+                    width: round(root.signs-w * area.k * 1px / 1phx) * 1phx;
+                    height: round(root.signs-h * area.k * 1px / 1phx) * 1phx;
+                    source: root.signs;
+                    image-fit: fill;
+                }
+
+                if root.card && root.card-spot : Rectangle {
+                    x: root.card-x * area.k * 1px - 20px;
+                    y: root.card-y * area.k * 1px - 20px;
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 20px;
+                    border-width: 3px;
+                    border-color: #ffd45e;
+                    Rectangle { x: 3px; y: 3px; width: 34px; height: 34px; border-radius: 17px; border-width: 1px; border-color: #000000a0; }
+                }
+
+                if root.here : Path {
+                    property <angle> a: root.here-angle;
+                    x: root.here-x * area.k * 1px - 18px;
+                    y: root.here-y * area.k * 1px - 18px;
+                    width: 36px;
+                    height: 36px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 36; viewbox-height: 36;
+                    fill: Theme.accent;
+                    stroke: white;
+                    stroke-width: 2px;
+                    MoveTo { x: 18 + 15 * sin(a); y: 18 - 15 * cos(a); }
+                    LineTo { x: 18 + 14 * sin(a + 142deg); y: 18 - 14 * cos(a + 142deg); }
+                    LineTo { x: 18 - 5 * sin(a); y: 18 + 5 * cos(a); }
+                    LineTo { x: 18 + 14 * sin(a - 142deg); y: 18 - 14 * cos(a - 142deg); }
+                    Close { }
+                }
+            }
+
+            map-keys := FocusScope {
+                key-pressed(e) => {
+                    if e.modifiers.alt || e.modifiers.meta { return reject; }
+                    if e.modifiers.control {
+                        if e.text == "f" || e.text == "F" { search.focus-all(); return accept; }
+                        return reject;
+                    }
+                    if e.text == "+" || e.text == "=" { root.zoom-step(1); return accept; }
+                    if e.text == "-" || e.text == "_" { root.zoom-step(-1); return accept; }
+                    if e.text == "0" || e.text == Key.Home { root.show-all(); return accept; }
+                    if e.text == Key.PageUp { root.floor-step(1); return accept; }
+                    if e.text == Key.PageDown { root.floor-step(-1); return accept; }
+                    if e.text == Key.LeftArrow { root.dragged(96px, 0px); return accept; }
+                    if e.text == Key.RightArrow { root.dragged(-96px, 0px); return accept; }
+                    if e.text == Key.UpArrow { root.dragged(0px, 96px); return accept; }
+                    if e.text == Key.DownArrow { root.dragged(0px, -96px); return accept; }
+                    if e.text == Key.Return && root.card && root.card-open { root.open-3d(); return accept; }
+                    if e.text == Key.Escape { root.close-card(); return accept; }
+                    reject
+                }
+            }
+
+            hand := TouchArea {
+                property <length> last-x;
+                property <length> last-y;
+                property <bool> held;
+                property <bool> moving;
+                mouse-cursor: self.moving ? grabbing : root.pointed != "" ? pointer : default;
+                changed has-hover => { root.pointed-at(self.mouse-x, self.mouse-y, self.has-hover); }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && (e.button == PointerEventButton.left || e.button == PointerEventButton.middle) {
+                        map-keys.focus();
+                        root.found-open = false;
+                        self.held = true;
+                        self.moving = false;
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                        if self.held && !self.moving && e.kind == PointerEventKind.up { root.picked-at(self.mouse-x, self.mouse-y); }
+                        self.held = false;
+                        self.moving = false;
+                    } else if e.kind == PointerEventKind.move {
+                        if !self.held {
+                            root.pointed-at(self.mouse-x, self.mouse-y, true);
+                        } else if self.moving || abs((self.mouse-x - self.last-x) / 1px) + abs((self.mouse-y - self.last-y) / 1px) > 4 {
+                            self.moving = true;
+                            root.dragged(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                            self.last-x = self.mouse-x;
+                            self.last-y = self.mouse-y;
+                        }
+                    }
+                }
+                double-clicked => { root.opened-at(self.mouse-x, self.mouse-y); }
+                scroll-event(e) => {
+                    root.wheeled(e.delta-y, self.mouse-x, self.mouse-y);
+                    accept
+                }
+            }
+
+            // The name under the mouse.
+            if root.pointed != "" && hand.has-hover && !hand.moving : Rectangle {
+                x: min(hand.mouse-x + 16px, area.width - self.width - 6px);
+                y: min(hand.mouse-y + 18px, area.height - self.height - 6px);
+                width: min(tip-text.preferred-width + 16px, 420px);
+                height: tip-text.preferred-height + 8px;
+                background: Theme.panel;
+                border-radius: Theme.badge-radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                tip-text := Text { x: 8px; y: 4px; width: parent.width - 16px; text: root.pointed; color: Theme.text; font-size: Theme.small; overflow: elide; }
+            }
+
+            // The floors, and closer or farther.
+            VerticalLayout {
+                x: parent.width - self.width - 12px;
+                y: parent.height - self.height - 12px;
+                width: 62px;
+                height: self.preferred-height;
+                spacing: 4px;
+                for f in root.main-floors : MapButton {
+                    text: f.name;
+                    tip: "Floor " + f.name + ", " + f.more;
+                    active: f.index == root.floor;
+                    clicked => { root.floor-picked(f.index); }
+                }
+                Rectangle { height: 6px; }
+                MapButton { text: "+"; tip: "Closer"; clicked => { root.zoom-step(1); } }
+                MapButton { text: "\u{2212}"; tip: "Farther"; clicked => { root.zoom-step(-1); } }
+            }
+
+            // The places of a prop, marked with dots.
+            if root.spots != "" : Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 12px;
+                width: min(spots-box.preferred-width, parent.width - 40px);
+                height: 30px;
+                background: Theme.panel;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                TouchArea { }
+                spots-box := HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 4px;
+                    spacing: 6px;
+                    Text { text: root.spots; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: spots-close.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Take the dots away";
+                            accessible-action-default => { root.clear-spots(); }
+                            Text { text: Glyph.dismiss; font-family: Theme.icons; font-size: 9px; color: Theme.muted; }
+                            spots-close := TouchArea { clicked => { root.clear-spots(); } }
+                        }
+                    }
+                }
+            }
+
+            // What was clicked.
+            if root.card : Rectangle {
+                x: 12px;
+                y: parent.height - self.height - 12px;
+                width: 372px;
+                height: card-box.preferred-height;
+                background: Theme.panel;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000066;
+                TouchArea { }   // a click on it is not one on the map
+                card-box := VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        Text { horizontal-stretch: 1; text: root.card-title; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: card-close.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Close";
+                            accessible-action-default => { root.close-card(); }
+                            Text { text: Glyph.dismiss; font-family: Theme.icons; font-size: 9px; color: Theme.muted; }
+                            card-close := TouchArea { clicked => { root.close-card(); } }
+                        }
+                    }
+                    Text { text: root.card-line; color: Theme.muted; font-size: Theme.body; wrap: word-wrap; }
+                    if root.card-more != "" : Text { text: root.card-more; color: Theme.muted; font-size: Theme.body; wrap: word-wrap; }
+                    Rectangle { height: 4px; }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        PButton { text: "Open in 3D"; primary: true; enabled: root.card-open; clicked => { root.open-3d(); } }
+                        if root.card-vista : PButton { text: "Play the flight"; clicked => { root.fly-vista(); } }
+                        if root.card-link : PButton { text: root.copied ? "Copied" : "Copy chat link"; clicked => { root.copy-link(); } }
+                    }
+                }
+            }
+
+            // The search's finds.
+            if root.found-open : Rectangle {
+                x: parent.width - self.width - 10px;
+                y: 6px;
+                width: 340px;
+                height: min(area.height - 20px, max(40px, found-rows.preferred-height + 2px));
+                background: Theme.panel;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.edge(30%);
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000066;
+                clip: true;
+                TouchArea { scroll-event(e) => { accept } }
+                if root.found.length == 0 : Text { text: "Nothing has that name."; color: Theme.muted; }
+                PScroll {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    content-height: found-rows.preferred-height;
+                    found-rows := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding: 4px;
+                        for f[i] in root.found : Rectangle {
+                            height: 40px;
+                            border-radius: 4px;
+                            background: found-touch.has-hover ? Theme.selected : transparent;
+                            accessible-role: button;
+                            accessible-label: f.name + ", " + f.line;
+                            accessible-action-default => { root.found-picked(i); }
+                            Text { x: 8px; y: 3px; width: parent.width - 16px; text: f.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                            Text { x: 8px; y: 20px; width: parent.width - 16px; text: f.line; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                            found-touch := TouchArea { clicked => { root.found-picked(i); map-keys.focus(); } }
+                        }
+                    }
+                }
+            }
+
+            if root.kind-tip != "" : Rectangle {
+                x: root.kind-tip-x;
+                y: 4px;
+                width: kind-text.preferred-width + 16px;
+                height: 24px;
+                background: Theme.panel;
+                border-radius: Theme.badge-radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                kind-text := Text { text: root.kind-tip; color: Theme.text; font-size: Theme.small; }
+            }
+        }
+
+        Line { height: 1px; }
+        Rectangle {
+            height: 28px;
+            background: Theme.panel;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: root.status;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.busy : ProgressBar { x: 0; y: 0; width: parent.width; }
+        }
+    }
+}

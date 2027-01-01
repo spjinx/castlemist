@@ -20,8 +20,14 @@ namespace castlemist::render {
 // cloth moves only its own submeshes; their bones then carry them as at rest.
 ID3D11Buffer* cloth_step_and_upload() {
     if (!g_cloth_enabled || !g_cloth.active() || !g_vb_cloth || !g_ctx) return nullptr;
-    // The solver has its own fixed 30 Hz accumulator; feed an approximate frame dt.
-    g_cloth.update(1.0f / 60.0f, g_cloth_wind);
+    // Real time, so cloth falls as fast at 30 frames a second as at 144; the solver steps at a
+    // fixed 30 a second and blends between its steps. A pinned clock: one 60th a frame.
+    const LONGLONG now = now_qpc();
+    float dt = 1.0f / 60.0f;
+    if (g_time_pin < 0.0f && g_cloth_last && g_qpc_freq.QuadPart)
+        dt = std::clamp(static_cast<float>(double(now - g_cloth_last) / g_qpc_freq.QuadPart), 0.0f, 0.1f);
+    g_cloth_last = now;
+    g_cloth.update(dt, g_cloth_wind);
     if (g_cloth_work.size() != g_cloth_rest.size()) g_cloth_work = g_cloth_rest;
     if (g_cloth_file_active) {
         g_cloth.writeBackProxy();
@@ -99,6 +105,7 @@ void set_cloth_enabled(bool on) {
             g_cloth_work = g_cloth_rest;
             g_cloth_file_active = true;
             g_cloth_enabled = true;
+            springs_beside_cloth();
             return;
         }
         // Fallback demo: auto-pin the whole render mesh as one cloth.
@@ -115,6 +122,7 @@ void set_cloth_enabled(bool on) {
         g_cloth_file_active = false;
         for (SubMesh& s : g_subs) s.underCloth = false;
         g_cloth.clear();
+        springs_beside_cloth();
     }
 }
 

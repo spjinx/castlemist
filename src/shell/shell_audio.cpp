@@ -6,6 +6,7 @@
 
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_tools.h"
@@ -25,7 +26,7 @@ namespace ex = castlemist::extract;
 
 const char kSep[] = "  \xC2\xB7  ";
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 std::string channels_label(unsigned ch) {
@@ -93,6 +94,7 @@ void AudioViewer::wire() {
     v.set_sounds(sounds_);
     v.set_script_tabs(script_tab_items_);
     v.set_grounds(ground_items_);
+    v.set_choices(choice_items_);
     v.set_rows(row_items_);
     v.set_shared_scripts(shared_items_);
     v.set_time_label(ss(cm::audio_time_label(0, 0)));
@@ -149,6 +151,8 @@ void AudioViewer::wire() {
     v.on_script_tab_selected([this](int tab) { select_script_tab(tab); });
     v.on_script_filter_edited([this](slint::SharedString t) { set_script_filter(str(t)); });
     v.on_ground_selected([this](int ground) { select_ground(ground); });
+    v.on_choice_picked([this](int choice, int value) { pick_choice(choice, value); });
+    v.on_handler_play([this] { play_handler(); });
     v.on_row_clicked([this](int row) { click_row(row); });
     v.on_row_toggled([this](int row) { toggle_row(row); });
     v.on_row_play([this](int row) { play_row(row); });
@@ -163,6 +167,8 @@ void AudioViewer::wire() {
     v.on_tune_pitch_moved([this](int position, bool final) { tune_pitch(position, final); });
     v.on_tune_volume_reset([this] { tune_reset(true); });
     v.on_tune_pitch_reset([this] { tune_reset(false); });
+    v.on_echo_toggled([this] { toggle_echo(); });
+    v.on_echo_place_open([this, later](float x, float y) { later([this, x, y] { open_echo_menu(x, y); }); });
     v.set_tune_volume_max(cm::kTuneVolumeMax);
     v.set_tune_pitch_max(cm::kTunePitchMax);
     v.set_tune_note(ss(cm::kTuneUnitsNote));
@@ -174,7 +180,7 @@ void AudioViewer::ensure_session(const std::string& dat_path) {
     if (session_ && dat_path == dat_path_) return;
     session_.reset();
     dat_path_ = dat_path;
-    index_seen_ = presence_seen_ = script_seen_ = nullptr;
+    index_seen_ = presence_seen_ = script_seen_ = echo_seen_ = nullptr;
     bank_seen_ = facts_seen_ = playback_seen_ = shared_seen_ = 0;
     cm::AudioSession::Env env = cm::audio_session_env(dat_path);
     const std::weak_ptr<bool> alive = alive_;
@@ -212,9 +218,11 @@ void AudioViewer::entry_applied(uint32_t) {
     row_ = -1;
     script_tab_ = 0;
     ground_ = 0;
+    picked_.clear();
     playing_sound_ = -1;
     playing_owner_ = 0;
     tunes_.clear();
+    echo_place_ = 0;
     const auto& v = app_.ui->global<AudioView>();
     v.set_ground(0);
     v.set_tune_shown(false);
@@ -311,6 +319,10 @@ void AudioViewer::sync() {
     if (s.facts_serial != facts_seen_) {
         facts_seen_ = s.facts_serial;
         rebuild_rows();
+    }
+    if (s.echo.get() != echo_seen_) {
+        echo_seen_ = s.echo.get();
+        push_tune();
     }
     if (s.playback.serial != playback_seen_) {
         playback_seen_ = s.playback.serial;
@@ -411,6 +423,8 @@ void AudioViewer::rebuild_rows() {
             o.ground = grounds_[static_cast<size_t>(ground_)].word;
         o.expanded = expanded_;
         o.shared = s.shared;
+        o.uses = s.uses;
+        o.programs = s.programs;
         o.facts = [&s](uint32_t id) -> const cm::ScriptFileFacts* {
             const auto it = s.facts.find(id);
             return it == s.facts.end() ? nullptr : &it->second;
@@ -447,6 +461,7 @@ void AudioViewer::rebuild_rows() {
     if (row_ >= static_cast<int>(rows_.size())) row_ = -1;
     v.set_current_row(row_);
     v.set_row_note(ss(row_ >= 0 ? rows_[static_cast<size_t>(row_)].tip : std::string()));
+    push_choices();
     push_tune();
 }
 
@@ -468,6 +483,13 @@ void AudioViewer::push_transport() {
         if (b.plays > 1) facts += kSep + std::string("loop, played ") + std::to_string(b.plays) + " times";
         if (t.volume != 1.0f || t.pitch != 1.0f)
             facts += kSep + std::string("gain ") + cm::tune_volume_label(t.volume) + ", rate " + cm::tune_pitch_label(t.pitch);
+        if (t.echoSend > 0.0f)
+            if (const cm::AudioState* st = state(); st && st->echo)
+                for (const ex::EchoRoom& r : st->echo->rooms)
+                    if (r.numbers == t.echo) {
+                        facts += kSep + std::string("echo ") + r.title;
+                        break;
+                    }
         if (muted_) facts += std::string(kSep) + "muted";
     }
     v.set_clip_facts(ss(facts));
@@ -607,7 +629,7 @@ void AudioViewer::select_ground(int ground) {
     // A ground was picked: play its step.
     const cm::AudioState& s = session_->state();
     if (ground == 0 || !s.script || !s.script->ok) return;
-    const int sound = cm::script_ground_sound(*s.script, grounds_[static_cast<size_t>(ground)].word);
+    const int sound = cm::script_ground_step(*s.script, s.programs.get(), grounds_[static_cast<size_t>(ground)].word);
     if (sound >= 0) play_script_sound(sound);
 }
 
@@ -625,7 +647,60 @@ void AudioViewer::click_row(int row) {
     const auto& v = app_.ui->global<AudioView>();
     v.set_current_row(row);
     v.set_row_note(ss(rows_[static_cast<size_t>(row)].tip));
+    push_choices();
     push_tune();
+}
+
+// ------------------------------------------------------ a handler's choices --
+
+int AudioViewer::handler() const {
+    if (row_ < 0 || static_cast<size_t>(row_) >= rows_.size()) return -1;
+    const cm::ScriptRow& r = rows_[static_cast<size_t>(row_)];
+    return r.kind == cm::ScriptRowKind::Handler || r.kind == cm::ScriptRowKind::Code ? r.item : -1;
+}
+
+void AudioViewer::push_choices() {
+    const auto& v = app_.ui->global<AudioView>();
+    const cm::AudioState& s = session_->state();
+    const int h = handler();
+    choices_.clear();
+    run_ = {};
+    if (h >= 0 && s.programs && s.script && s.script->ok) {
+        choices_ = ex::sound_choices(s.programs->set, h, picked_);
+        run_ = cm::run_script_handler(*s.programs, *s.script, s.uses, h, picked_);
+    }
+    std::vector<AudioChoiceItem> items;
+    for (const ex::SoundChoice& c : choices_) {
+        AudioChoiceItem it{};
+        it.label = ss(c.label);
+        it.picked = c.picked;
+        auto values = std::make_shared<slint::VectorModel<AudioTabItem>>();
+        for (const ex::SoundChoice::Value& value : c.values) {
+            AudioTabItem t{};
+            t.label = ss(value.label);
+            values->push_back(t);
+        }
+        it.values = values;
+        items.push_back(it);
+    }
+    choice_items_->set_vector(std::move(items));
+    const cm::ScriptSoundAt at = sound_at(run_.sound);
+    v.set_handler_line(ss(run_.line));
+    v.set_handler_playable(at && !at.sound().files.empty());
+}
+
+void AudioViewer::pick_choice(int choice, int value) {
+    if (!session_ || choice < 0 || static_cast<size_t>(choice) >= choices_.size()) return;
+    const ex::SoundChoice& c = choices_[static_cast<size_t>(choice)];
+    if (value < 0 || static_cast<size_t>(value) >= c.values.size()) return;
+    picked_ = ex::merge_sound_settings(picked_, {c.values[static_cast<size_t>(value)].set});
+    push_choices();
+    push_tune();
+    play_handler();
+}
+
+void AudioViewer::play_handler() {
+    if (session_ && run_.sound >= 0) play_script_sound(run_.sound, run_.volume, run_.pitch);
 }
 
 void AudioViewer::toggle_row(int row) {
@@ -649,10 +724,10 @@ void AudioViewer::toggle_row(int row) {
 
 cm::ScriptSoundAt AudioViewer::sound_at(int sound) const {
     const cm::AudioState* s = state();
-    return s && s->script && s->script->ok ? cm::script_sound_at(s->script.get(), s->shared, sound) : cm::ScriptSoundAt{};
+    return s && s->script && s->script->ok ? cm::script_sound_at(s->script.get(), s->uses, sound) : cm::ScriptSoundAt{};
 }
 
-void AudioViewer::play_script_sound(int sound) {
+void AudioViewer::play_script_sound(int sound, float volume, float pitch) {
     const cm::ScriptSoundAt at = sound_at(sound);
     if (!at) return;
     const std::vector<uint32_t> files = cm::script_sound_files(*at.script, at.index);
@@ -662,6 +737,8 @@ void AudioViewer::play_script_sound(int sound) {
     const size_t pick = next % files.size();
     next = pick + 1;
     playing_sound_ = sound;
+    playing_volume_ = volume;
+    playing_pitch_ = pitch;
     playing_owner_ = cm::script_file_owner(false, sound);
     std::string label = at.sound().label + kSep + "file " + std::to_string(files[pick]);
     if (files.size() > 1) label += "  (" + std::to_string(pick + 1) + " of " + std::to_string(files.size()) + ")";
@@ -683,6 +760,7 @@ void AudioViewer::play_row(int row) {
             return;
         }
         playing_sound_ = playlist ? -1 : r.item;
+        playing_volume_ = playing_pitch_ = 1.0f;
         playing_owner_ = owner_key;
         std::string owner;
         if (const cm::ScriptSoundAt at = sound_at(r.item); at && !playlist) owner = at.sound().label;
@@ -691,7 +769,9 @@ void AudioViewer::play_row(int row) {
                             playlist ? cm::AudioTuning{} : file_tuning(r.item, r.fileId));
         return;
     }
-    if (r.sound >= 0) play_script_sound(r.sound);
+    // A handler plays what it picks with the choices on show.
+    if (r.kind == cm::ScriptRowKind::Handler && run_.sound >= 0) play_handler();
+    else if (r.sound >= 0) play_script_sound(r.sound);
 }
 
 void AudioViewer::export_row(int row) {
@@ -805,7 +885,9 @@ int AudioViewer::tune_sound() const {
         static_cast<size_t>(script_tab_) < script_tabs_.size()) {
         const cm::ScriptRow& r = rows_[static_cast<size_t>(row_)];
         const bool sounds = script_tabs_[static_cast<size_t>(script_tab_)].tab == cm::ScriptTab::Sounds;
-        if (r.sound >= 0) sound = r.sound;
+        // A handler: the sound its choices pick now.
+        if (handler() >= 0 && run_.sound >= 0) sound = run_.sound;
+        else if (r.sound >= 0) sound = r.sound;
         else if (sounds && r.item >= 0 && (r.kind == cm::ScriptRowKind::File || r.kind == cm::ScriptRowKind::Fields ||
                                            r.kind == cm::ScriptRowKind::Field))
             sound = r.item;
@@ -825,6 +907,10 @@ cm::AudioTuning AudioViewer::file_tuning(int sound, uint32_t fileId) const {
     cm::AudioTuning t = tuning_of(sound);
     if (const cm::ScriptSoundAt at = sound_at(sound)) {
         t.volume = cm::tune_file_gain(*at.script, at.index, fileId, t.volume);
+        if (sound == playing_sound_) {
+            t.volume *= playing_volume_;
+            t.pitch *= playing_pitch_;
+        }
         // The shape is the script's, whatever the sliders say; each play draws its own
         // start offset from the script's range.
         const cm::AudioTuning shape = cm::sound_tuning(*at.script, at.index);
@@ -832,6 +918,11 @@ cm::AudioTuning AudioViewer::file_tuning(int sound, uint32_t fileId) const {
         t.fadeOut = shape.fadeOut;
         t.plays = shape.plays;
         t.start = cm::sound_start_offset(*at.script, at.index, static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX));
+        if (const cm::AudioState* s = state(); echo_on_ && s && s->echo)
+            if (const ex::EchoRoom* room = s->echo->room(echo_place())) {
+                t.echo = room->numbers;
+                t.echoSend = cm::echo_send(*s->echo, at.sound());
+            }
     }
     return t;
 }
@@ -853,6 +944,53 @@ void AudioViewer::push_tune() {
     v.set_tune_pitch_label(ss(cm::tune_pitch_label(t.pitch)));
     v.set_tune_pitch_note(ss(pitch.note));
     v.set_tune_pitch_changed(t.pitch != pitch.value);
+    const cm::AudioState& s = session_->state();
+    v.set_echo_shown(s.echo != nullptr);
+    if (!s.echo) return;
+    const float send = cm::echo_send(*s.echo, snd);
+    v.set_echo_can(send > 0.0f);
+    v.set_echo_on(echo_on_);
+    const uint64_t place = echo_place();
+    if (const ex::EchoRoom* room = s.echo->room(place)) v.set_echo_place(ss(room->title));
+    v.set_echo_note(ss(cm::echo_note(*s.echo, *s.script, place, send, echo_on_)));
+}
+
+// ------------------------------------------------------------------- echo --
+
+uint64_t AudioViewer::echo_place() const {
+    const cm::AudioState* s = state();
+    if (!s || !s->echo || !s->script) return 0;
+    for (const uint64_t want : {echo_place_, s->script->reverbOverride, echo_last_})
+        if (s->echo->room(want)) return want;
+    for (const ex::EchoRoom& r : s->echo->rooms)
+        if (r.label == "cavea") return r.name;
+    return s->echo->rooms.empty() ? 0 : s->echo->rooms.front().name;
+}
+
+void AudioViewer::toggle_echo() {
+    echo_on_ = !echo_on_;
+    push_tune();
+    retune(playing_sound_);
+}
+
+void AudioViewer::set_echo_place(uint64_t place) {
+    echo_place_ = echo_last_ = place;
+    echo_on_ = true;   // a place was picked to be heard
+    push_tune();
+    retune(playing_sound_);
+}
+
+void AudioViewer::open_echo_menu(float x, float y) {
+    const cm::AudioState* s = state();
+    if (!s || !s->echo || !s->script || !app_.core_ready || app_.quitting) return;
+    const std::vector<cm::EchoChoice> places = cm::echo_choices(*s->echo, *s->script);
+    HMENU menu = CreatePopupMenu();
+    for (size_t i = 0; i < places.size(); ++i)
+        AppendMenuW(menu, MF_STRING | (places[i].name == echo_place() ? MF_CHECKED : 0), i + 1, to_wide(places[i].label).c_str());
+    const POINT p = app_.to_screen(x, y);
+    const UINT_PTR pick = cm::track_menu(menu, p.x, p.y);
+    DestroyMenu(menu);
+    if (pick && pick <= places.size()) set_echo_place(places[pick - 1].name);
 }
 
 void AudioViewer::tune_volume(int position, bool final) {
@@ -891,7 +1029,7 @@ void AudioViewer::tune_reset(bool volume) {
 // The sound on show takes the new values (AudioSession::retune): a request still
 // decoding is replaced, a clip playing or paused plays again from the same place.
 void AudioViewer::retune(int sound) {
-    if (!session_ || sound != playing_sound_) return;
+    if (!session_ || sound < 0 || sound != playing_sound_) return;
     const cm::AudioPlayback& b = session_->state().playback;
     if (!b.fileId) return;
     // A slider moved: the clip keeps the start offset it was drawn.

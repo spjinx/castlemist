@@ -3,11 +3,12 @@
 ///        shaders (see shader_recipe.h and docs/research/gw2-shader-facts.md).
 
 #include "castlemist/extract/shader_recipe.h"
+#include "castlemist/extract/model_types.h"
 #include "castlemist/native/amat_texture_role.h"
 
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/dxbc_slice.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -428,6 +429,74 @@ uint32_t target_reg(const dxbc::Program& p) {
     return 0;
 }
 
+/// RecipeAlpha::wholeColour.
+float whole_colour(const dxbc::Slice& sl, uint32_t target) {
+    // The picture is the one whose green reaches the green: the scene's depth is read as a red.
+    int picture = -1;
+    for (const int l : sl.leaves(sl.output(target, 1)))
+        if (const dxbc::Node& x = sl.nodes[size_t(l)]; x.kind == NodeKind::Tex && x.b == 1) {
+            if (picture >= 0 && picture != int(x.a)) return 0;
+            picture = int(x.a);
+        }
+    if (picture < 0) return 0;
+    const auto beside = [&](int n) {   // a soft edge, the fog: a factor of its own, however it is made
+        if (sl.isLeaf(n)) return false;
+        const std::vector<int> under = sl.leaves(n);
+        return std::none_of(under.begin(), under.end(), [&](int l) {
+            const dxbc::Node& x = sl.nodes[size_t(l)];
+            return x.kind == NodeKind::Tex && int(x.a) == picture;
+        }) && std::any_of(under.begin(), under.end(), [&](int l) { return sl.nodes[size_t(l)].kind != NodeKind::In || sl.nodes[size_t(l)].b == 3; });
+    };
+    size_t times = 0;
+    for (int c = 0; c < 3; ++c) {
+        const int out = sl.output(target, c);
+        if (out < 0) return 0;
+        const std::vector<dxbc::Term> terms = sl.expand(out, 16, beside);
+        if (terms.empty() || terms.size() > 2 || (c && terms.size() != times)) return 0;
+        times = terms.size();
+        std::vector<int> first;
+        for (const dxbc::Term& t : terms) {
+            std::vector<int> factors = t.factors;
+            std::sort(factors.begin(), factors.end());
+            if (&t == &terms.front()) first = factors;
+            if (t.capped || t.sign < 0 || factors != first) return 0;
+        }
+        int texel = 0, colour = 0, opacity = 0;
+        for (const int f : first) {
+            const dxbc::Node& n = sl.nodes[size_t(f)];
+            if (n.kind == NodeKind::Tex && int(n.a) == picture && n.b < 3) ++texel;
+            else if (n.kind == NodeKind::In && n.b < 3) ++colour;
+            else if (n.kind == NodeKind::In) ++opacity;
+            else
+                for (const int l : sl.leaves(f)) {   // a soft edge and the like; a texture's alpha is not
+                    const dxbc::Node& x = sl.nodes[size_t(l)];
+                    if (x.kind == NodeKind::Tex && x.b == 3) return 0;
+                }
+        }
+        if (texel != 1 || colour != 1 || opacity != 1) return 0;
+    }
+    return float(times);
+}
+
+/// RecipeAlpha::redIsOpacity.
+bool red_is_opacity(const dxbc::Slice& sl, uint32_t target) {
+    const auto reads = [&](int out, auto&& which) {
+        const std::vector<int> under = sl.leaves(out);
+        return std::any_of(under.begin(), under.end(), [&](int l) { return sl.nodes[size_t(l)].kind == NodeKind::In && which(sl.nodes[size_t(l)]); });
+    };
+    const int alpha = sl.output(target, 3);
+    std::set<uint32_t> colours;   // the inputs whose red reaches the alpha
+    for (const int l : sl.leaves(alpha))
+        if (const dxbc::Node& x = sl.nodes[size_t(l)]; x.kind == NodeKind::In && x.b == 0) colours.insert(x.a);
+    return std::any_of(colours.begin(), colours.end(), [&](uint32_t reg) {
+        const auto of = [reg](uint32_t from, uint32_t to) { return [=](const dxbc::Node& x) { return x.a == reg && x.b >= from && x.b <= to; }; };
+        if (!reads(alpha, of(3, 3)) || reads(alpha, of(1, 2))) return false;
+        // The colour has none of it, or the opacity in all its three.
+        const int with = reads(sl.output(target, 0), of(0, 0)) + reads(sl.output(target, 1), of(0, 0)) + reads(sl.output(target, 2), of(0, 0));
+        return with % 3 == 0 && !reads(sl.output(target, 0), of(1, 2)) && !reads(sl.output(target, 1), of(1, 2)) && !reads(sl.output(target, 2), of(1, 2));
+    });
+}
+
 std::shared_ptr<const ShaderRecipe> build_uncached(const castlemist::model::AmatSet& set, int vsIdx, int psIdx,
                                                    const std::vector<std::string>& roles,
                                                    const std::vector<std::string>& boundConstants,
@@ -510,6 +579,10 @@ std::shared_ptr<const ShaderRecipe> build_uncached(const castlemist::model::Amat
     r.alpha.constantUniform = constU;
     if (r.alpha.output == "opacity" || r.alpha.output == "premultiplied")
         for (int lf : sl.leaves(sl.output(tr, 3))) uses[lf].insert("opacity");
+    if ((renderState >> 12) & 0xffff) {
+        r.alpha.wholeColour = whole_colour(sl, tr);
+        r.alpha.redIsOpacity = red_is_opacity(sl, tr);
+    }
     // o0.rgb addends
     std::set<std::vector<int>> seenTerms;
     struct EmTerm { std::vector<int> factors; };
@@ -901,6 +974,19 @@ bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob) {
         const dxbc::Program prog = dxbc::decodeBgfx(psBlob.data(), psBlob.size(), nullptr);
         const auto& code = prog.code;
         auto temp = [](const dxbc::Operand& o) { return o.type == dxbc::kOpTemp; };
+        // Whether what stands in the register before @p at is a texture's sample, multiplied by an input and by whatever else.
+        const auto product = [&](auto&& self, uint32_t reg, size_t at, bool input, int deep) -> bool {
+            for (size_t j = at; deep < 6 && j-- > 0;) {
+                const dxbc::Instruction& from = code[j];
+                if (from.decl || from.ops.empty() || !temp(from.ops[0]) || from.ops[0].reg() != reg) continue;
+                if (dxbc::isSample(from.opcode)) return input;
+                if (from.opcode != dxbc::kMul || from.ops.size() < 3) return false;
+                const dxbc::Operand &a = from.ops[1], &b = from.ops[2];
+                input = input || a.type == dxbc::kOpInput || b.type == dxbc::kOpInput;
+                return (temp(a) && self(self, a.reg(), j, input, deep + 1)) || (temp(b) && self(self, b.reg(), j, input, deep + 1));
+            }
+            return false;
+        };
         for (size_t i = 0; i < code.size(); ++i) {
             const dxbc::Instruction& add = code[i];
             // add rM.xyz, rN, rN (M = N in AMAT 19255; another register in 1861600: add r2.xyz, r1, r1)
@@ -908,25 +994,53 @@ bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob) {
             if (!temp(add.ops[0]) || !temp(add.ops[1]) || !temp(add.ops[2])) continue;
             const uint32_t reg = add.ops[1].reg();
             if (add.ops[2].reg() != reg || add.ops[1].modifier || add.ops[2].modifier) continue;
-            // the write to rN before it: mul rN, <sample result>, v#
-            for (size_t j = i; j-- > 0;) {
-                const dxbc::Instruction& mul = code[j];
-                if (mul.decl || mul.ops.empty() || !temp(mul.ops[0]) || mul.ops[0].reg() != reg) continue;
-                if (mul.opcode != dxbc::kMul || mul.ops.size() < 3) break;
-                const dxbc::Operand* in = mul.ops[1].type == dxbc::kOpInput ? &mul.ops[1] : mul.ops[2].type == dxbc::kOpInput ? &mul.ops[2] : nullptr;
-                const dxbc::Operand* tex = in == &mul.ops[1] ? &mul.ops[2] : &mul.ops[1];
-                if (!in || !temp(*tex)) break;
-                for (size_t k = j; k-- > 0;) {
-                    const dxbc::Instruction& smp = code[k];
-                    if (smp.decl || smp.ops.empty() || !temp(smp.ops[0]) || smp.ops[0].reg() != tex->reg()) continue;
-                    if (dxbc::isSample(smp.opcode)) return true;
-                    break;
-                }
-                break;
-            }
+            if (product(product, reg, i, false, 0)) return true;
         }
     } catch (...) {}
     return false;
+}
+
+float shader_depth_fade(const std::vector<uint8_t>& psBlob, const std::vector<GameConstOverride>& psConsts) {
+    try {
+        dxbc::BgfxBlob blob;
+        const dxbc::Program prog = dxbc::decodeBgfx(psBlob.data(), psBlob.size(), &blob);
+        const dxbc::BgfxUniform* dims = nullptr;
+        for (const dxbc::BgfxUniform& u : blob.uniforms)
+            if (u.name == "ScreenDims") dims = &u;
+        if (!dims) return 0;
+        const dxbc::Slice sl(prog);
+        // The scene's depth less the pixel's own, and nothing else but the planes.
+        const auto distance = [&](int n) {
+            bool texel = false, planes = false, own = false;
+            for (int l : sl.leaves(n)) {
+                const dxbc::Node& x = sl.nodes[size_t(l)];
+                if (x.kind == NodeKind::Tex && x.a == 12) texel = true;
+                else if (x.kind == NodeKind::CB && int(x.b) >= dims->reg + 8 && int(x.b) < dims->reg + 16) planes = true;
+                else if (x.kind == NodeKind::In) own = true;
+                else return false;
+            }
+            return texel && planes && own;
+        };
+        const auto value = [&](int n) -> float {   // of a constant, 0 when it is not known
+            const dxbc::Node& x = sl.nodes[size_t(n)];
+            if (x.kind == NodeKind::Lit) return x.litf();
+            if (x.kind != NodeKind::CB || x.relative) return 0;
+            for (const GameConstOverride& c : psConsts)
+                if (int(x.b) >= c.byteOff && int(x.b) < c.byteOff + 16) return c.value[(int(x.b) - c.byteOff) / 4];
+            return 0;
+        };
+        for (const dxbc::Node& n : sl.nodes) {
+            if (n.kind != NodeKind::Op || !n.sat || n.kids.size() != 2) continue;
+            float over = 0;
+            if (n.op == dxbc::kDiv && distance(n.kids[0])) over = value(n.kids[1]);
+            else if (n.op == dxbc::kMul)
+                for (int k : {0, 1})
+                    if (distance(n.kids[size_t(k)]))
+                        if (const float by = value(n.kids[size_t(1 - k)]); by > 0) over = 1.0f / by;
+            if (over > 0 && std::isfinite(over)) return over;
+        }
+    } catch (...) {}
+    return 0;
 }
 
 bool placement_colours_all(const castlemist::model::AmatSet& set, int vsIdx, int psIdx) {
@@ -960,6 +1074,35 @@ bool placement_colours_all(const castlemist::model::AmatSet& set, int vsIdx, int
         return coloured;
     } catch (...) {}
     return false;
+}
+
+SpriteColour sprite_colour(const ModelMaterialCPU& material) {
+    SpriteColour out;
+    if (!material.hasRenderState) return out;
+    out.gain = material.sceneDistortion ? -1.0f : material.colourTimesTwo ? 2.0f : 1.0f;
+    if (out.gain < 0) return out;
+    bool picture = false, reflection = false;
+    if (material.recipe)
+        for (const RecipeSampler& s : material.recipe->samplers)
+            for (size_t c = 0; c < 3; ++c)
+                for (const std::string& use : s.channels[c].uses)
+                    if (use == "lit" || use == "emission" || use == "unclassified") (s.dim == "cube" ? reflection : picture) = true;
+    if (reflection && !picture) {
+        out.gain = -1;
+        return out;
+    }
+    // One that does not blend covers what is behind it: nothing of the law is read off such a picture.
+    if (((material.renderState >> 12) & 0xffff) == 0) return out;
+    if (material.recipe && material.recipe->alpha.wholeColour > 0 && ((material.renderState >> 12) & 0xf) != 5) {   // 5: the blend takes the alpha
+        out.whole = true;
+        out.gain = material.recipe->alpha.wholeColour;
+    }
+    out.law = material.spriteLaw;
+    if (!out.law.known && out.whole) {
+        out.law.known = out.law.colour_fade = true;   // the rest is as the picture and its alpha say
+        out.law.gain = out.gain;
+    }
+    return out;
 }
 
 bool samples_scene(const ShaderRecipe& r) {

@@ -8,6 +8,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, SearchBox, ProgressBar, IconButton } from "widgets.slint";
+import { TipView, TipCard } from "tooltip_card.slint";
+import { WikiButton } from "wiki.slint";
 
 export struct ObjectTreeRow {
     folder: bool,
@@ -339,20 +341,32 @@ component Detail inherits Rectangle {
             padding-right: 16px;
             spacing: 5px;
             alignment: start;
-            Text {
-                text: ObjectTree.detail-type;
-                color: Theme.muted;
-                font-size: Theme.small;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    Text {
+                        text: ObjectTree.detail-type;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: ObjectTree.detail-name;
+                        color: ObjectTree.detail-proven ? Theme.text : Theme.muted;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        font-italic: !ObjectTree.detail-proven;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    WikiButton { }
+                }
             }
-            Text {
-                text: ObjectTree.detail-name;
-                color: ObjectTree.detail-proven ? Theme.text : Theme.muted;
-                font-size: Theme.title;
-                font-weight: 600;
-                font-italic: !ObjectTree.detail-proven;
-                wrap: word-wrap;
-            }
+            if TipView.state != 0 : TipCard { }
             for f[i] in ObjectTree.fields : VerticalLayout {
                 if f.label != "" : Text {
                     text: f.label;

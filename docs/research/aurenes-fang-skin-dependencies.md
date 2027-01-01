@@ -45,6 +45,9 @@ The five additional models need individual inspection. Their presence alone does
 
 ## Sound package
 
+This is no special case: 1,333 skins name a sound script at +72, and every one of those files opens as one
+([gw2-engine-character-effects.md](gw2-engine-character-effects.md), "Weapon skins").
+
 File 2596929 has two meta-sounds. Each trigger marker's cue matches a meta-sound name. Decoding the 64-bit tokens gives the following groups. All ten file IDs resolve to ASND entries.
 
 | Action | Cue | Decimal token | ASND file IDs, inclusive |

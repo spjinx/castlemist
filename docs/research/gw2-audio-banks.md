@@ -261,10 +261,13 @@ Limits:
 
 ## AMSP volume and pitch: what the numbers look like (2026-12-19)
 
+**Settled 2026-12-29:** volume is a straight factor and pitch a rate, read in the game program
+([gw2-proofs-sound.md](gw2-proofs-sound.md) chapter 1). What follows is the count that pointed there.
+
 The script viewer applies a sound's `volume` and `pitch` (MetaSoundData DynamicParamData: type 0 a
 value, 1 random between two, 2 an envelope) when it plays one. Nothing in the template or in these
 notes gives their units, so the viewer reads volume as a linear gain and pitch as a playback-rate
-ratio, and says UNPROVEN. A census of every AMSP in the archive of 2026-12-16 (21,201 scripts that
+ratio. A census of every AMSP in the archive of 2026-12-16 (21,201 scripts that
 read, 133,494 sounds; a throwaway test over `read_sound_script`, not kept) supports that reading
 without proving it:
 
@@ -277,7 +280,8 @@ without proving it:
   semitones, 1.50, 0.75): a rate ratio, 1 the file's own. A ratio does not tell whether the engine
   changes speed with pitch; the viewer resamples, so both change, as a rate does.
 - Every file entry's own `volume` (FileNameData) is 1.00 (570,627 entries); the script's own
-  `volume` is 1.00 on 20,314 scripts. The viewer multiplies both in (UNPROVEN that the engine does).
+  `volume` is 1.00 on 20,314 scripts. The viewer multiplies both in; the
+  engine does so with the script's.
 
 The viewer's defaults: a fixed value starts the slider there; a random range or an envelope starts
 it in the middle of its range (an envelope's input is not decoded). A pitch of 0 or less starts at

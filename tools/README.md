@@ -56,6 +56,13 @@ comes up -- is this material picking the wrong pass, is this vertex format
 being read right -- a 1500-line single file is somewhere you can bisect. The
 full application is not.
 
+## Example add-ons
+
+[`addons/chunk-table`](addons/chunk-table) and [`addons/byte-picture`](addons/byte-picture)
+are two small viewers of the kind anybody can write for Castlemist, in Python with its
+standard library only. Nothing copies them anywhere or switches them on. See
+[Make an add-on](../docs/addons.md).
+
 ## Python: dump and convert
 
 Run with any Python 3.10+; no packages beyond the standard library unless the

@@ -283,3 +283,40 @@ CM_TEST(shell_dress, the_infusion_is_a_row_of_its_own_and_goes_with_the_look) {
     t.set_character(&own);
     CHECK(!t.slot_changed() && t.slot_worn());
 }
+
+CM_TEST(shell_dress, the_guild_emblem_goes_with_the_look_and_comes_back) {
+    ScratchDir scratch;
+    ch::CharacterManifest who = somebody();
+    DressTool t(DressTool::Host{});
+    t.set_character(&who);
+    CHECK(!t.takes_emblem() && !t.emblem().any() && !t.emblem_changed());
+    ch::ManifestPiece cape;
+    cape.slot = "Backpack";
+    cape.skin_id = 9051;
+    cape.status = ch::PieceStatus::Ok;
+    who.pieces = {cape};
+    who.emblem = {2, 40, {1, 2, 3}, 0};   // the guild's own
+    t.set_character(&who);
+    CHECK(t.takes_emblem() && t.emblem() == who.emblem && !t.emblem_changed());
+
+    const ch::GuildEmblem made{3, 41, {4, 5, 6}, 1};
+    ch::DressStore store;
+    ch::DressLook mine, none;
+    std::string error;
+    mine.emblem = made;
+    none.emblem = ch::GuildEmblem{};
+    store.set("Somebody", "Mine", mine);
+    store.set("Somebody", "None", none);
+    CHECK(store.save(scratch.dir / "dress_looks.json", &error));
+    t.load_look("Mine");
+    CHECK(t.emblem_changed() && t.changed());
+    t.load_look("None");
+    CHECK(t.emblem_changed() && t.changed());
+    // Another tab whose guild has the emblem picked: no change any more.
+    t.load_look("Mine");
+    who.emblem = made;
+    t.set_character(&who);
+    CHECK(!t.emblem_changed() && t.emblem() == made);
+    t.reset_all();
+    CHECK(t.emblem() == made);
+}

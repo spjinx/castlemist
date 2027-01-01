@@ -29,26 +29,48 @@
 #include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/armor/wardrobe_look.h"
 #include "castlemist/character/manifest_json.h"
 #include "castlemist/character/resolver.h"
+#include "castlemist/db/index_db.h"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/native/gw2model_types.hpp"
+#include "castlemist/npc/export.h"
+#include "castlemist/npc/look.h"
 #include "castlemist/render/character_rig.h"
+#include "castlemist/render/aim_view.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/render/ground_view.h"
+#include "castlemist/render/model_renderer.h"
+#include "castlemist/render/photo.h"
+#include "castlemist/extract/material_edit.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/face_morphs.h"
+#include "castlemist/ripper/guild_emblem.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/move_data.h"
+#include "castlemist/ui/char_closet.h"
+#include "castlemist/ui/char_closet_view.h"
+#include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ui/char_creator.h"
 #include "castlemist/ui/char_editor.h"
+#include "castlemist/ui/char_export.h"
+#include "castlemist/ui/char_poses.h"
+#include "castlemist/ui/char_npc_look.h"
+#include "castlemist/ui/char_dyes.h"
+#include "castlemist/ui/char_random.h"
 #include "castlemist/ui/char_wardrobe.h"
+#include "castlemist/ui/char_wardrobe_link.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_character.h"
 #include "detail/app_state.h"
 
 #include <d3d11.h>
 #include <windows.h>
+#include <psapi.h>
 
 #include <chrono>
 #include <cmath>
@@ -56,6 +78,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -64,8 +87,10 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <regex>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace bv = castlemist::gw2bgfxview;
@@ -165,6 +190,23 @@ int differ(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     int n = 0;
     for (size_t i = 54; i + 3 < a.size() && i + 3 < b.size(); i += 4)
         n += a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2];
+    return n;
+}
+
+/// Pixels more than @p levels of 255 apart in a channel, in linear light: near black one level of it is
+/// a dozen of the picture's own.
+int differ_by(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, float levels) {
+    const auto light = [](uint8_t v) {
+        const float s = v / 255.0f;
+        return 255.0f * (s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f));
+    };
+    int n = 0;
+    for (size_t i = 54; i + 3 < a.size() && i + 3 < b.size(); i += 4) {
+        float most = 0;
+        for (size_t c = 0; c < 3; ++c)
+            if (a[i + c] != b[i + c]) most = std::max(most, std::fabs(light(a[i + c]) - light(b[i + c])));
+        n += most > levels;
+    }
     return n;
 }
 
@@ -596,6 +638,18 @@ CM_TEST(char_editor_dat, the_rippers_view_page_and_its_character_on_game11) {
             CHECK_EQ(armor, size_t{2});
             CHECK_EQ(handed.id, 17u);
             CHECK(!handed.helm);
+            // The same in the closet, named after the clothes: never the character's name.
+            CHECK(t.add_to_closet());
+            castlemist::character::ClosetStore closet(castlemist::character::default_closet_file());
+            std::string error;
+            CHECK(closet.load(error));
+            CHECK_EQ(closet.looks().size(), size_t{1});
+            const auto& look = closet.looks().front();
+            CHECK_EQ(look.outfit, 17u);
+            CHECK(!look.outfit_helm);
+            CHECK_EQ(look.race_key(), t.dressed_manifest().race + t.dressed_manifest().gender);
+            CHECK(look.name != t.dressed_manifest().name);
+            CHECK(castlemist::character::closet_look_to_json(look).dump().find(t.dressed_manifest().name) == std::string::npos);
         }
         composed([&] { t.show_outfit_helm(true); });
         composed([&] { t.set_outfit(0); });
@@ -643,7 +697,29 @@ CM_TEST(char_editor_dat, the_rippers_view_page_and_its_character_on_game11) {
             composed([&] { pick(694); pick(1314); });
             CHECK(pump_until([&] { return !t.preview_busy(); }, 60000));
             CHECK_EQ(d.dressed().manifest.pieces.size(), t.dressed_manifest().pieces.size());
+            // A back item without the parts the game hides, then with one of them: in the picture and for the exports.
+            d.select_slot(6);
+            composed([&] { pick(8038); });
+            CHECK_EQ(t.back_parts().size(), size_t{9});
+            const auto packed = preview_frame(s, "back-item-packed");
+            const auto handed = [&] {
+                std::set<uint64_t> parts;
+                t.on_open_game11 = [&](const auto&, const castlemist::ripper::AssemblyOptions& o, const auto&) { parts = o.back_parts; };
+                t.open_game11();
+                t.on_open_game11 = {};
+                return parts;
+            };
+            CHECK(handed().empty());
+            composed([&] { t.show_back_part(0, true); });
+            CHECK(t.back_parts()[0].shown && !t.back_parts()[1].shown);
+            CHECK_EQ(handed().size(), size_t{1});
+            CHECK(changed(packed, preview_frame(s, "back-item-with-glider")) > 1000);
+            composed([&] { t.show_back_part(-1, false); });
+            CHECK_EQ(changed(packed, preview_frame(s, "back-item-packed-again")), size_t{0});
+            composed([&] { t.show_back_part(-1, true); });
+            CHECK_EQ(handed().size(), size_t{9});
             composed([&] { d.reset_all(); });
+            CHECK(t.back_parts().empty() && handed().empty());   // the choice is that skin's
             CHECK_EQ(changed(dressed, preview_frame(s, "t110-reset-again")), size_t{0});
             CHECK_EQ(row("Coat"), std::string("used"));
         }
@@ -913,6 +989,115 @@ CM_TEST(char_editor_dat, the_face_sliders_show_in_the_game_view) {
     CHECK(differ(rest, frame("t123-other-named")) <= 4);
 }
 
+// The Ripper's pictures of hair, faces... : as large as the window draws them, one by one, those on show first.
+CM_TEST(char_editor_dat, look_pictures_come_one_by_one_at_the_size_they_are_drawn) {
+    Gw2Dat& dat = dat_or_skip();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    CHECK(app.wnd != nullptr);
+    CHECK(shell::KeysTool::prepare(nullptr));
+    using T = shell::RipperTool;
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
+    const auto ready = [](const T& t) { return t.options() && !t.options_pending(); };
+    castlemist::character::FetchResult who;
+    who.manifest.name = "Look pictures";
+    who.manifest.race = "Norn";
+    who.manifest.gender = "Female";
+    const int hair = 1, pattern = T::kPatternTab;
+    T t(nullptr);
+    t.show_character(who);
+    CHECK(pump_until([&] { return ready(t) && !t.preview_busy(); }, 180000));
+    CHECK_EQ(t.options()->front().w, T::kThumb);
+
+    // Another scale: drawn again, the ones on show stay meanwhile.
+    std::vector<int> told;
+    t.on_option = [&](int i) { told.push_back(i); };
+    const size_t faces = t.options()->size();
+    t.set_look_side(168);
+    CHECK(t.options_pending());
+    CHECK(t.options() && t.options()->size() == faces && t.options()->front().w == T::kThumb);
+    CHECK(pump_until([&] { return ready(t); }, 180000));
+    for (const auto& im : *t.options()) CHECK(im.w == 168 && im.h == 168);
+    CHECK_EQ(told.size(), faces);
+
+    // Those on show first, after the crossed-out ones (style 23 to 26), which cost nothing.
+    told.clear();
+    t.set_options_in_view(12, 6);
+    t.set_look_tab(hair);
+    CHECK(pump_until([&] { return ready(t); }, 180000));
+    CHECK_EQ(told.size(), t.options()->size());
+    std::erase_if(told, [&](int i) { return !t.option_available(i); });
+    CHECK(t.options()->size() - told.size() >= 4);
+    CHECK(std::vector<int>(told.begin(), told.begin() + 8) == (std::vector<int>{12, 13, 14, 15, 16, 17, 0, 1}));
+
+    // Another colour while they come: the old job ends, the new one has them all.
+    told.clear();
+    t.set_look_tab(pattern);
+    CHECK(pump_until([&] { return ready(t); }, 180000));
+    CHECK(t.options()->front().w == 336 && t.options()->front().h == 168);
+    t.set_look_side(T::kThumb);
+    CHECK(pump_until([&] { return ready(t); }, 180000));
+    CHECK(t.options()->front().w == 224 && t.options()->front().h == 112);
+    t.set_look_tab(hair);
+    CHECK(pump_until([&] { return t.options() && !told.empty(); }, 180000));
+    t.open_palette(1);
+    CHECK(t.palette().size() > 3);
+    t.pick_colour(3);
+    CHECK(t.options_pending());
+    CHECK(pump_until([&] { return ready(t); }, 180000));
+    for (const auto& im : *t.options()) CHECK(im.w == T::kThumb);
+    t.set_look_tab(0);
+    t.set_look_tab(hair);   // back: they are there
+    CHECK(ready(t));
+
+    // The times. "In one go" is how the window waited for them before.
+    if (!std::getenv("GW2_TEST_LOOK_TIMES")) return;
+    CHECK(pump_until([&] { return !t.preview_busy() && !t.busy(); }, 180000));
+    t.on_option = nullptr;
+    t.set_options_in_view(0, 24);
+    using P = castlemist::ripper::LookPart;
+    const std::pair<int, P> tabs[] = {{0, P::Face}, {hair, P::Hair}, {2, P::Ears}, {T::kBeardTab, P::Beard}, {pattern, P::Face}};
+    static const char* const kNames[] = {"face", "hair", "ears", "pattern", "", "beard"};
+    for (const char* gender : {"Female", "Male"}) {
+        who.manifest.gender = gender;
+        for (const auto& [tab, part] : tabs) {
+            double was = 1e9, first[2] = {1e9, 1e9}, all[2] = {1e9, 1e9};
+            size_t count = 0;
+            for (int round = 0; round < 3; ++round) {
+                castlemist::ripper::AssemblyOptions opt;   // the same colours as the window's
+                castlemist::ripper::apply_look(opt, t.look(), who.manifest.race, gender);
+                opt.glow_rgb.reset();
+                auto from = Clock::now();
+                const std::string file = dat.file_info.file_path;
+                count = (tab == pattern ? castlemist::ripper::pattern_thumbnails(who.manifest, file, {190, 160, 120}, {40, 70, 40}, 224)
+                                        : castlemist::ripper::look_thumbnails(who.manifest, file, part, opt, 112)).size();
+                was = std::min(was, ms(from));
+                for (int k = 0; k < 2; ++k) {
+                    t.set_look_tab(T::kFaceDetailsTab);
+                    t.set_look_side(k ? 168 : 112);
+                    t.show_character(who);   // forgets the pictures; none are made on this tab
+                    CHECK(pump_until([&] { return !t.preview_busy() && !t.busy(); }, 180000));
+                    from = Clock::now();
+                    t.set_look_tab(tab);
+                    const auto there = [&] {
+                        if (!t.options()) return false;
+                        for (int i = 0; i < static_cast<int>(t.options()->size()); ++i)
+                            if ((*t.options())[static_cast<size_t>(i)].w && t.option_available(i)) return true;
+                        return t.options()->empty();
+                    };
+                    CHECK(pump_until(there, 180000));
+                    first[k] = std::min(first[k], ms(from));
+                    CHECK(pump_until([&] { return ready(t); }, 180000));
+                    all[k] = std::min(all[k], ms(from));
+                }
+            }
+            std::printf("  Norn %-6s %-7s %2zu pictures: in one go %5.0f ms; 100 %%: first %4.0f, all %5.0f; 150 %%: first %4.0f, all %5.0f\n", gender,
+                        kNames[tab], count, was, first[0], all[0], first[1], all[1]);
+        }
+    }
+}
+
 CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file) {
     Gw2Dat& dat = dat_or_skip();
     if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
@@ -990,10 +1175,13 @@ CM_TEST(char_editor_dat, every_look_choice_shows_in_the_preview_and_in_the_file)
         pick(2, 1, "Ears");
         colour(0, "Skin colour");
         colour(1, "Hair colour");
-        // The second hair colour: only styles with a second dyed part take it (a sylvari's is its first).
+        // The second hair colour: only styles with a second dyed part take it. A sylvari has one hair colour.
         t.open_palette(2);
-        composed([&] { t.pick_colour(static_cast<int>(t.palette().size()) / 3); });
-        {
+        if (sylvari) {
+            CHECK(t.palette().empty());
+            CHECK_EQ(t.status(), std::string("This race has one hair color."));
+        } else {
+            composed([&] { t.pick_colour(static_cast<int>(t.palette().size()) / 3); });
             const auto now = look_now();
             const auto written = exported();
             std::printf("  %-20s preview: %7zu bytes differ, file: %s\n", "Hair 2 colour", changed(picture, now), written != file ? "changes" : "the same");
@@ -1396,6 +1584,17 @@ CM_TEST(char_editor_dat, a_ripped_character_is_whole_on_game_1_1) {
     ed.remove(Slot::Back);
     CHECK(differ(caped, frame("t40-test-no-cape")) > 1000);
 
+    // A part the game hides while the item is worn, asked for on the View page.
+    {
+        const auto forged = dressed_as("Forged", "Norn", "Female", {}, "Heavy", 8038);
+        const auto packed = show(forged, {}, "back-test-packed");
+        AssemblyOptions fire;
+        fire.back_parts = {castlemist::model::tokenizeBoneName("outerFireR")};
+        CHECK(differ(packed, show(forged, fire, "back-test-fire")) > 1000);
+        for (const bv::PartInfo& p : bv::equipped_parts())
+            if (p.slot == static_cast<int>(Slot::Back)) CHECK_EQ(p.hidden, 8);
+    }
+
     const auto human = dressed_as("Bare", "Human", "Male", {}, "Heavy", 0);
     const AssemblyOptions plain;
     const auto bare = show(human, plain, "t40-test-plain");
@@ -1566,9 +1765,10 @@ CM_TEST(char_editor_dat, the_wardrobe_lists_what_the_race_can_wear) {
     }
     // In the pose they are worn in, and the model made for her: wings whose clips have no capital letter stood
     // spread out, the pet was the one of the glider, whose file comes first, and 2335 has its clips in another file.
-    struct Worn { const char* skin; uint32_t file; const char* pose; };
-    for (const Worn& want : {Worn{"13040", 3629340, "stoweda08"}, Worn{"7996", 1925453, "StowedA"},
-                             Worn{"2335", 0, "stoweda08"}}) {
+    // 12625 is worn on the body, and 8038 without its glider and the fire of its jets.
+    struct Worn { const char* skin; uint32_t file; const char* pose; int hidden; };
+    for (const Worn& want : {Worn{"13040", 3629340, "stoweda08", 0}, Worn{"7996", 1925453, "StowedA", 0},
+                             Worn{"2335", 0, "stoweda08", 0}, Worn{"12625", 0, "StowedA", 0}, Worn{"13548", 0, "stoweda08", 0}, Worn{"8038", 0, "StowedA", 9}}) {
         ce::SlotRequest wings;
         wings.kind = SourceKind::Skin;
         wings.text = want.skin;
@@ -1576,9 +1776,68 @@ CM_TEST(char_editor_dat, the_wardrobe_lists_what_the_race_can_wear) {
         for (const bv::PartInfo& p : bv::equipped_parts())
             if (p.slot == static_cast<int>(Slot::Back)) {
                 CHECK_EQ(p.pose, std::string(want.pose));
+                CHECK_EQ(p.hidden, want.hidden);
+                CHECK(drawn(frame(("worn-" + std::string(want.skin)).c_str())) > 0);
                 if (want.file) CHECK_EQ(p.fileId, want.file);
             }
     }
+
+    // A weapon with several versions in one file shows one, that of its rest: the plain one of four pistols, the red one
+    // of three.
+    struct Held { const char* skin; const char* pose; const char* away; };
+    for (const Held& want : {Held{"8070", "DrawnD", "StowedD"}, Held{"7977", "drawnd08", "StowedD"}, Held{"14377", "DrawnA", "StowedA"}})
+        for (const bool away : {false, true}) {
+            ce::SlotRequest weapon;
+            weapon.kind = SourceKind::Skin;
+            weapon.text = want.skin;
+            weapon.wield = away ? 1 : 0;
+            CHECK(ed.apply(Slot::MainHand, weapon, err));
+            for (const bv::PartInfo& p : bv::equipped_parts())
+                if (p.slot == static_cast<int>(Slot::MainHand)) {
+                    std::printf("    %s %s: %s, %d hidden\n", want.skin, away ? "away" : "held", p.pose.c_str(), p.hidden);
+                    CHECK_EQ(p.pose, std::string(away ? want.away : want.pose));
+                    CHECK(p.hidden >= 1);
+                }
+        }
+
+    // Another version of it, by the list. The skin stays, and the files get it too.
+    const auto names = [&](Slot at) {
+        std::string all;
+        for (const auto& v : ed.versions(at)) all += (all.empty() ? "" : ", ") + v.name;
+        return all;
+    };
+    CHECK_EQ(names(Slot::Back), std::string());
+    CHECK_EQ(names(Slot::Chest), std::string());
+    CHECK_EQ(names(Slot::OffHand), std::string());
+    ce::SlotRequest pistol;
+    pistol.kind = SourceKind::Skin;
+    pistol.text = "8070";
+    CHECK(ed.apply(Slot::MainHand, pistol, err));
+    CHECK_EQ(names(Slot::MainHand), std::string("Plain, Red, Green, Blue"));
+    const auto pose = [&] {
+        for (const bv::PartInfo& p : bv::equipped_parts())
+            if (p.slot == static_cast<int>(Slot::MainHand)) return p.pose;
+        return std::string();
+    };
+    const auto in_files = [&] {
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions o;
+        ed.composed(m, o);
+        for (const auto& p : m.pieces)
+            if (p.slot == "WeaponA1") return p.version;
+        return '?';
+    };
+    CHECK_EQ(in_files(), '\0');
+    for (const auto& v : ed.versions(Slot::MainHand)) {
+        CHECK(ed.apply(Slot::MainHand, ed.with_version(Slot::MainHand, v.letter), err));
+        const bool plain = v.name == "Plain";
+        CHECK_EQ(ed.request(Slot::MainHand)->version, plain ? '\0' : v.letter);
+        CHECK_EQ(ed.request(Slot::MainHand)->text, std::string("8070"));
+        CHECK_EQ(pose(), "Drawn" + std::string(1, static_cast<char>(v.letter - 32)));
+        CHECK_EQ(in_files(), plain ? '\0' : v.letter);
+        CHECK(drawn(frame(("version-" + v.name).c_str())) > 0);
+    }
+    ed.remove(Slot::MainHand);
 
     // Icons: asked for by the rows on show, there after a moment.
     const std::vector<uint32_t> found = ce::find_in_wardrobe(w.rows(), Slot::Chest, "");
@@ -1601,11 +1860,14 @@ CM_TEST(char_editor_dat, the_wardrobe_lists_what_the_race_can_wear) {
     CHECK(w.icons_kept() < 120);
 
     // No content map and no index to make one from: the list says what to do, and is there once they are.
+    // Another test that runs now may have its map beside the program: it is of no archive this one asks for.
     castlemist::cmap::clear();
+    castlemist::db::bind_archive("an archive without a map");
     w.load(ed);
+    castlemist::db::bind_archive("");
     CHECK(w.state() == ce::CharWardrobe::State::NoIndex);
     CHECK(w.rows().empty());
-    CHECK(w.note().find("Tools > Set up castlemist") != std::string::npos);
+    CHECK(w.note().find("Help > Set up castlemist") != std::string::npos);
     cmap.own = true;
     {
         ContentMap again(dat);
@@ -2016,11 +2278,24 @@ CM_TEST(char_editor_dat, a_new_character_has_its_colours_and_no_body_through_the
         const auto same = [](const std::optional<castlemist::character::DyeShift>& a, const castlemist::character::DyeShift& b) {
             return a && std::memcmp(&*a, &b, sizeof b) == 0;
         };
-        const auto medium = castlemist::ripper::palette_shift(67, 416);
-        CHECK(medium);
-        CHECK(same(look.skin_tint, palettes.skin == 67 ? *medium : first(palettes.skin)));
-        CHECK(same(look.hair_tint, first(palettes.hair)));
-        CHECK(same(look.hair_tint2, first(palettes.hair)));
+        // The first skin of these is almost white.
+        const uint32_t medium = palettes.skin == 67 ? 416 : palettes.skin == 89 ? 770 : palettes.skin == 20 ? 491 : 0;
+        const auto skin = medium ? castlemist::ripper::palette_shift(palettes.skin, medium) : first(palettes.skin);
+        CHECK(skin && same(look.skin_tint, *skin));
+        const auto mane = palettes.hair == 57 ? castlemist::ripper::palette_shift(57, 491) : first(palettes.hair);
+        CHECK(mane && same(look.hair_tint, *mane));
+        const castlemist::character::DyeShift second = first(palettes.accessory ? palettes.accessory : palettes.hair);
+        if (!same(look.hair_tint2, second))
+            std::printf("  the second hair colour of %s: {%g, %g, %g, %g, %g}\n", race.c_str(), second.brightness, second.contrast,
+                        second.hue, second.saturation, second.lightness);
+        CHECK(same(look.hair_tint2, second));
+        // The colours of the underwear are written into the program: they are still the game's.
+        for (const castlemist::character::ManifestDye& d :
+             castlemist::ripper::underwear_dyes(race, std::nullopt)) {
+            const auto cloth = castlemist::ripper::palette_shift(82, d.color_id);
+            CHECK(cloth && same(d.shift, *cloth));
+            CHECK_EQ(d.color_name, castlemist::ripper::color_name(d.color_id));
+        }
         CHECK(same(look.eye_tint, first(palettes.eye)));
         expected.emplace_back(name, look);
         look.keep_covered_body = look.game_materials = true;
@@ -2213,10 +2488,22 @@ CM_TEST(char_editor_dat, gloves_and_boots_leave_the_cuffs_other_pieces_take) {
         wear(p.taker, p.model);
         const auto alone = only(p.taker, "t91-cuffs-alone");
         wear(p.giver, p.with);
+        // The giver's second mesh (the cuff, the shaft) is not drawn under it, and is again without it.
+        const auto second = [&] {
+            int seen = 0, all = 0;
+            for (int i = 0; i < bv::draw_count(); ++i)
+                if (bv::draw_slot(i) == bv::kBaseSlot + 100 + (int)p.giver) ++all, seen += !bv::draw_user_hidden(i);
+            return std::pair{all, seen};
+        };
+        CHECK(second().first > 0);
+        CHECK_EQ(second().second, 0);
         const int off = differ(alone, only(p.taker, "t91-cuffs-both"));
         std::printf("  model %u under %u: %d of %d pixels changed\n", p.model, p.with, off, drawn(alone));
         CHECK(drawn(alone) > 5000);
         CHECK(off < 50);   // a few at the edge of the rects, by filtering
+        ed.remove(p.taker);
+        CHECK_EQ(second().second, second().first);
+        wear(p.taker, p.model);
         ed.remove(p.giver);
     }
 }
@@ -2515,4 +2802,2449 @@ CM_TEST(char_editor_dat, an_infusion_shows_and_comes_off_without_a_trace) {
         CHECK_EQ(ed.infusion(), 79639u);
         CHECK(differ(bare, frame((at + "sent").c_str())) > 3000);
     }
+}
+// A guild emblem on the game's own shaders: only guild gear shows it, it can change and come off without a trace, and
+// a character that comes with one has it from the start.
+CM_TEST(char_editor_dat, a_guild_emblem_shows_on_guild_gear_and_comes_off_without_a_trace) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface surface;
+    surface.start();
+    ContentMap cmap(dat);
+    ce::Editor ed(dat);
+    const castlemist::character::GuildEmblem one{2, 40, {473, 673, 71}, 0}, two{3, 12, {71, 473, 673}, 4};
+    const auto wear = [&](const castlemist::character::GuildEmblem& e) {
+        const auto picture = castlemist::ripper::emblem_picture(dat, e);
+        CHECK(picture != nullptr);
+        ed.set_emblem(e, picture);
+    };
+    for (const char* race : {"HumanMale", "AsuraFemale", "CharrMale"}) {
+        std::string err;
+        if (!ed.set_race(race_named(ed, race), err)) ::castlemist::test::fail(__FILE__, __LINE__, "set_race: " + err);
+        CHECK_FALSE(ed.takes_emblem());
+        ce::SlotRequest shield;
+        shield.kind = ce::SourceKind::Skin;
+        shield.text = "4548";
+        CHECK(ed.apply(Slot::Shield, shield, err));
+        CHECK_EQ(err, std::string());
+        CHECK(ed.takes_emblem());
+        ed.set_clip(-1);
+        const std::string at = std::string("emblem_") + race + "_";
+        const auto bare = frame((at + "none").c_str());
+        wear(one);
+        const auto first = frame((at + "one").c_str());
+        CHECK(differ(bare, first) > 200);
+        wear(two);
+        CHECK(differ(first, frame((at + "two").c_str())) > 100);
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions look;
+        ed.composed(m, look);
+        CHECK(m.emblem == two);
+        ed.set_emblem({}, nullptr);
+        CHECK_EQ(differ(bare, frame((at + "off").c_str())), 0);
+        std::vector<std::string> notes;
+        if (!ed.load_manifest(m, look, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+        CHECK(ed.emblem() == two && ed.emblem_picture() != nullptr);
+        CHECK(ed.takes_emblem());
+    }
+}
+
+// A sylvari in both views that use the game's shaders: the body is skin, not a lamp (Game 1:1 drew it white), and the
+// pattern glows in the glow colour, only where it is.
+CM_TEST(char_editor_dat, a_sylvari_glows_only_where_its_pattern_does) {
+    Gw2Dat& dat = dat_or_skip();
+    if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    auto view = castlemist::ui::ModelSurface::create(app.wnd);
+    CHECK(view != nullptr);
+    view->place(RECT{0, 0, 420, 420});
+    view->set_grid(false);
+    Surface surface;
+    surface.start();
+    ce::Editor ed(dat);
+    castlemist::ripper::CharacterComposer composer;
+    const auto white = [](const std::vector<uint8_t>& a) {
+        int n = 0;
+        for (size_t i = 54; i + 3 < a.size(); i += 4) n += a[i] > 240 && a[i + 1] > 240 && a[i + 2] > 240;
+        return n;
+    };
+    // Pixels that turned redder from a to b.
+    const auto redder = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        int n = 0;
+        for (size_t i = 54; i + 3 < a.size() && i + 3 < b.size(); i += 4) n += b[i + 2] - a[i + 2] > 12 && b[i + 2] - a[i + 2] > b[i] - a[i];
+        return n;
+    };
+    for (const char* gender : {"Female", "Male"}) {
+        castlemist::character::CharacterManifest m;
+        m.name = "x", m.race = "Sylvari", m.gender = gender;
+        std::vector<uint8_t> shader[4], game[4];
+        for (int k = 0; k < 4; ++k) {
+            castlemist::ripper::AssemblyOptions o;
+            castlemist::ripper::apply_first_colours(o, m.race, m.gender);
+            o.hair = 0;
+            if (k & 1) o.pattern = 0;
+            if (k & 2) o.glow_rgb = std::array<uint8_t, 3>{255, 90, 0};
+            const std::string stem = std::string("sylvari-") + gender + (k & 1 ? "-pattern" : "") + (k & 2 ? "-glow" : "");
+            castlemist::ripper::AssemblyOptions so = o;
+            so.keep_covered_body = so.game_materials = true;
+            auto model = std::make_shared<ModelPreview>();
+            CHECK(composer.compose(m, dat.file_info.file_path, *model, so).ok);
+            for (GameMaterial& g : model->gameMaterials) castlemist::extract::set_material_uniform(g, "Time", {0, 0, 0, 0});   // the glow pulses
+            castlemist::ui::fit_model_bounds(*model);
+            view->set_model(model);
+            view->set_mode(castlemist::ui::ModelSurface::Mode::Shader);
+            shader[k] = preview_frame(*view, (stem + "-shader").c_str());
+            std::string error;
+            std::vector<std::string> notes;
+            CHECK(ed.load_manifest(m, o, notes, error));
+            ed.set_clip(-1);
+            game[k] = frame((stem + "-game").c_str());
+        }
+        for (const auto* f : {shader, game}) {
+            const int plain = redder(f[0], f[2]), lit = redder(f[1], f[3]);
+            std::printf("  %s %s: white %d, glow without a pattern %d, with one %d\n", gender, f == game ? "Game 1:1" : "Shader", white(f[0]), plain, lit);
+            CHECK(white(f[0]) < 500);   // the whole body was
+            CHECK(lit > 1000);
+            CHECK(plain * 10 < lit);    // the face's own spots
+        }
+    }
+}
+
+// ---- random picks -------------------------------------------------------------------------
+
+namespace {
+
+/// A random pick on the editor, start to end. "" or what did not go on. @p ms gets the time to plan, to read
+/// and to put on.
+std::string pick(ce::Editor& ed, Gw2Dat& dat, const ce::Editor::Picks& picks, std::array<double, 3>* ms = nullptr, std::vector<Slot>* touched = nullptr) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    std::string error;
+    auto t = Clock::now();
+    const auto change = ed.plan_change(picks, error);
+    if (!change) return "no plan: " + error;
+    if (touched) *touched = ce::Editor::touched(*change);
+    if (ms) (*ms)[0] += since(t);
+    t = Clock::now();
+    const auto parts = ce::Editor::read(dat, *change);
+    if (ms) (*ms)[1] += since(t);
+    t = Clock::now();
+    ed.begin_change(change, parts);
+    while (ed.change_next(error)) {}
+    if (ms) (*ms)[2] += since(t);
+    return error;
+}
+
+/// Undo and redo on the editor alone: the character is @p to again.
+void put_back(ce::Editor& ed, Gw2Dat& dat, const std::shared_ptr<const ce::Editor::State>& to) {
+    std::string error;
+    const auto back = ed.plan_state(to);
+    CHECK(back != nullptr);
+    ed.begin_change(back, ce::Editor::read(dat, *back));
+    while (ed.change_next(error)) {}
+    CHECK_EQ(error, std::string());
+    CHECK(ce::Editor::same(*to, *ed.state(), true));
+}
+
+std::vector<uint8_t> quiet_frame(const std::string& keep_as = {}) {
+    const char* keep = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    const bool kept = keep && *keep && !keep_as.empty();
+    const std::filesystem::path path = kept ? std::filesystem::path(keep) / (keep_as + ".bmp")
+                                            : std::filesystem::temp_directory_path() / ("cm_random_" + std::to_string(GetCurrentProcessId()) + ".bmp");
+    CHECK(bv::save_screenshot(path.string().c_str()));
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> bmp((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    std::error_code ec;
+    if (!kept) std::filesystem::remove(path, ec);
+    CHECK_EQ(bmp.size(), kBmpBytes);
+    return bmp;
+}
+
+/// Where the character is, three pixels in from its edge.
+std::vector<uint8_t> body_mask(const std::vector<uint8_t>& bmp) {
+    const auto on = [&](int x, int y) {
+        const size_t i = 54 + (size_t(y) * kW + x) * 4;
+        return bmp[i] != bmp[54] || bmp[i + 1] != bmp[55] || bmp[i + 2] != bmp[56];
+    };
+    std::vector<uint8_t> out(size_t(kW) * kH);
+    for (int y = 3; y < kH - 3; ++y)
+        for (int x = 3; x < kW - 3; ++x) {
+            bool all = true;
+            for (int d = -3; d <= 3 && all; ++d) all = on(x + d, y) && on(x, y + d);
+            out[size_t(y) * kW + x] = all;
+        }
+    return out;
+}
+
+/// The background seen where the body is: a hole.
+int holes(const std::vector<uint8_t>& body, const std::vector<uint8_t>& bmp) {
+    int n = 0;
+    for (size_t p = 0; p < body.size(); ++p) {
+        const size_t i = 54 + p * 4;
+        n += body[p] && bmp[i] == bmp[54] && bmp[i + 1] == bmp[55] && bmp[i + 2] == bmp[56];
+    }
+    return n;
+}
+
+ce::Editor::Picks look_pick(const ce::Editor& ed, ce::Dice& dice) {
+    ce::Editor::Picks out;
+    const ce::LookChoices c = ed.look_choices();
+    for (int i = 0; i < 3; ++i) out.looks.push_back(ce::random_look(c, dice));
+    return out;
+}
+
+} // namespace
+
+// All ten bodies, CM_RANDOM_ROUNDS times each (1 without it): a look, a set of armor or an outfit, weapons,
+// dyes. Counts what did not load, lacks a texture or leaves a hole in the body.
+CM_TEST(char_random_dat, every_body_in_random_looks_and_gear) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    ce::CharWardrobe wardrobe(dat);
+    const char* asked = std::getenv("CM_RANDOM_ROUNDS");
+    const int rounds = asked && *asked ? std::atoi(asked) : 1;
+    const char* first = std::getenv("CM_RANDOM_SEED");
+    const uint64_t seed = first && *first ? std::strtoull(first, nullptr, 10) : 1;
+    std::map<std::string, std::pair<int, std::array<double, 3>>> times;   // by what was picked
+    int picks = 0, pieces = 0, failed = 0, missing = 0, not_drawn = 0, narrow = 0, holed = 0, illegal = 0, unfit = 0;
+    std::string err;
+    for (size_t race = 0; race < ed.races().size(); ++race) {
+        const std::string who = ed.races()[race];
+        CHECK(ed.set_race((int)race, err));
+        bool matched = false;   // the last race's rows stay until this one's are there
+        wardrobe.on_rows = [&] { matched = wardrobe.state() == ce::CharWardrobe::State::Ready || wardrobe.state() == ce::CharWardrobe::State::NoNames; };
+        wardrobe.load(ed);
+        CHECK(pump_until([&] { return matched; }, 120000));
+        wardrobe.on_rows = nullptr;
+        const std::vector<ce::WardrobeRow>& rows = wardrobe.rows();
+        const auto row = [&](uint32_t skin, bool outfit) {
+            return std::find_if(rows.begin(), rows.end(), [&](const ce::WardrobeRow& r) { return r.skin == skin && r.outfit == outfit && !r.infusion; });
+        };
+        const ce::LookChoices c = ed.look_choices();
+        std::printf("  %s: %zu faces, %zu hair styles, %zu ears, %zu beards, %zu patterns, %zu body types, %zu sliders; colours: %zu skin, %zu hair, "
+                    "%zu eyes, %zu pattern, %zu glow\n",
+                    who.c_str(), c.faces.size(), c.hairs.size(), c.ears.size(), c.beards.size(), c.patterns.size(), c.physiques.size(),
+                    c.sliders.size(), c.skin.size(), c.hair.size(), c.eyes.size(), c.pattern_colors.size(), c.glow.size());
+        CHECK(!c.faces.empty() && !c.hairs.empty() && !c.skin.empty() && !c.hair.empty() && !c.eyes.empty() && !c.sliders.empty());
+        ce::Dice dice(seed * 1000 + race);
+        for (int round = 0; round < rounds; ++round) {
+            const std::string at = who + "-" + std::to_string(seed) + "-" + std::to_string(round);
+            std::vector<Slot> touched;
+            const auto tried = [&](const ce::Editor::Picks& p, const char* what) {
+                ++picks;
+                auto& [count, ms] = times[what];
+                ++count;
+                const std::string why = pick(ed, dat, p, &ms, &touched);
+                if (why.empty()) return;
+                ++failed;
+                std::printf("    %s %s: %s\n", at.c_str(), what, why.c_str());
+            };
+            const auto parts = [&] {
+                for (const bv::PartInfo& p : bv::equipped_parts()) {
+                    ++pieces;
+                    missing += p.missingTextures;
+                    not_drawn += p.skipped;
+                    if (p.missingTextures || p.skipped || !p.draws)
+                        std::printf("    %s slot %d model %u: %d draws, %d not drawn, %d missing textures\n", at.c_str(), p.slot, p.fileId, p.draws, p.skipped, p.missingTextures);
+                }
+            };
+            // Undressed, for the body's place in the picture: without the head, of which a helm can hide any part.
+            ed.remove(Slot::Outfit);
+            for (const Slot slot : {Slot::MainHand, Slot::OffHand, Slot::Shield, Slot::Back, Slot::Head, Slot::Shoulders, Slot::Gloves, Slot::Boots})
+                ed.remove(slot);
+            for (const Slot slot : {Slot::Chest, Slot::Legs})
+                if (ed.request(slot)) ed.remove(slot);
+            tried(look_pick(ed, dice), "look");
+            for (int i = 0; i < ed.draw_count(); ++i)
+                if (const int slot = bv::draw_slot(i); (slot < 100 || slot > 103) && slot != (int)Slot::Chest && slot != (int)Slot::Legs) ed.hide_draw(i, true);
+            const std::vector<uint8_t> body = body_mask(quiet_frame());
+            ed.show_all_draws();
+            const auto whole = [&](const char* what) {
+                parts();
+                const std::vector<uint8_t> bmp = quiet_frame();
+                const int n = holes(body, bmp);
+                if (n <= 40) return;
+                // A piece can be narrower than the hand or the foot it stands for. One that draws nothing is a hole.
+                std::string nothing;
+                std::map<int, std::vector<int>> draws;   // by garment, its overlap mesh with it: either can be a stand-in
+                for (int i = 0; i < ed.draw_count(); ++i)
+                    if (const int slot = bv::draw_slot(i) % 100; !ed.draw_hidden(i) && slot >= (int)Slot::Shoulders && slot <= (int)Slot::Outfit &&
+                                                                 bv::draw_slot(i) / 100 != 1)
+                        draws[slot].push_back(i);
+                for (const auto& [slot, own] : draws) {
+                    for (const int i : own) ed.hide_draw(i, true);
+                    if (quiet_frame() == bmp) nothing += " " + std::to_string(slot);
+                    for (const int i : own) ed.hide_draw(i, false);
+                }
+                nothing.empty() ? ++narrow : ++holed;
+                std::printf("    %s %s: %d pixels of the body are gone; draws nothing:%s. Worn:", at.c_str(), what, n, nothing.empty() ? " none" : nothing.c_str());
+                for (int i = 0; i < castlemist::render::character::kSlotCount; ++i)
+                    if (const ce::SlotRequest* rq = ed.request((Slot)i)) std::printf(" %d=%s", i, rq->text.c_str());
+                std::printf("\n");
+                quiet_frame("hole-" + at + "-" + what);
+            };
+            const bool outfit = round % 4 == 3;
+            ce::Editor::Picks armor;
+            if (outfit) armor.outfits = ce::random_outfits(rows, 0, dice), armor.skins[Slot::Back] = ce::random_back(rows, dice);
+            else armor.skins = ce::random_armor(rows, dice).slots;
+            tried(armor, outfit ? "outfit" : "armor");
+            whole(outfit ? "outfit" : "armor");
+            for (const Slot slot : touched) {
+                const ce::SlotRequest* rq = ed.request(slot);
+                CHECK(rq != nullptr);
+                const auto r = row(static_cast<uint32_t>(std::stoul(rq->text)), slot == Slot::Outfit);
+                unfit += r == rows.end() || !r->fits || !(r->slots & (1u << (int)slot));
+            }
+            ce::Editor::Picks dyes;
+            dyes.dyes = ce::random_dyes(castlemist::ripper::dye_palette(), dice);
+            tried(dyes, "dyes");
+            ce::Editor::Picks weapons;
+            weapons.skins = ce::random_weapons(rows, dice).slots;
+            tried(weapons, "weapons");
+            parts();
+            const uint32_t main = ed.equipped(Slot::MainHand), off = ed.equipped(Slot::OffHand), shield = ed.equipped(Slot::Shield);
+            const auto part_of = [&](Slot slot) { return row(static_cast<uint32_t>(std::stoul(ed.request(slot)->text)), false)->facts.part; };
+            illegal += !main || (off && shield) || (!off && !shield ? !ce::two_handed(part_of(Slot::MainHand))
+                                                                    : !ce::weapons_pair(part_of(Slot::MainHand), part_of(off ? Slot::OffHand : Slot::Shield)));
+            if (round < 4) quiet_frame("random-" + at);
+        }
+        std::printf("  %s: %d picks, %d parts put on; %d passed over, %d did not go on, %d textures missing, %d meshes not drawn, %d narrower than the body, %d with a hole, "
+                    "%d weapons that do not pair, %d that do not fit\n",
+                    who.c_str(), picks, pieces, ed.passed_over(), failed, missing, not_drawn, narrow, holed, illegal, unfit);
+        std::fflush(stdout);
+    }
+    for (const auto& [what, t] : times)
+        std::printf("  %s: %d times, on average %.0f ms to plan, %.0f to read, %.0f to put on\n", what.c_str(), t.first,
+                    t.second[0] / t.first, t.second[1] / t.first, t.second[2] / t.first);
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(missing, 0);
+    CHECK_EQ(holed, 0);
+    CHECK_EQ(illegal, 0);
+    CHECK_EQ(unfit, 0);
+}
+
+// Undo gives each picture back to the pixel; the same seed the same character.
+CM_TEST(char_random_dat, undo_and_the_seed) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    ce::CharWardrobe wardrobe(dat);
+    std::string err;
+    for (const char* who : {"SylvariFemale", "NornMale"}) {
+        CHECK(ed.set_race(race_named(ed, who), err));
+        wardrobe.load(ed);
+        CHECK(pump_until([&] { return wardrobe.state() == ce::CharWardrobe::State::Ready || wardrobe.state() == ce::CharWardrobe::State::NoNames; }, 120000));
+        const auto all = [&](std::vector<std::vector<uint8_t>>& frames, std::vector<std::shared_ptr<const ce::Editor::State>>& states) {
+            ce::Dice dice(77);
+            const auto next = [&](const ce::Editor::Picks& p) {
+                frames.push_back(quiet_frame());
+                states.push_back(ed.state());
+                CHECK_EQ(pick(ed, dat, p), std::string());
+            };
+            ce::Editor::Picks p;
+            p.skins = ce::random_armor(wardrobe.rows(), dice).slots;
+            next(p);
+            next(look_pick(ed, dice));
+            p.skins = ce::random_weapons(wardrobe.rows(), dice).slots;
+            next(p);
+            p = {};
+            p.dyes = ce::random_dyes(castlemist::ripper::dye_palette(), dice);
+            next(p);
+            p = {};
+            p.outfits = ce::random_outfits(wardrobe.rows(), 0, dice);
+            next(p);
+            p.outfits = ce::random_outfits(wardrobe.rows(), ed.outfit(), dice);
+            next(p);
+            next(look_pick(ed, dice));
+            frames.push_back(quiet_frame());
+        };
+        std::vector<std::vector<uint8_t>> once, twice;
+        std::vector<std::shared_ptr<const ce::Editor::State>> states, others;
+        all(once, states);
+        for (size_t i = 1; i < once.size(); ++i) CHECK(differ(once[i - 1], once[i]) > 200);
+        for (size_t i = states.size(); i-- > 0;) {
+            put_back(ed, dat, states[i]);
+            const int n = differ(once[i], quiet_frame());
+            std::printf("  %s: back to %zu: %d pixels differ\n", who, i, n);
+            CHECK_EQ(n, 0);
+        }
+        CHECK_EQ(ed.outfit(), 0u);
+        CHECK_EQ(ed.equipped(Slot::MainHand), 0u);
+        CHECK(ed.request(Slot::Chest) == nullptr);
+        all(twice, others);
+        for (size_t i = 0; i < once.size(); ++i) CHECK_EQ(differ(once[i], twice[i]), 0);
+        // From any to any other one.
+        for (const size_t i : {size_t{0}, size_t{5}, size_t{2}}) {
+            put_back(ed, dat, others[i]);
+            CHECK_EQ(differ(twice[i], quiet_frame()), 0);
+        }
+    }
+    // The random look goes to the other views too: what is put together there has it.
+    castlemist::character::CharacterManifest m;
+    castlemist::ripper::AssemblyOptions before, after;
+    ed.composed(m, before);
+    ce::Dice dice(5);
+    const ce::Editor::Picks p = look_pick(ed, dice);
+    CHECK_EQ(pick(ed, dat, p), std::string());
+    ed.composed(m, after);
+    CHECK_EQ(after.face, p.looks[0].face);
+    CHECK_EQ(after.hair, p.looks[0].hair);
+    CHECK_EQ(after.beard, p.looks[0].beard);
+    CHECK_EQ(after.physique, p.looks[0].physique);
+    CHECK(after.face_sliders == p.looks[0].sliders);
+}
+
+// The window's own way: read on the worker, a second click takes the first one's place, undo in steps.
+CM_TEST(char_random_dat, the_window_stays_free) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    std::string err;
+    ce::CharCreator c(app.wnd, dat);
+    ce::CharWardrobe wardrobe(dat);
+    int said = 0;
+    std::string error;
+    std::vector<Slot> touched;
+    c.on_picked = [&](const std::vector<Slot>& slots, const std::string& why) { ++said, touched = slots, error = why; };
+    c.randomize(ce::RandomPick::Look, {});   // nothing built
+    CHECK_EQ(said, 1);
+    CHECK_FALSE(error.empty());
+    CHECK_FALSE(c.can_undo());
+    CHECK(c.build(race_named(c.editor(), "HumanMale"), err));
+    CHECK(pump_until([&] { return !c.building(); }, 180000));
+    wardrobe.load(c.editor());
+    CHECK(pump_until([&] { return wardrobe.state() == ce::CharWardrobe::State::Ready || wardrobe.state() == ce::CharWardrobe::State::NoNames; }, 120000));
+    c.seed(9);
+    c.randomize(ce::RandomPick::Dyes, wardrobe.rows());   // only underwear on
+    CHECK_FALSE(error.empty());
+    said = 0;
+    const auto settle = [&](const char* what) {
+        LARGE_INTEGER hz, start, from, now;
+        QueryPerformanceFrequency(&hz);
+        QueryPerformanceCounter(&start);
+        from = start;
+        double most = 0;
+        CHECK(pump_until(
+            [&] {
+                QueryPerformanceCounter(&now);
+                most = std::max(most, 1000.0 * double(now.QuadPart - from.QuadPart) / double(hz.QuadPart));
+                from = now;
+                return !c.changing();
+            },
+            180000));
+        std::printf("  %s: %.0f ms, longest stop %.0f ms\n", what, 1000.0 * double(now.QuadPart - start.QuadPart) / double(hz.QuadPart), most);
+        CHECK(most < 2000);
+        if (!c.editor().passed_over()) CHECK_EQ(c.editor().read_late(), 0);
+    };
+    const uint32_t bare = c.editor().equipped(Slot::Chest);
+    const auto clip = [&] { return c.clip(); };
+    c.play_clip(3);
+    for (int i = 0; i < 4; ++i) {
+        c.randomize(ce::RandomPick::Armor, wardrobe.rows());
+        CHECK(c.changing());
+        settle("armor");
+        c.randomize(ce::RandomPick::Weapons, wardrobe.rows());
+        settle("weapons");
+        c.randomize(ce::RandomPick::Look, wardrobe.rows());
+        settle("look");
+        c.randomize(ce::RandomPick::Dyes, wardrobe.rows());
+        settle("dyes");
+    }
+    CHECK_EQ(said, 16);
+    CHECK_EQ(error, std::string());
+    CHECK_EQ(clip(), 3);   // the clip plays on
+    CHECK(c.live());
+    // Three clicks before the first is read: one pick comes, and one step back.
+    const uint32_t coat = c.editor().equipped(Slot::Chest);
+    said = 0;
+    for (int i = 0; i < 3; ++i) c.randomize(ce::RandomPick::Armor, wardrobe.rows());
+    settle("three clicks");
+    CHECK_EQ(said, 1);
+    CHECK(c.editor().equipped(Slot::Chest) != coat);
+    c.undo();
+    settle("undo");
+    CHECK_EQ(c.editor().equipped(Slot::Chest), coat);
+    // Undo while a pick is read: it never comes.
+    c.randomize(ce::RandomPick::Armor, wardrobe.rows());
+    c.undo();
+    CHECK_FALSE(c.changing());
+    pump_until([] { return false; }, 1500);
+    CHECK_EQ(c.editor().equipped(Slot::Chest), coat);
+    // A version of a weapon is a step of its own.
+    ce::SlotRequest pistol;
+    pistol.kind = SourceKind::Skin;
+    pistol.text = "8070";
+    c.wear(Slot::MainHand, pistol);
+    settle("a pistol");
+    const auto version = [&] { return c.editor().request(Slot::MainHand)->version; };
+    c.wear(Slot::MainHand, c.editor().with_version(Slot::MainHand, 'b'));
+    settle("green");
+    CHECK_EQ(version(), 'b');
+    c.undo();
+    settle("undo");
+    CHECK_EQ(c.editor().equipped(Slot::MainHand) != 0, true);
+    CHECK_EQ(version(), 0);
+    c.undo();
+    settle("undo");
+    // Two at once are two steps; then all of them, down to the body as it was built.
+    c.undo();
+    c.undo();
+    settle("two back");
+    int steps = 2;
+    for (; c.can_undo(); ++steps) {
+        c.undo();
+        settle("undo");
+    }
+    CHECK_EQ(steps, 16);
+    CHECK_EQ(c.editor().equipped(Slot::Chest), bare);
+    CHECK_EQ(c.editor().equipped(Slot::MainHand), 0u);
+    // A piece put on by hand while a pick is read: both are on.
+    ce::SlotRequest fang;
+    fang.kind = SourceKind::ModelFile;
+    fang.text = std::to_string(kFangModel);
+    c.randomize(ce::RandomPick::Armor, wardrobe.rows());
+    c.wear(Slot::MainHand, fang);
+    settle("and one by hand");
+    CHECK_EQ(c.editor().equipped(Slot::MainHand), kFangModel);
+    CHECK(c.editor().equipped(Slot::Chest) != bare);
+    // Another character is a step too, and a pick still being read is dropped.
+    c.randomize(ce::RandomPick::Look, wardrobe.rows());
+    CHECK(c.build(race_named(c.editor(), "CharrFemale"), err));
+    CHECK_FALSE(c.picking());
+    CHECK(pump_until([&] { return !c.building(); }, 180000));
+    CHECK_EQ(c.undo_what(), std::string("Change to Charr Female"));
+    const uint32_t armor = c.editor().equipped(Slot::Chest);
+    c.undo();
+    CHECK(pump_until([&] { return !c.building() && !c.changing(); }, 180000));
+    CHECK_EQ(c.editor().race(), race_named(c.editor(), "HumanMale"));
+    CHECK_EQ(c.editor().equipped(Slot::MainHand), kFangModel);
+    CHECK(c.editor().equipped(Slot::Chest) != armor);
+    // Closed while one is read.
+    c.randomize(ce::RandomPick::Look, wardrobe.rows());
+}
+
+// Boots all of materials with a colour spot in the atlas instead of UVs into it drew nothing, and the feet were gone.
+CM_TEST(char_random_dat, a_piece_of_colour_spots_is_drawn) {
+    constexpr uint32_t kDecadesPathBoots = 10994;
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    std::string err;
+    CHECK(ed.set_race(race_named(ed, "AsuraFemale"), err));
+    ce::Editor::Picks p;
+    p.skins[Slot::Boots] = {kDecadesPathBoots};
+    CHECK_EQ(pick(ed, dat, p), std::string());
+    const std::vector<uint8_t> on = quiet_frame();
+    for (int i = 0; i < ed.draw_count(); ++i)
+        if (bv::draw_slot(i) % 100 == (int)Slot::Boots) ed.hide_draw(i, true);
+    const std::vector<uint8_t> off = quiet_frame();
+    int changed = 0;
+    for (size_t i = 54; i + 4 <= on.size(); i += 4) changed += !std::equal(on.begin() + i, on.begin() + i + 4, off.begin() + i);
+    CHECK(changed > 1000);
+}
+
+// Bracelets are gloves whose hideFlags name no part: the hands are seen with them. Other gloves take their place.
+CM_TEST(char_random_dat, bracelets_leave_the_hands) {
+    constexpr uint32_t kSunshineBracelet = 13103, kPlainGloves = 166;
+    constexpr int kBareHands = 102;
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    std::string err;
+    CHECK(ed.set_race(race_named(ed, "HumanFemale"), err));
+    for (const auto& [skin, hidden] : {std::pair{kSunshineBracelet, false}, std::pair{kPlainGloves, true}}) {
+        ce::Editor::Picks p;
+        p.skins[Slot::Gloves] = {skin};
+        CHECK_EQ(pick(ed, dat, p), std::string());
+        int hands = 0;
+        for (int i = 0; i < ed.draw_count(); ++i)
+            if (bv::draw_slot(i) == kBareHands) {
+                ++hands;
+                CHECK_EQ(ed.draw_hidden(i), hidden);
+            }
+        CHECK(hands > 0);
+    }
+}
+
+// The body types that change the race's size (a norn man half as tall) are NPCs'.
+CM_TEST(char_random_dat, body_types_keep_the_size) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    std::string err;
+    CHECK(ed.set_race(race_named(ed, "NornMale"), err));
+    CHECK((ed.look_choices().physiques == std::vector<int>{0, 1, 3, 4}));
+    CHECK(ed.set_race(race_named(ed, "NornFemale"), err));
+    CHECK((ed.look_choices().physiques == std::vector<int>{2, 3, 4, 5}));
+    CHECK(ed.set_race(race_named(ed, "HumanMale"), err));
+    CHECK_EQ(ed.look_choices().physiques.size(), size_t{8});
+}
+
+namespace {
+
+namespace chat = castlemist::chat;
+
+// Red, blue, green and yellow: a dye on the wrong channel is seen.
+constexpr std::array<uint16_t, 4> kFourDyes = {1659, 1653, 1657, 1664};
+
+chat::LookLink template_of(std::initializer_list<std::pair<int, uint16_t>> skins, std::array<uint16_t, 4> dyes) {
+    chat::LookLink l;
+    l.slots.resize(chat::look_slots(chat::kWardrobeLink).size());
+    l.shown = 0x7fff;
+    for (const auto& [at, skin] : skins) {
+        l.slots[static_cast<size_t>(at)].skin = skin;
+        if (chat::look_slots(chat::kWardrobeLink)[static_cast<size_t>(at)].dyes) l.slots[static_cast<size_t>(at)].dyes = dyes;
+    }
+    return l;
+}
+/// Requiem (light) with a staff, whose pieces all have four channels.
+chat::LookLink dyed_template() { return template_of({{2, 8420}, {3, 8367}, {4, 8368}, {5, 8348}, {6, 8340}, {7, 8392}, {11, 4094}}, kFourDyes); }
+/// The same under an outfit, with a greatsword.
+chat::LookLink outfit_template() {
+    chat::LookLink l = dyed_template();
+    l.slots[8] = {9, {1653, 1664, 1659, 1657}};
+    l.slots[11].skin = 4055;
+    return l;
+}
+/// Runic Slayer (heavy) with a sword and a shield, without its helm and shoulders on show.
+chat::LookLink hidden_template() {
+    chat::LookLink l = template_of({{2, 9302}, {3, 9260}, {4, 9266}, {5, 9257}, {6, 9318}, {7, 9300}, {11, 4047}, {12, 4012}}, {1657, 1, 1659, 1});
+    l.shown &= static_cast<uint16_t>(~(1u << 5 | 1u << 7));
+    return l;
+}
+/// One the game made, from guildjen.com: its outfit and back item are hidden.
+constexpr const char* kGameTemplate =
+    "[&D7UfoRkBAAEAAQABACkDGQDmBEoAAQCCBRkADwDmBAEA9wDfBA8AAQABAOMHGQAPAOIBAQAeAw8A5gRKAAEAUx4BADEGAQDmBAkASgVKBUoFSgVLET8SQC/"
+    "RHw4vCS/9fg==]";
+
+/// The race's body with @p link on, as Character Creation puts it there.
+std::vector<uint8_t> wear(ce::Editor& ed, const chat::LookLink& link, int race, const std::string& shot, std::string* said = nullptr) {
+    const ce::WardrobeChange to = ce::with_wardrobe_link(ed, link, race);
+    CHECK_EQ(to.error, std::string());
+    if (said) *said = to.said + (to.said.empty() || to.hidden.empty() ? "" : " ") + to.hidden;
+    std::vector<std::string> notes;
+    std::string err;
+    if (!ed.load_manifest(to.manifest, to.options, notes, err, to.outfit)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+    for (const std::string& n : notes) std::printf("  %s: %s\n", shot.c_str(), n.c_str());
+    CHECK(notes.empty());
+    bv::zoom(0.8f);
+    return frame(shot.c_str());
+}
+
+/// Each channel @p pieces have shows the link's dye for it.
+int channels_right(const std::vector<castlemist::character::ManifestDye>& dyes, const chat::LookLink::Slot& slot) {
+    int n = 0;
+    for (const auto& d : dyes) {
+        const uint16_t want = slot.dyes.at(static_cast<size_t>(d.slot));
+        if (want <= chat::LookLink::kNoDye) continue;
+        CHECK_EQ(d.color_id, uint32_t{want});
+        ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+CM_TEST(char_wardrobe_link_dat, templates_on_two_races) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    std::string why;
+    const auto game = ce::read_wardrobe_link(kGameTemplate, why);
+    CHECK(game.has_value());
+    const std::vector<std::pair<const char*, chat::LookLink>> all = {
+        {"dyes", dyed_template()}, {"outfit", outfit_template()}, {"hidden", hidden_template()}, {"game", *game}};
+    const auto in = [](const castlemist::character::CharacterManifest& m, const std::string& slot) {
+        const auto it = std::find_if(m.pieces.begin(), m.pieces.end(), [&](const auto& p) { return p.slot == slot; });
+        return it == m.pieces.end() ? nullptr : &*it;
+    };
+    for (const char* race_key : {"HumanFemale", "CharrMale"}) {
+        const int race = race_named(ed, race_key);
+        std::map<std::string, std::vector<uint8_t>> shots;
+        for (const auto& [name, link] : all) {
+            const std::string shot = std::string("wl-") + race_key + "-" + name;
+            std::string said;
+            shots[name] = wear(ed, link, race, shot, &said);
+            std::printf("  %s: %s\n", shot.c_str(), said.c_str());
+            castlemist::character::CharacterManifest worn, seen;
+            castlemist::ripper::AssemblyOptions look;
+            castlemist::character::WornOutfit over;
+            ed.composed(worn, look, &over);
+            ed.composed(seen, look);
+            // All of it is on, each dye on its own channel.
+            int channels = 0;
+            for (size_t i = 1; i < 13; ++i) {
+                if (!link.slots[i].skin || i == 9 || i == 10) continue;
+                if (i == 8) {
+                    CHECK_EQ(over.id, uint32_t{link.slots[i].skin});
+                    for (const auto& [slot, dyes] : over.dyes) channels += channels_right(dyes, link.slots[i]);
+                    continue;
+                }
+                const auto* p = in(worn, castlemist::armor::kWardrobeSlots[i]);
+                if (!p) ::castlemist::test::fail(__FILE__, __LINE__, shot + ": nothing in " + castlemist::armor::kWardrobeSlots[i]);
+                if (i >= 2 && i <= 7) channels += channels_right(p->dyes, link.slots[i]);
+                if (over.hidden.count(p->slot) || (over.id && !over.hidden.count("Outfit"))) continue;
+                CHECK(in(seen, p->slot) != nullptr);
+            }
+            std::printf("  %s: %d channels dyed\n", shot.c_str(), channels);
+            CHECK(channels >= (std::string(name) == "dyes" ? 20 : 8));
+            // The files and the photo have what is seen, no more.
+            for (const std::string& gone : over.hidden) CHECK(gone == "Outfit" || in(seen, gone) == nullptr);
+            // The way back is the link it came from.
+            std::vector<std::string> lost;
+            const auto back = ce::wardrobe_link_on_show(ed, link, lost);
+            CHECK(back && lost.empty());
+            CHECK_EQ(chat::encode_look(*back), chat::encode_look(link));
+            // And on its own it is the same look.
+            const auto made = ce::wardrobe_link_on_show(ed, std::nullopt, lost);
+            CHECK(made.has_value());
+            CHECK_EQ(differ(shots[name], wear(ed, *made, race, "wl-again")), 0);
+            if (std::string_view(name) != "outfit" && std::string_view(name) != "hidden") continue;
+            const auto dir = std::filesystem::temp_directory_path() / ("cm_wardrobe_link_" + std::to_string(GetCurrentProcessId()));
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            look.animations = false;
+            const auto report = castlemist::ripper::assemble_character(seen, dat.file_info.file_path, (dir / "look.glb").string(), look);
+            CHECK_EQ(report.error, std::string());
+            CHECK(report.ok && std::filesystem::file_size(dir / "look.glb", ec) > 100000);
+            std::filesystem::remove_all(dir, ec);
+        }
+        CHECK(differ(shots["dyes"], shots["outfit"]) > 5000);
+        // Hidden pieces look as if they were not there, and come back with one click.
+        chat::LookLink less = hidden_template();
+        less.slots[5] = less.slots[7] = {};
+        CHECK_EQ(differ(shots["hidden"], wear(ed, less, race, "wl-less")), 0);
+        CHECK_EQ(differ(shots["hidden"], wear(ed, hidden_template(), race, "wl-hidden-again")), 0);
+        ed.show_piece(Slot::Head, true);
+        ed.show_piece(Slot::Shoulders, true);
+        const auto whole = frame((std::string("wl-") + race_key + "-hidden-shown").c_str());
+        CHECK(differ(shots["hidden"], whole) > 500);
+        less = hidden_template();
+        less.shown = 0x7fff;
+        CHECK_EQ(differ(whole, wear(ed, less, race, "wl-whole")), 0);
+        std::vector<std::string> lost;
+        ed.show_piece(Slot::Head, false);
+        CHECK_EQ(ce::wardrobe_link_on_show(ed, less, lost)->shown, uint16_t{0x7fff & ~(1u << 5)});
+        // A hidden outfit covers nothing.
+        less = *game;
+        less.slots[8] = {};
+        CHECK_EQ(differ(shots["game"], wear(ed, less, race, "wl-no-outfit")), 0);
+    }
+}
+
+// Dressed by hand on the Ripper's Dress up page with the same skins and dyes: the same picture.
+CM_TEST(char_wardrobe_link_dat, a_link_looks_as_the_same_dyes_in_the_ripper) {
+    Gw2Dat& dat = dat_or_skip();
+    if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    CHECK(shell::KeysTool::prepare(nullptr));
+    {
+        shell::KeysTool keys(app.wnd);
+        keys.set_name("Fixture");
+        keys.set_field_text(L"NOT-A-REAL-KEY-0004");
+        keys.save();
+    }
+    shell::use_ripper_fixture(CM_TEST_DATA_DIR "/character");
+    struct Handed {
+        castlemist::character::CharacterManifest manifest;
+        castlemist::ripper::AssemblyOptions look;
+        castlemist::character::WornOutfit outfit;
+    };
+    std::vector<Handed> handed;
+    {
+        shell::RipperTool t(app.wnd);
+        SetWindowPos(app.wnd, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        castlemist::ui::ModelSurface& s = *t.surface();
+        s.place(RECT{0, 0, 560, 760});
+        s.set_grid(false);
+        t.start(nullptr);
+        t.select_key(0);
+        t.fetch_characters();
+        CHECK(pump_until([&] { return !t.busy(); }, 20000));
+        const auto it = std::find(t.characters().begin(), t.characters().end(), std::string("Test Character"));
+        CHECK(it != t.characters().end());
+        t.select_character(static_cast<int>(it - t.characters().begin()));
+        CHECK(pump_until([&] { return s.has_model() && !t.preview_busy() && !t.busy(); }, 180000));
+        shell::DressTool& d = t.dress();
+        d.open();
+        CHECK(pump_until([&] { return !d.rows().empty(); }, 120000));
+        const auto dress = [&](const char* key, const chat::LookLink::Slot& want) {
+            const auto& slots = castlemist::armor::kDressSlots;
+            d.select_slot(static_cast<int>(std::find_if(slots.begin(), slots.end(), [&](const auto& x) { return std::string_view(x.key) == key; }) - slots.begin()));
+            if (std::string_view(key) == castlemist::armor::kOutfitSlot) d.set_outfit(want.skin);
+            else
+                for (size_t i = 0; i < d.found().size(); ++i)
+                    if (d.rows()[d.found()[i]].skin == want.skin) {
+                        d.pick(static_cast<int>(i));
+                        break;
+                    }
+            for (int k = 0; k < 4; ++k) {
+                if (d.channel() != k) d.open_channel(k);
+                if (d.channel() != k) continue;   // the piece has no such channel
+                const auto& cells = d.palette();
+                const auto cell = std::find_if(cells.begin(), cells.end(), [&](const auto& c) { return c.id == want.dyes[static_cast<size_t>(k)]; });
+                CHECK(cell != cells.end());
+                d.pick_dye(static_cast<int>(cell - cells.begin()));
+            }
+        };
+        t.on_open_game11 = [&](const auto& m, const auto& o, const auto& outfit) { handed.push_back({m, o, outfit}); };
+        const auto picture = [&](const char* name) {
+            CHECK(pump_until([&] { return !t.preview_busy() && !t.busy(); }, 180000));
+            pump_until([] { return false; }, 400);
+            CHECK(pump_until([&] { return !t.preview_busy() && !t.busy(); }, 180000));
+            preview_frame(s, name);
+            t.open_game11();
+        };
+        const chat::LookLink link = outfit_template();
+        for (size_t i = 2; i < 8; ++i) dress(castlemist::armor::kWardrobeSlots[i], link.slots[i]);
+        picture("wl-ripper-dyes");
+        dress(castlemist::armor::kOutfitSlot, link.slots[8]);
+        picture("wl-ripper-outfit");
+    }
+    CHECK_EQ(handed.size(), size_t{2});
+    CHECK_EQ(handed[1].outfit.id, 9u);
+    Surface surface;
+    surface.start();
+    ce::Editor ed(dat);
+    for (size_t i = 0; i < handed.size(); ++i) {
+        Handed& h = handed[i];
+        std::erase_if(h.manifest.pieces, [](const auto& p) { return p.skin_type != "Armor"; });   // the link here has no weapons
+        std::vector<std::string> notes;
+        std::string err;
+        if (!ed.load_manifest(h.manifest, h.look, notes, err, h.outfit)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+        bv::zoom(0.8f);
+        const auto ripper = frame(i ? "wl-game-ripper-outfit" : "wl-game-ripper-dyes");
+        chat::LookLink link = i ? outfit_template() : dyed_template();
+        link.slots[11] = {};
+        CHECK_EQ(differ(ripper, wear(ed, link, ed.race(), i ? "wl-game-link-outfit" : "wl-game-link-dyes")), 0);
+    }
+}
+
+namespace {
+
+/// What is drawn over the flat background of a pane's frame, one byte a pixel, top row first.
+struct Shape {
+    int w = 0, h = 0, left = 0, right = -1, top = 0, bottom = -1, pixels = 0;
+    std::vector<uint8_t> on;
+};
+Shape shape_of(const std::vector<uint8_t>& bmp) {
+    Shape s;
+    int32_t w = 0, h = 0;
+    uint16_t bits = 0;
+    std::memcpy(&w, &bmp[18], 4);
+    std::memcpy(&h, &bmp[22], 4);
+    std::memcpy(&bits, &bmp[28], 2);
+    const int bytes = bits / 8;
+    const size_t stride = (static_cast<size_t>(w) * bytes + 3) & ~size_t{3};
+    s.w = s.left = w;
+    s.h = s.top = std::abs(h);
+    s.on.resize(static_cast<size_t>(s.w) * s.h);
+    const auto at = [&](int x, int y) { return &bmp[54 + stride * static_cast<size_t>(h > 0 ? s.h - 1 - y : y) + static_cast<size_t>(x) * bytes]; };
+    const uint8_t* back = at(0, 0);
+    for (int y = 0; y < s.h; ++y)
+        for (int x = 0; x < s.w; ++x) {
+            const uint8_t* p = at(x, y);
+            if (std::abs(p[0] - back[0]) + std::abs(p[1] - back[1]) + std::abs(p[2] - back[2]) < 12) continue;
+            s.on[static_cast<size_t>(y) * s.w + x] = 1;
+            ++s.pixels;
+            s.left = std::min(s.left, x), s.right = std::max(s.right, x);
+            s.top = std::min(s.top, y), s.bottom = std::max(s.bottom, y);
+        }
+    return s;
+}
+
+} // namespace
+
+// The game's own cameras: every body is whole in Game preview, whatever the window's shape, and stands at
+// the same place and as big in Full as in Game 1:1. CM_CHAR_EDITOR_SHOTS keeps the pictures.
+CM_TEST(char_camera_dat, every_body_is_whole_and_the_same_in_both_renderers) {
+    using Camera = castlemist::ui::CharacterView::Camera;
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    SetWindowPos(app.wnd, nullptr, 0, 0, 1000, 760, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    const char* keep = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    const std::filesystem::path dir = keep && *keep ? std::filesystem::path(keep) : std::filesystem::temp_directory_path();
+    const auto pane = [&](ce::CharCreator& c, const std::string& name) {
+        const std::filesystem::path path = dir / (name + (keep && *keep ? "" : std::to_string(GetCurrentProcessId())) + ".bmp");
+        RECT at{};
+        CHECK(c.save_frame(path.string(), at));
+        std::ifstream in(path, std::ios::binary);
+        const std::vector<uint8_t> bmp((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        std::error_code ec;
+        if (!(keep && *keep)) std::filesystem::remove(path, ec);
+        return shape_of(bmp);
+    };
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    CHECK(c.camera() == Camera::Preview);
+    std::string why;
+    c.on_built = [&why](const std::string& error, const std::vector<std::string>&) { why = error; };
+    const RECT game_window{0, 0, 494, 670};
+    for (const std::string race : {"AsuraMale", "AsuraFemale", "CharrMale", "CharrFemale", "HumanMale", "HumanFemale", "NornMale",
+                                   "NornFemale", "SylvariMale", "SylvariFemale"}) {
+        std::string error;
+        why = "not built";
+        c.set_mode(ce::PaneMode::Game11);
+        CHECK(c.build(race_named(c.editor(), race.c_str()), error));
+        CHECK(pump_until([&] { return !c.building(); }, 180000));
+        CHECK_EQ(why, std::string());
+        std::map<std::string, Shape> seen;
+        for (const bool full : {false, true}) {
+            if (full) {
+                const int n = c.composed_count();
+                c.set_mode(ce::PaneMode::Full);
+                CHECK(pump_until([&] { return c.composed_count() > n && !c.busy(); }, 180000));
+                c.set_grid(false);
+            }
+            for (const auto& [camera, called] : {std::pair{Camera::Free, "free"}, std::pair{Camera::Preview, "preview"}, std::pair{Camera::Face, "face"}}) {
+                c.place(game_window);
+                c.set_camera(camera);
+                pump_until([] { return false; }, 250);   // the glide
+                const std::string name = race + "-" + called + (full ? "-full" : "-game");
+                const Shape s = seen[name] = pane(c, "camera-" + name);
+                std::printf("  %s: x %d..%d of %d, y %d..%d of %d\n", name.c_str(), s.left, s.right, s.w, s.top, s.bottom, s.h);
+                if (camera != Camera::Preview) continue;
+                CHECK(s.pixels > 10000);
+                for (const RECT& r : {game_window, RECT{0, 0, 900, 500}, RECT{0, 0, 300, 700}}) {
+                    c.place(r);
+                    const Shape any = pane(c, "camera-" + name + "-" + std::to_string(r.right));
+                    CHECK(any.top > 2 && any.bottom < any.h - 3 && any.left > 2 && any.right < any.w - 3);
+                    CHECK(std::abs(any.left + any.right - any.w) < any.w / 5);
+                }
+            }
+        }
+        for (const char* called : {"preview", "face"}) {
+            const Shape &a = seen[race + "-" + called + "-game"], &b = seen[race + "-" + called + "-full"];
+            int both = 0;
+            for (size_t i = 0; i < a.on.size(); ++i) both += a.on[i] && b.on[i];
+            const double alike = double(both) / std::max(1, a.pixels + b.pixels - both);
+            std::printf("  %s %s: the two renderers cover %.1f %% alike\n", race.c_str(), called, 100 * alike);
+            CHECK(alike > 0.95);
+        }
+    }
+}
+
+// ---- an NPC's look ----------------------------------------------------------------------
+
+namespace {
+
+namespace npc = castlemist::npc;
+
+struct KnownNpc {
+    uint32_t id;
+    const char* race;
+    uint64_t look;
+    std::vector<npc::Weapon> weapons;
+    const char* name;   // of its look
+};
+/// Well-known ones and nameless guards of the five races, from the catalogue of 2026-12-30.
+const std::vector<KnownNpc>& known_npcs() {
+    static const std::vector<KnownNpc> all = {
+        {5717, "humanfemale", 0x101738aaull, {}, "jennah"},
+        {1203, "humanmale", 0x38277b250ull, {{200, 0, 4522, 64488}, {208, 0, 3432, 64478}}, "prlogan"},
+        {21538, "humanmale", 0x22e5738277b250ull, {{200, 0, 4522, 64488}, {208, 0, 3432, 64478}}, "prlogannewh"},   // an outfit
+        {1269, "humanmale", 0x100000009100c8b3ull, {{200, 0, 4522, 64488}, {208, 0, 4012, 57013}}, "seraphb"},
+        {2545, "humanfemale", 0x100000066c873d2cull, {{200, 0, 4609, 64572}}, "lionhvy"},
+        {1697, "nornfemale", 0x1249650ull, {{200, 0, 4703, 64468}}, "preir"},
+        {11884, "nornmale", 0xd905a140642ull, {{200, 0, 3713, 561594}, {208, 0, 3722, 561585}}, "brahamarm"},
+        {5384, "nornmale", 0x1000000028c73d2cull, {{200, 0, 4602, 64539}, {208, 0, 4601, 64650}}, "lionlt"},
+        {1694, "charrmale", 0xb1bd94cca50ull, {{200, 0, 3540, 1767446}}, "prrytlock"},
+        {11879, "charrfemale", 0x30f90e0eull, {{200, 0, 3372, 561576}}, "npcrox"},
+        {5377, "charrfemale", 0x200000066c873d2cull, {{200, 0, 3555, 64529}, {208, 0, 4622, 64524}}, "lionhvyb"},
+        {3048, "asurafemale", 0x54a7ea50ull, {{200, 0, 5061, 63039}, {208, 0, 3346, 64492}}, "przojja"},
+        {13013, "asurafemale", 0x96a434ull, {}, "taimi"},
+        {6038, "asuramale", 0x245585a5184b0ull, {{200, 0, 4062, 64037}}, "peacemaker"},
+        {3580, "sylvarifemal", 0x2a28908e50ull, {{200, 0, 5101, 64463}, {208, 0, 5101, 64463}}, "prcaithe"},
+        {3149, "sylvarimale", 0x15d20950195250ull, {}, "prtrahearne"},
+        {3980, "sylvarimale", 0x1000000028c73d2cull, {{200, 0, 4602, 64539}, {208, 0, 4601, 64650}}, "lionlts"},
+    };
+    return all;
+}
+npc::NpcRecord record_of(const KnownNpc& k) {
+    npc::NpcRecord r;
+    r.id = k.id, r.race = k.race, r.looks = {{k.race, k.look}}, r.weapons = k.weapons;
+    return r;
+}
+
+ce::NpcLookChange wear_npc(ce::Editor& ed, const npc::NpcRecord& of, bool whole, int race, const std::string& what) {
+    ce::NpcLookChange to = ce::with_npc_look(ed, of, whole, race);
+    if (!to.error.empty()) ::castlemist::test::fail(__FILE__, __LINE__, what + ": " + to.error);
+    std::vector<std::string> notes;
+    std::string err;
+    if (!ed.load_manifest(to.manifest, to.options, notes, err, to.outfit)) ::castlemist::test::fail(__FILE__, __LINE__, what + ": " + err);
+    for (const std::string& n : notes) ::castlemist::test::fail(__FILE__, __LINE__, what + ": " + n);
+    std::printf("  %s: %s\n", what.c_str(), to.said.c_str());
+    return to;
+}
+
+/// The character on show as Full and the files make it.
+std::shared_ptr<ModelPreview> composed_model(const ce::Editor& ed, Gw2Dat& dat, const std::function<void(castlemist::ripper::AssemblyOptions&)>& change) {
+    castlemist::character::CharacterManifest m;
+    castlemist::ripper::AssemblyOptions look;
+    ed.composed(m, look);
+    change(look);
+    auto model = std::make_shared<ModelPreview>();
+    const auto report = castlemist::ripper::assemble_character_model(m, dat.file_info.file_path, *model, look);
+    CHECK_EQ(report.error, std::string());
+    CHECK(report.ok);
+    castlemist::ui::fit_model_bounds(*model);
+    return model;
+}
+
+} // namespace
+
+// All of an NPC on a character: the Ripper makes the same picture of it as the NPC catalogue of the NPC.
+CM_TEST(char_npc_look_dat, the_whole_look_is_the_npc) {
+    Gw2Dat& dat = dat_or_skip();
+    if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    auto view = castlemist::ui::ModelSurface::create(app.wnd);
+    CHECK(view != nullptr);
+    view->place(RECT{0, 0, kW, kH});
+    view->set_grid(false);
+    Surface surface;
+    surface.start();
+    ce::Editor ed(dat);
+    using Mode = castlemist::ui::ModelSurface::Mode;
+    for (const KnownNpc& k : known_npcs()) {
+        const std::string stem = std::string("npc-") + k.name;
+        const npc::NpcRecord of = record_of(k);
+        const auto made = npc::npc_model(dat, of);
+        CHECK(made.model != nullptr);
+        castlemist::ui::fit_model_bounds(*made.model);
+        view->set_mode(Mode::Full);
+        view->set_model(made.model);
+        const auto theirs = preview_frame(*view, (stem + "-npc-full").c_str());
+        view->set_mode(Mode::Shader);
+        preview_frame(*view, (stem + "-npc-shader").c_str());
+
+        const auto to = wear_npc(ed, of, true, -1, stem);
+        ed.set_clip(-1);
+        bv::zoom(0.8f);
+        frame((stem + "-char-game11").c_str());
+        view->set_mode(Mode::Full);
+        view->set_model(composed_model(ed, dat, [](auto& o) { o.hide_covered_body = true; }));
+        preview_frame(*view, (stem + "-char-full").c_str());
+        // With its weapons away and its helm's paint on the face, as an NPC has them.
+        view->set_model(composed_model(ed, dat, [](auto& o) {
+            o.hide_covered_body = o.painted_skin = true;
+            o.weapons = castlemist::ripper::WeaponPlacement::Stowed;
+        }));
+        const auto ours = preview_frame(*view, (stem + "-char-as-npc").c_str());
+        std::printf("  %s: %d of %d pixels differ, %d by more than 3 levels of light\n", stem.c_str(), differ(theirs, ours), drawn(theirs), differ_by(theirs, ours, 3));
+        CHECK(drawn(theirs) > 5000);
+        // The dyes' own numbers for the look's bytes round a level or two apart; anything else would show.
+        CHECK(differ_by(theirs, ours, 3) * 1000 < drawn(theirs));
+
+        // Piece by piece: the same place in the Composite file.
+        std::string why;
+        const auto look = npc::npc_assembly(of, 0, *ed.composite_file(), &why);
+        CHECK(look.has_value());
+        castlemist::character::CharacterManifest seen;
+        castlemist::ripper::AssemblyOptions options;
+        ed.composed(seen, options);
+        for (const auto& p : look->manifest.pieces) {
+            if (p.slot == "HelmAquatic") continue;
+            const auto on = std::find_if(seen.pieces.begin(), seen.pieces.end(), [&](const auto& q) { return q.slot == p.slot; });
+            if (on == seen.pieces.end()) ::castlemist::test::fail(__FILE__, __LINE__, stem + ": nothing in " + p.slot);
+            if (p.skin_type == "Armor") CHECK_EQ(on->skin_token, p.skin_token);
+        }
+        CHECK_EQ(options.face, look->options.face);
+        CHECK_EQ(options.hair, look->options.hair);
+        CHECK(options.physique == look->options.physique && options.npc_build == look->options.npc_build);
+        CHECK_EQ(to.outfit.id != 0, k.id == 21538);
+    }
+}
+
+// The clothes alone, on the character on show and on other races, and as a link.
+CM_TEST(char_npc_look_dat, the_clothes_go_on_other_races_and_into_a_link) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    ce::Editor ed(dat);
+    const std::array<const char*, 4> races = {"NornFemale", "CharrMale", "AsuraFemale", "HumanMale"};
+    size_t at = 0;
+    for (const KnownNpc& k : known_npcs()) {
+        const npc::NpcRecord of = record_of(k);
+        const std::string stem = std::string("npc-") + k.name;
+        std::string err;
+        // Somebody of another race is on show, with a face of its own.
+        const int race = race_named(ed, races[at++ % races.size()]);
+        CHECK(ed.set_race(race, err));
+        castlemist::character::CharacterManifest before, after;
+        castlemist::ripper::AssemblyOptions was, now;
+        ed.composed(before, was);
+        ce::NpcLookChange to = wear_npc(ed, of, false, race, stem + " on " + ed.races()[(size_t)race]);
+        ed.composed(after, now);
+        CHECK_EQ(before.race + before.gender, after.race + after.gender);
+        CHECK(was.face == now.face && was.hair == now.hair && was.skin_tint == now.skin_tint && now.npc_build == -1);
+        bv::zoom(0.8f);
+        const auto first = frame((stem + "-clothes-" + ed.races()[(size_t)race]).c_str());
+        CHECK(drawn(first) > 5000);
+
+        // The pieces no player has are left out of the link, and the rest of it is the same clothes.
+        std::vector<std::string> left_out;
+        bool close = false;
+        const auto link = ce::wardrobe_link_on_show(ed, std::nullopt, left_out, &close);
+        CHECK(link.has_value());
+        std::printf("    link: %zu left out (%s)%s\n", left_out.size(), ce::words_of(left_out).c_str(), close ? ", close dyes" : "");
+        castlemist::character::WornOutfit over;
+        ed.composed(after, now, &over);
+        const auto again = ce::with_wardrobe_link(ed, *link, race);
+        CHECK_EQ(again.outfit.id, over.id);
+        for (const auto& p : again.manifest.pieces) {
+            const auto on = std::find_if(after.pieces.begin(), after.pieces.end(), [&](const auto& q) { return q.slot == p.slot; });
+            CHECK(on != after.pieces.end());
+            if (p.skin_type == "Armor") CHECK_EQ(on->skin_token, p.skin_token);
+        }
+        CHECK_EQ(again.manifest.pieces.size() + left_out.size(), after.pieces.size());
+
+        // On to the NPC's own race: what the race before had no model of is there again.
+        const int own = race_named(ed, npc::player_race(of, 0).c_str());
+        to = ce::with_clothes_on(ed, to.kept, own);
+        CHECK_EQ(to.error, std::string());
+        std::vector<std::string> notes;
+        CHECK(ed.load_manifest(to.manifest, to.options, notes, err, to.outfit));
+        CHECK(notes.empty() && to.kept.empty());
+        ed.composed(after, now);
+        const auto look = npc::npc_assembly(of, 0, *ed.composite_file());
+        for (const auto& p : look->manifest.pieces)
+            if (p.slot != "HelmAquatic")
+                CHECK(std::any_of(after.pieces.begin(), after.pieces.end(), [&](const auto& q) { return q.slot == p.slot && (p.skin_type != "Armor" || q.skin_token == p.skin_token); }));
+    }
+}
+
+namespace {
+
+namespace character = castlemist::character;
+
+struct ClosetFolder {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / ("cm_closet_dat_" + std::to_string(GetCurrentProcessId()));
+    ClosetFolder() { std::filesystem::create_directories(dir); }
+    ~ClosetFolder() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+size_t private_mb() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) ? pmc.PrivateUsage >> 20 : 0;
+}
+
+} // namespace
+
+// Saved, lost, read from the file and put on again: the same picture. Its small picture is drawn once. Two of
+// them side by side are the same too, turned and zoomed by one hand. CM_CHAR_EDITOR_SHOTS keeps the pictures.
+CM_TEST(char_closet_dat, a_saved_look_comes_back_as_it_was) {
+    using Camera = castlemist::ui::CharacterView::Camera;
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    SetWindowPos(app.wnd, nullptr, 0, 0, 1000, 760, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    const char* keep = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    const std::filesystem::path shots = keep && *keep ? std::filesystem::path(keep) : std::filesystem::temp_directory_path();
+    const auto pane = [&](ce::CharCreator& c, const std::string& name) {
+        pump_until([] { return false; }, 260);   // the glide
+        const std::filesystem::path path = shots / ("closet-" + name + (keep && *keep ? "" : std::to_string(GetCurrentProcessId())) + ".bmp");
+        RECT at{};
+        CHECK(c.save_frame(path.string(), at));
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> bmp((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        std::error_code ec;
+        if (!(keep && *keep)) std::filesystem::remove(path, ec);
+        return bmp;
+    };
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    c.place(RECT{0, 0, 490, 700});
+    std::string why, error;
+    const auto built = [&](bool started) {
+        CHECK_EQ(error, std::string());
+        CHECK(started);
+        CHECK(pump_until([&] { return !c.building(); }, 180000));
+        CHECK_EQ(why, std::string());
+    };
+    c.on_built = [&why](const std::string& e, const std::vector<std::string>& notes) {
+        why = e;
+        for (const std::string& n : notes) std::printf("  left out: %s\n", n.c_str());
+    };
+    CHECK(!c.editor().races().empty());   // reads it
+    const auto comp = c.editor().composite_file();
+    CHECK(comp != nullptr);
+    const auto stand = [&](ce::CharCreator& who) {
+        std::vector<std::string> names;
+        for (int i = 0; i < who.editor().clip_count(); ++i) names.push_back(who.editor().clip_name(i));
+        who.play_clip(pv::idle_clip(names));
+        who.pause_on_frame(12);
+    };
+
+    ClosetFolder folder;
+    character::ClosetStore store(folder.dir / "closet.json");
+    CHECK(store.load(error));
+    std::map<std::string, std::vector<uint8_t>> seen;
+    std::vector<std::string> ids;
+    for (const auto& [name, race, link] : {std::tuple{"dyed", "HumanFemale", dyed_template()}, std::tuple{"hidden", "CharrMale", hidden_template()},
+                                           std::tuple{"outfit", "SylvariMale", outfit_template()}}) {
+        const ce::WardrobeChange to = ce::with_wardrobe_link(c.editor(), link, race_named(c.editor(), race));
+        CHECK_EQ(to.error, std::string());
+        built(c.build(to.manifest, to.options, error, to.outfit));
+        stand(c);
+        const auto fresh = pane(c, std::string(name) + "-fresh");
+        const ce::ClosetChange same = ce::with_closet_look(*ce::closet_look_on_show(c.editor()), *comp);
+        built(c.build(same.manifest, same.options, error, same.outfit, same.extras));
+        stand(c);
+        CHECK_EQ(differ(fresh, pane(c, std::string(name) + "-fresh-again")), 0);
+        // What only this window has: another hair, a colour, an empty slot.
+        c.on_changed = [&](Slot, const std::string& e) { CHECK_EQ(e, std::string()); };
+        c.step(Slot::Hair, 1);
+        if (std::string(name) == "dyed") c.remove(Slot::Gloves);
+        CHECK(pump_until([&] { return !c.changing(); }, 60000));
+        CHECK(c.editor().set_piece_color(Slot::Hair, ce::Rgb{230, 60, 40}, error));
+        c.edited();
+        c.on_changed = {};
+        stand(c);
+        seen[name] = pane(c, std::string(name) + "-saved");
+        CHECK(drawn(seen[name]) > 10000);
+        std::optional<character::ClosetLook> look = ce::closet_look_on_show(c.editor());
+        CHECK(look.has_value());
+        look->name = name;
+        for (const auto& p : look->pieces) CHECK(p.skin != 0);
+        CHECK(store.add(*look, error));
+        ids.push_back(look->id);
+        std::printf("  %s is called \"%s\"\n", name, ce::closet_name_for(*look, {}).c_str());
+    }
+
+    // As if the program had been closed.
+    character::ClosetStore again(folder.dir / "closet.json");
+    CHECK(again.load(error));
+    CHECK_EQ(again.looks().size(), size_t{3});
+    for (const std::string& id : ids) {
+        const character::ClosetLook look = *again.find(id);
+        const ce::ClosetChange to = ce::with_closet_look(look, *comp);
+        CHECK_EQ(to.error, std::string());
+        CHECK(to.left_out.empty());
+        built(c.build(to.manifest, to.options, error, to.outfit, to.extras));
+        stand(c);
+        const auto worn = pane(c, look.name + "-worn");
+        // The hair was changed after the build, and the view's depth goes by the size of what was built: where two
+        // surfaces all but touch, a pixel can turn. Built from a look both times there is no difference at all.
+        const int off = differ(seen[look.name], worn);
+        const ce::ClosetChange twice = ce::with_closet_look(*ce::closet_look_on_show(c.editor()), *comp);
+        built(c.build(twice.manifest, twice.options, error, twice.outfit, twice.extras));
+        stand(c);
+        const int off_twice = differ(worn, pane(c, look.name + "-worn-twice"));
+        std::printf("  %s: %d pixels differ, %d the second time\n", look.name.c_str(), off, off_twice);
+        CHECK(off < 50);   // of 343000
+        CHECK_EQ(off_twice, 0);
+        for (const auto& d : ce::closet_differences(look, *ce::closet_look_on_show(c.editor()))) std::printf("  %s: %s | %s\n", d.what.c_str(), d.left.c_str(), d.right.c_str());
+        CHECK(ce::closet_differences(look, *ce::closet_look_on_show(c.editor())).empty());
+    }
+
+    // Only the clothes, on the sylvari who is there now: its body stays, what does not fit is said.
+    {
+        const auto before = *ce::closet_look_on_show(c.editor());
+        for (size_t i = 0; i < 2; ++i) {
+            const character::ClosetLook& look = *again.find(ids[i]);
+            const ce::ClosetChange to = ce::with_closet_clothes(c.editor(), look);
+            CHECK_EQ(to.error, std::string());
+            for (const std::string& s : to.left_out) std::printf("  %s\n", s.c_str());
+            built(c.build(to.manifest, to.options, error, to.outfit, to.extras));
+            stand(c);
+            CHECK(drawn(pane(c, look.name + "-on-sylvari")) > 10000);
+            const auto now = *ce::closet_look_on_show(c.editor());
+            CHECK_EQ(now.race_key(), std::string("SylvariMale"));
+            CHECK(now.face == before.face && now.hair == before.hair);
+            CHECK_EQ(now.outfit, 0u);
+            CHECK_EQ(now.pieces.size() + to.left_out.size(), look.pieces.size());
+            for (const auto& d : ce::closet_differences(look, now))
+                if (d.what != "Race" && to.left_out.empty()) ::castlemist::test::fail(__FILE__, __LINE__, look.name + ": " + d.what + ": " + d.left + " | " + d.right);
+        }
+    }
+
+    // The small pictures: drawn once, then read; made anew they are the same.
+    std::map<std::string, std::vector<uint8_t>> small;
+    const auto pictures = [&](int drawn_now) {
+        ce::ClosetPictures p(app.wnd, dat);
+        const DWORD start = GetTickCount();
+        for (const std::string& id : ids) p.get(*again.find(id), again.picture(id), comp);
+        CHECK(pump_until([&] { return !p.busy() && std::all_of(ids.begin(), ids.end(), [&](const std::string& id) { return p.get(*again.find(id), again.picture(id), comp); }); }, 180000));
+        std::printf("  3 small pictures, %d drawn: %lu ms\n", p.drawn(), GetTickCount() - start);
+        CHECK_EQ(p.drawn(), drawn_now);
+        for (const std::string& id : ids) {
+            const auto* one = p.get(*again.find(id), again.picture(id), comp);
+            CHECK_EQ(one->px.size(), size_t{ce::ClosetPictures::kWidth * ce::ClosetPictures::kHeight * 4});
+            int on = 0;
+            for (size_t i = 3; i < one->px.size(); i += 4) on += one->px[i] > 200;
+            CHECK(on > 5000);
+            if (small.count(id)) CHECK(small[id] == one->px);
+            small[id] = one->px;
+        }
+        pump_until([] { return false; }, 300);   // the files
+    };
+    pictures(3);
+    for (const std::string& id : ids) {
+        CHECK(std::filesystem::file_size(again.picture(id)) > 5000);
+        if (keep && *keep) std::filesystem::copy_file(again.picture(id), shots / ("closet-small-" + again.find(id)->name + ".png"), std::filesystem::copy_options::overwrite_existing);
+    }
+    pictures(0);
+    std::filesystem::remove(again.picture(ids[0]));
+    std::ofstream(again.picture(ids[1]), std::ios::binary | std::ios::trunc) << "no picture";
+    pictures(2);
+
+    // Side by side.
+    {
+        const size_t before = private_mb();
+        ce::SideBySide two(app.wnd, dat, c);
+        const character::ClosetLook& look = *again.find(ids[0]);
+        const DWORD start = GetTickCount();
+        CHECK(two.show(nullptr, look, *comp, error));
+        two.place(RECT{0, 0, 1000, 700}, 2);
+        CHECK(pump_until([&] { return !two.busy(); }, 180000));
+        std::printf("  the second one: %lu ms, %zu MB more\n", GetTickCount() - start, private_mb() - before);
+        CHECK_EQ(bv::view_count(), 2);
+        CHECK(two.left() == &c && two.right()->live());
+        // The same look left and right is the same picture, whatever is done to one of them. A pixel at an edge
+        // can turn: the two were built at different times.
+        CHECK(two.show(&look, look, *comp, error));
+        two.place(RECT{0, 0, 1000, 700}, 2);
+        CHECK(pump_until([&] { return !two.busy(); }, 180000));
+        CHECK_EQ(bv::view_count(), 3);
+        std::printf("  three views: %zu MB more\n", private_mb() - before);
+        CHECK(two.left() != &c);
+        for (const Camera camera : {Camera::Face, Camera::Preview}) {
+            two.left()->set_camera(camera);
+            CHECK(two.right()->camera() == camera);
+            CHECK(c.camera() == camera);
+            const std::string name = camera == Camera::Face ? "two-face" : "two-preview";
+            const auto left = pane(*two.left(), name + "-left"), right = pane(*two.right(), name + "-right");
+            CHECK(drawn(left) > 10000);
+            CHECK(differ(left, right) < 20);
+        }
+        two.right()->play_clip(-1);
+        two.follow();   // the clip and the moment of the one on show
+        CHECK(differ(pane(*two.left(), "two-left"), pane(*two.right(), "two-right")) < 20);
+        two.hide();
+    }
+    CHECK_EQ(bv::view_count(), 1);
+    c.place(RECT{0, 0, 490, 700});
+    CHECK(c.live());
+    CHECK(drawn(pane(c, "after")) > 10000);
+}
+
+namespace {
+
+/// The numbers of a file, for whether two are the same.
+std::string file_print(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    uint64_t h = 1469598103934665603ull, n = 0;
+    for (std::istreambuf_iterator<char> at(in), end; at != end; ++at, ++n) h = (h ^ static_cast<uint8_t>(*at)) * 1099511628211ull;
+    return std::to_string(n) + ":" + std::to_string(h);
+}
+
+} // namespace
+
+// Everything Character Creation can change, one after another, then all the way back and all the way on again, the
+// window's own way: at each step the same state, the same picture and the same file as it was there.
+CM_TEST(char_undo_dat, every_change_goes_back_and_comes_again) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    const char* keep = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    const bool kept = keep && *keep;
+    const std::filesystem::path shots = kept ? std::filesystem::path(keep) : std::filesystem::temp_directory_path();
+    const std::string pid = std::to_string(GetCurrentProcessId());
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    c.place(RECT{0, 0, 420, 560});
+    c.set_camera(castlemist::ui::CharacterView::Camera::Preview);
+    c.seed(21);
+    std::string error, failed;
+    const auto fails = [&](const std::string& why) {
+        if (!why.empty()) failed += (failed.empty() ? "" : "; ") + why;
+    };
+    c.on_built = [&](const std::string& e, const std::vector<std::string>&) { fails(e); };
+    c.on_changed = [&](Slot, const std::string& e) { fails(e); };
+    c.on_infused = [&](const std::string& e) { fails(e); };
+    std::string undone;
+    c.on_undone = [&](const std::string& what, bool again, const std::string& e) { undone = (again ? "+" : "-") + what, fails(e); };
+    ce::CharWardrobe wardrobe(dat);
+    const auto still = [&] { CHECK(pump_until([&] { return !c.building() && !c.changing(); }, 180000)); };
+
+    struct Seen {
+        std::string what;   // the step that led here
+        std::shared_ptr<const ce::Editor::State> state;
+        std::vector<uint8_t> picture;
+        std::string file;
+    };
+    const auto look_at = [&](const std::string& name) {
+        Seen s;
+        s.state = c.editor().state();
+        c.reset_view();
+        const std::filesystem::path bmp = shots / ("undo-" + name + (kept ? "" : pid) + ".bmp");
+        // The view glides there: until two pictures in a row are the same.
+        int off = 1;
+        for (int i = 0; i < 12 && off; ++i) {
+            pump_until([] { return false; }, 260);
+            RECT at{};
+            CHECK(c.save_frame(bmp.string(), at));
+            std::ifstream in(bmp, std::ios::binary);
+            std::vector<uint8_t> now((std::istreambuf_iterator<char>(in)), {});
+            off = s.picture.empty() ? 1 : differ(s.picture, now);
+            s.picture = std::move(now);
+            if (off && i > 1) std::printf("    %s: picture %d still moves, %d pixels\n", name.c_str(), i, off);
+        }
+        std::error_code ec;
+        if (!kept) std::filesystem::remove(bmp, ec);
+        CHECK(drawn(s.picture) > 5000);
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions look;
+        c.editor().composed(m, look);
+        look.animations = false;
+        const std::filesystem::path glb = std::filesystem::temp_directory_path() / ("cm_undo_" + pid + ".glb");
+        const auto report = castlemist::ripper::assemble_character(m, dat.file_info.file_path, glb.string(), look);
+        CHECK_EQ(report.error, std::string());
+        s.file = file_print(glb);
+        std::filesystem::remove(glb, ec);
+        return s;
+    };
+
+    std::vector<Seen> seen;
+    const auto step = [&](const std::string& what, const std::function<void()>& change) {
+        change();
+        still();
+        if (!failed.empty()) ::castlemist::test::fail(__FILE__, __LINE__, what + ": " + failed);
+        const std::string said = c.undo_what();
+        if (what.back() == '*' ? said.rfind(what.substr(0, what.size() - 1), 0) != 0 : said != what)
+            ::castlemist::test::fail(__FILE__, __LINE__, what + ": it says \"" + said + "\"");
+        CHECK_FALSE(c.can_redo());
+        seen.push_back(look_at(std::to_string(seen.size())));
+        seen.back().what = said;
+        const Seen &before = seen[seen.size() - 2], &now = seen.back();
+        CHECK_FALSE(ce::Editor::same(*before.state, *now.state));
+        std::printf("  %2zu %s: %d pixels differ%s\n", seen.size() - 1, said.c_str(), differ(before.picture, now.picture), before.file == now.file ? ", the same file" : "");
+        std::fflush(stdout);
+    };
+    const auto ask = [](SourceKind kind, uint32_t id) {
+        ce::SlotRequest rq;
+        rq.kind = kind;
+        rq.text = std::to_string(id);
+        return rq;
+    };
+
+    CHECK_FALSE(c.can_undo());
+    CHECK(c.build(race_named(c.editor(), "HumanFemale"), error));
+    CHECK_FALSE(c.can_undo());
+    still();
+    CHECK_FALSE(c.can_undo());   // the first one is where it starts
+    CHECK_EQ(c.undo_tip(), std::string("Nothing to undo"));
+    wardrobe.load(c.editor());
+    CHECK(pump_until([&] { return wardrobe.state() == ce::CharWardrobe::State::Ready || wardrobe.state() == ce::CharWardrobe::State::NoNames; }, 120000));
+    seen.push_back(look_at("0"));
+
+    step("Chest armor", [&] { c.wear(Slot::Chest, ask(SourceKind::Skin, 131)); });
+    CHECK_EQ(c.undo_tip(), std::string("Undo: Chest armor (Ctrl+Z)"));
+    step("Leg armor", [&] { c.wear(Slot::Legs, ask(SourceKind::Skin, 132)); });
+    step("Gloves", [&] { c.wear(Slot::Gloves, ask(SourceKind::Skin, 246)); });
+    step("Boots", [&] { c.wear(Slot::Boots, ask(SourceKind::Skin, 140)); });
+    step("Boots", [&] { c.step(Slot::Boots, 1); });
+    step("Hair", [&] { c.step(Slot::Hair, 1); });
+    step("Face", [&] { c.step(Slot::Face, 1); });
+    step("Back item", [&] { c.wear(Slot::Back, ask(SourceKind::Skin, 10084)); });
+    ce::SlotRequest fang = ask(SourceKind::ModelFile, kFangModel);
+    step("Main hand", [&] { c.wear(Slot::MainHand, fang); });
+    fang.wield = static_cast<int>(castlemist::render::character::Wield::Stowed);
+    step("Main hand", [&] { c.wear(Slot::MainHand, fang); });
+    // One set of dyes, on all of it.
+    const castlemist::cmap::Palette* palette = castlemist::ripper::dye_palette();
+    CHECK(palette != nullptr);
+    const std::vector<ce::DyeColour> book = ce::dye_book(*palette);
+    ce::DyeSet set{};
+    for (size_t i = 0; i < 4; ++i) set[i] = book[(i * 2 + 1) * book.size() / 8].id;
+    step("Dyes", [&] { c.dye(ce::set_picks(*palette, ce::dyeable(c.editor()), set)); });
+    // A slider is held, pulled and let go.
+    const castlemist::face::SliderSet* sliders = c.editor().face_sliders();
+    CHECK(sliders && !sliders->sliders.empty());
+    const auto works = std::find_if(sliders->sliders.begin(), sliders->sliders.end(), [&](const auto& s) { return c.editor().face_slider_works(s); });
+    CHECK(works != sliders->sliders.end());
+    const std::string slider = works->name;
+    const auto pull = [&](int to, bool held) { c.edit([&](ce::Editor& ed) { ed.set_face_slider(slider, static_cast<float>(to) / 100.0f); }, held); };
+    step(works->group + ": " + works->label, [&] {
+        for (int v = 50; v <= 100; v += 5) pull(v, true);
+        pull(100, false);
+    });
+    const size_t steps_before = seen.size();
+    pull(20, true);   // and back to where it was: no step
+    pull(100, true);
+    pull(100, false);
+    CHECK_EQ(c.undo_what(), seen.back().what);
+    CHECK(ce::Editor::same(*c.editor().state(), *seen.back().state, true));
+    step("Skin tone", [&] { c.edit([](ce::Editor& ed) { ed.set_skin_tone(ce::Rgb{120, 80, 60}); }); });
+    step("Color of the hair", [&] { c.edit([&](ce::Editor& ed) { CHECK(ed.set_piece_color(Slot::Hair, ce::Rgb{230, 60, 40}, error)); }); });
+    step("Hide the gloves", [&] { c.edit([](ce::Editor& ed) { ed.show_piece(Slot::Gloves, false); }); });
+    step("Meshes", [&] { c.edit([](ce::Editor& ed) { for (int i = 0; i < ed.draw_count() / 2; ++i) ed.hide_draw(i, true); }); });
+    c.edit([](ce::Editor& ed) { ed.flip(); });   // only another way to look at it
+    c.edit([](ce::Editor& ed) { ed.flip(); });
+    CHECK_EQ(c.undo_what(), std::string("Meshes"));
+    step("Infusion", [&] { c.infuse(79639); });
+    step("Outfit", [&] { c.wear(Slot::Outfit, ask(SourceKind::Outfit, 9)); });
+    if (c.editor().outfit_has_helm()) step("Hide the outfit's headgear", [&] { c.edit([](ce::Editor& ed) { ed.show_outfit_helm(false); }); });
+    step("Dyes", [&] { c.dye(ce::set_picks(*palette, ce::dyeable(c.editor()), {set[2], set[3], set[0], set[1]})); });
+    step("Hide the outfit", [&] { c.edit([](ce::Editor& ed) { ed.show_piece(Slot::Outfit, false); }); });
+    step("Outfit", [&] { c.remove(Slot::Outfit); });
+    step("Random look", [&] { c.randomize(ce::RandomPick::Look, wardrobe.rows()); });
+    step("Random armor", [&] { c.randomize(ce::RandomPick::Armor, wardrobe.rows()); });
+    step("Random weapons", [&] { c.randomize(ce::RandomPick::Weapons, wardrobe.rows()); });
+    step("Random dyes", [&] { c.randomize(ce::RandomPick::Dyes, wardrobe.rows()); });
+    step("Boots", [&] { c.remove(Slot::Boots); });
+    step("Infusion", [&] { c.infuse(0); });
+    // Whole characters: a wardrobe link, a look of the closet, an NPC, another race, the same one anew.
+    const auto dressed = std::make_shared<std::string>("link");
+    step("Wardrobe link", [&] {
+        const auto to = ce::with_wardrobe_link(c.editor(), hidden_template(), c.editor().race());
+        CHECK(c.build(to.manifest, to.options, error, to.outfit, nullptr, "Wardrobe link"));
+    });
+    c.keep(dressed);
+    step("Look from the closet", [&] {
+        auto look = *ce::closet_look_on_show(c.editor());
+        const auto& styles = c.editor().composite_file()->race(look.race_key())->hair_styles;
+        look.hair.index = look.hair.index == 2 ? 3 : 2;
+        look.hair.token = styles[static_cast<size_t>(look.hair.index)];
+        const auto to = ce::with_closet_look(look, *c.editor().composite_file());
+        CHECK(c.build(to.manifest, to.options, error, to.outfit, to.extras, "Look from the closet"));
+    });
+    step("Look of Rytlock", [&] {
+        const auto& all = known_npcs();
+        const auto k = std::find_if(all.begin(), all.end(), [](const KnownNpc& n) { return n.id == 1694; });
+        const auto to = ce::with_npc_look(c.editor(), record_of(*k), true, -1);
+        CHECK_EQ(to.error, std::string());
+        CHECK(c.build(to.manifest, to.options, error, to.outfit, nullptr, "Look of Rytlock"));
+    });
+    step("Chest armor", [&] { c.remove(Slot::Chest); });
+    step("Change to Sylvari Female", [&] { CHECK(c.build(race_named(c.editor(), "SylvariFemale"), error)); });
+    step("Shoulder armor", [&] { c.wear(Slot::Shoulders, ask(SourceKind::Skin, 320)); });
+    step("Rebuild", [&] { CHECK(c.build(c.editor().race(), error)); });
+    std::printf("  %zu steps, %zu of them before the slider\n", seen.size() - 1, steps_before - 1);
+
+    // Armor hides the body in the file, and all of the body is still in it.
+    {
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions look;
+        const auto body = [&](std::string& covered) {
+            c.editor().composed(m, look);
+            ModelPreview model;
+            CHECK(castlemist::ripper::assemble_character_model(m, dat.file_info.file_path, model, look).ok);
+            size_t triangles = 0;
+            covered.clear();
+            for (const auto& mesh : model.meshes)
+                if (mesh.partNote && mesh.partNote->part.rfind("body", 0) == 0) triangles += mesh.indices.size() / 3, covered += mesh.partNote->part + ": " + mesh.partNote->coveredBy + ". ";
+            return triangles;
+        };
+        std::string bare, under, again;
+        const size_t whole = body(bare);
+        c.wear(Slot::Chest, ask(SourceKind::Skin, 131));
+        still();
+        const size_t armored = body(under);
+        c.undo();
+        still();
+        const size_t back = body(again);
+        std::printf("  the body has %zu triangles, %zu under a coat, %zu after undo\n    %s\n    %s\n", whole, armored, back, bare.c_str(), under.c_str());
+        CHECK(whole > 0 && whole == armored && back == whole);
+        CHECK(under.find("Coat") != std::string::npos && bare.find("Coat") == std::string::npos);
+        CHECK_EQ(again, bare);
+        CHECK(c.can_redo());
+    }
+
+    int wrong = 0;   // all of them are told before it fails
+    // Drawing the same twice can leave one pixel another way, now here and now there: where two faces meet.
+    constexpr int kSamePicture = 2;
+    const auto check = [&](size_t at, const char* way, double ms) {
+        const Seen now = look_at(std::string(way) + std::to_string(at));
+        const int pixels = differ(seen[at].picture, now.picture);
+        const bool state = ce::Editor::same(*seen[at].state, *now.state, true), file = seen[at].file == now.file;
+        std::printf("  %s to %zu (%s): %.0f ms, %d pixels differ%s%s\n", way, at, undone.c_str(), ms, pixels, state ? "" : ", ANOTHER STATE", file ? "" : ", ANOTHER FILE");
+        std::fflush(stdout);
+        CHECK(failed.empty());
+        wrong += !state || !file || pixels > kSamePicture;
+    };
+    const auto timed = [&](const std::function<void()>& go) {
+        const auto from = std::chrono::steady_clock::now();
+        go();
+        still();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+    };
+    for (size_t i = seen.size() - 1; i-- > 0;) {
+        CHECK_EQ(c.undo_what(), seen[i + 1].what);
+        const double ms = timed([&] { c.undo(); });
+        CHECK_EQ(undone, "-" + seen[i + 1].what);
+        check(i, "back", ms);
+        if (seen[i].what == "Wardrobe link") CHECK(c.kept() == dressed);
+    }
+    CHECK_FALSE(c.can_undo());
+    CHECK(c.kept() == nullptr);
+    c.undo();   // nothing left
+    CHECK_FALSE(c.changing());
+    for (size_t i = 1; i < seen.size(); ++i) {
+        CHECK_EQ(c.redo_what(), seen[i].what);
+        const double ms = timed([&] { c.redo(); });
+        CHECK_EQ(undone, "+" + seen[i].what);
+        check(i, "on", ms);
+    }
+
+    // A key pressed in the pane, which has the keyboard after a click into it, goes to the window.
+    WPARAM key = 0;
+    c.on_key = [&](WPARAM vk) { return key = vk, true; };
+    for (const ce::PaneMode mode : {ce::PaneMode::Game11, ce::PaneMode::Full}) {
+        c.set_mode(mode);
+        CHECK(pump_until([&] { return !c.busy(); }, 180000));
+        key = 0;
+        const POINT middle{210, 280};
+        const HWND pane = ChildWindowFromPointEx(app.wnd, middle, CWP_SKIPINVISIBLE);
+        CHECK(pane && pane != app.wnd);
+        SendMessageW(pane, WM_KEYDOWN, 'Z', 0);
+        CHECK_EQ(key, WPARAM{'Z'});
+    }
+    c.set_mode(ce::PaneMode::Game11);
+
+    // Pressed many times at once, over other races too: it ends where it says.
+    const size_t last = seen.size() - 1;
+    double ms = timed([&] {
+        for (size_t i = 0; i < last - 3; ++i) c.undo();
+        CHECK_EQ(c.undo_what(), seen[3].what);
+    });
+    check(3, "all-at-once", ms);
+    ms = timed([&] {
+        for (int i = 0; i < 9; ++i) c.redo();
+        c.undo();
+    });
+    check(11, "eight-on", ms);
+
+    // Pressed while something still loads: that stops, and the character stays as it is.
+    std::optional<std::optional<Slot>> stopped;
+    c.on_stopped = [&](std::optional<Slot> at) { stopped = at; };
+    c.wear(Slot::Chest, ask(SourceKind::Skin, 9));
+    CHECK_EQ(c.undo_tip(), std::string("Stop what is still loading (Ctrl+Z)"));
+    CHECK_FALSE(c.can_redo());
+    c.undo();
+    CHECK(stopped && *stopped == Slot::Chest);
+    CHECK_FALSE(c.changing());
+    pump_until([] { return false; }, 1500);
+    CHECK(c.can_redo());
+    check(11, "stopped", 0);
+    // Something else while an undo loads: the undo is done first, then the other goes on top.
+    c.undo();
+    c.wear(Slot::Boots, ask(SourceKind::Skin, 30));
+    still();
+    CHECK_EQ(c.undo_what(), std::string("Boots"));
+    CHECK_FALSE(c.can_redo());
+    c.undo();
+    still();
+    check(10, "under-the-boots", 0);
+    // An undo to another race, and a new character while it is on its way.
+    CHECK(c.build(race_named(c.editor(), "AsuraMale"), error));
+    still();
+    c.undo();
+    CHECK(c.building());
+    CHECK(c.build(race_named(c.editor(), "NornMale"), error));
+    still();
+    CHECK_EQ(c.editor().race(), race_named(c.editor(), "NornMale"));
+    CHECK(c.undo_what().rfind("Change to Norn Male", 0) == 0);
+    c.undo();
+    still();
+    CHECK(failed.empty());
+    CHECK(c.live());
+
+    CHECK_EQ(wrong, 0);
+
+}
+
+// What a step of undo keeps in memory: numbers and names, no models and no pictures.
+CM_TEST(char_undo_dat, a_step_is_small) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface s;
+    s.start();
+    ContentMap cmap(dat);
+    ce::Editor ed(dat);
+    std::string err;
+    CHECK(ed.set_race(race_named(ed, "HumanFemale"), err));
+    const auto put = [&](Slot slot, SourceKind kind, uint32_t id) {
+        ce::SlotRequest rq;
+        rq.kind = kind;
+        rq.text = std::to_string(id);
+        if (!ed.apply(slot, rq, err)) ::castlemist::test::fail(__FILE__, __LINE__, std::to_string(id) + ": " + err);
+    };
+    for (const auto& [slot, skin] : {std::pair{Slot::Chest, 131u}, {Slot::Legs, 132u}, {Slot::Shoulders, 138u}, {Slot::Boots, 140u}, {Slot::Head, 152u}, {Slot::Gloves, 246u}, {Slot::Back, 10084u}})
+        put(slot, SourceKind::Skin, skin);
+    put(Slot::MainHand, SourceKind::ModelFile, kFangModel);
+    put(Slot::Outfit, SourceKind::Outfit, 9);
+    for (const auto& one : ed.face_sliders()->sliders) ed.set_face_slider(one.name, 0.7f);
+    // The memory of the whole program, so many steps: HeapSummary can go round for ever while the
+    // driver's threads use the heap.
+    constexpr size_t kMany = 30000;
+    std::vector<std::shared_ptr<const ce::Editor::State>> many;
+    many.reserve(kMany);
+    const size_t before = private_mb();
+    for (size_t i = 0; i < kMany; ++i) many.push_back(ed.state());
+    const size_t after = private_mb();
+    const size_t bytes = after > before ? ((after - before) << 20) / kMany : 0;
+    std::printf("  a step: about %zu bytes, 50 of them %zu KB\n", bytes, bytes * 50 / 1024);
+    CHECK(bytes > 1000 && bytes < 50000);
+}
+
+// Pictures for a person (CM_CHAR_EDITOR_SHOTS): a human and a norn on a slope, from the side, standing and
+// walking, in Full and in Game 1:1, and a head that looks at the camera with its eyes and without them.
+CM_TEST(char_editor_dat, characters_on_a_slope) {
+    namespace r = castlemist::render;
+    using castlemist::extract::SlopedGround;
+    const char* keep = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    if (!keep || !*keep) SKIP_OPT_IN("a picture maker: set CM_CHAR_EDITOR_SHOTS=<folder>");
+    Gw2Dat& dat = dat_or_skip();
+    if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    ContentMap cmap(dat);
+    const auto path = [&](const std::string& name) { return (std::filesystem::path(keep) / (name + ".bmp")).string(); };
+    const std::pair<const char*, SlopedGround> grounds[] = {{"off", {}}, {"00", {true, 0, 0, 0}}, {"20", {true, 20, 0, 0}}, {"40", {true, 40, 0, 0}},
+                                                            {"20-down", {true, 20, 180, 0}}, {"step", {true, 0, 0, 10}}};
+    // From the model's left side: uphill, ahead, is to one side of the picture.
+    const auto side = [](float distance) {
+        r::reset_view();
+        r::orbit(0, 1.5707963f);
+        r::orbit(1.5707963f, 0);
+        r::Camera c = r::camera();
+        c.distance = distance;
+        r::set_camera(c);
+    };
+    HWND wnd = CreateWindowExA(0, "STATIC", "slope", WS_POPUP, 0, 0, 700, 800, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    CHECK(r::initialize(wnd));
+    r::on_resize(700, 800);
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_time_pin(1.0f);
+    for (const char* race : {"Human", "Norn"}) {
+        const auto manifest = dressed_as(race, race, "Male", {}, "Heavy", 0);
+        castlemist::ripper::AssemblyOptions opt;
+        opt.animations = true;
+        opt.clip_prefixes = {"ugmidle", "ugmwalk"};
+        ModelPreview m;
+        const auto report = castlemist::ripper::assemble_character_model(manifest, dat.file_info.file_path, m, opt);
+        if (!report.ok) ::castlemist::test::fail(__FILE__, __LINE__, report.error);
+        castlemist::ripper::glow_into_diffuse(m);
+        castlemist::ui::fit_model_bounds(m);
+        CHECK(m.rigProps.foot_ik);
+        r::set_model(m);
+        CHECK(r::can_stand_on_ground());
+        r::set_show_grid(true);
+        r::home_view(700.0f / 800.0f);
+        const float away = r::camera().distance * 0.8f;
+        int stand = -1, walk = -1;
+        for (int i = 0; i < r::animation_count(); ++i) {
+            const std::string n = r::animation_name(i);
+            std::printf("  clip %d %s\n", i, n.c_str());
+            if (stand < 0 && castlemist::ripper::clean_clip_name(n) == "ugmidle") stand = i;
+            if (walk < 0 && castlemist::ripper::clean_clip_name(n) == "ugmwalk_f") walk = i;
+        }
+        CHECK(stand >= 0 && walk >= 0);
+        const auto shots = [&](const std::string& stem, int clip, float part) {
+            r::set_animation(clip);
+            r::set_anim_time(r::animation_duration(clip) * part);
+            for (const auto& [name, ground] : grounds) {
+                r::set_ground(ground);
+                side(away);
+                r::render();
+                r::save_screenshot(path(std::string(race) + "-" + stem + "-" + name).c_str());
+            }
+            r::set_ground({});
+        };
+        shots("stand", stand, 0);
+        for (int i = 0; i < 4; ++i) shots("walk" + std::to_string(i), walk, float(i) / 4);
+
+        // The head, big, from a little to its left and above.
+        r::set_show_grid(false);
+        r::set_animation(stand);
+        for (const auto& [name, eyes, on] : {std::tuple{"off", true, false}, {"no-eyes", false, true}, {"eyes", true, true}}) {
+            ModelPreview copy = m;
+            if (!eyes)
+                for (ModelJoint& j : copy.joints)
+                    if (j.name.find("Eye") != std::string::npos && j.name.find("IK") == std::string::npos) j.name += "x";
+            r::set_model(copy);
+            r::set_show_grid(false);
+            r::set_animation(stand);
+            r::set_anim_time(0);
+            r::home_view(1);
+            const float near_by = r::camera().distance;
+            for (const float yaw : {0.0f, 0.5f, -0.9f}) {
+                r::reset_view();
+                r::orbit(0, 1.5707963f);
+                r::orbit(yaw, 0);
+                r::Camera c = r::camera();
+                c.distance = near_by;
+                r::set_camera(c);
+                r::set_look_at_camera(on, true);
+                r::render();
+                std::string error;
+                const auto shot = r::PhotoShot::begin(3000, 3000, false, 1, error);
+                CHECK(shot != nullptr);
+                while (!shot->done()) CHECK(shot->step());
+                const r::PhotoPixels px = r::resolve_photo(shot->take());
+                std::ofstream f((std::filesystem::path(keep) / (std::string(race) + "-look-" + name + "-" + std::to_string(int(yaw * 10)) + ".ppm")).string(), std::ios::binary);
+                f << "P6\n3000 3000\n255\n";
+                for (size_t i = 0; i + 3 < px.rgba.size(); i += 4) f.write(reinterpret_cast<const char*>(&px.rgba[i]), 3);
+            }
+            r::set_look_at_camera(false, true);
+        }
+    }
+    r::set_time_pin(-1.0f);
+    r::shutdown();
+    DestroyWindow(wnd);
+
+    Surface surface;
+    surface.start();
+    ce::Editor ed(dat);
+    for (const char* race : {"Human", "Norn"}) {
+        std::string err;
+        std::vector<std::string> notes;
+        if (!ed.load_manifest(dressed_as(race, race, "Male", {}, "Heavy", 0), {}, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+        CHECK(bv::can_stand_on_ground());
+        bv::reset_view();
+        bv::orbit(1.5707963f, 0);
+        int stand = -1, walk = -1;
+        for (int i = 0; i < ed.clip_count(); ++i) {
+            const std::string n = ed.clip_name(i);
+            if (stand < 0 && castlemist::ripper::clean_clip_name(n) == "ugmidle") stand = i;
+            if (walk < 0 && castlemist::ripper::clean_clip_name(n) == "ugmwalk_f") walk = i;
+        }
+        std::printf("  %s: %d clips in Game 1:1\n", race, ed.clip_count());
+        CHECK(stand >= 0 && walk >= 0);
+        for (const auto& [stem, clip] : {std::pair{"stand", stand}, {"walk", walk}}) {
+            ed.set_clip(clip);
+            ed.seek(0.2f);
+            std::vector<uint8_t> plain;
+            for (const auto& [name, ground] : grounds) {
+                bv::set_ground(ground);
+                const auto shown = frame((std::string(race) + "-game-" + stem + "-" + name).c_str());
+                if (plain.empty()) plain = shown;
+                const int n = differ(plain, shown);
+                CHECK(ground.slope > 0 || ground.step > 0 ? n > 500 : n == 0);
+            }
+            bv::set_ground({});
+        }
+    }
+}
+
+// Chosen bodies in chosen gear, for before and after pictures: each in the Ripper's picture and on Game 1:1, front and
+// back from the same place, with its manifest and its .glb beside them. CM_CHAR_EDITOR_LOOKS=<list.json>:
+// [{"name", "race", "gender", "weight", "armor": {slot: skin}, "back": skin, "weapons": {slot: skin},
+//   "shift": [brightness, contrast, hue, saturation, lightness] on every dye channel,
+//   "look": {"skin", "hair", "face", "pattern", "physique"}, "glb": bool, "turns": [radians]}]
+CM_TEST(char_editor_dat, chosen_looks_in_both_views) {
+    const char* keep_shots = std::getenv("CM_CHAR_EDITOR_SHOTS");
+    const char* list = std::getenv("CM_CHAR_EDITOR_LOOKS");
+    if (!keep_shots || !*keep_shots || !list || !*list) SKIP_OPT_IN("a picture maker: set CM_CHAR_EDITOR_SHOTS and CM_CHAR_EDITOR_LOOKS");
+    Gw2Dat& dat = dat_or_skip();
+    if (!have_device()) SKIP_NO_DEVICE("no hardware D3D11 device");
+    ContentMap cmap(dat);
+    namespace ch = castlemist::character;
+    namespace rp = castlemist::ripper;
+    std::ifstream f(list);
+    const nlohmann::json looks = nlohmann::json::parse(f);
+    constexpr int kSide = 1200;
+    Surface surface;
+    surface.start();
+    bv::on_resize(kSide, kSide);
+    ce::Editor ed(dat);
+    RipperApp app(dat);
+    CHECK(app.wnd != nullptr);
+    SetWindowPos(app.wnd, nullptr, -9000, -9000, kSide, kSide, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER);
+    CHECK(shell::KeysTool::prepare(nullptr));
+    shell::RipperTool tool(app.wnd);   // for its picture
+    CHECK(tool.surface() != nullptr);
+    castlemist::ui::ModelSurface& s = *tool.surface();
+    s.place(RECT{0, 0, kSide, kSide});
+    s.set_grid(false);
+    const std::filesystem::path folder = keep_shots;
+    for (const nlohmann::json& j : looks) {
+        const std::string name = j.at("name");
+        std::vector<std::pair<std::string, uint32_t>> worn;
+        std::vector<std::pair<const char*, uint32_t>> armor;
+        const nlohmann::json armor_of = j.value("armor", nlohmann::json::object()), weapons_of = j.value("weapons", nlohmann::json::object());
+        for (const auto& [slot, skin] : armor_of.items()) worn.emplace_back(slot, skin.get<uint32_t>());
+        for (const auto& [slot, skin] : worn) armor.emplace_back(slot.c_str(), skin);
+        const std::string race = j.at("race"), gender = j.at("gender"), weight = j.value("weight", "Heavy");
+        ch::CharacterManifest m = dressed_as(name.c_str(), race.c_str(), gender.c_str(), armor, weight.c_str(), j.value("back", 0u));
+        if (const auto it = j.find("shift"); it != j.end())
+            for (ch::ManifestPiece& p : m.pieces)
+                for (int c = 0; c < 4 && p.skin_type == "Armor"; ++c) {
+                    ch::ManifestDye d;
+                    d.slot = c;
+                    d.shift = ch::DyeShift{it->at(0), it->at(1), it->at(2), it->at(3), it->at(4)};
+                    p.dyes.push_back(d);
+                }
+        for (const auto& [slot, skin] : weapons_of.items()) {
+            ch::ManifestPiece p;
+            p.slot = slot;
+            p.skin_id = skin.get<uint32_t>();
+            p.skin_type = "Weapon";
+            p.file_ids = castlemist::cmap::resolve_all(castlemist::cmap::CONTENT_TYPE_SKIN, p.skin_id);
+            p.status = ch::PieceStatus::Ok;
+            m.pieces.push_back(p);
+        }
+        rp::AssemblyOptions opt;
+        rp::apply_first_colours(opt, race, gender);
+        if (const auto it = j.find("look"); it != j.end()) {
+            ch::CharacterLook look;
+            look.skin_color = it->value("skin", 0u);
+            look.hair_color = it->value("hair", 0u);
+            look.face = it->value("face", 0);
+            look.pattern = it->value("pattern", -1);
+            look.physique = it->value("physique", -1);
+            rp::apply_look(opt, look, race, gender);
+        }
+        std::ofstream(folder / (name + ".json")) << ch::manifest_to_json(m).dump(1);
+        const std::vector<float> turns = j.value("turns", std::vector<float>{0.0f, 3.14159f});
+        rp::AssemblyOptions shown = opt;
+        shown.hide_covered_body = shown.keep_covered_body = shown.game_materials = true;
+        auto model = std::make_shared<ModelPreview>();
+        const rp::AssemblyReport rep = rp::assemble_character_model(m, dat.file_info.file_path, *model, shown);
+        CHECK(rep.ok);
+        std::printf("  ---- %s\n", name.c_str());
+        for (const rp::AssemblyPart& p : rep.parts) std::printf("  %-20s %-8s %s\n", p.name.c_str(), p.status.c_str(), p.reason.c_str());
+        castlemist::ui::fit_model_bounds(*model);
+        s.set_model(model);
+        for (size_t t = 0; t < turns.size(); ++t) {
+            s.turn(turns[t], 0);
+            preview_frame(s, (name + "-ripper-" + std::to_string(t)).c_str());
+            s.turn(-turns[t], 0);
+        }
+        s.set_mode(castlemist::ui::ModelSurface::Mode::Shader);
+        preview_frame(s, (name + "-shader-0").c_str());
+        s.set_mode(castlemist::ui::ModelSurface::Mode::Full);
+        std::string err;
+        std::vector<std::string> notes;
+        if (!ed.load_manifest(m, opt, notes, err)) ::castlemist::test::fail(__FILE__, __LINE__, "load_manifest: " + err);
+        for (const std::string& n : notes) std::printf("  %s left out: %s\n", name.c_str(), n.c_str());
+        ed.set_clip(-1);
+        for (size_t t = 0; t < turns.size(); ++t) {
+            bv::orbit(-turns[t], 0.0f);
+            CHECK(bv::save_screenshot((folder / (name + "-game-" + std::to_string(t) + ".bmp")).string().c_str()));
+            bv::orbit(turns[t], 0.0f);
+        }
+        if (j.value("glb", false)) {
+            rp::AssemblyOptions file = opt;
+            const rp::AssemblyReport out = rp::assemble_character(m, dat.file_info.file_path, (folder / (name + ".glb")).string(), file);
+            CHECK(out.ok);
+        }
+    }
+}
+
+namespace {
+
+/// The meshes, joints, clips and pictures of a .glb, without the text before them: that has the names of the pieces.
+std::string glb_print(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    const std::string all((std::istreambuf_iterator<char>(in)), {});
+    uint32_t text = 0;
+    if (all.size() > 20) std::memcpy(&text, all.data() + 12, 4);
+    if (all.size() < 28 || 28 + size_t{text} > all.size()) return "not a .glb";
+    const std::string data = all.substr(28 + text);
+    return std::to_string(data.size()) + ":" + std::to_string(std::hash<std::string>{}(data));
+}
+
+/// Every file under @p dir by its place there, with what is in it. "parts/Test Character/01_Coat_Warden_Coat.glb" is
+/// "parts/Coat.glb": the number, the character and the piece have other names in another window.
+std::map<std::string, std::string> files_in(const std::filesystem::path& dir) {
+    static const std::regex numbered(R"(^\d\d_([A-Za-z0-9]+)_.*?((_particles|_fxstats)?\.\w+)$)");
+    std::map<std::string, std::string> out;
+    for (const auto& f : std::filesystem::recursive_directory_iterator(dir)) {
+        if (!f.is_regular_file()) continue;
+        const std::string top = f.path().lexically_relative(dir).begin()->string();
+        const std::string file = std::regex_replace(castlemist::ui::wide_to_utf8(f.path().filename().wstring()), numbered, "$1$2");
+        const std::string name = top == castlemist::ui::wide_to_utf8(f.path().filename().wstring()) ? file : top + "/" + file;
+        CHECK(!out.count(name));
+        out[name] = f.path().extension() == ".glb" ? glb_print(f.path()) : file_print(f.path());
+    }
+    return out;
+}
+
+/// Runs an export of @p e and waits for it; @p said: its status line.
+void exported(castlemist::ui::CharacterExporter& e, const std::string& said, const std::function<void()>& go) {
+    go();
+    CHECK(e.busy());
+    CHECK(pump_until([&] { return !e.busy(); }, 300000));
+    std::printf("    %s\n", said.c_str());
+}
+
+/// The whole character as one file and in parts, its pieces and its manifest, each in a folder of its own in @p dir.
+std::map<std::string, std::string> all_exports(castlemist::ui::CharacterExporter& e, const std::string& said, const std::filesystem::path& dir) {
+    for (const char* sub : {"parts", "pieces"}) std::filesystem::create_directories(dir / sub);
+    CHECK_EQ(e.blocker(), std::string());
+    e.set_combine(true);
+    exported(e, said, [&] { e.export_character((dir / "whole.glb").wstring()); });
+    e.set_combine(false);
+    exported(e, said, [&] { e.export_character((dir / "parts").wstring()); });
+    exported(e, said, [&] { e.export_pieces((dir / "pieces").wstring()); });
+    e.save_manifest((dir / "manifest.json").wstring());
+    std::printf("    %s\n", said.c_str());
+    return files_in(dir);
+}
+
+struct ExportFolder {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / ("cm_char_export_" + std::to_string(GetCurrentProcessId()));
+    ExportFolder() { std::filesystem::create_directories(dir); }
+    ~ExportFolder() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+// The made-up account's character: its files from the Character Ripper, and those from Character Creation after "Show in
+// Game 1:1" brought it there. Then what only the window shows, a hidden piece and a dye.
+CM_TEST(char_export_dat, the_ripper_and_character_creation_write_the_same_files) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    CHECK(shell::KeysTool::prepare(nullptr));
+    {
+        shell::KeysTool keys(app.wnd);
+        keys.set_name("Fixture");
+        keys.set_field_text(L"NOT-A-REAL-KEY-0005");
+        keys.save();
+    }
+    shell::use_ripper_fixture(CM_TEST_DATA_DIR "/character");
+    ExportFolder folder;
+    std::map<std::string, std::string> ripper;
+    castlemist::character::CharacterManifest manifest;
+    castlemist::ripper::AssemblyOptions look;
+    castlemist::character::WornOutfit outfit;
+    {
+        shell::RipperTool t(app.wnd);
+        t.start(nullptr);
+        t.select_key(0);
+        t.fetch_characters();
+        CHECK(pump_until([&] { return !t.busy(); }, 20000));
+        const auto it = std::find(t.characters().begin(), t.characters().end(), std::string("Test Character"));
+        CHECK(it != t.characters().end());
+        t.select_character(static_cast<int>(it - t.characters().begin()));
+        CHECK(pump_until([&] { return !t.preview_busy() && !t.busy(); }, 180000));
+        ripper = all_exports(t.exporter(), t.status(), folder.dir / "ripper");
+        t.on_open_game11 = [&](const auto& m, const auto& o, const auto& worn) { manifest = m, look = o, outfit = worn; };
+        t.open_game11();
+    }
+    CHECK(!manifest.pieces.empty());
+
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    c.place(RECT{0, 0, 420, 560});
+    castlemist::ui::CharacterExporter& e = c.exporter();
+    CHECK_FALSE(e.blocker().empty());   // nobody yet
+    std::string said, error;
+    c.on_export_said = [&](const std::string& s) { said = s; };
+    const auto still = [&] { CHECK(pump_until([&] { return !c.building() && !c.changing(); }, 180000)); };
+    CHECK(c.build(manifest, look, error, outfit));
+    CHECK_FALSE(e.blocker().empty());   // on its way
+    still();
+    CHECK_EQ(ce::not_in_files(c.editor()), std::string());
+    // This window has the weapons in the hands, and so has its file. The Ripper's has them put away: the same here.
+    CHECK(e.options(false).weapons == castlemist::ripper::WeaponPlacement::Hands);
+    for (const Slot s : {Slot::MainHand, Slot::OffHand, Slot::Shield}) {
+        if (!c.editor().equipped(s)) continue;
+        const ce::SlotRequest* const now = c.editor().request(s);
+        CHECK(now != nullptr);
+        ce::SlotRequest away = *now;
+        away.wield = static_cast<int>(castlemist::render::character::Wield::Stowed);
+        c.wear(s, away);
+        still();
+    }
+    CHECK(e.options(false).weapons == castlemist::ripper::WeaponPlacement::Stowed);
+    const std::string first = c.editor().races()[static_cast<size_t>(c.editor().race())];
+    auto mine = all_exports(e, said, folder.dir / "creation");
+    size_t models = 0;
+    std::string off;
+    for (const auto& [here, print] : ripper) {
+        if (here.rfind("pieces/HelmAquatic", 0) == 0) continue;   // it is worn under water only: this window has no place for it
+        const auto at = mine.find(here);
+        const bool model = here.size() > 4 && here.substr(here.size() - 4) == ".glb";
+        std::printf("  %s: %s, %s\n", here.c_str(), print.c_str(), at == mine.end() ? "not there" : at->second == print ? "the same" : at->second.c_str());
+        if (at == mine.end() || (model && at->second != print)) off += (off.empty() ? "" : ", ") + here;
+        models += model;
+        if (at != mine.end()) mine.erase(at);
+    }
+    for (const auto& [file, print] : mine) std::printf("  only here: %s\n", file.c_str());
+    CHECK_EQ(off, std::string());
+    CHECK(mine.empty());
+    CHECK(models > 8);
+
+    // A color by hand and a mesh hidden by hand: the window says so, and the file is as it was.
+    const auto whole = [&] {
+        e.set_combine(true);
+        const std::filesystem::path glb = folder.dir / "one.glb";
+        exported(e, said, [&] { e.export_character(glb.wstring()); });
+        return file_print(glb);
+    };
+    const std::string before = whole();
+    c.edit([&](ce::Editor& ed) { ed.set_piece_color(Slot::Chest, ce::Rgb{200, 30, 30}, error); });
+    CHECK_EQ(ce::not_in_files(c.editor()), std::string("Not in the files: the colors you picked."));
+    c.edit([&](ce::Editor& ed) { ed.hide_draw(0, true); });
+    CHECK_EQ(ce::not_in_files(c.editor()), std::string("Not in the files: the colors you picked and the meshes you hid or showed."));
+    CHECK_EQ(whole(), before);
+    // A hidden piece is not in the file, and that is no surprise: it is not on show either.
+    c.edit([&](ce::Editor& ed) { ed.show_piece(Slot::Gloves, false); });
+    CHECK(whole() != before);
+    CHECK_EQ(e.options(false).hide_covered_body, false);
+    // Another folder for another character with the same name.
+    e.set_combine(false);
+    exported(e, said, [&] { e.export_character((folder.dir / "creation" / "parts").wstring()); });
+    CHECK(std::filesystem::exists(folder.dir / "creation" / "parts" / (e.file_name() + L" 2")));
+    shell::use_ripper_fixture("");
+}
+
+// All four weapon sets from one wardrobe link: which one is in the hands, what fits it, what undo keeps, and the files.
+CM_TEST(char_undo_dat, weapon_sets) {
+    Gw2Dat& dat = dat_or_skip();
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    c.place(RECT{0, 0, 420, 560});
+    c.seed(3);
+    std::string error, failed;
+    c.on_built = [&](const std::string& e, const std::vector<std::string>&) { failed += e; };
+    c.on_changed = [&](Slot, const std::string& e) { failed += e; };
+    c.on_weapon_set = [&](const std::string& e) { failed += e; };
+    c.on_undone = [&](const std::string&, bool, const std::string& e) { failed += e; };
+    const auto still = [&] {
+        CHECK(pump_until([&] { return !c.building() && !c.changing(); }, 180000));
+        CHECK_EQ(failed, std::string());
+    };
+    const auto show = [&](int set) { c.show_weapon_set(set); still(); CHECK_EQ(c.editor().weapon_set(), set); };
+    const auto held = [&](Slot s) { return c.editor().equipped(s); };
+
+    // Skins of the game, by what they are.
+    CHECK(c.build(race_named(c.editor(), "HumanFemale"), error));
+    still();
+    ce::CharWardrobe wardrobe(dat);
+    wardrobe.load(c.editor());
+    CHECK(pump_until([&] { return wardrobe.state() == ce::CharWardrobe::State::Ready || wardrobe.state() == ce::CharWardrobe::State::NoNames; }, 120000));
+    const auto skin = [&](int part, size_t nth = 0) {
+        for (const ce::WardrobeRow& r : wardrobe.rows())
+            if (r.fits && r.model && r.facts.type == castlemist::cmap::SkinFacts::kWeapon && r.facts.part == part && !r.facts.place && nth-- == 0) return r.skin;
+        return 0u;
+    };
+    const uint32_t sword = skin(0), shield = skin(16), greatsword = skin(6), bow = skin(2), trident = skin(21), gun = skin(20);
+    for (const uint32_t s : {sword, shield, greatsword, bow, trident, gun}) CHECK(s != 0);
+    chat::LookLink link;
+    link.slots.resize(castlemist::armor::kWardrobeSlots.size());
+    link.shown = 0x7fff;
+    const auto put = [&](const char* key, uint32_t id) {
+        const auto& slots = castlemist::armor::kWardrobeSlots;
+        link.slots[static_cast<size_t>(std::find_if(slots.begin(), slots.end(), [&](const auto& k) { return std::string_view(k) == key; }) - slots.begin())].skin = id;
+    };
+    put("WeaponA1", sword), put("WeaponA2", shield), put("WeaponB1", greatsword), put("WeaponAquaticA", trident), put("WeaponAquaticB", gun);
+    ce::WardrobeChange to = ce::with_wardrobe_link(c.editor(), link, c.editor().race());
+    CHECK_EQ(to.error, std::string());
+    std::printf("  the link: %s\n", to.said.c_str());
+    CHECK(c.build(to.manifest, to.options, error, to.outfit, nullptr, "Wardrobe link"));
+    still();
+    CHECK_EQ(c.editor().weapon_set(), 0);
+    for (int set = 0; set < ce::kWeaponSets; ++set) CHECK(c.editor().weapon_set_filled(set));
+    std::vector<std::string> left_out;
+    CHECK(ce::wardrobe_link_on_show(c.editor(), link, left_out) == link);
+
+    // Each set in the hands: other weapons, no step for undo, and the link stays whole.
+    const auto start = c.editor().state();
+    std::vector<uint32_t> mains;
+    for (int set = 0; set < ce::kWeaponSets; ++set) {
+        show(set);
+        mains.push_back(held(Slot::MainHand));
+        std::printf("  %s: main hand %u, off hand %u, shield %u\n", ce::weapon_set_label(set), held(Slot::MainHand), held(Slot::OffHand), held(Slot::Shield));
+        CHECK(held(Slot::MainHand) != 0);
+        CHECK_EQ(held(Slot::Shield) != 0 || held(Slot::OffHand) != 0, set == 0);
+        CHECK_EQ(c.undo_what(), std::string("Wardrobe link"));
+        CHECK(ce::Editor::same(*start, *c.editor().state()));
+        CHECK(ce::wardrobe_link_on_show(c.editor(), link, left_out) == link);
+        // The file has this set in its hands, and the whole of it.
+        castlemist::character::CharacterManifest m;
+        castlemist::ripper::AssemblyOptions o;
+        ce::composed_for_files(c.editor(), m, o);
+        const auto main_hand = std::find_if(m.pieces.begin(), m.pieces.end(), [](const auto& p) { return p.slot == "WeaponA1"; });
+        CHECK(main_hand != m.pieces.end());
+        CHECK_EQ(main_hand->file_ids.front(), mains.back());
+        CHECK_EQ(main_hand->skin_id, (std::array{sword, greatsword, trident, gun}[static_cast<size_t>(set)]));
+        std::set<std::string> names;
+        for (const auto& p : m.pieces) CHECK(names.insert(p.slot).second);
+        CHECK(o.weapons == castlemist::ripper::WeaponPlacement::Hands);
+    }
+    CHECK_EQ(std::set<uint32_t>(mains.begin(), mains.end()).size(), size_t{4});
+
+    // Under water nothing goes in the other hand.
+    const auto ask = [](uint32_t id) {
+        ce::SlotRequest rq;
+        rq.kind = SourceKind::Skin;
+        rq.text = std::to_string(id);
+        return rq;
+    };
+    std::string why;
+    const auto on_changed = c.on_changed;
+    c.on_changed = [&](Slot, const std::string& e) { why = e; };
+    c.wear(Slot::Shield, ask(shield));
+    CHECK_EQ(why, std::string("a water weapon needs both hands"));
+    c.on_changed = on_changed;
+
+    // Another weapon in set 2 is a step; undo shows the set it was in.
+    show(1);
+    c.wear(Slot::MainHand, ask(bow));
+    still();
+    const uint32_t bow_model = held(Slot::MainHand);
+    CHECK(bow_model != mains[1]);
+    CHECK_EQ(c.undo_what(), std::string("Main hand"));
+    show(0);
+    CHECK_EQ(held(Slot::MainHand), mains[0]);
+    CHECK(c.can_undo());
+    c.undo();
+    still();
+    CHECK_EQ(c.editor().weapon_set(), 1);
+    CHECK_EQ(held(Slot::MainHand), mains[1]);
+    CHECK(ce::Editor::same(*start, *c.editor().state()));
+    show(3);
+    c.redo();
+    still();
+    CHECK_EQ(c.editor().weapon_set(), 1);
+    CHECK_EQ(held(Slot::MainHand), bow_model);
+
+    // A weapon for both hands takes the shield off, in one step; a shield takes that weapon off.
+    show(0);
+    c.wear(Slot::MainHand, ask(greatsword));
+    still();
+    CHECK_EQ(held(Slot::Shield), 0u);
+    CHECK_EQ(held(Slot::OffHand), 0u);
+    c.wear(Slot::Shield, ask(shield));
+    still();
+    CHECK_EQ(held(Slot::MainHand), 0u);
+    c.undo();
+    still();
+    CHECK(held(Slot::MainHand) != 0);
+    CHECK_EQ(held(Slot::Shield), 0u);
+    c.undo();
+    still();
+    CHECK_EQ(held(Slot::MainHand), mains[0]);
+    CHECK(held(Slot::Shield) != 0 || held(Slot::OffHand) != 0);
+
+    // Random weapons for a water set are water weapons.
+    show(2);
+    bool picked = false;
+    c.on_picked = [&](const std::vector<Slot>&, const std::string& e) { failed += e, picked = true; };
+    c.randomize(ce::RandomPick::Weapons, wardrobe.rows());
+    still();
+    CHECK(picked);
+    const auto facts = castlemist::cmap::weapon_facts(0, held(Slot::MainHand));
+    CHECK(facts && facts->part >= 19 && facts->part <= 21);
+
+    // The closet keeps all of them, and the one in the hands.
+    const auto kept = ce::closet_look_on_show(c.editor());
+    CHECK(kept.has_value());
+    CHECK_EQ(kept->weapon_set, 2);
+    CHECK_EQ(kept->other_sets.size(), size_t{3});
+    const ce::ClosetChange back = ce::with_closet_look(*kept, *c.editor().composite_file());
+    CHECK_EQ(back.error, std::string());
+    const auto all_sets = [&] {
+        std::vector<std::pair<uint32_t, ce::SlotRequest>> out;
+        for (const int set : {0, 1, 3, 2}) {
+            show(set);
+            for (const Slot hand : {Slot::MainHand, Slot::OffHand, Slot::Shield})
+                if (held(hand)) out.emplace_back(held(hand), *c.editor().request(hand));
+        }
+        return out;
+    };
+    const auto weapons = all_sets();
+    CHECK_EQ(weapons.size(), size_t{5});
+    CHECK(c.build(race_named(c.editor(), "CharrMale"), error));
+    still();
+    CHECK(c.build(back.manifest, back.options, error, back.outfit, back.extras, "Look from the closet"));
+    still();
+    CHECK_EQ(c.editor().weapon_set(), 2);
+    for (int set = 0; set < ce::kWeaponSets; ++set) show(set);
+    const auto again = all_sets();
+    if (again != weapons)   // the weapons come by chance: say which it was
+        for (const auto* sets : {&weapons, &again})
+            for (const auto& [model, r] : *sets)
+                std::printf("  %s: model %u, %s, skin %u, wield %d, socket '%s', grip '%s', item pose %d, token %llx\n", sets == &again ? "after" : "before",
+                            model, r.text.c_str(), r.skin, r.wield, r.socket.c_str(), r.grip.c_str(), r.item_pose, static_cast<unsigned long long>(r.token));
+    CHECK(again == weapons);
+}
+
+// The round pad on the character: it runs on while clothes, weapons and the view change, and it is no step for undo.
+CM_TEST(char_move_dat, the_character_runs_while_it_is_dressed) {
+    Gw2Dat& dat = dat_or_skip();
+    const char* index = std::getenv("GW2_TEST_INDEX_DB");
+    std::string why;
+    if (!index || !std::filesystem::exists(index)) SKIP_NO_DATA("no index (set GW2_TEST_INDEX_DB)");
+    if (!castlemist::db::is_open() && !castlemist::db::open(std::filesystem::path(index).wstring(), why)) SKIP_NO_DATA("the index did not open: " + why);
+    Surface main;
+    main.start();
+    ContentMap cmap(dat);
+    RipperApp app(dat);
+    app.state->hwnd_model_bgfx = main.wnd;
+    ShowWindow(app.wnd, SW_SHOWNOACTIVATE);
+    ce::CharCreator c(app.wnd, dat);
+    CHECK_EQ(c.error(), std::string());
+    c.place(RECT{0, 0, 420, 560});
+    std::string error, failed;
+    c.on_built = [&](const std::string& e, const std::vector<std::string>&) { failed += e; };
+    c.on_changed = [&](Slot, const std::string& e) { failed += e; };
+    const auto still = [&] {
+        CHECK(pump_until([&] { return !c.building() && !c.changing(); }, 180000));
+        CHECK_EQ(failed, std::string());
+    };
+    const auto read = [&] {
+        CHECK(pump_until([&] { return !c.moving_about() || (c.pad() && c.move_note().empty()); }, 180000));
+        CHECK(c.pad() != nullptr);
+    };
+    const std::filesystem::path bmp = std::filesystem::temp_directory_path() / ("cm_char_move_" + std::to_string(GetCurrentProcessId()) + ".bmp");
+    const auto picture = [&] {
+        RECT at{};
+        CHECK(c.save_frame(bmp.string(), at));
+        std::ifstream in(bmp, std::ios::binary);
+        std::vector<uint8_t> out((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        std::error_code ec;
+        std::filesystem::remove(bmp, ec);
+        return out;
+    };
+    const auto wait = [&](int ms) { pump_until([] { return false; }, ms); };
+    // Two pictures a moment apart: does it move?
+    const auto moves = [&](const char* what) {
+        wait(300);
+        const auto a = picture();
+        wait(170);
+        const int off = differ(a, picture());
+        std::printf("  %s: %d pixels moved\n", what, off);
+        return off;
+    };
+    CHECK(c.build(race_named(c.editor(), "HumanFemale"), error));
+    still();
+    // Poses: the race has them all.
+    std::vector<std::string> clips;
+    for (int i = 0; i < c.editor().clip_count(); ++i) clips.push_back(c.editor().clip_name(i));
+    for (const ce::ReadyPose& p : ce::ready_poses(clips, std::nullopt, false)) std::printf("  pose %s: %s\n", p.label.c_str(), clips[static_cast<size_t>(p.clip)].c_str());
+    CHECK_EQ(ce::ready_poses(clips, std::nullopt, false).size(), size_t{15});
+    c.play_clip(ce::ready_poses(clips, std::nullopt, false)[4].clip);
+    CHECK(c.playing());
+
+    c.move_about(true);
+    CHECK_FALSE(c.playing());
+    CHECK_EQ(c.clip(), -1);
+    CHECK_FALSE(c.move_note().empty());
+    read();
+    CHECK_EQ(c.moves()->setup.stance, 'u');
+    wait(2500);   // the camera is there
+    c.ask(0.0f, 5.0f);
+    CHECK(moves("it runs") > 2000);
+    ce::SlotRequest coat;
+    coat.kind = SourceKind::Skin;
+    coat.text = "131";
+    const auto* pad = c.pad();
+    c.wear(Slot::Chest, coat);
+    still();
+    CHECK(c.pad() == pad);
+    CHECK_EQ(c.undo_what(), std::string("Chest armor"));
+    CHECK(moves("in another coat") > 2000);
+    c.undo();
+    still();
+    CHECK(c.pad() == pad);
+    CHECK(moves("after an undo") > 2000);
+    // In the other views, which put the character together anew.
+    c.set_mode(ce::PaneMode::Full);
+    CHECK(pump_until([&] { return !c.busy() && c.model_view(); }, 180000));
+    CHECK(moves("in Full") > 2000);
+    c.redo();
+    still();
+    CHECK(pump_until([&] { return !c.busy() && c.model_view(); }, 180000));
+    CHECK(moves("in Full, dressed again") > 2000);
+    c.set_mode(ce::PaneMode::Game11);
+    CHECK(moves("back in Game 1:1") > 2000);
+    // A weapon brings its own steps, until a stance is picked.
+    ce::SlotRequest fang;
+    fang.kind = SourceKind::Skin;
+    fang.text = "10702";
+    c.wear(Slot::MainHand, fang);
+    still();
+    read();
+    CHECK(c.editor().weapon_drawn().has_value());
+    CHECK_EQ(c.moves()->setup.stance, ce::weapon_stance(*c.editor().weapon_drawn(), false));
+    CHECK_EQ(c.pad()->asked_ahead(), 5.0f);
+    CHECK(c.moves()->stances.size() > 3);
+    c.set_stance('u');
+    read();
+    CHECK_EQ(c.moves()->setup.stance, 'u');
+    // The same race anew goes on, another one too with its own moves.
+    CHECK(c.build(c.editor().race(), error));
+    still();
+    CHECK(c.pad() != nullptr);
+    CHECK(moves("built anew") > 2000);
+    CHECK(c.build(race_named(c.editor(), "AsuraFemale"), error));
+    still();
+    read();
+    CHECK(c.pad() != pad);
+    CHECK(moves("another race") > 1000);
+    // A clip ends it, and so does the button.
+    c.play_clip(0);
+    CHECK_FALSE(c.moving_about());
+    CHECK(c.pad() == nullptr);
+    c.move_about(true);
+    read();
+    c.move_about(false);
+    CHECK(c.pad() == nullptr);
+    CHECK_EQ(moves("standing still"), 0);
 }

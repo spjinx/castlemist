@@ -4,6 +4,7 @@
 // The character layer's one network seam. Production uses WinHttpClient; tests
 // substitute an in-memory client, so nothing automated ever goes online.
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,11 +28,26 @@ public:
     virtual HttpResponse get(const std::string& url, const Headers& headers) = 0;
 };
 
-/// HTTPS GET over WinHTTP: 15 s resolve/connect/send/receive timeouts,
-/// User-Agent "castlemist".
+/// How a WinHttpClient asks. The defaults are what the GW2 API calls use.
+struct HttpRules {
+    std::string agent = "castlemist";  ///< the User-Agent
+    int timeout_ms = 15000;            ///< for each of resolve, connect, send and receive
+    int total_ms = 0;                  ///< reading the answer stops after this long; 0 = no limit
+    size_t max_body = 0;               ///< a longer answer is a failure; 0 = no limit
+    /// No redirect is followed, no cookie is kept or sent, and no sign-in is offered to a
+    /// server or a proxy: a request that must say nothing about the user.
+    bool anonymous = false;
+};
+
+/// GET over WinHTTP, by its HttpRules.
 class WinHttpClient final : public HttpClient {
 public:
+    WinHttpClient() = default;
+    explicit WinHttpClient(HttpRules rules) : rules_(std::move(rules)) {}
     HttpResponse get(const std::string& url, const Headers& headers) override;
+
+private:
+    HttpRules rules_;
 };
 
 /// RFC 3986 percent-encoding of UTF-8 bytes: A-Z a-z 0-9 - . _ ~ pass through,

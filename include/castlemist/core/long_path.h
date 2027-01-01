@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace castlemist::core {
 
@@ -41,6 +42,54 @@ inline std::filesystem::path long_path(const std::filesystem::path& p, bool alwa
     (void)always;
     return p;
 #endif
+}
+
+/// create_directories that also works past MAX_PATH: the levels that exist or
+/// are short are made as usual, the rest one at a time through long_path().
+inline bool make_dirs(const std::filesystem::path& p, std::error_code& ec) {
+    namespace fs = std::filesystem;
+    ec.clear();
+    fs::path a = fs::absolute(p, ec);
+    if (ec) return false;
+#ifdef _WIN32
+    // On a drive that is not there libstdc++ says "Filename too long".
+    if (a.has_root_directory() && a.root_name().native().size() == 2 && !fs::exists(a.root_path(), ec)) {
+        ec = std::error_code(15, std::system_category());   // ERROR_INVALID_DRIVE
+        return false;
+    }
+    ec.clear();
+#endif
+    if (a.native().size() < kLongPathAt) {
+        fs::create_directories(p, ec);
+        return !ec;
+    }
+    a = a.lexically_normal();
+    fs::path cur;
+    std::vector<fs::path> tail;
+    for (const fs::path& part : a) {
+        if (part.empty()) continue;
+        if (tail.empty() && (cur / part).native().size() < kLongPathAt) cur /= part;
+        else tail.push_back(part);
+    }
+    if (!cur.empty()) {
+        fs::create_directories(cur, ec);   // false with no error when it exists
+        if (ec) return false;
+    }
+    for (const fs::path& part : tail) {
+        cur /= part;
+        const fs::path lp = long_path(cur);
+        std::error_code e2;
+        if (fs::is_directory(lp, e2)) continue;
+        fs::create_directory(lp, ec);
+        if (ec) return false;
+    }
+    return true;
+}
+
+/// @p p as UTF-8, for a message.
+inline std::string path_text(const std::filesystem::path& p) {
+    const std::u8string t = p.generic_u8string();
+    return {t.begin(), t.end()};
 }
 
 } // namespace castlemist::core

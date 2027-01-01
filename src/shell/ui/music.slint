@@ -1,0 +1,699 @@
+// Tools > Music player (castlemist/ui/shell_music.h).
+//
+// Left where from: all music, the user's playlists, the maps. On the right the tracks of the
+// one picked, and at the bottom what plays. Both lists ask C++ (src/shell/music_window.cpp)
+// for a row when it comes into view.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
+import { PButton } from "popup_widgets.slint";
+import { ToolButton, Slider, VGlyph } from "viewer.slint";
+import { Star, TitleStar } from "star.slint";
+
+export { Theme, Star }
+
+export struct MuPlace {
+    name: string,
+    count: string,
+    heading: bool,
+    dim: bool,
+    quiet-night: bool,   // the game starts no music there at night, for sure or likely
+}
+
+export struct MuPiece {
+    name: string,
+    kind: string,
+    when: string,
+    length: string,
+    file-id: string,
+    picked: bool,
+    playing: bool,
+    guess: bool,      // on this map by its name only
+    missing: bool,
+}
+
+component Heading inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> ascending;
+    in property <bool> right;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label + (root.current ? (root.ascending ? " \u{2191}" : " \u{2193}") : "");
+        color: tap.has-hover || root.current ? Theme.accent : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Cell inherits Text {
+    height: 100%;
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component PlaceList inherits Rectangle {
+    in property <[MuPlace]> rows;
+    in property <int> current: -1;
+    callback picked(int);
+    property <length> row-h: 28px;
+
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    function move-to(row: int, by: int) {
+        if row < 0 || row >= root.rows.length { return; }
+        if root.rows[row].heading {
+            if row + by >= 0 && row + by < root.rows.length { root.reveal(row + by); root.picked(row + by); }
+            return;
+        }
+        root.reveal(row);
+        root.picked(row);
+    }
+
+    clip: true;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(root.current - 1, -1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1, 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Maps and playlists";
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                background: i == root.current ? Theme.selected : touch.has-hover && !row.heading ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.name + (row.count == "" ? "" : ", " + row.count + " tracks") + (row.quiet-night ? ", likely quiet at night" : "");
+                accessible-item-selected: i == root.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { if !row.heading { keys.focus(); root.picked(i); } } }
+                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                Text {
+                    x: 12px;
+                    y: row.heading ? 4px : 0px;
+                    width: parent.width - (row.quiet-night ? 102px : 84px);
+                    height: row.heading ? parent.height - 4px : parent.height;
+                    text: row.name;
+                    color: row.heading || row.dim ? Theme.muted : Theme.text;
+                    font-size: row.heading ? 11px : Theme.body;
+                    font-weight: row.heading ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                // A moon: quiet at night. The line over the tracks says so in words.
+                if row.quiet-night : Text {
+                    x: parent.width - 86px;
+                    width: 14px;
+                    height: parent.height;
+                    text: "\u{E708}";
+                    font-family: Theme.icons;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                Cell { x: parent.width - 72px; width: 60px; text: row.count; horizontal-alignment: right; }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component PieceTable inherits Rectangle {
+    in property <[MuPiece]> rows;
+    in property <int> current: -1;
+    in property <int> column: -1;      // as MusicTool::Column numbers them
+    in property <bool> ascending;
+    in property <string> empty-text;
+    callback picked(int, bool, bool);  // row, Ctrl, Shift
+    callback all-picked();
+    callback played(int);
+    callback toggled();
+    callback removed();
+    callback sorted(int);
+    property <length> kind-w: 150px;
+    property <length> when-w: 100px;
+    property <length> length-w: 60px;
+    property <length> id-w: 72px;
+    property <length> gap: 10px;
+    property <length> name-x: 34px;
+    property <length> name-w: max(80px, root.width - root.name-x - 14px - root.kind-w - root.when-w - root.length-w - root.id-w - 4 * root.gap);
+    property <length> kind-x: root.name-x + root.name-w + root.gap;
+    property <length> when-x: root.kind-x + root.kind-w + root.gap;
+    property <length> length-x: root.when-x + root.when-w + root.gap;
+    property <length> id-x: root.length-x + root.length-w + root.gap;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function to-top() { list.content-y = 0; }
+    public function reveal(row: int) {
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.picked(clamp(wanted, 0, root.rows.length - 1), false, false);
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            Heading { x: root.name-x; width: root.name-w; label: "Name"; current: root.column == 0; ascending: root.ascending; clicked => { root.sorted(0); } }
+            Heading { x: root.kind-x; width: root.kind-w; label: "Kind"; current: root.column == 1; ascending: root.ascending; clicked => { root.sorted(1); } }
+            Heading { x: root.when-x; width: root.when-w; label: "When"; current: root.column == 2; ascending: root.ascending; clicked => { root.sorted(2); } }
+            Heading { x: root.length-x; width: root.length-w; right: true; label: "Length"; current: root.column == 3; ascending: root.ascending; clicked => { root.sorted(3); } }
+            Heading { x: root.id-x; width: root.id-w; right: true; label: "File ID"; current: root.column == 4; ascending: root.ascending; clicked => { root.sorted(4); } }
+            Line { y: parent.height - 1px; height: 1px; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    if e.text == Key.Return { if root.current >= 0 { root.played(root.current); } return accept; }
+                    if e.text == " " { root.toggled(); return accept; }
+                    if e.text == Key.Delete { root.removed(); return accept; }
+                    if e.text == "a" && e.modifiers.control { root.all-picked(); return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Tracks";
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: row.picked ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.name + ", " + row.kind + ", " + row.when + ", " + row.length;
+                        accessible-item-selected: row.picked;
+                        accessible-item-index: i;
+                        accessible-action-default => { root.played(i); }
+                        touch := TouchArea {
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                    keys.focus();
+                                    root.picked(i, e.modifiers.control, e.modifiers.shift);
+                                }
+                            }
+                            double-clicked => { root.played(i); }
+                        }
+                        // The mouse over a row shows a play button; the track that plays has its mark.
+                        Text {
+                            x: 8px;
+                            width: 20px;
+                            height: parent.height;
+                            text: row.playing ? VGlyph.volume : touch.has-hover || start.has-hover ? VGlyph.play : "";
+                            font-family: Theme.icons;
+                            font-size: 11px;
+                            color: row.playing || start.has-hover ? Theme.accent : Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        start := TouchArea { x: 4px; width: 26px; clicked => { keys.focus(); root.played(i); } }
+                        Text {
+                            x: root.name-x;
+                            width: root.name-w;
+                            height: parent.height;
+                            text: (row.guess ? "~ " : "") + row.name;
+                            color: row.playing ? Theme.accent : row.missing || row.guess ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-italic: row.missing;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Cell { x: root.kind-x; width: root.kind-w; text: row.kind; }
+                        Cell { x: root.when-x; width: root.when-w; text: row.when; }
+                        Cell { x: root.length-x; width: root.length-w; text: row.length; horizontal-alignment: right; }
+                        Cell { x: root.id-x; width: root.id-w; text: row.file-id; horizontal-alignment: right; }
+                    }
+                }
+            }
+            if root.rows.length == 0 : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                height: parent.height;
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> strong;
+    callback clicked;
+    height: 26px;
+    border-radius: 4px;
+    background: it.has-hover ? Theme.selected : transparent;
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.text;
+        color: root.strong ? Theme.accent : Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    it := TouchArea { clicked => { root.clicked(); } }
+}
+
+component NameBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    callback accepted;
+    callback dropped;
+    public function focus-input() { input.focus(); input.select-all(); }
+    height: 32px;
+    border-radius: Theme.radius;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: "Name of the playlist";
+        accepted => { root.accepted(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.dropped(); return accept; }
+            reject
+        }
+    }
+}
+
+export component MusicWindow inherits Window {
+    // What plays shows on the taskbar too.
+    title: root.playing ? root.track-title + " - Music player" : "Music player";
+    preferred-width: 1120px;
+    preferred-height: 720px;
+    min-width: 900px;
+    min-height: 460px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[MuPlace]> places;
+    in property <int> place-at: -1;
+    in-out property <string> place-filter;
+
+    in property <string> place-name;
+    in property <string> pieces-line;
+    in property <bool> own;                 // an own playlist is on show
+    in property <[MuPiece]> pieces;
+    in property <int> piece-at: -1;
+    in property <int> picked-count;
+    in property <int> column: -1;
+    in property <bool> ascending: true;
+    in property <string> pieces-empty;
+    in-out property <string> piece-filter;
+    in property <[string]> own-lists;
+
+    in property <bool> playing;
+    in property <bool> has-track;
+    in property <string> track-title;
+    in property <string> track-line;
+    in property <bool> track-error;
+    in property <int> position;             // tenths of a second
+    in property <int> duration;
+    in property <string> position-text;
+    in property <string> duration-text;
+    in property <int> volume;
+    in property <bool> shuffle;
+    in property <int> repeat;               // as MusicRepeat numbers them
+    in property <bool> pauses;              // quiet between two tracks, as the game's lists say
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> saving;
+    in property <[ExportJobRow]> export-jobs;
+    callback export-cancel(int);
+
+    callback place-picked(int);
+    callback place-filter-edited(string);
+    callback piece-picked(int, bool, bool);
+    callback pieces-all-picked();
+    callback piece-played(int);
+    callback piece-filter-edited(string);
+    callback piece-sorted(int);
+    callback play-all();
+    callback play-toggled();
+    callback next-track();
+    callback previous-track();
+    callback seeked(int);
+    callback volume-changed(int, bool);
+    callback shuffle-toggled();
+    callback repeat-changed();
+    callback pauses-toggled();
+    callback list-made(string, bool);       // its name; with the tracks chosen in it
+    callback list-renamed(string);
+    callback list-deleted();
+    callback added-to(int);
+    callback taken-out();
+    callback moved(bool);                   // up
+    callback save-asked();
+
+    public function pieces-to-top() { table.to-top(); }
+    public function places-to-top() { place-list.to-top(); }
+    public function reveal-place(row: int) { place-list.reveal(row); }
+    public function reveal-piece(row: int) { table.reveal(row); }
+    public function ask-name(renaming: bool, with-tracks: bool) {
+        root.with-tracks = with-tracks;
+        root.asking = renaming ? 2 : 1;
+        name-box.text = renaming ? root.place-name : "";
+        name-box.focus-input();
+    }
+    public function stop-asking() { root.asking = 0; }
+
+    property <int> asking;                  // 0 nothing, 1 a new playlist's name, 2 another name, 3 whether to delete it
+    property <bool> with-tracks;
+    property <int> before-mute: 80;
+    function answer() {
+        if root.asking == 1 { root.list-made(name-box.text, root.with-tracks); }
+        if root.asking == 2 { root.list-renamed(name-box.text); }
+        if root.asking == 3 { root.list-deleted(); }
+        root.asking = 0;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // Where from.
+            Rectangle {
+                width: 290px;
+                background: Theme.panel;
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 10px;
+                        SearchBox {
+                            text <=> root.place-filter;
+                            placeholder: "Find a map or a playlist";
+                            name: "Find a map or a playlist";
+                            edited(t) => { root.place-filter-edited(t); }
+                        }
+                    }
+                    place-list := PlaceList {
+                        vertical-stretch: 1;
+                        rows: root.places;
+                        current: root.place-at;
+                        picked(i) => { root.place-picked(i); }
+                    }
+                    Rectangle {
+                        height: 46px;
+                        Line { y: 0; height: 1px; }
+                        HorizontalLayout {
+                            padding: 8px;
+                            alignment: start;
+                            PButton { text: "New playlist..."; clicked => { root.ask-name(false, false); } }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // Its tracks.
+            Rectangle {
+                horizontal-stretch: 1;
+                clip: true;
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 12px;
+                        padding-bottom: 6px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text { text: root.place-name; color: Theme.text; font-size: Theme.title; font-weight: 600; overflow: elide; }
+                            Text { text: root.pieces-line; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                        }
+                        VerticalLayout { alignment: center; TitleStar { what: "the picked track"; } }
+                        SearchBox {
+                            width: 260px;
+                            text <=> root.piece-filter;
+                            placeholder: "Name, kind or file ID";
+                            name: "Find a track";
+                            edited(t) => { root.piece-filter-edited(t); }
+                        }
+                    }
+                    FlexboxLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 6px;
+                        spacing: 6px;
+                        PButton { text: "Play all"; glyph: VGlyph.play; enabled: root.pieces.length > 0; clicked => { root.play-all(); } }
+                        add := PButton {
+                            text: root.picked-count == 0 ? "Add all to playlist" : "Add to playlist";
+                            glyph: "\u{E710}";
+                            enabled: root.pieces.length > 0;
+                            clicked => { add-menu.show(); }
+                            add-menu := PopupWindow {
+                                x: 0;
+                                y: add.height + 2px;
+                                width: 240px;
+                                Rectangle {
+                                    background: Theme.panel;
+                                    border-radius: Theme.radius;
+                                    border-width: 1px;
+                                    border-color: Theme.edge(30%);
+                                    drop-shadow-blur: 12px;
+                                    drop-shadow-color: #00000066;
+                                    VerticalLayout {
+                                        padding: 4px;
+                                        for name[i] in root.own-lists : MenuRow { text: name; clicked => { root.added-to(i); } }
+                                        MenuRow { text: "New playlist..."; strong: true; clicked => { root.ask-name(false, true); } }
+                                    }
+                                }
+                            }
+                        }
+                        PButton {
+                            text: root.picked-count == 0 ? "Save all..." : root.picked-count == 1 ? "Save..." : "Save " + root.picked-count + "...";
+                            glyph: Glyph.export;
+                            enabled: root.pieces.length > 0 && !root.saving;
+                            clicked => { root.save-asked(); }
+                        }
+                        if root.own : PButton { glyph: Glyph.sort-up; accessible-label: "Move up"; enabled: root.picked-count > 0; clicked => { root.moved(true); } }
+                        if root.own : PButton { glyph: Glyph.sort-down; accessible-label: "Move down"; enabled: root.picked-count > 0; clicked => { root.moved(false); } }
+                        if root.own : PButton { text: "Take out"; enabled: root.picked-count > 0; clicked => { root.taken-out(); } }
+                        if root.own : PButton { text: "Rename..."; clicked => { root.ask-name(true, false); } }
+                        if root.own : PButton { text: "Delete..."; clicked => { root.asking = 3; } }
+                    }
+                    table := PieceTable {
+                        vertical-stretch: 1;
+                        rows: root.pieces;
+                        current: root.piece-at;
+                        column: root.column;
+                        ascending: root.ascending;
+                        empty-text: root.pieces-empty;
+                        picked(i, c, s) => { root.piece-picked(i, c, s); }
+                        all-picked => { root.pieces-all-picked(); }
+                        played(i) => { root.piece-played(i); }
+                        toggled => { root.play-toggled(); }
+                        removed => { if root.own { root.taken-out(); } }
+                        sorted(c) => { root.piece-sorted(c); }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            if root.busy : ProgressBar { width: parent.width; height: parent.height; progress: -1; }
+        }
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+        // What plays.
+        Rectangle {
+            height: 58px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                spacing: 6px;
+                VerticalLayout { alignment: center; back := ToolButton { glyph: "\u{E892}"; tip: "Previous track"; enabled: root.has-track; clicked => { root.previous-track(); } } }
+                VerticalLayout {
+                    alignment: center;
+                    play := ToolButton {
+                        glyph: root.playing ? VGlyph.pause : VGlyph.play;
+                        tip: root.playing ? "Pause" : "Play";
+                        checked: root.playing;
+                        enabled: root.has-track || root.pieces.length > 0;
+                        clicked => { root.play-toggled(); }
+                    }
+                }
+                VerticalLayout { alignment: center; forth := ToolButton { glyph: "\u{E893}"; tip: "Next track"; enabled: root.has-track; clicked => { root.next-track(); } } }
+                VerticalLayout {
+                    width: 230px;
+                    padding-left: 6px;
+                    alignment: center;
+                    Text { text: root.has-track ? root.track-title : "Nothing playing"; color: root.has-track ? Theme.text : Theme.muted; font-size: Theme.body; overflow: elide; }
+                    if root.has-track : Text { text: root.track-line; color: root.track-error ? Theme.warning : Theme.muted; font-size: 11px; overflow: elide; }
+                }
+                Text { width: 48px; text: root.has-track ? root.position-text : ""; color: Theme.muted; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Slider {
+                        value: root.position;
+                        max: max(1, root.duration);
+                        enabled: root.has-track;
+                        tip: "Place in the track";
+                        moved(v, done) => { if done { root.seeked(v); } }
+                    }
+                }
+                Text { width: 48px; text: root.has-track ? root.duration-text : ""; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                VerticalLayout { alignment: center; mix := ToolButton { glyph: "\u{E8B1}"; tip: root.shuffle ? "Shuffle is on" : "Shuffle is off"; checked: root.shuffle; clicked => { root.shuffle-toggled(); } } }
+                VerticalLayout {
+                    alignment: center;
+                    again := ToolButton {
+                        glyph: root.repeat == 2 ? "\u{E8ED}" : "\u{E8EE}";
+                        tip: root.repeat == 0 ? "Repeat is off" : root.repeat == 1 ? "Repeats the whole list" : "Repeats this track";
+                        checked: root.repeat != 0;
+                        clicked => { root.repeat-changed(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    rest := ToolButton {
+                        glyph: "\u{E916}";
+                        tip: root.pauses ? "Pauses as in the game are on: it is quiet between two tracks, for up to three minutes"
+                            : "Pauses as in the game are off: the next track starts at once";
+                        checked: root.pauses;
+                        clicked => { root.pauses-toggled(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    loud := ToolButton {
+                        glyph: root.volume == 0 ? VGlyph.mute : VGlyph.volume;
+                        tip: root.volume == 0 ? "Sound on" : "Mute";
+                        clicked => {
+                            if root.volume == 0 {
+                                root.volume-changed(root.before-mute, true);
+                            } else {
+                                root.before-mute = root.volume;
+                                root.volume-changed(0, true);
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    width: 90px;
+                    alignment: center;
+                    Slider { value: root.volume; tip: "Volume"; moved(v, done) => { root.volume-changed(v, done); } }
+                }
+            }
+        }
+        // One line: what the button under the mouse does, else how things are.
+        Rectangle {
+            height: 26px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: back.hovered ? back.tip : play.hovered ? play.tip : forth.hovered ? forth.tip : mix.hovered ? mix.tip
+                    : again.hovered ? again.tip : rest.hovered ? rest.tip : loud.hovered ? loud.tip : root.status;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    // A question over the window: a playlist's name, or whether it goes.
+    Rectangle {
+        visible: root.asking != 0;
+        background: Theme.scrim;
+        TouchArea { clicked => { root.asking = 0; } }
+        Rectangle {
+            width: 400px;
+            height: question.preferred-height;
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.edge(30%);
+            TouchArea { }
+            question := VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                Text {
+                    text: root.asking == 1 ? "Name of the new playlist" : root.asking == 2 ? "New name"
+                        : "Delete the playlist \u{201C}" + root.place-name + "\u{201D}? The music itself stays.";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                name-box := NameBox {
+                    visible: root.asking != 3;
+                    accepted => { root.answer(); }
+                    dropped => { root.asking = 0; }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PButton { text: "Cancel"; clicked => { root.asking = 0; } }
+                    PButton { text: root.asking == 1 ? "Make" : root.asking == 2 ? "Rename" : "Delete"; primary: true; clicked => { root.answer(); } }
+                }
+            }
+        }
+    }
+}

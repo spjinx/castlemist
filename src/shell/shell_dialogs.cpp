@@ -2,6 +2,9 @@
 /// @brief The shell's own dialogs over their classic models (shell_dialogs.h).
 
 #include "shell_dialogs.h"
+#include "shown_text.h"
+
+#include "castlemist/ui/frame_pacer.h"
 
 #include "shell_app.h"
 #include "shell_win32.h"
@@ -17,7 +20,7 @@ namespace {
 using std::chrono::milliseconds;
 using D = cm::Dialog;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 
 /// A control's text as Slint shows it: UTF-8, with an edit control's CR LF as LF.
 slint::SharedString text_of(const std::wstring& w) {
@@ -289,6 +292,7 @@ void Dialogs::dress(int window) {
     set_window_icon(h);
     cm::apply_titlebar(h);
     make_window_opaque(h);
+    castlemist::ui::pace_paints(h);
     // What the dialog opens (a file picker, the API keys window) belongs to this window.
     cm::set_dialog_window(static_cast<D>(window), h);
     SetForegroundWindow(h);

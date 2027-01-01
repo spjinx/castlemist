@@ -180,7 +180,7 @@ bool bake(const AtlasExportIn& in, Mailbox& box) {
     auto dat = std::make_unique<Gw2Dat>();
     load_dat_file(*dat, in.dat_path);
     if (*cancel) return false;
-    const std::shared_ptr<bv::DecodedTextures> decoded = bv::decode_model_textures(*dat, in.row, cancel);
+    const std::shared_ptr<bv::DecodedTextures> decoded = bv::decode_model_textures(*dat, in.row, cancel, in.material_set);
     if (*cancel) return false;
     bool loaded = false, here = false;
     try {
@@ -188,7 +188,7 @@ bool bake(const AtlasExportIn& in, Mailbox& box) {
             if (!box.run([&] { more = bv::upload_decoded(*decoded); })) return false;
         here = box.run([&] {
             std::string error;
-            loaded = !*cancel && bv::set_model(*dat, in.row, error, decoded.get());
+            loaded = !*cancel && bv::set_model(*dat, in.row, error, decoded.get(), in.material_set);
             if (decoded) bv::drop_decoded(*decoded);
             if (loaded && in.turn) bv::set_view_turn(*in.turn);
         });

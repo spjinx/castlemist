@@ -1,16 +1,18 @@
-// The material viewer (AMAT): the material's facts, its techniques with their
-// effects, and every shader it holds.
+// The shader viewer (AMAT): the shader file's facts, its techniques with their effects,
+// and every program it holds. ("Shader" is the file; what it holds are its programs.)
 //
-// The overview also lists the models that use the material and previews it on one of
-// them, a sphere, a box or a flat square.
+// The overview also says how many materials use the shader and lists the models that wear
+// them, with a picture of the shader in the textures of one of those materials: on its
+// model, a sphere, a box or a flat square. A material has a page of its own
+// (materials_browser.slint).
 //
-// Left: "Overview" and the shader list (index, stage, instruction count, the effects
+// Left: "Overview" and the program list (index, stage, instruction count, the effects
 // that use it), with a filter. Right: the overview (summary, texture slots, header
 // facts, and each technique's effects with their render state, pixel shader and
-// vertex shaders per variant), or the picked shader (its uniforms with types and
+// vertex programs per variant), or the picked program (its uniforms with types and
 // registers, the textures and constants it takes, its inputs, outputs and vertex
-// attributes, and the whole disassembly in the shell's text viewer). Every shader
-// number in the overview opens that shader.
+// attributes, and the whole disassembly in the shell's text viewer). Every program
+// number in the overview opens that program.
 //
 // Everything shown comes from the AmatView global, which C++ fills
 // (src/shell/shell_material.cpp over castlemist/ui/shell_material.h); every click goes
@@ -67,26 +69,30 @@ export struct AmatInfoItem {
 export global AmatView {
     in property <bool> loading;
     in property <string> error;
-    in property <string> summary;               // "BGFX v3 · 4 techniques · 169 shaders · 8 samplers"
+    in property <string> summary;               // "BGFX v3 · 4 techniques · 169 programs · 8 samplers"
     in property <[AmatFactItem]> facts;
     in property <[AmatChipItem]> slots;
     in property <[AmatTreeItem]> tree;
     in-out property <length> tree-scroll-y;
 
     in property <[AmatShaderItem]> shaders;     // the rows the filter keeps
-    in property <string> shader-count;          // "169 SHADERS", "12 OF 169 SHADERS"
+    in property <string> shader-count;          // "169 PROGRAMS", "12 OF 169 PROGRAMS"
     in-out property <string> filter;
     in-out property <int> current: -1;          // row of `shaders`; -1 the overview
     in-out property <length> list-scroll-y;
 
-    in property <string> shader-title;          // "Shader #2"
+    in property <string> shader-title;          // "Program #2"
     in property <string> shader-facts;
     in property <[AmatInfoItem]> left;
     in property <[AmatInfoItem]> right;
     in property <int> text-slot;                // the TextHub slot of the disassembly
     in property <string> listing-note;          // "D3DDisassemble (d3dcompiler_47.dll)"
 
-    in property <string> usage;
+    in property <string> usage;                 // "Used by 37 materials on 1,204 models"
+    in property <bool> has-materials;           // the index lists them: "Show the materials"
+    in property <string> borrowed;              // whose material's textures the picture wears; "" without one
+    callback show-materials();
+    callback open-borrowed();
     in property <[string]> models;
     in property <int> preview-row: -1;
     in property <bool> has-models;
@@ -118,7 +124,7 @@ component ShaderLink inherits Rectangle {
     border-radius: Theme.badge-radius;
     background: touch.has-hover ? Theme.accent.with-alpha(0.16) : transparent;
     accessible-role: button;
-    accessible-label: "Open shader " + root.shader;
+    accessible-label: "Open program " + root.shader;
     accessible-action-default => { root.clicked(); }
     row := HorizontalLayout {
         x: 4px;
@@ -198,13 +204,13 @@ component ShaderList inherits Rectangle {
         list := ListView {
             vertical-scrollbar-policy: always-off;
             horizontal-scrollbar-policy: always-off;
-            accessible-label: "Shaders";
+            accessible-label: "Programs";
             content-y <=> AmatView.list-scroll-y;
             for s[i] in AmatView.shaders : Rectangle {
                 height: root.row-h;
                 background: i == AmatView.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
                 accessible-role: list-item;
-                accessible-label: "Shader " + s.label + ", " + s.stage + ", " + s.instr + ", used by " + s.users;
+                accessible-label: "Program " + s.label + ", " + s.stage + ", " + s.instr + ", used by " + s.users;
                 accessible-item-selected: i == AmatView.current;
                 accessible-item-index: i;
                 accessible-action-default => { touch.clicked(); }
@@ -275,7 +281,7 @@ component ShaderList inherits Rectangle {
         visible: AmatView.shaders.length == 0;
         x: 16px;
         width: parent.width - 32px;
-        text: AmatView.filter != "" ? "No shader matches the filter." : "This material holds no shader.";
+        text: AmatView.filter != "" ? "No program matches the filter." : "This shader holds no program.";
         color: Theme.muted;
         font-size: Theme.small;
         horizontal-alignment: center;
@@ -384,13 +390,13 @@ component TreeList inherits Rectangle {
                         overflow: elide;
                     }
                 }
-                if root.stacked : Text { text: "EFFECT, PIXEL, VERTEX (VARIANT \u{2192} SHADER)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                if root.stacked : Text { text: "EFFECT, PIXEL, VERTEX (VARIANT \u{2192} PROGRAM)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
                 if !root.stacked : HorizontalLayout {
                     spacing: 10px;
                     Text { width: root.narrow ? 110px : 150px; text: "EFFECT"; color: Theme.muted; font-size: 11px; font-weight: 600; }
                     Text { horizontal-stretch: 1; text: "RENDER STATE"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
                     Text { width: 64px; text: "PIXEL"; color: Theme.muted; font-size: 11px; font-weight: 600; }
-                    Text { width: root.narrow ? 180px : 330px; text: "VERTEX (VARIANT \u{2192} SHADER)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                    Text { width: root.narrow ? 180px : 330px; text: "VERTEX (VARIANT \u{2192} PROGRAM)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
                 }
             }
             if r.kind == 1 : HorizontalLayout {
@@ -508,23 +514,28 @@ component TreeList inherits Rectangle {
     }
 }
 
-// The models that use the material. A click on a name opens it; "Preview" shows it here.
-component ModelList inherits Rectangle {
+// Models that wear a material. A click on a name opens it; "Preview" shows it here.
+export component PreviewModelList inherits Rectangle {
+    in property <string> name;
+    in property <[string]> models;
+    in property <int> preview-row: -1;
+    callback open(int);
+    callback preview(int);
     ListView {
         width: parent.width;
         height: parent.height;
-        accessible-label: "Models using this material";
+        accessible-label: root.name;
         horizontal-scrollbar-policy: always-off;
-        for label[i] in AmatView.models : Rectangle {
+        for label[i] in root.models : Rectangle {
             height: 28px;
-            background: i == AmatView.preview-row ? Theme.selected : transparent;
+            background: i == root.preview-row ? Theme.selected : transparent;
             HorizontalLayout {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: link.has-hover ? Theme.hover : transparent;
                     accessible-role: button;
                     accessible-label: "Open " + label;
-                    accessible-action-default => { AmatView.open-model(i); }
+                    accessible-action-default => { root.open(i); }
                     Text {
                         x: 4px;
                         width: parent.width - 4px;
@@ -536,7 +547,7 @@ component ModelList inherits Rectangle {
                     }
                     link := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { AmatView.open-model(i); }
+                        clicked => { root.open(i); }
                     }
                 }
                 Rectangle {
@@ -544,7 +555,7 @@ component ModelList inherits Rectangle {
                     background: pick.has-hover ? Theme.hover : transparent;
                     accessible-role: button;
                     accessible-label: "Preview " + label;
-                    accessible-action-default => { AmatView.preview-model(i); }
+                    accessible-action-default => { root.preview(i); }
                     Text {
                         text: "Preview";
                         color: Theme.text;
@@ -554,7 +565,7 @@ component ModelList inherits Rectangle {
                     }
                     pick := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { AmatView.preview-model(i); }
+                        clicked => { root.preview(i); }
                     }
                 }
             }
@@ -563,7 +574,13 @@ component ModelList inherits Rectangle {
 }
 
 // The picture with its shape choice above and how it was drawn below.
-component PreviewArea inherits Rectangle {
+export component MaterialPicture inherits Rectangle {
+    in property <bool> has-models;
+    in property <int> shape;       // ui::shell::MaterialShape
+    in property <image> picture;
+    in property <string> label;    // how it was drawn
+    in property <string> note;     // why there is no picture
+    callback pick(int);
     HorizontalLayout {
         x: 0;
         y: 0;
@@ -571,25 +588,25 @@ component PreviewArea inherits Rectangle {
         height: 26px;
         spacing: 2px;
         for name[i] in ["Model", "Sphere", "Box", "Flat"] : Rectangle {
-            property <bool> usable: i > 0 || AmatView.has-models;
+            property <bool> usable: i > 0 || root.has-models;
             horizontal-stretch: 1;
             min-width: 0px;
             preferred-width: 0px;
             border-radius: Theme.badge-radius;
-            background: i == AmatView.shape ? Theme.selected : self.usable && touch.has-hover ? Theme.hover : transparent;
+            background: i == root.shape ? Theme.selected : self.usable && touch.has-hover ? Theme.hover : transparent;
             accessible-role: radio-button;
             accessible-label: "Preview on: " + name;
             accessible-checkable: true;
-            accessible-checked: i == AmatView.shape;
+            accessible-checked: i == root.shape;
             accessible-enabled: self.usable;
-            accessible-action-default => { if self.usable { AmatView.pick-shape(i); } }
+            accessible-action-default => { if self.usable { root.pick(i); } }
             Text {
                 width: parent.width;
                 height: parent.height;
                 text: name;
-                color: i == AmatView.shape ? Theme.accent : parent.usable ? Theme.text : Theme.muted.with-alpha(0.5);
+                color: i == root.shape ? Theme.accent : parent.usable ? Theme.text : Theme.muted.with-alpha(0.5);
                 font-size: Theme.small;
-                font-weight: i == AmatView.shape ? 600 : 400;
+                font-weight: i == root.shape ? 600 : 400;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
@@ -597,7 +614,7 @@ component PreviewArea inherits Rectangle {
             touch := TouchArea {
                 enabled: parent.usable;
                 mouse-cursor: parent.usable ? pointer : default;
-                clicked => { AmatView.pick-shape(i); }
+                clicked => { root.pick(i); }
             }
         }
     }
@@ -610,14 +627,14 @@ component PreviewArea inherits Rectangle {
         clip: true;
         background: Theme.raised;
         accessible-role: image;
-        accessible-label: "Material preview. " + AmatView.picture-label + AmatView.picture-note;
+        accessible-label: "Picture. " + root.label + root.note;
         // An Image without a size is drawn at the picture's own size: always give both.
         Image {
             x: 4px;
             y: 4px;
             width: max(0px, parent.width - 8px);
             height: max(0px, parent.height - 8px);
-            source: AmatView.picture;
+            source: root.picture;
             image-fit: contain;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -626,7 +643,7 @@ component PreviewArea inherits Rectangle {
             x: 8px;
             width: parent.width - 16px;
             height: parent.height;
-            text: AmatView.picture-note;
+            text: root.note;
             color: Theme.muted;
             font-size: Theme.small;
             wrap: word-wrap;
@@ -640,12 +657,43 @@ component PreviewArea inherits Rectangle {
         y: parent.height - 18px;
         width: parent.width;
         height: 16px;
-        text: AmatView.picture-label;
+        text: root.label;
         color: Theme.muted;
         font-size: 11px;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
+    }
+}
+
+// A line that leads somewhere; plain text when it is not live.
+component UsageLink inherits Rectangle {
+    in property <string> text;
+    in property <length> max;
+    in property <bool> live;
+    callback clicked();
+    width: min(root.max, label.preferred-width + 8px);
+    height: 22px;
+    border-radius: Theme.badge-radius;
+    background: root.live && touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-enabled: root.live;
+    accessible-label: root.text;
+    accessible-action-default => { if root.live { root.clicked(); } }
+    label := Text {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        text: root.text;
+        color: root.live ? Theme.accent : Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.live;
+        mouse-cursor: root.live ? pointer : default;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -655,46 +703,79 @@ component ModelUsage inherits Rectangle {
     property <bool> stacked: root.width < 460px;
     property <length> inner-w: max(0px, root.width - 32px);
     property <length> rows-h: AmatView.models.length * 28px;
+    // Under the heading: whose textures the picture wears, and the way to the materials.
+    // Two lines where the text has little room.
+    property <length> usage-h: AmatView.can-preview == root.stacked ? 28px : 44px;
+    property <length> head-h: root.usage-h + (AmatView.borrowed != "" ? 22px : 0px) + (AmatView.has-materials ? 24px : 0px);
     property <length> list-h: !AmatView.has-models ? 0px
-        : root.stacked ? min(root.rows-h, clamp(root.height * 0.28, 28px, 112px))
-        : max(0px, root.height - 32px);
+        : root.stacked ? min(root.rows-h, clamp(root.height * 0.2, 28px, 112px))
+        : max(0px, root.height - root.head-h - 4px);
     property <length> picture-w: !AmatView.has-models || root.stacked ? min(root.inner-w, 420px)
         : clamp(root.height * 1.25, 220px, root.inner-w * 0.55);
-    height: !AmatView.can-preview ? 28px + (AmatView.picture-note == "" ? 0px : reason.preferred-height + 8px)
-        : root.stacked ? clamp(root.room * 0.64, 200px, 400px)
-        : clamp(root.room * 0.5, 130px, 320px);
+    height: !AmatView.can-preview ? root.usage-h + (AmatView.picture-note == "" ? 0px : reason.preferred-height + 8px)
+        : root.stacked ? clamp(root.room * 0.64, 240px, 440px)
+        : clamp(root.room * 0.5, 160px, 320px);
     clip: true;
     Text {
         x: 16px;
         y: 0;
         width: AmatView.can-preview && AmatView.has-models && !root.stacked ? root.inner-w - root.picture-w - 12px : root.inner-w;
-        height: 28px;
+        height: root.usage-h;
         text: AmatView.usage;
         color: Theme.text;
         font-size: Theme.body;
         font-weight: 600;
         vertical-alignment: center;
+        wrap: word-wrap;
         overflow: elide;
     }
     reason := Text {
         visible: !AmatView.can-preview;
         x: 16px;
-        y: 28px;
+        y: root.usage-h;
         width: root.inner-w;
         text: AmatView.can-preview ? "" : AmatView.picture-note;
         color: Theme.muted;
         font-size: Theme.small;
         wrap: word-wrap;
     }
-    if AmatView.has-models : ModelList {
-        x: 16px;
-        y: 28px;
-        width: root.stacked ? root.inner-w : root.inner-w - root.picture-w - 12px;
-        height: root.list-h;
+    property <length> text-w: root.stacked ? root.inner-w : root.inner-w - root.picture-w - 12px;
+    if AmatView.borrowed != "" && AmatView.has-models : UsageLink {
+        x: 12px;
+        y: root.usage-h;
+        max: root.text-w + 4px;
+        text: AmatView.borrowed;
+        live: AmatView.has-materials;
+        clicked => { AmatView.open-borrowed(); }
     }
-    if AmatView.can-preview : PreviewArea {
+    if AmatView.has-materials && AmatView.has-models : UsageLink {
+        x: 12px;
+        y: root.usage-h + (AmatView.borrowed != "" ? 22px : 0px);
+        max: root.text-w + 4px;
+        text: "Show the materials";
+        live: true;
+        clicked => { AmatView.show-materials(); }
+    }
+    if AmatView.has-models : PreviewModelList {
+        x: 16px;
+        y: root.head-h;
+        width: root.text-w;
+        height: root.list-h;
+        name: "Models that use this shader";
+        models: AmatView.models;
+        preview-row: AmatView.preview-row;
+        open(i) => { AmatView.open-model(i); }
+        preview(i) => { AmatView.preview-model(i); }
+    }
+    if AmatView.can-preview : MaterialPicture {
+        has-models: AmatView.has-models;
+        shape: AmatView.shape;
+        picture: AmatView.picture;
+        label: AmatView.picture-label;
+        note: AmatView.picture-note;
+        pick(i) => { AmatView.pick-shape(i); }
         x: AmatView.has-models && !root.stacked ? root.width - 16px - root.picture-w : 16px;
-        y: !AmatView.has-models ? 28px : root.stacked ? 28px + root.list-h + 4px : 4px;
+        y: !AmatView.has-models ? root.usage-h : root.stacked ? root.head-h + root.list-h + 4px : 4px;
         width: root.stacked ? root.inner-w : root.picture-w;
         height: max(0px, root.height - self.y - 4px);
     }
@@ -713,7 +794,7 @@ component OverviewPane inherits Rectangle {
             spacing: 10px;
             HorizontalLayout {
                 spacing: 10px;
-                Text { text: "Material"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+                Text { text: "Shader"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
                 Text {
                     horizontal-stretch: 1;
                     text: AmatView.summary;
@@ -726,7 +807,7 @@ component OverviewPane inherits Rectangle {
             if AmatView.slots.length > 0 : VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
-                Text { text: "Texture slots"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                Text { text: "Textures it asks for"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
                 // As many rows as the slots need.
                 FlexboxLayout {
                     width: root.width - 32px;
@@ -779,7 +860,7 @@ component OverviewPane inherits Rectangle {
 
 // ------------------------------------------------------------- one shader --
 
-component InfoList inherits Rectangle {
+export component InfoList inherits Rectangle {
     in property <[AmatInfoItem]> rows;
     in property <string> label;
     list := ListView {
@@ -906,12 +987,12 @@ component ShaderPane inherits Rectangle {
 
 // ---------------------------------------------------------------- the card --
 
-// The whole preview body for a material file.
+// The whole preview body for a shader file.
 export component AmatDocCard inherits Rectangle {
     background: Theme.bg;
     property <length> side-w: clamp(root.width * 0.34, 110px, 280px);
     if AmatView.loading || (AmatView.error != "" && AmatView.shaders.length == 0) : Notice {
-        title: AmatView.loading ? "Reading" : "The material did not read";
+        title: AmatView.loading ? "Reading" : "The shader did not read";
         text: AmatView.loading ? "" : AmatView.error;
         error: !AmatView.loading;
     }

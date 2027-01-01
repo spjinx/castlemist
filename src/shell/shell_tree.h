@@ -33,6 +33,10 @@ public:
     /// What is open changed: merge the rows towards @p expanded, animated.
     void sync(const std::vector<bool>& expanded);
 
+    /// The number of a branch changed (the Favorites): its row again.
+    void recount(cm::NodeSpecial special);
+    std::function<size_t()> favorites_count;   ///< how many starred files the archive has
+
     /// The node ids on show, in display order (what the arrow keys walk).
     const std::vector<int>& visible() const { return want_; }
 

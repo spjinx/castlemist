@@ -10,7 +10,7 @@
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/native/gw2dat.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <cstdlib>
 
@@ -18,12 +18,12 @@ namespace ex = castlemist::extract;
 
 namespace {
 
-/// A triangle that faces +z, its normals the other way, pinned at vertex 0.
+/// A triangle that faces +z, pinned at vertex 0.
 ClothPieceCPU piece() {
     ClothPieceCPU p;
     p.vertices.resize(3);
     p.vertices[1].px = p.vertices[2].py = 1.0f;
-    for (GVertex& v : p.vertices) v.nz = -1.0f, v.tx = 1.0f, v.bidx[0] = 4, v.bwt[0] = 1.0f;
+    for (GVertex& v : p.vertices) v.nz = 1.0f, v.tx = 1.0f, v.bidx[0] = 4, v.bwt[0] = 1.0f;
     p.indices = {0, 1, 2};
     p.materialIndex = 2;
     p.materialToken = 77;
@@ -73,8 +73,8 @@ CM_TEST(cloth_mesh, a_piece_is_a_part_of_its_own_with_its_bones) {
     CHECK_EQ(m.fvf, 0x101u);
     CHECK(m.hasSkin && m.hasTangents && !m.hasColor);
     CHECK_EQ(m.vertices[1].bidx[0], 4u);
-    CHECK_EQ(m.vertices[0].nz, 1.0f);   // turned to the side the triangle faces
-    CHECK_EQ(m.vertices[0].tx, 1.0f);   // the tangent follows the UVs: it stays
+    CHECK_EQ(m.vertices[0].nz, 1.0f);
+    CHECK_EQ(m.vertices[0].tx, 1.0f);
 
     ClothPieceCPU odd = piece();
     odd.hasWeights = false;

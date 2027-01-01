@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,10 @@ struct NpcRecord {
     uint32_t minipet = 0;             ///< dataId of a minipet (type 48) referencing this character; lowest if several; 0 if none.
     std::string name;                 ///< Display name from the public API; empty until fetched.
 };
+
+/// The race and the looks that the bytes of a character object (type 67) name: what a character
+/// without a body model of its own is dressed from. Only `race` and `looks` are set.
+NpcRecord character_looks(std::span<const uint8_t> object);
 
 /// Counts of how many records carry each kind of data.
 struct Coverage {

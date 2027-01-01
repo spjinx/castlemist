@@ -9,6 +9,7 @@
 /// @warning Not a public header -- internal to `src/render/`.
 #pragma once
 
+#include "castlemist/render/model_view.h"
 #include "preview_rig.h"
 
 #include <algorithm>
@@ -34,6 +35,19 @@ inline bool is_light_vector(std::string_view name) {
 inline void game_light_to_view(const float game[4], float out[4]) {
     for (int c = 0; c < 3; ++c)
         out[c] = game[0] * kGameToView[0][c] + game[1] * kGameToView[1][c] + game[2] * kGameToView[2][c];
+    out[3] = game[3];
+}
+
+/// The back light of the game's portraits, in the picture's own axes (right, up, away): the client sets it
+/// from the camera there, 30 degrees up and 40 to the back, where its other windows have it stand still.
+inline constexpr float kPortraitBacklight[3] = {0.66341f, 0.5f, 0.55667f};
+
+/// @p game in the views' space: as game_light_to_view(), or as @p portrait has the light stand.
+inline void rig_light_to_view(const PortraitLight& portrait, bool back_light, const float game[4], float out[4]) {
+    if (!portrait.on) return game_light_to_view(game, out);
+    for (int c = 0; c < 3; ++c)
+        out[c] = back_light ? kPortraitBacklight[c]
+                            : game[0] * portrait.body[c] + game[1] * portrait.body[3 + c] + game[2] * portrait.body[6 + c];
     out[3] = game[3];
 }
 

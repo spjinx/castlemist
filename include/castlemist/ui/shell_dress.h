@@ -24,6 +24,7 @@
 #include "castlemist/character/http.h"
 #include "castlemist/character/manifest.h"
 #include "castlemist/ui/char_wardrobe.h"
+#include "castlemist/ui/wiki_thing.h"
 
 namespace castlemist::ui::shell {
 
@@ -89,6 +90,7 @@ public:
     bool changed() const { return worn_ && !look_.empty(); }
     bool slot_changed() const;
     bool slot_worn() const;                   ///< something is on in the slot on show
+    WikiThing wiki() const;                   ///< what is on in it, for the button to its page
     /// @}
 
     /// @name The outfit (the View page sets it too)
@@ -97,6 +99,16 @@ public:
     bool outfit_helm() const { return look_.outfit_helm; }
     void set_outfit(uint32_t id);
     void set_outfit_helm(bool on);
+    /// @}
+
+    /// @name The guild emblem
+    /// @{
+    bool takes_emblem() const;                ///< something that is on shows one
+    const castlemist::character::GuildEmblem& emblem() const { return dressed_.manifest.emblem; }
+    bool emblem_changed() const { return look_.emblem.has_value(); }
+    /// An empty one takes it off.
+    void set_emblem(const castlemist::character::GuildEmblem& e);
+    void reset_emblem();
     /// @}
 
     /// @name Skins for the slot on show

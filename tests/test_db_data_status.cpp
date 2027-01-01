@@ -163,14 +163,21 @@ CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
     CHECK(old_facts.detail.find("model animation and text categories") != std::string::npos);
     meta[kMetaClueProvenance] = "r5:f3e1ee3657c417f2";
     CHECK(judge_index_clues(meta).state == Freshness::Stale);
-    CHECK(judge_index_clues(meta).detail.find("material") != std::string::npos);
+    CHECK(judge_index_clues(meta).detail.find("shader") != std::string::npos);
     meta[kMetaClueProvenance] = "r6:f3e1ee3657c417f2";
     CHECK(judge_index_clues(meta).state == Freshness::Stale);
     CHECK(judge_index_clues(meta).detail ==
-          "Update the index to find models by the labels inside them, and similar models.");
+          "Update the index to find models by the labels inside them, similar models, and the materials on models.");
     meta[kMetaClueProvenance] = "r7:f3e1ee3657c417f2";
     CHECK(judge_index_clues(meta).state == Freshness::Stale);
-    CHECK(judge_index_clues(meta).detail == "Update the index to see similar models.");
+    CHECK(judge_index_clues(meta).detail == "Update the index to see similar models and the materials on models.");
+    meta[kMetaClueProvenance] = "r8:f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Stale);
+    CHECK(judge_index_clues(meta).detail == "Update the index to see the list of materials on models.");
+    meta[kMetaClueProvenance] = "r9:f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Stale);
+    CHECK(judge_index_clues(meta).detail ==
+          "Update the index to filter models by what they are, such as triangles or clips.");
     meta[kMetaClueProvenance] = "r2:f3e1ee3657c417f2";
     CHECK(judge_index(meta, kOld, 5, path, rev).state == Freshness::Ok);
     CHECK(judge_index(meta, kOld, 5, path).state == Freshness::Ok);
@@ -179,7 +186,7 @@ CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
 
     meta[kMetaClueProvenance] = std::string("r") + kIndexClueRevision + ":f3e1ee3657c417f2";
     CHECK(judge_index_clues(meta).state == Freshness::Ok);
-    meta[kMetaClueProvenance] = "r10:f3e1ee3657c417f2";
+    meta[kMetaClueProvenance] = "r999:f3e1ee3657c417f2";
     const Verdict newer = judge_index_clues(meta);
     CHECK(newer.state == Freshness::Unknown);
     CHECK(newer.detail.find("newer version") != std::string::npos);

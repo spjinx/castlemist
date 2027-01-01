@@ -2,14 +2,12 @@
 /// @brief The material card (src/shell/ui/amat_view.slint) drawn headless by Slint's
 ///        software renderer: the preview picture is whole, centred and inside its box at
 ///        every pane size and scale, and the model names keep their room.
-///
-/// CM_TEST_SHOTS=<folder> also writes each drawing there as a .ppm, to look at.
 
 #include "test_framework.h"
 
 #include "amat_card.h"
 
-#include <slint-platform.h>
+#include "shell_ui/headless.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -21,66 +19,12 @@
 
 namespace {
 
-namespace sp = slint::platform;
+using castlemist::test::headless::Changed;
+using castlemist::test::headless::difference;
+using castlemist::test::headless::Drawing;
 
-struct Adapter final : sp::WindowAdapter {
-    sp::SoftwareRenderer soft{sp::SoftwareRenderer::RepaintBufferType::NewBuffer};
-    slint::PhysicalSize now{{800, 600}};
-    slint::PhysicalSize size() override { return now; }
-    sp::AbstractRenderer& renderer() override { return soft; }
-};
-Adapter* g_adapter = nullptr;
-
-struct HeadlessPlatform final : sp::Platform {
-    std::unique_ptr<sp::WindowAdapter> create_window_adapter() override {
-        auto a = std::make_unique<Adapter>();
-        g_adapter = a.get();
-        return a;
-    }
-};
-
-struct Drawing {
-    int w = 0, h = 0;
-    std::vector<slint::Rgb8Pixel> px;
-    slint::Rgb8Pixel at(int x, int y) const { return px[static_cast<size_t>(y) * w + x]; }
-};
-
-struct Card {
-    slint::ComponentHandle<AmatCardWindow> ui;
-    Card() : ui(make()) { ui->show(); }
-    static slint::ComponentHandle<AmatCardWindow> make() {
-        static const bool once = [] {
-            sp::set_platform(std::make_unique<HeadlessPlatform>());
-            return true;
-        }();
-        (void)once;
-        return AmatCardWindow::create();
-    }
+struct Card : castlemist::test::headless::Window<AmatCardWindow> {
     const AmatView& view() { return ui->global<AmatView>(); }
-    /// Draws the card in a pane of @p w x @p h logical pixels.
-    Drawing draw(int w, int h, float scale, const char* name) {
-        Drawing d;
-        d.w = static_cast<int>(w * scale);
-        d.h = static_cast<int>(h * scale);
-        g_adapter->now = slint::PhysicalSize({static_cast<uint32_t>(d.w), static_cast<uint32_t>(d.h)});
-        ui->window().dispatch_scale_factor_change_event(scale);
-        ui->window().dispatch_resize_event(slint::LogicalSize({d.w / scale, d.h / scale}));
-        d.px.resize(static_cast<size_t>(d.w) * d.h);
-        for (int i = 0; i < 2; ++i) {   // a second pass once the lists have measured themselves
-            sp::update_timers_and_animations();
-            g_adapter->soft.render(std::span(d.px), static_cast<size_t>(d.w));
-        }
-        if (const char* dir = std::getenv("CM_TEST_SHOTS"); dir && *dir) {
-            char file[512];
-            std::snprintf(file, sizeof file, "%s/%s-%dx%d@%d.ppm", dir, name, w, h, static_cast<int>(scale * 100));
-            if (std::FILE* f = std::fopen(file, "wb")) {
-                std::fprintf(f, "P6\n%d %d\n255\n", d.w, d.h);
-                std::fwrite(d.px.data(), 3, d.px.size(), f);
-                std::fclose(f);
-            }
-        }
-        return d;
-    }
 };
 
 /// What the card shows for a material two models use.
@@ -200,24 +144,6 @@ CM_TEST(shell_ui_amat, the_picture_is_whole_and_inside_its_box_at_every_size) {
 }
 
 namespace {
-
-struct Changed {
-    int x0, x1 = -1, y0, y1 = -1;
-    int w() const { return x1 - x0 + 1; }
-    int h() const { return y1 - y0 + 1; }
-};
-/// The box around everything two drawings of one size show differently.
-Changed difference(const Drawing& a, const Drawing& b) {
-    Changed c{a.w, -1, a.h, -1};
-    for (int y = 0; y < a.h; ++y)
-        for (int x = 0; x < a.w; ++x) {
-            const auto p = a.at(x, y), q = b.at(x, y);
-            if (p.r == q.r && p.g == q.g && p.b == q.b) continue;
-            c.x0 = std::min(c.x0, x); c.x1 = std::max(c.x1, x);
-            c.y0 = std::min(c.y0, y); c.y1 = std::max(c.y1, y);
-        }
-    return c;
-}
 
 std::shared_ptr<slint::VectorModel<slint::SharedString>> names(const char* name) {
     return std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector<slint::SharedString>{name, ""});

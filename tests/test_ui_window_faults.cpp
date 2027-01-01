@@ -6,6 +6,7 @@
 #include "test_framework.h"
 
 #include "castlemist/exportgltf/gltf_export.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/ui/entry_history.h"
 #include "castlemist/ui/export_jobs.h"
 #include "castlemist/ui/mft_listview.h"
@@ -29,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -281,6 +283,47 @@ CM_TEST(window_faults, an_atlas_export_and_a_plain_one_each_report_their_own_fil
     CHECK(glb_binary(dir / "plain.glb") == right);
     for (const auto& e : fs::directory_iterator(dir))   // no unfinished files
         CHECK(e.is_regular_file() && e.path().filename().string().find("tmp") == std::string::npos);
+    shell::set_popup_host({});
+    DestroyWindow(wnd);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A far copy (the rough one the game shows at a distance) lay on top of the model in the file.
+CM_TEST(window_faults, a_model_export_leaves_out_far_copies_and_says_so) {
+    const HWND wnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    if (ui::model_export_far_copies()) SKIP_NO_DEVICE("this user keeps the far copies");
+    const fs::path dir = scratch_dir("far");
+    BoundApp app;
+    std::vector<std::wstring> told;
+    shell::PopupHost host;
+    host.present = [](shell::Popup) {};
+    host.notice = [&](const std::wstring& text, const std::wstring&, unsigned kind) { told.push_back(std::to_wstring(kind) + text); };
+    shell::set_popup_host(std::move(host));
+    app->has_loaded_entry = true;
+    auto model = std::make_shared<ModelPreview>(castlemist::test_world::static_cube());
+    model->textures[0].rgba.assign(2 * 2 * 4, 255);
+    model->meshes.push_back(ModelMeshCPU(model->meshes[0]));
+    model->meshes[1].meshFlags = castlemist::extract::kMeshFlagLodProxy;
+    show_model(app, model);
+    Picker picker;
+    picker.answer = [&] { return dir / "far.glb"; };
+    ui::do_export_gltf_model(wnd);
+    auto msg = next_gltf(wnd);
+    CHECK(msg && msg->result.ok && msg->far_copies == 1);
+    if (msg) ui::on_gltf_export_done(wnd, reinterpret_cast<LPARAM>(msg.release()));
+    CHECK_EQ(told.size(), size_t(1));
+    if (!told.empty()) {   // it is no warning
+        CHECK(told[0].starts_with(std::to_wstring(MB_ICONINFORMATION)));
+        CHECK(told[0].find(L"1 far copy was left out") != std::wstring::npos);
+    }
+    CHECK_EQ(model->meshes[1].indices.size(), model->meshes[0].indices.size());   // the model on show keeps it
+    castlemist::exportgltf::GltfExportOptions opts;
+    opts.unmirror = true;
+    model->meshes.pop_back();
+    CHECK(castlemist::exportgltf::export_model_gltf(*model, (dir / "one.glb").string(), opts).ok);
+    CHECK(glb_binary(dir / "far.glb") == glb_binary(dir / "one.glb"));
     shell::set_popup_host({});
     DestroyWindow(wnd);
     std::error_code ec;
@@ -545,6 +588,22 @@ CM_TEST(window_faults, no_line_is_brightened_into_the_light_theme) {
             castlemist::test::fail(__FILE__, __LINE__, f.path().filename().string() + ": use Theme.edge()");
     }
     CHECK(files > 20);
+}
+
+// The Character Ripper, the NPC catalogue and Armor sets stayed in memory after they closed, 20 MB of the
+// graphics card each time: a callback of their window held on to the window.
+CM_TEST(window_faults, no_callback_of_a_window_keeps_the_window) {
+    const std::regex holds(R"(\[(?:[^\[\]]*, *)?(?:ui|\w+ *= *ui)(?: *,[^\[\]]*)?\]\s*[({])");
+    CHECK(std::regex_search("f([ui, surface] { });", holds) && std::regex_search("f([this, w = ui](int) { });", holds));
+    CHECK(!std::regex_search("f([&ui, surface] { });", holds) && !std::regex_search("f([weak = Weak(ui)] { });", holds));
+    size_t files = 0;
+    for (const auto& f : fs::directory_iterator(fs::path(CM_SOURCE_DIR) / "src/shell")) {
+        const std::string name = f.path().filename().string();
+        if ((f.path().extension() != ".cpp" && f.path().extension() != ".h") || name.find("_tour") != std::string::npos) continue;
+        ++files;
+        if (std::regex_search(file_text(f.path()), holds)) castlemist::test::fail(__FILE__, __LINE__, name + ": take a slint::ComponentWeakHandle");
+    }
+    CHECK(files > 60);
 }
 
 // A viewer's least height (a portal manifest's) pushed the status bar out of the window.

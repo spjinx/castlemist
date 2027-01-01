@@ -9,9 +9,11 @@
 #include "amat_fixtures.h"
 
 #include "castlemist/extract/color_layers.h"
+#include "castlemist/extract/model_types.h"
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/native/dxbc_ir.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
+#include "detail/game_uniforms.h"
 #include "detail/time_use.h"
 
 #include <d3dcompiler.h>
@@ -48,7 +50,7 @@ std::vector<uint8_t> compile(const char* src, const char* target, UINT flags = 0
     return out;
 }
 
-struct Uni { const char* name; int reg; int count; };
+struct Uni { std::string name; int reg; int count; };
 
 // A bgfx v11 blob around `dxbc` with the given uniform table (game_shader.cpp::parse_bgfx layout).
 std::vector<uint8_t> bgfx(char kind, const std::vector<Uni>& unis, const std::vector<uint8_t>& dxbc) {
@@ -56,8 +58,8 @@ std::vector<uint8_t> bgfx(char kind, const std::vector<Uni>& unis, const std::ve
     d.push_back(uint8_t(unis.size()));
     d.push_back(0);
     for (const Uni& u : unis) {
-        d.push_back(uint8_t(std::strlen(u.name)));
-        d.insert(d.end(), u.name, u.name + std::strlen(u.name));
+        d.push_back(uint8_t(u.name.size()));
+        d.insert(d.end(), u.name.begin(), u.name.end());
         d.push_back(kind == 'F' ? 0x12 : 0x02);  // vec4 (low nibble 2), fragment stage bit
         d.push_back(0);
         d.push_back(uint8_t(u.reg & 0xff)); d.push_back(uint8_t(u.reg >> 8));
@@ -268,6 +270,64 @@ float4 main(PI i) : SV_TARGET {
     CHECK_EQ(r->alpha.diffuseAlpha, std::string("opacity"));
 }
 
+// The game's soft edge (DepthFade in the client's shader library, AMAT texture role 35 on slot
+// 12): found with its width, whether a constant of the material, one of the shader or a
+// reciprocal. A stipple on the same slot is no soft edge, and does not count as a depth reader.
+CM_TEST(shader_recipe, a_soft_edge_and_how_wide_it_is) {
+    using castlemist::extract::reads_scene_depth;
+    using castlemist::extract::shader_depth_fade;
+    const std::vector<Uni> unis = {{"ScreenDims", 0, 1}, {"depfade", 16, 1}};
+    const auto fade = [&](const std::string& body, const std::vector<GameConstOverride>& consts) {
+        const AmatSet set = make_set("cbuffer C : register(b0) { float4 ScreenDims; float4 depfade; };\n"
+                                     "float4 main(PI i) : SV_TARGET { float d = t12.Sample(s12, i.pos.xy * ScreenDims.xy).x;\n" + body,
+                                     unis);
+        return shader_depth_fade(set.shaders[1].dxbc, consts);
+    };
+    const std::string cut = "float cut = saturate((d * ScreenDims.w - ScreenDims.z - i.uv.z) / ";
+    const std::string end = "); return i.col * smoothstep(0, 1, cut); }";
+    CHECK_EQ(fade(cut + "depfade.x" + end, {{16, {12, 0, 0, 0}}}), 12.0f);
+    CHECK_EQ(fade(cut + "depfade.y" + end, {{16, {12, 7, 0, 0}}}), 7.0f);
+    CHECK_EQ(fade(cut + "depfade.x" + end, {}), 0.0f);   // the material does not set it
+    CHECK(std::fabs(fade(cut + "17.0" + end, {}) - 17.0f) < 1e-3f);
+    CHECK_EQ(fade("return i.col * d; }", {{16, {12, 0, 0, 0}}}), 0.0f);
+    CHECK_EQ(fade("return i.col * saturate(d / depfade.x); }", {{16, {12, 0, 0, 0}}}), 0.0f);   // no distance
+    CHECK_EQ(shader_depth_fade({}, {}), 0.0f);
+
+    CHECK(reads_scene_depth(unis));
+    CHECK_FALSE(reads_scene_depth(std::vector<Uni>{{"ScreenDims", 0, 1}, {"StippleDensity", 16, 1}, {"fxclr", 32, 1}}));
+    CHECK_FALSE(reads_scene_depth(std::vector<Uni>{{"fxclr", 0, 1}}));
+}
+
+// The game's particle shaders: some leave the alpha of the texture to the picture's own black (AMAT 20760),
+// others multiply it into the colour. Only the first are told, with how many times they add it up.
+CM_TEST(shader_recipe, a_colour_without_its_textures_alpha) {
+    const std::vector<Uni> unis = {{"ScreenDims", 0, 1}};
+    const auto whole = [&](const std::string& body, bool blended) {
+        const AmatSet set = make_set("cbuffer C : register(b0) { float4 ScreenDims; };\nfloat4 main(PI i) : SV_TARGET { float4 t = t0.Sample(s0, i.uv.xy);\n" + body, unis);
+        return castlemist::extract::build_shader_recipe(set, 0, 1, {"diffuse"}, {}, blended ? 0x4242000 : 0, 0, false)->alpha.wholeColour;
+    };
+    const auto red = [&](const std::string& body) {
+        const AmatSet set = make_set("cbuffer C : register(b0) { float4 ScreenDims; };\nfloat4 main(PI i) : SV_TARGET { float4 t = t0.Sample(s0, i.uv.xy);\n" + body, unis);
+        return castlemist::extract::build_shader_recipe(set, 0, 1, {"diffuse"}, {}, 0x4242000, 0, false)->alpha.redIsOpacity;
+    };
+    CHECK(red("return float4(t.rgb, saturate(t.a + i.col.a - 1) * i.col.r); }"));
+    CHECK(red("float o = saturate(t.a + i.col.a - 1) * i.col.r; return float4(t.rgb * o, o); }"));
+    CHECK_FALSE(red("return float4(t.rgb * i.col.rgb, t.a * i.col.a); }"));
+    CHECK_FALSE(red("float o = t.a * i.col.a * i.col.r; return float4(t.r * o, t.gb, o); }"));
+    CHECK_FALSE(red("return float4(t.rgb * i.col.rgb, t.a * i.col.a * i.col.r); }"));
+    const std::string twice = "float3 c = t.rgb * i.col.a * i.col.rgb; return float4(c + c, t.a * i.col.a); }";
+    CHECK_EQ(whole(twice, true), 2.0f);
+    CHECK_EQ(whole(twice, false), 0.0f);
+    // As the game has it: with a soft edge before the scene and with fog.
+    CHECK_EQ(whole("float e = saturate((t12.Sample(s12, i.pos.xy * ScreenDims.xy).x * ScreenDims.w - ScreenDims.z - i.uv.z) / 17); e = e * e * (3 - 2 * e);\n"
+                   "float3 c = t.rgb * i.col.a * i.col.rgb; return float4(c + c, t.a * i.col.a) * e * (1 - i.uv.w); }", true), 2.0f);
+    CHECK_EQ(whole("return float4(t.rgb * i.col.rgb * i.col.a, t.a * i.col.a); }", true), 1.0f);
+    CHECK_EQ(whole("return float4(t.rgb * i.col.rgb * i.col.a * t.a, t.a * i.col.a); }", true), 0.0f);
+    CHECK_EQ(whole("return float4(t.rgb * i.col.rgb, t.a * i.col.a); }", true), 0.0f);   // the blend takes the opacity
+    CHECK_EQ(whole("return float4(t.rgb * i.col.rgb * i.col.a * saturate(t.a * 2), t.a); }", true), 0.0f);
+    CHECK_EQ(whole("return float4(t.rgb * i.col.rgb * i.col.a + ScreenDims.rgb, t.a); }", true), 0.0f);
+}
+
 // An unlit addend: glow.rgb * saturate(2 diffuse.a - 1) * glowcol is emission, the rest lit.
 CM_TEST(shader_recipe, unlit_glow_addend_is_emission) {
     const AmatSet set = make_set(R"(
@@ -377,7 +437,7 @@ float4 main(float4 uv : TEXCOORD0) : SV_TARGET { return tA.Sample(sA, uv.xy) * t
     CHECK_EQ(ra->psNormHash, rb->psNormHash);
 }
 
-// No colour pixel shader (46230 / 1465535 / 3413450 pick psIndex -1): nothing derivable.
+// No colour pixel shader (1465535 writes no colour, 3413450 has no shaders: psIndex -1): nothing derivable.
 CM_TEST(shader_recipe, no_pixel_shader_is_not_derivable) {
     AmatSet set;
     const auto r = build_shader_recipe(set, -1, -1, {}, {}, 0, 0, false);
@@ -459,6 +519,19 @@ CM_TEST(shader_recipe_fixtures, envcr_scalar_amats_read_x) {
     }
     const auto* u = uniform(*fixture(561567), "envcr");  // an RGB env tint, for contrast
     CHECK(u && u->components == "xyzw");
+}
+
+// The real prepass shaders that read AMAT texture role 35 for a stipple: they declare
+// StippleDensity beside ScreenDims, and get no depth.
+CM_TEST(shader_recipe_fixtures, stipples_are_no_depth_readers) {
+    for (const char* file : {"13822/prepass_88", "19910/prepass_48", "2449347/prepass_73", "3576632/prepass_64", "53858/prepass_48"}) {
+        std::ifstream f(castlemist::test_amat::amat_file(std::string(file) + ".bgfxsh"), std::ios::binary);
+        const std::vector<uint8_t> blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const castlemist::dxbc::BgfxBlob b = castlemist::dxbc::parseBgfx(blob.data(), blob.size());
+        CHECK(b.ok);
+        CHECK(std::any_of(b.uniforms.begin(), b.uniforms.end(), [](const auto& u) { return u.name == "ScreenDims"; }));
+        CHECK_FALSE(castlemist::extract::reads_scene_depth(b.uniforms));
+    }
 }
 
 // The dead firs' branch cards: colour discard on t0.a below 0.25, prepass the same plus a
@@ -575,6 +648,28 @@ float4 main(float4 uv : TEXCOORD0) : SV_TARGET {
     CHECK(moves({{"wind", 0.5f}}, 0.0f, false, false));                 // the shape itself sways
     CHECK(moves({{"edge", 0.5f}}, 0.0f, true, false));                  // or is cut away
     CHECK(moves({}, 0.0f, true, true));                                 // alpha, when it blends
+}
+
+// The clock the game's shaders read: seconds to scroll by, and waves to pulse by. The same second is the same clock.
+CM_TEST(time_use, the_clock_is_seconds_and_waves) {
+    for (const double s : {0.0, 1.5, 66.76, 86401.25}) {
+        const std::vector<float> t = castlemist::render::game_time(s);
+        CHECK_EQ(t.size(), size_t{4});
+        CHECK_NEAR(t[0], float(std::fmod(s, 28800.0)), 1e-3f);
+        for (size_t c = 1; c < 4; ++c) CHECK(std::abs(t[c]) <= 1.0f);
+        CHECK(t == castlemist::render::game_time(s));
+    }
+    const std::vector<float> top = castlemist::render::game_time(60.25), slow = castlemist::render::game_time(62.5);
+    CHECK_NEAR(top[1], 1.0f, 1e-4f);    // 1, 3 and 10 seconds
+    CHECK_NEAR(castlemist::render::game_time(60.75)[2], 1.0f, 1e-4f);
+    CHECK_NEAR(slow[3], 1.0f, 1e-4f);
+    float dark = 1, bright = 0;   // how a glow of theirs goes over a minute: never out for good
+    for (double s = 60; s < 120; s += 0.1) {
+        const std::vector<float> t = castlemist::render::game_time(s);
+        const float glow = std::clamp(1.0f - 0.4f * (t[2] + 1) * (t[3] + 1) / 2, 0.0f, 1.0f);
+        dark = std::min(dark, glow), bright = std::max(bright, glow);
+    }
+    CHECK(dark < 0.5f && bright > 0.95f);
 }
 
 CM_TEST(time_use, blend_factors_that_read_an_alpha) {

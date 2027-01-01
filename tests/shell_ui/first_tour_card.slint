@@ -1,0 +1,20 @@
+// The short tour's offer and its overlay alone in a window, for tests/test_shell_ui_first_tour.cpp.
+import { FirstTour, TourBox, TourOffer, TourOverlay } from "../../src/shell/ui/first_tour.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { FirstTour, TourBox, TourSpot } from "../../src/shell/ui/first_tour.slint";
+export { Theme }
+
+export component FirstTourWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in property <TourBox> part;
+    out property <bool> covers: tour.covers;
+    callback below-clicked();
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => { return tour.key(e); }
+        TouchArea { clicked => { root.below-clicked(); } }
+        if FirstTour.offer : TourOffer { x: 0px; y: root.height - self.height; width: root.width; }
+    }
+    tour := TourOverlay { x: 0px; y: 0px; width: root.width; height: root.height; part: root.part; }
+}

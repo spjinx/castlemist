@@ -9,6 +9,10 @@ status: active
 
 # World Data Core Implementation Plan
 
+> **Note, 2026-12-31.** This is an old plan, kept as it was written. It compares
+> with T3D (Tyria3D), which showed these formats first. Today's code follows the
+> game's own files and program, and the comparison is gone. The current rules:
+> [gw2-world-frame.md](../../research/gw2-world-frame.md).
 
 **Goal:** A new `world` layer whose `load_world()` turns a GW2 map into one `WorldScene` (terrain + materials, props, collision, water, environment, motion) in a single proven frame, checked against T3D on three maps.
 

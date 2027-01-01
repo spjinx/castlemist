@@ -75,6 +75,21 @@ inline float surface_mode(const ModelMaterialCPU& m) {
 /// 499261. rgb = d.r x sat(collow x sat(1 - d) + colhi x d), d = texmult x ramp - diffuse.
 inline constexpr uint64_t kGateShader = 0x0a9bc7b2399c8c61ull;
 
+/// The normalized hash of AMAT 221571's pixel shader (the blades of Sunrise, Twilight and Eternity): all it shows is a
+/// cube texture of its own, as through a window; its "diffuse" only bends the look a little.
+inline constexpr uint64_t kCubeWindowShader = 0xeab013a853d6e6ddull;
+
+/// Solid materials with a second picture over the diffuse, which is often black below it, by the normalized hash of
+/// their pixel shader. Read off each shader, line for line (docs/research/gw2-proofs-materials.md):
+/// - kGlowShader (AMAT 511755): + 2 x glow x glofade.x.
+/// - kMaskedGlowShader (561567): the same x glowmask.
+/// - kDecalGlowShader (56852): the decal where its alpha is low, and there + 2 x decal x glowcol.
+/// - kDecalShader (24474): the decal by sat(2 x its alpha).
+/// - kMaskedDecalShader (1601802): the decal x 2 x mod where the green of the mask is low.
+inline constexpr uint64_t kGlowShader = 0xb8b5858405674dbdull, kMaskedGlowShader = 0x4fa848887f0cd5b0ull,
+                          kDecalGlowShader = 0x0d68f59aa67bc7f0ull, kDecalShader = 0x93a420e04b77ee3eull,
+                          kMaskedDecalShader = 0xc22e2605bb1f7010ull;
+
 /// Constants a clip sets now, over the file's own (update_clip_materials).
 using LiveConstants = std::vector<std::pair<std::string, std::array<float, 4>>>;
 
@@ -135,9 +150,10 @@ inline EffectFade effect_fade(const ModelMaterialCPU& m, const LiveConstants* no
     return f;
 }
 
-/// The material draws nothing in the game: it has no effect of its own to draw with (no render
-/// state came back for it) and its one say is `opacity` 0. The aquarium shield 1601555's
-/// "AmatShaderInvis" hull, which the plain pass drew as a black blob.
+/// The material draws nothing in the game: no effect of its shader file writes colour
+/// (ModelMaterialCPU::paintsNothing), or no render state came back for it and its one say is
+/// `opacity` 0. The aquarium shield 1601555's "AmatShaderInvis" hull, which the plain pass drew
+/// as a black blob.
 ///
 /// Also a blended material that only bends the picture behind it and has no diffuse of its own
 /// (the haunted door 499261's distortion plane, AMAT 47396): heat haze as a mesh. Only the glass
@@ -146,6 +162,7 @@ inline EffectFade effect_fade(const ModelMaterialCPU& m, const LiveConstants* no
 inline bool material_draws_nothing(const ModelMaterialCPU& m, const LiveConstants* now = nullptr) {
     if (m.isEffect && m.sceneDistortion && m.diffuseTex < 0) return true;
     if (m.hasRenderState) return false;
+    if (m.paintsNothing) return true;
     const auto* c = material_constant(m, "opacity", now);
     return c && (*c)[0] == 0.0f;
 }
@@ -221,6 +238,13 @@ inline int material_base_texture(const ModelMaterialCPU& m, const std::vector<Mo
     for (size_t i = 0; i + 3 < px.size(); i += 4)
         if (px[i] > 8 || px[i + 1] > 8 || px[i + 2] > 8) return m.diffuseTex;
     return spec;
+}
+
+/// Whether the diffuse's alpha is holes in our own shading. The pixels alone cannot say: a dark shine map looks like
+/// holes too (the wolf statue 74146: AMAT 73205 reads the alpha as shine, and all but dots of it were cut away). So
+/// where the game's shader is known, it decides; without one (armor pieces, baked atlases) the pixels do.
+inline bool diffuse_has_holes(const ModelMaterialCPU& m, const ModelTextureCPU& diffuse) {
+    return diffuse.hasCutout && !m.neverCut && (!m.hasRenderState || m.shaderDiscards);
 }
 
 }  // namespace castlemist::render

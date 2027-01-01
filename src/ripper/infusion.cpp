@@ -178,6 +178,9 @@ void Wearer::game_shaders(const std::map<uint32_t, Key>& key_of) {
                                                                     castlemist::extract::model_texture_lookup(dat, model, &decoded), nullptr);
         if (!g.ok) continue;
         for (GameSamplerCPU& s : g.samplers) {   // the character's atlas, where the material read it
+            if (s.glowMask)
+                for (const GameSamplerCPU& old : was.samplers)
+                    if (old.glowMask && old.gameTex >= 0) s.gameTex = old.gameTex, s.global = 0;
             if (!s.atlas) continue;
             const char* role = s.atlas == 1 ? "diffuse" : "normal";
             for (const GameSamplerCPU& old : was.samplers)

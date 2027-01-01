@@ -1,0 +1,22 @@
+// The menu buttons, the hotbar and the start page alone in a window, for tests/test_shell_ui_windows.cpp.
+import { Windows, MenuBar, HotbarRow, WindowPicker, StartPage } from "../../src/shell/ui/windows.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { Windows, WindowItem, WindowGroup } from "../../src/shell/ui/windows.slint";
+export { Theme }
+
+export component WindowsWindow inherits Window {
+    background: Theme.bg;
+    default-font-family: "Segoe UI";
+    in property <bool> folded;
+    in property <bool> page: true;
+    in property <bool> closable;
+    callback menu(int);
+    out property <length> menus-w: menus.preferred-width;
+    out property <length> bar-h: bar.height;
+    public function focus-menus() { menus.focus-first(); }
+    public function focus-bar() { bar.focus-bar(); }
+    menus := MenuBar { x: 0px; y: 0px; width: self.preferred-width; height: 28px; folded: root.folded; requested(i, x, y) => { root.menu(i); } }
+    bar := HotbarRow { x: 0px; y: 30px; width: root.width; narrow: root.width < 700px; }
+    if root.page : StartPage { x: 0px; y: 30px + bar.height; width: root.width; height: root.height - self.y; closable: root.closable; }
+    if Windows.picker-open : WindowPicker { x: 100px; y: 68px; height: 300px; done => { Windows.picker-open = false; } }
+}

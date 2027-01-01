@@ -2,6 +2,7 @@
 
 #include "test_framework.h"
 
+#include "detail/decoration_list.h"
 #include "detail/homestead_open.h"
 
 #include <shlobj.h>
@@ -100,4 +101,33 @@ CM_TEST(homestead, dropped_files_arrive_after_the_drop) {
     std::error_code ec;
     std::filesystem::remove(file, ec);
     OleUninitialize();
+}
+
+CM_TEST(homestead, what_a_stand_holds_in_words) {
+    castlemist::armor::StandLook look;
+    look.lines = {{"Chest", "A Coat (Abyss)"}, {"Pose", "Salute"}};
+    look.notes = {"Not shown: the glow colour."};
+    CHECK_EQ(castlemist::ui::stand_text(look), std::string("Chest: A Coat (Abyss)\nPose: Salute\nNot shown: the glow colour."));
+    castlemist::world::HomesteadProp p;
+    CHECK(castlemist::ui::payload_text(p).empty());
+    p.payload = "Welcome";
+    p.payloadType = p.payloadVersion = 1;
+    CHECK_EQ(castlemist::ui::payload_text(p), std::string("It says: Welcome"));
+    p.payloadType = 2;   // no figure
+    CHECK(castlemist::ui::payload_text(p).find("does not read") != std::string::npos);
+    p.payload.clear();
+    CHECK_EQ(castlemist::ui::payload_text(p), std::string("Nothing is on it."));
+}
+
+CM_TEST(homestead, a_decorations_sounds_go_by_its_model) {
+    castlemist::cschema::DecorationTable t;
+    t.homestead[9] = {.id = 9, .model = 100, .own_model = 200, .sound = 7};
+    t.homestead[4] = {.id = 4, .model = 100, .sound = 5};
+    t.homestead[2] = {.id = 2, .model = 100};                    // the same model, silent
+    t.guild[1] = {.id = 1, .model = 300, .own_model = 300, .sound = 8};
+    CHECK_EQ(decoration_sound(t, 100), 5u);
+    CHECK_EQ(decoration_sound(t, 200), 7u);                      // the one the list shows
+    CHECK_EQ(decoration_sound(t, 300), 8u);
+    CHECK_EQ(decoration_sound(t, 0), 0u);
+    CHECK_EQ(decoration_sound(t, 12345), 0u);
 }

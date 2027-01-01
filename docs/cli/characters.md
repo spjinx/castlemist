@@ -21,7 +21,8 @@ Save keys in the [Character Ripper](../using/tools/api-keys.md) first. Then:
 ```
 
 `me.json` is a **manifest**: what the character wears. The other commands
-read it. Without `--dat` it has no infusion.
+read it. Without `--dat` it has no infusion. If the character wears guild gear,
+the manifest has its guild's emblem, as numbers; `--no-guild-emblem` leaves it out.
 
 Other ways to give a key: `--key-stdin` (first line of input), or the
 `GW2_API_KEY` environment variable.
@@ -42,9 +43,11 @@ Useful options:
 | `--unity-project <project>` | `character-vrchat` | writes into your Unity project |
 | `--weapons stowed`, `hands` or `none` | `character-assemble` | where the weapons go |
 | `--hide-under-armor` | `character-assemble --combined`, `npc-export`, `npc-folder` | leaves out the [body under the armor](../using/tools/character-ripper.md#the-body-under-the-armor) |
+| `--keep-far-copies` | `npc-export`, `npc-folder`, `character-export` (weapons and back items) | keeps the [rough copies](../using/exports.md#what-you-can-export) the game shows at a distance |
 | `--dress "My look"` | `character-assemble`, `character-export`, `character-vrchat` | puts on a look you saved for this character on the [Dress up](../using/tools/character-ripper.md#dress-up) page. Add `--dress-file <file>` to read it from another file. |
 | `--outfit 17` | `character-assemble`, `character-export`, `character-vrchat` | puts an outfit on over the armor. Add `--no-outfit-helm` to leave its headgear off. |
 | `--infusion 79639` | `character-assemble`, `character-vrchat` | puts an infusion on, by its item id. `look-options` lists them. `0` takes off the one your character wears. The warnings say what of it is not in the file. |
+| `--back-parts glider,jet` | `character-assemble`, `character-vrchat` | keeps parts of the back item that the game hides while you wear it. The output lists their names under `back_parts`. |
 | `--metres` | `character-assemble` | metres instead of game units |
 | `--research` | `character-assemble` | a [research file](../blender/research.md) |
 
@@ -142,6 +145,7 @@ lists them.
 | --- | --- |
 | `npc-list --dat $dat --race charr --limit 20` | find NPCs |
 | `npc-show --dat $dat --id 12345` | one NPC |
+| `npc-model --dat $dat --id 12345` | which model stands for an NPC, and what it wears |
 | `npc-export --dat $dat --id 12345 --out-dir npc_12345` | an NPC as `.glb` files |
 | `npc-folder --dat $dat --id 12345 --out npc --fbx` | an NPC folder for [Unity](../unity/worlds.md#add-an-npc) |
 | `npc-names --dat $dat` | names the minipets from the API |

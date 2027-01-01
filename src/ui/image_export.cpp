@@ -81,7 +81,13 @@ void do_export_png(HWND hwnd) {
     unity_worker().run([hwnd, entry, job, path = std::wstring(path)]() -> ToolWorker::Done {
         shell::ImagePixels pixels;
         std::string why;
-        const bool ok = shell::image_decode(entry->raw, pixels, why) && shell::font_save_png(pixels, path, why);
+        bool ok = shell::image_decode(entry->raw, pixels, why);
+        if (ok && pixels.water) {   // as the viewer shows it, solid
+            auto shown = std::make_shared<std::vector<uint8_t>>(*pixels.rgba);
+            shell::image_apply_water(shown->data(), shown->size() / 4);
+            pixels.rgba = std::move(shown);
+        }
+        ok = ok && shell::font_save_png(pixels, path, why);
         job->finish();
         return [hwnd, ok, why, path] {
             if (!g_app) return;

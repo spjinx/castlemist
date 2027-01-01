@@ -52,6 +52,8 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
+It runs 8 tests at once. Another number: `ctest --preset debug --parallel 16`.
+
 Everything runnable lands in `build/<preset>/bin/`: the executable, the layer
 DLLs and the toolchain runtime side by side, so the build tree is also the run
 tree.
@@ -62,7 +64,7 @@ tree.
 | ---------------- | -------------- | ------ | ------------ |
 | `debug`          | Debug          | DLL    | one DLL per layer, fast relinks, tests on |
 | `relwithdebinfo` | RelWithDebInfo | DLL    | optimised with symbols, tests on |
-| `release`        | Release        | static | a single self-contained `castlemist.exe`, ~7.6 MB |
+| `release`        | Release        | static | one `castlemist.exe` of about 108 MB without its symbol table, with `slint_cpp.dll` beside it |
 | `minsizerel`     | MinSizeRel     | static | the same, optimised for size |
 | `ci`             | RelWithDebInfo | static | warnings are errors, tests on |
 
@@ -100,9 +102,56 @@ shell built in, `castlemist.exe --classic` still opens the classic window, and t
 release build has `slint_cpp.dll` beside the exe. The test gate configures with
 `ON`, so it always tests the shell that ships; `-SlintShell AUTO|OFF` changes that.
 
+### What a change costs
+
+Slint turns each `.slint` file into a header and one or more `.cpp` files. `shell.h`
+alone is 9 MB, so the build is set up around it:
+
+- `castlemist_shell` reads `shell.h` once, as a precompiled header, and all its files
+  share it. The list of headers in it stands in `CMakeLists.txt`. Put only headers there
+  that do not change: a change to one of them compiles the whole shell again.
+- The generated `.cpp` files are a library of their own, `castlemist_shell_slint`. They
+  compile beside the other layers. A Debug build splits the big ones into several files.
+- A new window needs one line in `CMakeLists.txt`
+  (`slint_target_sources(castlemist_shell ...)`), nothing else.
+- With `ccache` as compiler launcher, `castlemist_shell` itself is built without it: the
+  precompiled header is faster. Everything else uses `ccache`. Nothing has to be set.
+
+| You change | What compiles |
+|---|---|
+| one `.cpp` of `src/shell/` | that file |
+| a text, colour or size in a `.slint` file | one generated file |
+| an element or a property in a file of the main window | the precompiled header, the main window's generated files and every file of the shell |
+| an element or a property in a window with a `.slint` file of its own | that window's files |
+
+`castlemist/native/gw2model.hpp` (the `.modl` reader) adds 3 to 5 seconds of processor time to every file
+that includes it. Include `gw2model_types.hpp` where the types are enough.
+
+A build folder made before the split into 16 files keeps its old number. Set it once with
+`-DCASTLEMIST_SLINT_SHELL_UNITS=16`, or make a new folder.
+
 Symbols are exported wholesale from the layer DLLs via
 `WINDOWS_EXPORT_ALL_SYMBOLS`, so no source file carries `__declspec` annotations
 and switching between the two layer kinds needs no code changes.
+
+### What keeps the release small
+
+Sizes without symbol tables, December 2026:
+
+| Program | Before | After | Why |
+|---|---|---|---|
+| `castlemist.exe` | 134.6 MB | 108.2 MB | the code Slint writes for the windows is built with `-Os` (`CMakeLists.txt`) |
+| `gw2dat_cli.exe` | 48.0 MB | 30.3 MB | it no longer takes in the windows and the renderer |
+| `slint_cpp.dll` | 24.0 MB | 14.1 MB | built as one piece over all its Rust libraries (`cmake/Slint.cmake`) |
+
+- **A static program takes in whole source files.** It needs one function of a file, and gets that
+  file and all that the file needs. So a helper that `gw2dat_cli` calls belongs in a file without
+  a window: `src/ui/plain_text.cpp`, `src/render/device_maker.cpp`. The test `cli_no_windows` (static
+  layers only) fails when a window comes in again.
+- **`-Wl,--gc-sections` does nothing here.** The linker keeps the unwind table of every function,
+  and each table entry keeps its function.
+- **Each window has its own copy of the shared controls.** That is how Slint writes code for windows
+  with a namespace of their own. A new window costs 0.2 to 1.6 MB.
 
 ## The startup failure you will otherwise hit
 
@@ -196,7 +245,7 @@ from `docs/`, the release notes, `tools/structs/` (the struct-template scripts),
 exports run them through Blender, found next to the exe), and empty
 `dumps/packfile/`, `dumps/index/` and `dumps/binaries/` folders. It never holds
 anything made from a `Gw2.dat` (`content_map.bin`, `content_names.tsv`,
-`npc_catalogue.json`, `npc_facts.bin`, `data_stamps.json`, an index or a template), API keys or
+`npc_catalogue.json`, `npc_facts.bin`, `spoken_lines.bin`, `public_lists.json`, `data_stamps.json`, an index or a template), API keys or
 saved looks, `bink2w64.dll`, test programs or debug symbols.
 
 Configure the package build with `-DCASTLEMIST_SOURCE_TREE_TWINS=OFF`, and add

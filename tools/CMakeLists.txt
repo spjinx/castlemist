@@ -77,7 +77,7 @@ castlemist_utf8_program(gw2index)
 # -----------------------------------------------------------------------------
 castlemist_add_tool(gw2dat_cli
     SOURCES gw2dat_cli/main.cpp
-    DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::armor castlemist::skillfx castlemist::fxsim ext::json ext::stb shell32)
+    DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::armor castlemist::skillfx castlemist::fxsim castlemist::render castlemist::ui castlemist::addon ext::json ext::stb shell32)
 castlemist_utf8_program(gw2dat_cli)
 # main.cpp's object passed COFF's 65535 sections (71525 on 2026-11-08): without big-obj the section indices
 # wrap and the link fails with "undefined reference to .refptr.std::runtime_error::~runtime_error".

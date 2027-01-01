@@ -61,7 +61,7 @@ std::wstring lower(std::wstring s) {
 std::wstring dye_name(uint32_t id) {
     if (id == 0) return L"As authored";
     const std::string n = rp::color_name(id);
-    return n.empty() ? L"Colour " + std::to_wstring(id) : utf8_to_wide(n);
+    return n.empty() ? L"Color " + std::to_wstring(id) : utf8_to_wide(n);
 }
 
 std::array<uint8_t, 3> swatch_of(const cm::PaletteColor& c, int material) {
@@ -92,9 +92,16 @@ void filter_dyes() {
     InvalidateRect(g_dy->grid, nullptr, TRUE);
 }
 
+/// The pick of channel @p ch, to change it: a channel that wears the model's own dye starts from that one.
+rp::DyeChoice& pick_of(int ch) {
+    rp::DyeChoice& d = current_dyes()[static_cast<size_t>(ch)];
+    if (g_app->dye_in_shader) d = worn_dyes()[static_cast<size_t>(ch)];
+    return d;
+}
+
 void refresh_channels() {
     for (int i = 0; i < 4; ++i) {
-        const rp::DyeChoice& d = current_dyes()[static_cast<size_t>(i)];
+        const rp::DyeChoice d = worn_dyes()[static_cast<size_t>(i)];
         const bool has = g_app->armor_channels[static_cast<size_t>(i)];
         std::wstring n = has ? dye_name(d.color_id) : L"(no channel)";
         SetWindowTextW(g_dy->name[i], n.c_str());
@@ -129,7 +136,7 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         RECT all;
         GetClientRect(hwnd, &all);
         FillRect(dc, &all, GetSysColorBrush(COLOR_WINDOW));
-        const rp::DyeChoice& cur = current_dyes()[static_cast<size_t>(g_dy->channel)];
+        const rp::DyeChoice cur = worn_dyes()[static_cast<size_t>(g_dy->channel)];
         for (size_t i = 0; i < g_dy->shown.size(); ++i) {
             RECT r{static_cast<LONG>(i % kCols) * kCell + 1, static_cast<LONG>(i / kCols) * kCell + 1, 0, 0};
             r.right = r.left + kCell - 2;
@@ -166,7 +173,7 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_LBUTTONDOWN: {
         const int i = cell_at(lparam);
         if (i < 0) return 0;
-        current_dyes()[static_cast<size_t>(g_dy->channel)].color_id = g_dy->shown[static_cast<size_t>(i)]->id;
+        pick_of(g_dy->channel).color_id = g_dy->shown[static_cast<size_t>(i)]->id;
         apply();
         set_status(L"Channel " + std::to_wstring(g_dy->channel + 1) + L": " +
                    dye_name(current_dyes()[static_cast<size_t>(g_dy->channel)].color_id));
@@ -183,7 +190,7 @@ void draw_swatch(const DRAWITEMSTRUCT* di) {
     // The channel the grid dyes gets a thick dark frame.
     FillRect(di->hDC, &r, GetSysColorBrush(picked ? COLOR_HIGHLIGHT : COLOR_BTNFACE));
     InflateRect(&r, -3, -3);
-    const rp::DyeChoice& d = current_dyes()[static_cast<size_t>(ch)];
+    const rp::DyeChoice d = worn_dyes()[static_cast<size_t>(ch)];
     const cm::PaletteColor* c = find_dye(d.color_id);
     if (c && g_app->armor_channels[static_cast<size_t>(ch)]) {
         const auto rgb = swatch_of(*c, d.material);
@@ -227,8 +234,7 @@ LRESULT CALLBACK DyeWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             set_status(L"Channel " + std::to_wstring(g_dy->channel + 1) + L" - click a dye.");
         } else if (id >= ID_DY_MAT0 && id < ID_DY_MAT0 + 4 && HIWORD(wparam) == CBN_SELCHANGE) {
             const int ch = static_cast<int>(id - ID_DY_MAT0);
-            current_dyes()[static_cast<size_t>(ch)].material =
-                static_cast<int>(SendMessageW(g_dy->mat[ch], CB_GETCURSEL, 0, 0));
+            pick_of(ch).material = static_cast<int>(SendMessageW(g_dy->mat[ch], CB_GETCURSEL, 0, 0));
             g_dy->channel = ch;
             apply();
         } else if (id == ID_DY_SEARCH && HIWORD(wparam) == EN_CHANGE) {
@@ -237,7 +243,7 @@ LRESULT CALLBACK DyeWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             if (g_app->dye_in_shader) {
                 for (rp::DyeChoice& d : g_app->shader_dyes) d.color_id = 0;
                 apply();
-                set_status(L"Every channel back to the colours the model was authored with.");
+                set_status(L"Every channel back to the colors the model was authored with.");
             } else {
                 g_app->armor_dyes = {};
                 apply();
@@ -355,7 +361,7 @@ DyeState dye_state() {
     // The four swatches, as draw_swatch paints them.
     for (int i = 0; i < 4; ++i) {
         DyeChannel& ch = s.channels[static_cast<size_t>(i)];
-        const rp::DyeChoice& d = current_dyes()[static_cast<size_t>(i)];
+        const rp::DyeChoice d = worn_dyes()[static_cast<size_t>(i)];
         ch.has = g_app->armor_channels[static_cast<size_t>(i)];
         ch.picked = i == g_dy->channel;
         if (const cm::PaletteColor* c = find_dye(d.color_id); c && ch.has) {
@@ -364,7 +370,7 @@ DyeState dye_state() {
         }
     }
     // The grid, as GridProc paints it.
-    const rp::DyeChoice& cur = current_dyes()[static_cast<size_t>(g_dy->channel)];
+    const rp::DyeChoice cur = worn_dyes()[static_cast<size_t>(g_dy->channel)];
     s.cells.reserve(g_dy->shown.size());
     for (const cm::PaletteColor* c : g_dy->shown) {
         DyeCell cell;

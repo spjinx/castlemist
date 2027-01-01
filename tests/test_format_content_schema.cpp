@@ -9,6 +9,7 @@
 /// offsets so each test can point at the field it cares about by name instead
 /// of a raw byte position.
 
+#include "content_pack_fixture.h"
 #include "test_framework.h"
 
 #include "castlemist/format/content_map.h"
@@ -644,80 +645,6 @@ CM_TEST(content_schema, non_armor_items_do_not_decode_armor_only_fields) {
     CHECK_FALSE(fields.armor_weight_class_raw.has_value());
 }
 
-CM_TEST(content_schema, resolves_an_item_to_its_skin_across_a_shared_anchor_pack) {
-    PackBuilder b;
-
-    // fileRefs: non-empty just so this pack qualifies as its own "anchor"
-    // (resolve_item_skin's pack-search accepts the first pack it finds with
-    // a non-empty file_refs table).
-    size_t frPtrs = kArrDescEnd;
-    size_t frPairs = frPtrs + 8;
-    b.put_i64(frPtrs, static_cast<int64_t>(frPairs) - static_cast<int64_t>(frPtrs));
-    b.put_bytes(frPairs, {0xF3, 0x02, 0x00, 0x01});  // fileId 500, unused by this test
-    b.set_dynarray(2, 1, frPtrs);
-
-    // indexEntries: two objects -- item @ content-relative 0, skin @ 288.
-    size_t ieTable = frPairs + 4;
-    b.ensure(ieTable + 32);
-    b.put_u32(ieTable, CONTENT_TYPE_ITEMS);          // entry[0].type
-    b.put_u32(ieTable + 16, CONTENT_TYPE_SKINS);     // entry[1].type
-    b.put_u32(ieTable + 16 + 4, 288);                // entry[1].offset
-    b.set_dynarray(3, 2, ieTable);
-
-    // externalOffsets: one fixup inside the item object, at +176 (exactly
-    // ITEM_SKIN_FIXUP_HINT, so it's the closest -- and only -- candidate),
-    // pointing at file index 0 (this same pack, since target_base_id =
-    // anchor_base_id + target_file_index).
-    size_t eoTable = ieTable + 32;
-    b.ensure(eoTable + 8);
-    b.put_u32(eoTable + 0, 176);  // reloc_offset
-    b.put_u32(eoTable + 4, 0);    // target_file_index
-    b.set_dynarray(5, 1, eoTable);
-
-    // content: item [0,288) references skin-object-offset 288 at its own
-    // +176; skin [288,336) carries unique_id 9999 at its own +20.
-    size_t cOff = 300;
-    uint32_t cLen = 336;
-    b.put_u32(cOff + 176, 288);  // the raw offset the skin fixup points at
-    b.put_u32(cOff + 288 + 20, 9999);  // skin's unique_id
-    b.ensure(cOff + cLen);
-    b.set_dynarray(10, cLen, cOff);
-
-    auto pack = parse_content_pack(b.d);
-    CHECK(pack.has_value());
-    std::vector<ContentObject> items = get_objects_of_type(*pack, CONTENT_TYPE_ITEMS);
-    CHECK_EQ(items.size(), size_t{1});
-
-    const uint32_t kItemBaseId = 5000;
-    std::vector<uint8_t> saved = b.d;  // load_pack_bytes hands back the same bytes for its own baseId
-    auto load = [&](uint32_t base_id) -> std::optional<std::vector<uint8_t>> {
-        return base_id == kItemBaseId ? std::optional<std::vector<uint8_t>>(saved) : std::nullopt;
-    };
-
-    std::optional<SkinResolution> skin = resolve_item_skin(kItemBaseId, *pack, items[0], load);
-    CHECK(skin.has_value());
-    CHECK_EQ(skin->skin_base_id, kItemBaseId);
-    CHECK_EQ(skin->skin_id, 9999u);
-}
-
-CM_TEST(content_schema, item_with_no_external_offsets_resolves_no_skin) {
-    PackBuilder b;
-    size_t cOff = 300;
-    b.ensure(cOff + 288);
-    size_t ieTable = kArrDescEnd;
-    b.put_u32(ieTable, CONTENT_TYPE_ITEMS);
-    b.ensure(ieTable + 16);
-    b.set_dynarray(3, 1, ieTable);
-    b.set_dynarray(10, 288, cOff);
-
-    auto pack = parse_content_pack(b.d);
-    CHECK(pack.has_value());
-    auto load = [](uint32_t) -> std::optional<std::vector<uint8_t>> { return std::nullopt; };
-    std::optional<SkinResolution> skin =
-        resolve_item_skin(5000, *pack, get_objects_of_type(*pack, CONTENT_TYPE_ITEMS)[0], load);
-    CHECK_FALSE(skin.has_value());
-}
-
 // ---- content_map (castlemist::cmap) ----------------------------------------
 // Lives here to reuse PackBuilder. Mirrors the real layout measured against a
 // live Gw2.dat (Astralaria: API skin 6506 is the cntc object with dataId@+40 ==
@@ -1022,6 +949,7 @@ std::vector<uint8_t> dyed_back_pack(uint32_t skin_id, uint32_t skin_type) {
     b.put_u32(content + 48, 1);
     b.put_u32(content + 128, skin_type);
     b.put_i64(content + 136, kBlock);
+    if (skin_type == 2) b.put_u32(content + kBlock, 2);         // back: on the body's bones
     b.put_i64(content + kBlock + 8, kColor1);
     b.put_i64(content + kBlock + 24, kColor2);
     b.put_u32(content + kBlock + 40, 3);   // channel 0: metal
@@ -1057,6 +985,55 @@ std::vector<uint8_t> dyed_back_pack(uint32_t skin_id, uint32_t skin_type) {
 
 } // namespace
 
+// The sound script a record names as its own: a skin at 72, a creature at 224, a mount skin at 184.
+CM_TEST(content_map, own_sound_scripts_by_object_and_by_model) {
+    namespace cmap = castlemist::cmap;
+    namespace t = castlemist::test;
+    cmap::clear();
+    t::PackWriter w;
+    w.object_bytes = 256;
+    // Files: 0 a weapon's model, 1 and 2 scripts, 3 a creature's model, 4 a mount's.
+    const std::vector<uint32_t> files = {5000, 6001, 6002, 7000, 8000};
+    const auto object = [](uint32_t type, uint32_t id, std::vector<std::pair<uint32_t, uint32_t>> files_at, uint32_t flags = 0) {
+        t::PackObject o;
+        o.type = type;
+        o.uid = type * 1000 + id;
+        o.data_id = id;
+        o.files_at = std::move(files_at);
+        o.words = {{16, type}, {0xE8, flags}};
+        return o;
+    };
+    const uint32_t skin = cmap::CONTENT_TYPE_SKIN, creature = cmap::CONTENT_TYPE_CREATURE;
+    cmap::build_from_packs({{1, 0, w.write({object(skin, 10, {{48, 0}, {72, 1}}), object(skin, 11, {{48, 0}}),
+                                            object(creature, 20, {{224, 1}, {240, 3}}), object(creature, 21, {{224, 2}, {240, 3}}),
+                                            object(creature, 22, {{224, 2}, {240, 3}}), object(creature, 23, {{224, 1}, {240, 3}}, 1),
+                                            object(cmap::CONTENT_TYPE_MOUNT_SKIN, 30, {{48, 4}, {184, 2}})},
+                                           {}, 310, files)}});
+    const auto check = [&] {
+        CHECK_EQ(cmap::own_sound(skin, 10), 6001u);
+        CHECK_EQ(cmap::own_sound(skin, 11), 0u);
+        CHECK_EQ(cmap::own_sound(creature, 20), 6001u);
+        CHECK_EQ(cmap::own_sound(creature, 23), 0u);   // it says that it has none
+        CHECK_EQ(cmap::own_sound(cmap::CONTENT_TYPE_MOUNT_SKIN, 30), 6002u);
+        CHECK_EQ(cmap::own_sound(cmap::CONTENT_TYPE_ITEM, 10), 0u);
+        CHECK(cmap::sound_of_model(5000) == (cmap::ModelSound{6001, skin}));
+        CHECK(cmap::sound_of_model(7000) == (cmap::ModelSound{6002, creature}));   // two of three name it
+        CHECK(cmap::sound_of_model(8000) == (cmap::ModelSound{6002, cmap::CONTENT_TYPE_MOUNT_SKIN}));
+        CHECK(cmap::sound_of_model(9999) == cmap::ModelSound{});
+        CHECK(cmap::sound_of_model(0) == cmap::ModelSound{});
+    };
+    check();
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_own_sounds.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK_EQ(cmap::own_sound(skin, 10), 0u);
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(path), ec);
+}
+
 // Alita's cape (skin 10084): the API gives no dye slots for backs, so its own dyes come from the dat.
 CM_TEST(content_map, a_back_items_own_dyes_by_material_index_and_in_the_cache) {
     namespace cmap = castlemist::cmap;
@@ -1088,7 +1065,11 @@ CM_TEST(content_map, a_back_items_own_dyes_by_material_index_and_in_the_cache) {
         // What each skin is: the back, and an armor piece whose block has a weight.
         CHECK_EQ(cmap::skin_facts().size(), size_t{3});
         CHECK_EQ(int{cmap::skin_facts().at(10084).type}, int{cmap::SkinFacts::kBack});
-        CHECK_EQ(int{cmap::skin_facts().at(10084).part}, int{cmap::SkinFacts::kUnknown});
+        CHECK_EQ(int{cmap::skin_facts().at(10084).part}, int{cmap::SkinFacts::kOnBodyBones});
+        CHECK(cmap::back_on_body(10084, 0) == true);
+        CHECK(cmap::back_on_body(0, 777) == true);    // by its model
+        CHECK(!cmap::back_on_body(0, 778).has_value());
+        CHECK(!cmap::back_on_body(77, 0).has_value());   // no back item
         CHECK_EQ(int{cmap::skin_facts().at(77).type}, int{cmap::SkinFacts::kArmor});
         CHECK_EQ(int{cmap::skin_facts().at(77).part}, 5);      // boots
         CHECK_EQ(int{cmap::skin_facts().at(77).weight}, 3);    // heavy
@@ -1121,6 +1102,275 @@ CM_TEST(content_map, a_back_items_own_dyes_by_material_index_and_in_the_cache) {
         CHECK(old.write("GCBN", 4).good());
     }
     CHECK_FALSE(cmap::load(path));
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+// An armor skin with one effect and a list of two, and the effects after it: a group that names the model and itself,
+// the model (fileRefs index 1), and a change of the piece's glow that ends on its second key.
+std::vector<uint8_t> glowing_skin_pack(uint32_t skin_id) {
+    PackBuilder b;
+    constexpr uint32_t kBlock = 216, kGroup = 360, kModel = 440, kGlow = 624, kEnd = 1040;
+    constexpr size_t ie = kArrDescEnd, fi = ie + 64, lo = fi + 8, content = 500;
+    const uint32_t offs[4] = {0, kGroup, kModel, kGlow};
+    for (size_t i = 0; i < 4; ++i) {
+        b.put_u32(ie + 16 * i, i ? 183u : CONTENT_TYPE_SKINS);
+        b.put_u32(ie + 16 * i + 4, offs[i]);
+        b.put_u32(content + offs[i] + 16, i ? 183u : CONTENT_TYPE_SKINS);
+    }
+    b.ensure(ie + 64);
+    b.set_dynarray(3, 4, ie);
+    b.put_u32(fi, kModel + 120);
+    b.set_dynarray(6, 1, fi);
+    const std::pair<uint32_t, uint32_t> local[] = {{136, kBlock}, {kBlock + 40, 296}, {kBlock + 56, 312}, {296, kGroup}, {312, kModel}, {328, kGlow},
+                                                   {kGroup + 64, kModel}, {kGroup + 72, kGroup}, {kGlow + 168, 832}, {896, 920}, {928, 944}, {944, 976},
+                                                   {992, 1024}, {1016, 1028}};
+    for (size_t i = 0; i < std::size(local); ++i) {
+        b.put_u32(lo + 4 * i, local[i].first);
+        b.put_i64(content + local[i].first, local[i].second);
+    }
+    b.set_dynarray(4, static_cast<uint32_t>(std::size(local)), lo);
+    const auto f32 = [&](size_t at, float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        b.put_u32(at, u);
+    };
+    b.put_u32(content + 40, skin_id);
+    b.put_i64(content + kBlock, 0x123456789);
+    b.put_u32(content + kBlock + 64, 2);
+    b.put_u32(content + 304, 1);   // the one: only in combat
+    b.put_u32(content + 320, 5);   // the list: once in combat, then out of combat
+    b.put_u32(content + 336, 2);
+    b.put_u32(content + kGroup + 40, 1);
+    b.put_u32(content + kModel + 40, 6);
+    b.put_i64(content + kModel + 96, 0x2222);
+    b.put_u32(content + kModel + 120, 1);
+    b.put_i64(content + kModel + 136, 0x3333);
+    f32(content + kModel + 152, 0.25f);
+    f32(content + kModel + 164, 0.8f);
+    b.put_u32(content + kGlow + 40, 5);
+    b.put_u32(content + kGlow + 176, 1);
+    b.put_u32(content + 904, 1);
+    b.put_u32(content + 920, 0x3003D255);
+    b.put_u32(content + 952, 2);
+    b.put_u32(content + 1024, 0x191919);
+    b.put_u32(content + 1028, 0x2D2D2D);
+    b.ensure(content + kEnd);
+    b.set_dynarray(10, kEnd, content);
+    return b.d;
+}
+
+} // namespace
+
+CM_TEST(content_map, what_an_armor_skin_shows_and_when) {
+    namespace cmap = castlemist::cmap;
+    using E = cmap::ArmorEffect;
+    cmap::clear();
+    cmap::build_from_packs({{1, 0, glowing_skin_pack(6487)}, {2, 0, dyed_back_pack(77, 0)}, {4, 0, file_refs_pack()}});
+    const auto check = [] {
+        const std::vector<E>& e = cmap::armor_effects(6487);
+        CHECK_EQ(e.size(), size_t{3});
+        if (e.size() != 3) return;
+        CHECK(e[0] == (E{E::kInCombat, 777, 0x2222, 0x3333, 0.25f, 0.8f, 0}));
+        CHECK(e[1] == (E{E::kInCombat | E::kOnce, 777, 0x2222, 0x3333, 0.25f, 0.8f, 0}));
+        CHECK(e[2] == (E{E::kOutOfCombat, 0, 0, 0, 1, 1, 0x2D2D2D}));
+        CHECK_EQ(cmap::armor_effects_of(0x123456789).size(), size_t{3});
+        CHECK(cmap::armor_effects(77).empty());
+        CHECK(cmap::armor_effects_of(0).empty());
+    };
+    check();
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_armor_effects.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK(cmap::armor_effects(6487).empty());
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+// A weapon skin with a step of its own and three entries around the character, an emote with one effect, and the model
+// (fileRefs index 1) all of them show.
+std::vector<uint8_t> glowing_weapon_pack(uint32_t skin_id, uint32_t emote_id, uint32_t effect_flags = 2) {
+    PackBuilder b;
+    constexpr uint32_t kBlock = 216, kList = 300, kEmote = 400, kShown = 480, kModel = 544, kEnd = 720;
+    constexpr size_t ie = kArrDescEnd, fi = ie + 48, lo = fi + 8, content = 400;
+    const std::pair<uint32_t, uint32_t> objs[3] = {{CONTENT_TYPE_SKINS, 0}, {19, kEmote}, {183, kModel}};
+    for (size_t i = 0; i < 3; ++i) {
+        b.put_u32(ie + 16 * i, objs[i].first);
+        b.put_u32(ie + 16 * i + 4, objs[i].second);
+        b.put_u32(content + objs[i].second + 16, objs[i].first);
+    }
+    b.ensure(ie + 48);
+    b.set_dynarray(3, 3, ie);
+    b.put_u32(fi, kModel + 120);
+    b.set_dynarray(6, 1, fi);
+    const std::pair<uint32_t, uint32_t> local[] = {{136, kBlock}, {kBlock + 32, kModel}, {kBlock + 56, kList}, {kList, kModel}, {kList + 24 + 8, kModel},
+                                                   {kList + 48, kModel}, {kEmote + 64, kShown}, {kShown, kModel}};
+    for (size_t i = 0; i < std::size(local); ++i) {
+        b.put_u32(lo + 4 * i, local[i].first);
+        b.put_i64(content + local[i].first, local[i].second);
+    }
+    b.set_dynarray(4, static_cast<uint32_t>(std::size(local)), lo);
+    const auto f32 = [&](size_t at, float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        b.put_u32(at, u);
+    };
+    b.put_u32(content + 40, skin_id);
+    b.put_u32(content + 128, castlemist::cmap::SkinFacts::kWeapon);
+    b.put_u32(content + kBlock + 64, 3);
+    b.put_u32(content + kList + 16, 0x181b);
+    b.put_u32(content + kList + 24 + 16, 0x189c);
+    b.put_u32(content + kList + 48 + 16, 0x081d);   // only in a state nobody has named
+    b.put_u32(content + kEmote + 40, emote_id);
+    b.put_i64(content + kEmote + 56, 0x5555);
+    b.put_u32(content + kEmote + 72, 1);
+    b.put_u32(content + kShown + 8, 1500);
+    b.put_u32(content + kShown + 16, 2);
+    f32(content + kShown + 28, -40);
+    b.put_u32(content + kShown + 36, 1);
+    b.put_u32(content + kShown + 40, 3);
+    b.put_u32(content + kModel + 40, 6);
+    b.put_u32(content + kModel + 56, effect_flags);
+    b.put_u32(content + kModel + 84, 2000);
+    b.put_i64(content + kModel + 96, 0x2222);
+    b.put_u32(content + kModel + 120, 1);
+    b.put_i64(content + kModel + 136, 0x3333);
+    f32(content + kModel + 152, 0.5f);
+    f32(content + kModel + 164, 2);
+    b.ensure(content + kEnd);
+    b.set_dynarray(10, kEnd, content);
+    return b.d;
+}
+
+} // namespace
+
+// The rule of an emote's effect says that it fades at the end (2). That it stays where it began is the effect's own flag:
+// a cup in a moving hand has the first and not the second.
+CM_TEST(content_map, an_emotes_cup_goes_along_with_the_hand) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{1, 0, glowing_weapon_pack(4680, 354, 0)}, {4, 0, file_refs_pack()}});
+    const std::vector<cmap::ShownEffect>& cup = cmap::emote_effects(0x5555);
+    CHECK_EQ(cup.size(), size_t{1});
+    CHECK(!cup.empty() && cup[0].fades && !cup[0].stays);
+    cmap::clear();
+}
+
+CM_TEST(content_map, what_a_weapon_and_an_emote_show) {
+    namespace cmap = castlemist::cmap;
+    using A = cmap::ArmorEffect;
+    using S = cmap::ShownEffect;
+    cmap::clear();
+    cmap::build_from_packs({{1, 0, glowing_weapon_pack(4680, 354)}, {4, 0, file_refs_pack()}});
+    const auto check = [] {
+        S step;
+        step.shows = {0, 777, 0x2222, 0x3333, 0.5f, 2, 0};
+        step.stays = true;
+        step.pause_ms = 2000;
+        CHECK(cmap::weapon_steps(4680) == std::vector<S>{step});
+        S main = step, off = step;
+        main.shows.when = A::kInCombat;
+        off.shows.when = A::kOutOfCombat;
+        off.off_hand = true;
+        off.races = S::kHuman;
+        CHECK(cmap::weapon_effects(4680) == (std::vector<S>{main, off}));
+        S emote = step;
+        emote.shows.when = A::kOnce;
+        emote.fades = true;
+        emote.length_ms = 1500;
+        emote.offset = {0, 0, -40};
+        emote.races = S::kCharr;
+        CHECK(cmap::emote_effects(0x5555) == std::vector<S>{emote});
+        CHECK(cmap::weapon_effects(1).empty());
+        CHECK(cmap::emote_effects(0x5556).empty());
+        CHECK(cmap::fixed_effect(cmap::FixedEffect::DustSand).empty());
+    };
+    check();
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_shown_effects.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK(cmap::weapon_steps(4680).empty());
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+// An emote with two effects: a sound (kind 0) that fires one cue of a script, and a model (kind 6) with a script of its
+// own that starts a second later.
+std::vector<uint8_t> sounding_emote_pack() {
+    PackBuilder b;
+    constexpr uint32_t kList = 96, kSound = 200, kCues = kSound + 136, kModel = 344, kCue = 552, kEnd = 616;
+    constexpr size_t ie = kArrDescEnd, fi = ie + 64, lo = fi + 12, content = 400;
+    const std::pair<uint32_t, uint32_t> objs[4] = {{19, 0}, {183, kSound}, {183, kModel}, {107, kCue}};
+    for (size_t i = 0; i < 4; ++i) {
+        b.put_u32(ie + 16 * i, objs[i].first);
+        b.put_u32(ie + 16 * i + 4, objs[i].second);
+        b.put_u32(content + objs[i].second + 16, objs[i].first);
+    }
+    b.ensure(ie + 64);
+    b.set_dynarray(3, 4, ie);
+    const uint32_t files[] = {kSound + 112, kModel + 104, kModel + 120};
+    for (size_t i = 0; i < 3; ++i) b.put_u32(fi + 4 * i, files[i]);
+    b.set_dynarray(6, 3, fi);
+    const std::pair<uint32_t, uint32_t> local[] = {{64, kList}, {kList, kSound}, {kList + 48, kModel}, {kSound + 120, kCues}, {kCues, kCue}};
+    for (size_t i = 0; i < std::size(local); ++i) {
+        b.put_u32(lo + 4 * i, local[i].first);
+        b.put_i64(content + local[i].first, local[i].second);
+    }
+    b.set_dynarray(4, static_cast<uint32_t>(std::size(local)), lo);
+    b.put_u32(content + 40, 354);
+    b.put_i64(content + 56, 0x5555);
+    b.put_u32(content + 72, 2);
+    b.put_u32(content + kList + 16, 2);   // when, as in glowing_weapon_pack
+    b.put_u32(content + kList + 48 + 16, 2);
+    b.put_u32(content + kSound + 112, 0);
+    b.put_u32(content + kSound + 128, 1);
+    b.put_u32(content + kModel + 40, 6);
+    b.put_u32(content + kModel + 104, 0);
+    b.put_u32(content + kModel + 120, 1);
+    b.put_u32(content + kModel + 168, 1000);
+    b.put_i64(content + kCue + 40, 0x7777);
+    const float late = 0.5f;
+    uint32_t bits;
+    std::memcpy(&bits, &late, 4);
+    b.put_u32(content + kCue + 48, bits);
+    b.ensure(content + kEnd);
+    b.set_dynarray(10, kEnd, content);
+    return b.d;
+}
+
+} // namespace
+
+CM_TEST(content_map, what_an_emote_sounds_like) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{1, 0, sounding_emote_pack()}, {4, 0, file_refs_pack()}});
+    const auto check = [] {
+        const std::vector<cmap::ShownSound>& s = cmap::emote_sounds(0x5555);
+        CHECK_EQ(s.size(), size_t{2});
+        if (s.size() != 2) return;
+        CHECK(!s[0].by.shows.file && s[0].script == 500 && s[0].delay_ms == 0);   // it is only a sound
+        CHECK((s[0].cues == std::vector<std::pair<uint64_t, float>>{{0x7777, 0.5f}}));
+        CHECK(s[1].by.shows.file == 777 && s[1].script == 500 && s[1].cues.empty() && s[1].delay_ms == 1000);
+        CHECK_EQ(cmap::emote_effects(0x5555).size(), size_t{1});   // a sound is nothing to see
+        CHECK(cmap::emote_sounds(0x5556).empty());
+    };
+    check();
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_emote_sounds.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK(cmap::emote_sounds(0x5555).empty());
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
     std::filesystem::remove(path);
 }
 
@@ -1230,7 +1480,7 @@ CM_TEST(content_map, cmap_skin_token_recorded) {
     // Every older cache is refused, whatever its payload: one written before a fix can have an
     // empty token table (GC9N) or no file names (GCAN).
     for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN",
-                              "GCEN", "GCFN", "GCGN", "GCHN"}) {
+                              "GCEN", "GCFN", "GCGN", "GCHN", "GCIN", "GCJN"}) {
         {
             std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
             CHECK(old.write(magic, 4).good());
@@ -1470,8 +1720,8 @@ CM_TEST(content_map, one_cache_holds_armor_and_back_items_and_older_magics_are_r
     CHECK(good.size() > trailer + 8);
     if (good.size() <= trailer + 8) return;
     const size_t sum_at = good.size() - trailer - 8;
-    CHECK_EQ(good.substr(0, 4), std::string("GCIN"));
-    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN", "GCEN", "GCFN", "GCGN", "GCHN"}) {
+    CHECK_EQ(good.substr(0, 4), std::string("GCKN"));
+    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN", "GCEN", "GCFN", "GCGN", "GCHN", "GCIN", "GCJN"}) {
         std::string b = good;
         b.replace(0, 4, magic);
         const uint64_t sum = cache_sum(b, sum_at);
@@ -1666,6 +1916,8 @@ CM_TEST(content_map, content_kinds_name_their_api_endpoint_and_chat_link) {
     CHECK_EQ(std::string(cmap::content_kind(10)->api), std::string("pets"));
     CHECK_EQ(std::string(cmap::content_kind(48)->api), std::string("minis"));
     CHECK_EQ(std::string(cmap::content_kind(55)->api), std::string("finishers"));
+    CHECK_EQ(std::string(cmap::content_kind(23)->api), std::string("gliders"));
+    CHECK_EQ(std::string(cmap::content_kind(410)->api), std::string("novelties"));
     CHECK(cmap::content_kind(123456) == nullptr);
 }
 

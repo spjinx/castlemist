@@ -278,6 +278,10 @@ export component MaterialsPopup inherits Window {
     in property <string> slots-note;
     in property <string> slots-note2;
     in property <[MtSlot]> slots;
+    // How large the pictures are drawn; C++ makes them as large.
+    out property <length> slot-side: 32px;
+    out property <length> preview-side: 72px;
+    out property <length> texture-side: 52px;
     // Inspector
     in property <bool> inspector;
     in property <string> inspector-title;
@@ -313,6 +317,8 @@ export component MaterialsPopup inherits Window {
     callback amat-use(string);
     callback revert-shader;
     callback reset-material;
+    callback open-shader;              // the shader file, in the main window
+    callback open-material;            // the page of the material as the game has it
     callback texture-clicked(int);     // slot
     callback texture-revert(int);
     callback value-changed(string, float, float, float, float, bool);
@@ -534,8 +540,8 @@ export component MaterialsPopup inherits Window {
                                             MtThumb {
                                                 x: 34px;
                                                 y: 4px;
-                                                width: 32px;
-                                                height: 32px;
+                                                width: root.slot-side;
+                                                height: root.slot-side;
                                                 source: s.thumb;
                                                 has: s.has-thumb;
                                             }
@@ -611,8 +617,8 @@ export component MaterialsPopup inherits Window {
                                 padding-bottom: 6px;
                                 spacing: 12px;
                                 MtThumb {
-                                    width: 72px;
-                                    height: 72px;
+                                    width: root.preview-side;
+                                    height: root.preview-side;
                                     source: root.preview;
                                     has: root.has-preview;
                                 }
@@ -695,7 +701,7 @@ export component MaterialsPopup inherits Window {
                                                             spacing: 6px;
                                                             mt-amat := PField {
                                                                 horizontal-stretch: 1;
-                                                                placeholder: "AMAT file id";
+                                                                placeholder: "Shader file id";
                                                                 numeric: true;
                                                                 accepted(t) => {
                                                                     shader-popup.close();
@@ -734,6 +740,16 @@ export component MaterialsPopup inherits Window {
                                             height: 26px;
                                             text: "Reset material";
                                             clicked => { root.reset-material(); }
+                                        }
+                                        PButton {
+                                            height: 26px;
+                                            text: "Open shader";
+                                            clicked => { root.open-shader(); }
+                                        }
+                                        PButton {
+                                            height: 26px;
+                                            text: "Open material";
+                                            clicked => { root.open-material(); }
                                         }
                                     }
                                 }
@@ -775,8 +791,8 @@ export component MaterialsPopup inherits Window {
                                         if t.kind == 0 : MtThumb {
                                             x: 2px;
                                             y: 2px;
-                                            width: 52px;
-                                            height: 52px;
+                                            width: root.texture-side;
+                                            height: root.texture-side;
                                             source: t.thumb;
                                             has: t.has-thumb;
                                         }
@@ -835,7 +851,7 @@ export component MaterialsPopup inherits Window {
                             }
                             if root.textures-shown && root.textures.length == 0 : HorizontalLayout {
                                 padding-left: 22px;
-                                Text { text: "This shader samples no material textures."; color: Theme.muted; }
+                                Text { text: "This shader asks for no textures."; color: Theme.muted; }
                             }
 
                             // Properties
@@ -848,7 +864,7 @@ export component MaterialsPopup inherits Window {
                                 padding-left: 8px;
                                 spacing: 3px;
                                 if root.properties.length == 0 : Text {
-                                    text: "This shader has no material constants.";
+                                    text: "This shader asks for no settings.";
                                     color: Theme.muted;
                                 }
                                 for p in root.properties : prow := Rectangle {
@@ -896,7 +912,7 @@ export component MaterialsPopup inherits Window {
                                             border-color: swatch-touch.has-hover ? Theme.muted : Theme.hairline;
                                             background: rgb(clamp(p.x, 0, 1) * 255, clamp(p.y, 0, 1) * 255, clamp(p.z, 0, 1) * 255);
                                             accessible-role: button;
-                                            accessible-label: p.key + " colour";
+                                            accessible-label: p.key + " color";
                                             swatch-touch := TouchArea {
                                                 pointer-event(e) => {
                                                     if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
@@ -1036,7 +1052,7 @@ export component MaterialsPopup inherits Window {
                             spacing: 10px;
                             mt-search := PField {
                                 horizontal-stretch: 1;
-                                placeholder: root.tab == 0 ? "Search name, model or AMAT" : "Search file id or format";
+                                placeholder: root.tab == 0 ? "Search name, model or shader" : "Search file id or format";
                                 label: "Search";
                                 edited(t) => { root.search-edited(t); }
                             }
@@ -1218,7 +1234,7 @@ export component MaterialsPopup inherits Window {
                     picked => { root.value-revert(root.menu-for.key); }
                 }
                 mt-show-colour := MtMenuItem {
-                    text: "Show as colour";
+                    text: "Show as color";
                     checked: root.menu-for.colour;
                     picked => { root.value-show-as(root.menu-for.name, true); }
                 }

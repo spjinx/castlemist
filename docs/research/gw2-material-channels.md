@@ -251,8 +251,8 @@ One/InvSrcColor = Soft Additive, read the equation bits, blended alpha is an
 intensity, skip 0-triangle materials for meshes (sec. 3); "has a mask layer"
 must not select armor-mask on its own (sec. 5). New here:
 
-- Specular-map families: smoothness comes from **specular.A** (exponent/128 on
-  legacy, gloss on 2348484), specular tint from specular.RGB. The diffuse alpha
+- Specular-map families: smoothness comes from **specular.A** (the power is 128 x A on
+  legacy, turned into smoothness by `1 - (2 / (power + 2))^(1/4)`: [gw2-proofs-materials.md](gw2-proofs-materials.md); gloss on 2348484), specular tint from specular.RGB. The diffuse alpha
   there is reflection strength.
 
 Open: normal-map G orientation (needs the VS); 2507831 silk channel meanings;
@@ -597,11 +597,11 @@ vertex colour, premultiplied by alpha (0 tris). **3718974**: DstColor/SrcColor,
 `0.5 + dot(N, normalmap) * t1 * opacity` (a lighting-multiply decal), unsupported
 like 157432.
 
-**Read, no row proposed:** **46230** (43k tris; the `amat` selection finds no
-colour PS, so FSH 11 was used): no textures; colour = the `dcolor` constant, lit by
-the light buffer, with an `fxclr` fresnel rim. It would need a "constant base colour"
-field. **1465535** (131k tris, same problem, no selected PS): an `fxclr`/`opacity`
-fresnel overlay over diffuse x normal. Its purpose is unclear. **882183** and the other
+**Read, no row proposed:** **46230** (43k tris; its default
+effect, FSH 28, is picked since 2026-12-29): no textures; colour = the `dcolor` constant, lit by
+the light buffer. It would need a "constant base colour"
+field. **1465535** (131k tris): every effect has the colour write off, so it
+paints nothing (an invisible hull). **882183** and the other
 `startcl/endcl/flow/stepcol` SrcA shaders: procedural, 0 triangles.
 
 ### 8.4 Proposed profile rows
@@ -673,7 +673,7 @@ the rest (`cutoutLayer` as `cutoutRole`/`alphaMask`, `opacityLayer` as `opacityR
 - **Same file in two slots:** on 3123167, 511663 uses the diffuse file as the glow
   and the normal file as the perturb map. 57131 uses the normal file as the decal
   perturb map. The glb/VRChat export must not dedupe layers by fileId alone.
-- `amat` picks no colour PS for 46230 and 1465535 (`psIndex -1`). Among unmapped
+- 46230 is a flat colour and 1465535 paints nothing. Among unmapped
   shaders reachable by the model export, they hold 43k and 131k triangles in the sample.
 - In the sampled weapons, UV1 equals UV0 (3123167, 1823422 and 3321621 show the
   same ranges in `model`), so the UV1 stats above are the UV0 texels.

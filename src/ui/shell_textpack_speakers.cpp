@@ -314,6 +314,15 @@ std::vector<SpeakerIndex::CreatureLine> SpeakerIndex::creature_lines() const {
     return out;
 }
 
+std::vector<uint32_t> SpeakerIndex::creature_names() const {
+    std::vector<uint32_t> out;
+    for (const auto& [at, o] : objects_)
+        if (o.type == 67 && o.name_text) out.push_back(o.name_text);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 PackSpeaker SpeakerIndex::find(uint32_t text) const {
     auto it = lines_.find(text);
     if (it == lines_.end()) return {};

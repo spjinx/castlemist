@@ -148,6 +148,9 @@ public:
 
     // Simulated positions (rest-frame). Size == restPositions.size().
     const std::vector<glm::vec3>& positions()  const { return m_pos; }
+    /// Vertex @p i where it is now, between the last two steps: the steps come 30 times a second,
+    /// frames more often (the frame-fraction lerp of GrCloth::Finalize).
+    glm::vec3 shown(size_t i) const { return m_prev[i] + (m_pos[i] - m_prev[i]) * stepFraction(); }
     const std::vector<glm::vec3>& restPositions() const { return m_rest; }
     const std::vector<glm::vec3>& normals()    const { return m_normals; }
     // Tangent frame; populated only when UVs were supplied to init().
@@ -158,6 +161,11 @@ public:
     static float halfToFloat(uint16_t h);
 
 private:
+    /// How far the clock is from the last step to the next, 0 to 1.
+    float stepFraction() const {
+        const float f = 1.0f - m_accumTime / cloth_consts::kFixedDt;
+        return f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+    }
     void skinLockedVerts(const std::vector<glm::mat4>& bones);
     void rebuildObstacles(const std::vector<glm::mat4>& bones);
     void accumulateInertia(const glm::mat4& modelWorld);

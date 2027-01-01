@@ -160,7 +160,7 @@ bool can_export_live_stars(const sky::SkyInputs& in) {
         return false;
     const auto it = in.textures.find(in.stars.atlas);
     if (it == in.textures.end() || !StarAtlas{it->second.width, it->second.height, it->second.rgba}.ok()) return false;
-    return std::any_of(in.sky.modes.begin(), in.sky.modes.end(), [](const auto& m) { return m.hasPanorama(); }) &&
+    return std::any_of(in.sky.modes.begin(), in.sky.modes.end(), [](const auto& m) { return m.hasPanorama() || m.hasCube(); }) &&
            std::any_of(in.stars.stars.begin(), in.stars.stars.end(),
                        [&](const auto& s) { return castlemist::format::star_quad(star_of(s), in.stars.scale).au > 0; });
 }

@@ -59,11 +59,15 @@ static_assert(sizeof(MatVtx) == 32, "MatVtx is 32 bytes -- the material input la
 
 /// @brief Skinning for one vertex (animated props only), a second stream
 ///        parallel to MatVtx. `weight` is round(bwt * 255); all zero = identity.
+/// 16 bits a bone: a large creature has more than 256 (up to some 440 seen).
 struct SkinVtx {
-    uint8_t bone[4];
+    uint16_t bone[4];
     uint8_t weight[4];
 };
-static_assert(sizeof(SkinVtx) == 8, "SkinVtx is 8 bytes");
+static_assert(sizeof(SkinVtx) == 12, "SkinVtx is 12 bytes -- the input layouts hardcode its offsets");
+
+/// @brief The most joints SkinVtx can name.
+inline constexpr size_t kSkinMaxJoints = 65536;
 
 /// @brief Encodes one normal component (-1..1) as `c * 0.5 + 0.5` in a byte.
 uint8_t enc_n(float c);

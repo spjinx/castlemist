@@ -25,6 +25,7 @@ exclude_docs: |
   /*
   !/index.md
   !/about.md
+  !/addons.md
   !/assets/
   !/get-started/
   !/using/
@@ -50,6 +51,8 @@ nav:
   - Using Castlemist:
       - using/index.md
       - The main window: using/main-window.md
+      - The menus and the hotbar: using/menus.md
+      - The short tour: using/short-tour.md
       - Search and commands: using/search.md
       - Game names: using/names.md
       - Exporting: using/exports.md
@@ -58,6 +61,7 @@ nav:
           - Models: using/viewers/models.md
           - Textures: using/viewers/textures.md
           - Materials: using/viewers/materials.md
+          - Shaders: using/viewers/shaders.md
           - Animation: using/viewers/animation.md
           - Maps and skies: using/viewers/maps.md
           - Sounds: using/viewers/audio.md
@@ -70,17 +74,46 @@ nav:
           - using/tools/index.md
           - Set up Castlemist: using/tools/setup.md
           - Data status: using/tools/data-status.md
-          - What's new: using/tools/whats-new.md
+          - What's new in the update: using/tools/whats-new.md
           - Manifests: using/tools/manifests.md
+          - Files nothing uses: using/tools/files-nothing-uses.md
+          - Search by picture: using/tools/search-by-picture.md
+          - Spoken lines: using/tools/spoken-lines.md
+          - Achievements: using/tools/achievements.md
+          - Gem Store: using/tools/gem-store.md
+          - Compare two files: using/tools/compare.md
+          - Builds: using/tools/builds.md
+          - All about it: using/tools/one-page.md
+          - Museum: using/tools/museum.md
+          - Collectibles: using/tools/collectibles.md
+          - Mounts and more: using/tools/mounts.md
+          - Emotes and finishers: using/tools/emotes.md
+          - Books: using/tools/books.md
+          - Dialogs: using/tools/dialogs.md
+          - Transformations: using/tools/transformations.md
+          - Recipes: using/tools/recipes.md
+          - Stories: using/tools/stories.md
+          - Add-ons: using/tools/add-ons.md
+          - Favorites: using/tools/favorites.md
           - API keys: using/tools/api-keys.md
           - Character Ripper: using/tools/character-ripper.md
           - Character Creation: using/tools/character-creation.md
           - NPC catalogue: using/tools/npc-catalogue.md
           - Armor sets: using/tools/armor-sets.md
+          - Guild emblem: using/tools/guild-emblem.md
           - Photo mode: using/tools/photo-mode.md
+          - Pose the model: using/tools/pose.md
+          - 3D printing: using/tools/print.md
           - Map Window: using/tools/map-window.md
+          - Find a prop: using/tools/find-a-prop.md
+          - World map: using/tools/world-map.md
+          - Compare with my screenshot: using/tools/compare-screenshot.md
           - Particle Browser: using/tools/particle-browser.md
           - Texture Gallery: using/tools/texture-gallery.md
+          - Music player: using/tools/music-player.md
+          - Shaders in the program: using/tools/program-shaders.md
+          - All chat links: using/tools/all-chat-links.md
+          - Skill preview: using/tools/skill-preview.md
           - Chat links and tokens: using/tools/chat-links.md
           - Themes and window: using/tools/settings.md
   - Blender:
@@ -112,6 +145,8 @@ nav:
       - Post Processing and Unity UI: compatibility/post-processing.md
       - MicroSplat: compatibility/microsplat.md
       - MicroSplat VRC: compatibility/microsplat-vrc.md
+      - Mochie water: compatibility/mochie-water.md
+      - RedSim rain, snow and fog: compatibility/redsim-weather.md
       - Not used by Castlemist: compatibility/not-used.md
       - The Compatibility and Guildstone folders: compatibility/owner-files.md
   - Command line:
@@ -124,12 +159,14 @@ nav:
       - Sound and text: cli/audio-text.md
       - Template and index: cli/template-index.md
       - Research and census: cli/research.md
+      - Make an add-on: addons.md
   - Help:
       - help/index.md
       - Troubleshooting: help/troubleshooting.md
       - FAQ: help/faq.md
       - Release notes:
           - release-notes/index.md
+          - "0.7": release-notes/v0.7.0.md
           - "0.6.3": release-notes/v0.6.3.md
           - "0.6.2": release-notes/v0.6.2.md
           - "0.6.1": release-notes/v0.6.1.md

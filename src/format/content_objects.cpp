@@ -1,5 +1,4 @@
 #include "castlemist/format/content_objects.h"
-#include "castlemist/format/content_text_names.h"
 
 #include <algorithm>
 #include <cstring>
@@ -246,7 +245,7 @@ std::vector<uint32_t> read_content_file_refs(std::span<const uint8_t> decompress
 }
 
 std::optional<std::vector<ContentObjectFile>> read_content_object_files(
-    std::span<const uint8_t> decompressed, std::span<const uint32_t> file_refs) {
+    std::span<const uint8_t> decompressed, std::span<const uint32_t> file_refs, bool every) {
     const auto chunk = open_main(decompressed);
     if (!chunk) return std::nullopt;
     const auto index = array(*chunk, 3, 16);
@@ -269,44 +268,81 @@ std::optional<std::vector<ContentObjectFile>> read_content_object_files(
              r != relocs.end() && *r < end && content->count - *r >= 4; ++r) {
             const uint32_t slot = chunk->u32(content->at + *r);
             const uint32_t file = slot < file_refs.size() ? file_refs[slot] : 0;
-            if (file != 0 && std::none_of(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
-                                          [file](const ContentObjectFile& f) { return f.file_id == file; }))
-                out.push_back({i, file});
+            if (file != 0 && (every || std::none_of(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+                                                    [file](const ContentObjectFile& f) { return f.file_id == file; })))
+                out.push_back({i, file, *r - starts[i]});
         }
     }
     return out;
 }
 
-const char* known_content_type_name(uint32_t type) {
-    // Item, Outfit, Skin and Minipet are named by the client's own asserts (CONTENT_TYPE_*).
-    // Mount skin is the type whose data id is a /v2/mounts/skins id. The rest were
-    // compared with another reader of the game's data; its types 35, 51 and 48 match the asserts.
-    switch (type) {
-    case 0: return "Achievement";
-    case 1: return "Achievement Category";
-    case 10: return "Ranger pet";
-    case 12: return "Crafting Recipe";
-    case 27: return "Guild Upgrade";
-    case 35: return "Item";
-    case 45: return "Map";
-    case 48: return "Minipet";
-    case 51: return "Outfit";
-    case 55: return "Finisher";
-    case 64: return "Skill";
-    case 66: return "Skin";
-    // In the 32 cntc packs checked, all 5 "Visibility Channel" and 141 "Gadget"
-    // parameter references resolve to these index-entry types. The type at +16
-    // from each label's string fixup agrees with the pointer target at +24.
-    case 143: return "Visibility Channel";
-    case 199: return "Gadget";
-    case 302: return "Mount skin";
-    default: return cmap::named_kind(type);   // the types whose objects have a name in the game's text
-    }
+std::span<const uint8_t> content_bytes(std::span<const uint8_t> decompressed) {
+    const auto chunk = open_main(decompressed);
+    const auto content = chunk ? array(*chunk, 10, 1) : std::nullopt;
+    return content ? decompressed.subspan(content->at, content->count) : std::span<const uint8_t>();
 }
 
-std::string content_type_label(uint32_t type) {
-    const char* name = known_content_type_name(type);
-    return name ? std::string(name) : "Type " + std::to_string(type);
+std::vector<std::pair<uint32_t, std::string>> read_content_folder_codes(std::span<const uint8_t> decompressed) {
+    std::vector<std::pair<uint32_t, std::string>> out;
+    const auto chunk = open_main(decompressed);
+    const auto fixups = chunk ? array(*chunk, 7, 4) : std::nullopt;
+    const auto strings = chunk ? array(*chunk, 9, 8) : std::nullopt;
+    const auto content = chunk ? array(*chunk, 10, 1) : std::nullopt;
+    if (!fixups || !strings || !content) return out;
+    for (const uint32_t place : sorted_words(*chunk, *fixups)) {
+        if (place > content->count || content->count - place < 4) continue;
+        const uint32_t slot = chunk->u32(content->at + place);
+        const auto text = slot < strings->count ? chunk->target(strings->at + size_t{slot} * 8) : std::nullopt;
+        char16_t units[6];   // five characters and the end
+        if (!text || decompressed.size() - *text < sizeof units) continue;
+        std::memcpy(units, decompressed.data() + *text, sizeof units);
+        if (units[5] == 0 && std::all_of(units, units + 5, [](char16_t c) { return base64_value(c) >= 0; }))
+            out.emplace_back(place, std::string(units, units + 5));
+    }
+    return out;
+}
+
+std::optional<std::vector<ContentObjectLink>> read_content_object_links(
+    std::span<const uint8_t> decompressed, uint32_t pack) {
+    const auto chunk = open_main(decompressed);
+    if (!chunk) return std::nullopt;
+    const auto index = array(*chunk, 3, 16);
+    const auto local = array(*chunk, 4, 4);
+    const auto external = array(*chunk, 5, 8);
+    const auto tracked = array(*chunk, 8, 12);
+    const auto content = array(*chunk, 10, 1);
+    if (!index || !local || !external || !tracked || !content) return std::nullopt;
+
+    std::vector<ContentObjectLink> out;
+    out.reserve(size_t{local->count} + external->count);
+    const auto pointer = [&](uint32_t at, uint32_t to) {  // the row comes later
+        if (at <= content->count && content->count - at >= 4) out.push_back({0, at, to, chunk->u32(content->at + at)});
+    };
+    for (uint32_t i = 0; i < local->count; ++i) pointer(chunk->u32(local->at + size_t{i} * 4), pack);
+    for (uint32_t i = 0; i < external->count; ++i) {
+        const size_t e = external->at + size_t{i} * 8;
+        pointer(chunk->u32(e), chunk->u32(e + 4));
+    }
+    for (uint32_t i = 0; i < tracked->count; ++i) {
+        const size_t e = tracked->at + size_t{i} * 12;
+        out.push_back({0, chunk->u32(e), chunk->u32(e + 4), chunk->u32(e + 8)});
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> starts(index->count);  // first byte, row
+    for (uint32_t i = 0; i < index->count; ++i) starts[i] = {chunk->u32(index->at + size_t{i} * 16 + 4), i};
+    std::sort(starts.begin(), starts.end());
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
+    size_t object = 0, kept = 0;
+    for (ContentObjectLink l : out) {
+        while (object < starts.size() && starts[object].first <= l.at) ++object;
+        if (object == 0) continue;  // before the first object
+        l.row = starts[object - 1].second;
+        l.at -= starts[object - 1].first;
+        out[kept++] = l;
+    }
+    out.resize(kept);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.row != b.row ? a.row < b.row : a.at < b.at; });
+    return out;
 }
 
 ContentObjectNames::ContentObjectNames(std::string_view table) {

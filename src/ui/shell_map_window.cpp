@@ -4,9 +4,13 @@
 
 #include "castlemist/ui/shell_map_window.h"
 
+#include "castlemist/render/world_view.h"
+
 #include "detail/app_state.h"
 #include "detail/homestead_open.h"
 #include "detail/map_window.h"
+#include "detail/map_window_body.h"
+#include "detail/map_window_travel.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -19,6 +23,9 @@ using C = MapControl;
 const std::vector<ClassicMapControl> kClassic = {
     {static_cast<unsigned>(ID_MW_WALK), "Walk", C::Walk, nullptr},
     {static_cast<unsigned>(ID_MW_FLY), "Fly", C::Fly, nullptr},
+    {static_cast<unsigned>(ID_MW_GAME_VIEW), "Game view", C::GameView, nullptr},
+    {static_cast<unsigned>(ID_MW_TRAVEL), "On foot, or the mount (menu)", C::Travel, nullptr},
+    {static_cast<unsigned>(ID_MW_WHO), "Who walks (menu)", C::Who, nullptr},
     {static_cast<unsigned>(ID_MW_TERRAIN), "Terrain", C::Terrain, nullptr},
     {static_cast<unsigned>(ID_MW_PROPS), "Props", C::Props, nullptr},
     {static_cast<unsigned>(ID_MW_COLLISION), "Collision", C::Collision, nullptr},
@@ -28,22 +35,37 @@ const std::vector<ClassicMapControl> kClassic = {
     {static_cast<unsigned>(ID_MW_FOLIAGE_ALL), "Foliage menu: All", C::FoliageAll, nullptr},
     {static_cast<unsigned>(ID_MW_EFFECTS), "Effects", C::Effects, nullptr},
     {static_cast<unsigned>(ID_MW_SOUNDS), "Sounds", C::Sounds, nullptr},
+    {static_cast<unsigned>(ID_MW_ECHO), "Echo", C::Echo, nullptr},
+    {static_cast<unsigned>(ID_MW_WALLS), "Walls", C::Walls, nullptr},
     {static_cast<unsigned>(ID_MW_MATERIALS), "Materials", C::ShadeMaterials, nullptr},
     {static_cast<unsigned>(ID_MW_SHADER), "Shader", C::ShadeShader, nullptr},
     {static_cast<unsigned>(ID_MW_INGAME), "In-game", C::ShadeInGame, nullptr},
     {static_cast<unsigned>(ID_MW_FOG), "Fog", C::Fog, nullptr},
+    {static_cast<unsigned>(ID_MW_FILTER), "Filter", C::Filter, nullptr},
+    {static_cast<unsigned>(ID_MW_PICTURE), "Picture: High / Medium / Low", C::Picture, nullptr},
     {static_cast<unsigned>(ID_MW_MOTION), "Motion", C::Motion, nullptr},
-    {static_cast<unsigned>(ID_MW_SKY), "Sky: Day / Night / Off", C::Sky, nullptr},
+    {static_cast<unsigned>(ID_MW_WIND), "Wind", C::Wind, nullptr},
+    {static_cast<unsigned>(ID_MW_SKY), "Sky: Day / Dusk / Night / Off", C::Sky, nullptr},
     {static_cast<unsigned>(ID_MW_SKY_APPROX), "Approx sky", C::SkyApprox, nullptr},
+    {static_cast<unsigned>(ID_MW_EVENT), "Event weather", C::EventWeather, nullptr},
     {static_cast<unsigned>(ID_MW_RESET), "Reset", C::ResetView, nullptr},
     {static_cast<unsigned>(ID_MW_WARNINGS), "Warnings", C::Warnings, nullptr},
     {static_cast<unsigned>(ID_MW_WARN_EDIT), "warnings pane", C::WarningsText, nullptr},
     {static_cast<unsigned>(ID_MW_STATUS), "status line", C::Status, nullptr},
-    {static_cast<unsigned>(ID_MW_HOMESTEAD), "Homestead", C::Homestead, nullptr},
+    {static_cast<unsigned>(ID_MW_HOMESTEAD), "Decorations", C::Homestead, nullptr},
     {static_cast<unsigned>(ID_MW_HOMESTEAD_OPEN), "Open layout...", C::HomesteadOpen, nullptr},
     {static_cast<unsigned>(ID_MW_HOMESTEAD_FRAME), "Frame layout", C::HomesteadFrame, nullptr},
     {static_cast<unsigned>(ID_MW_HOMESTEAD_OFF), "Take layout away", C::HomesteadOff, nullptr},
     {static_cast<unsigned>(ID_MW_HOMESTEAD_TEXT), "what a layout came to (part of the status line)", C::HomesteadText, nullptr},
+    {static_cast<unsigned>(ID_MW_MARKERS), "Markers", C::Markers, nullptr},
+    {static_cast<unsigned>(ID_MW_SHADOWS), "Shadows", C::Shadows, nullptr},
+    {static_cast<unsigned>(ID_MW_MARKER_KINDS), "Marker kinds... (menu)", C::None,
+     "the shell shows the menu's kinds as a row of switches, and its chat link as a button (shell_map_markers.h)"},
+    {static_cast<unsigned>(ID_MW_FOLLOW), "Follow me", C::Follow, nullptr},
+    {static_cast<unsigned>(ID_MW_FOLLOW_HOW), "Follow how... (menu)", C::None,
+     "the shell shows the menu's choices as a row of buttons (shell_map_live.h)"},
+    {static_cast<unsigned>(ID_MW_STATES), "On the map... (menu)", C::None,
+     "the shell shows the menu's choices as a list beside the view (shell_map_states.h)"},
     {0u, "keys line (WASD move, Q/E down/up, ...)", C::Help, nullptr},
     {static_cast<unsigned>(ID_MW_SURFACE), "world view", C::None,
      "the Direct3D 11 view itself: it stays a native child, placed over the shell's viewport"},
@@ -71,9 +93,17 @@ const Meta kMeta[kMapControlCount] = {
     {"Effects", MapControlKind::Toggle},     {"Sounds", MapControlKind::Toggle},
     {"Warnings", MapControlKind::Toggle},    {"Warnings", MapControlKind::Label},
     {"Status", MapControlKind::Label},       {"Keys", MapControlKind::Label},
-    {"Homestead", MapControlKind::Toggle},   {"Open layout\u2026", MapControlKind::Button},
+    {"Decorations", MapControlKind::Toggle},   {"Open layout\u2026", MapControlKind::Button},
     {"Frame layout", MapControlKind::Button}, {"Take layout away", MapControlKind::Button},
-    {"Homestead layout", MapControlKind::Label},
+    {"Decoration layout", MapControlKind::Label}, {"Markers", MapControlKind::Toggle},
+    {"Filter", MapControlKind::Toggle},      {"Event weather", MapControlKind::Toggle},
+    {"Shadows", MapControlKind::Toggle},
+    {"Follow me", MapControlKind::Toggle}, {"Echo", MapControlKind::Toggle},
+    {"Game view", MapControlKind::Toggle}, {"Travel", MapControlKind::Button},
+    {"Wind", MapControlKind::Toggle},
+    {"Walls", MapControlKind::Toggle},
+    {"Picture", MapControlKind::Button},
+    {"Who walks", MapControlKind::Button},
 };
 
 MapHost g_host;
@@ -93,14 +123,21 @@ HWND window_of(const MapWinParts& p, MapControl c) {
     switch (c) {
     case C::Walk: return p.walk;
     case C::Fly: return p.fly;
+    case C::GameView: return p.gameView;
+    case C::Travel: return p.travel;
     case C::ResetView: return p.reset;
     case C::ShadeMaterials: return p.materials;
     case C::ShadeShader: return p.shader;
     case C::ShadeInGame: return p.inGame;
     case C::Fog: return p.fog;
+    case C::Filter: return p.filter;
+    case C::Picture: return p.picture;
     case C::Motion: return p.motion;
+    case C::Wind: return p.wind;
+    case C::Who: return p.who;
     case C::Sky: return p.sky;
     case C::SkyApprox: return p.skyApprox;
+    case C::EventWeather: return p.eventWeather;
     case C::Terrain: return p.terrain;
     case C::Props: return p.props;
     case C::Collision: return p.collision;
@@ -108,6 +145,8 @@ HWND window_of(const MapWinParts& p, MapControl c) {
     case C::Foliage: return p.foliage;
     case C::Effects: return p.effects;
     case C::Sounds: return p.sounds;
+    case C::Echo: return p.echo;
+    case C::Walls: return p.walls;
     case C::Warnings: return p.warnings;
     case C::WarningsText: return p.warnEdit;
     case C::Status: return p.status;
@@ -117,6 +156,9 @@ HWND window_of(const MapWinParts& p, MapControl c) {
     case C::HomesteadFrame: return p.homesteadFrame;
     case C::HomesteadOff: return p.homesteadOff;
     case C::HomesteadText: return p.homesteadText;
+    case C::Markers: return p.markers;
+    case C::Shadows: return p.shadows;
+    case C::Follow: return p.follow;
     default: return nullptr;
     }
 }
@@ -154,12 +196,23 @@ void set_map_host(MapHost host) {
     h.closed = g_host.closed;
     h.prop_picked = g_host.prop_picked;
     h.prop_step = g_host.prop_step;
+    h.find_place = g_host.find_place;
 }
 
 void map_open(uint32_t file_id) { open_map_window(g_app ? g_app->hwnd_main : nullptr, file_id); }
 
-void map_open_at(uint32_t file_id, const float pos[3], float radius) {
-    if (mapwin_look_at(file_id, pos, radius)) {
+bool map_camera(uint32_t& file_id, float pos[3], float ahead[3]) { return mapwin_camera(file_id, pos, ahead); }
+
+void map_open_at(uint32_t file_id, const float pos[3], float radius, bool settle) {
+    if (mapwin_look_at(file_id, pos, radius, settle)) {
+        map_focus_view();
+        return;
+    }
+    open_map_window_at(g_app ? g_app->hwnd_main : nullptr, file_id);
+}
+
+void map_open_at_prop(uint32_t file_id, uint32_t model_file, uint32_t prop, const float pos[3]) {
+    if (mapwin_show_place(file_id, model_file, prop, pos)) {
         map_focus_view();
         return;
     }
@@ -167,6 +220,8 @@ void map_open_at(uint32_t file_id, const float pos[3], float radius) {
 }
 
 bool map_open_hosted(HWND host, uint32_t file_id) { return open_map_window_hosted(host, file_id); }
+
+void map_prepare() { castlemist::render::WorldView::prepare_offscreen(); }
 
 void map_close() { close_map_window(); }
 
@@ -308,6 +363,11 @@ MapControlState map_control_state(MapControl c) {
     s.enabled = IsWindowEnabled(h) != FALSE;
     if (c == C::Effects) s.tip = p.effectsTip;
     if (c == C::Sounds) s.tip = p.soundsTip;
+    if (c == C::Markers) s.tip = p.markersTip;
+    if (c == C::EventWeather) s.tip = p.eventWeatherTip;
+    if (c == C::Shadows) s.tip = p.shadowsTip;
+    if (c == C::Echo) s.tip = p.echoTip;
+    if (c == C::Walls) s.tip = p.wallsTip;
     if (map_control_kind(c) == MapControlKind::Toggle) s.checked = checked(h);
     else s.text = text_of(h);
     return s;
@@ -339,6 +399,41 @@ void map_control_click(MapControl c) {
     default:
         click(p, window_of(p, c));
     }
+}
+
+MapTravel map_travel() {
+    MapTravel t;
+    MapWinTravelView v;
+    if (!mapwin_travel(v) || !v.walking) return t;
+    t.walking = true;
+    for (int k = 0; k < castlemist::world::kRides; ++k) {
+        const auto ride = static_cast<castlemist::world::Ride>(k);
+        t.choices.push_back({wide_to_utf8(ride_label(ride) + L"\t" + ride_key_name(ride)), ride == v.now.ride, !v.kit || v.kit->has(ride)});
+    }
+    t.choices.push_back({wide_to_utf8(kShakeLabel), v.shake, !v.kit || v.kit->has(castlemist::world::Ride::Turtle)});
+    std::copy(v.now.bar, v.now.bar + 2, t.energy);
+    return t;
+}
+
+void map_travel_pick(int choice) {
+    if (choice >= 0 && choice < castlemist::world::kRides) mapwin_ride(static_cast<castlemist::world::Ride>(choice));
+    MapWinTravelView v;
+    if (choice == castlemist::world::kRides && mapwin_travel(v)) mapwin_shake(!v.shake);
+}
+
+namespace {
+std::vector<castlemist::ui::WhoChoice> g_who;   ///< what map_who() gave
+}
+
+std::vector<MapTravelChoice> map_who() {
+    g_who = mapwin_who_choices();
+    std::vector<MapTravelChoice> out;
+    for (const auto& c : g_who) out.push_back({wide_to_utf8(c.text), c.on, c.can});
+    return out;
+}
+
+void map_who_pick(int choice) {
+    if (choice >= 0 && static_cast<size_t>(choice) < g_who.size() && g_who[static_cast<size_t>(choice)].can) mapwin_choose_who(g_who[static_cast<size_t>(choice)].who);
 }
 
 // ---------------------------------------------------------------- status --

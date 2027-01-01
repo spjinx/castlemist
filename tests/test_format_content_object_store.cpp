@@ -2,12 +2,14 @@
 /// @brief Tests for the content object store (content_object_store.h): folders, parts,
 /// order, files and ids. Synthetic packs only.
 
+#include "castlemist/format/content_text_names.h"
 #include "content_pack_fixture.h"
 #include "test_framework.h"
 
 #include <algorithm>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace castlemist::cschema;
@@ -40,7 +42,7 @@ CM_TEST(content_object_store, reads_every_pack_into_folders_and_parts) {
     CHECK_EQ(s.size(), 9u);
     CHECK_EQ(s.pack_file_ids().size(), 2u);
     CHECK_EQ(s.part_count(), 1u);
-    CHECK(list(s.types()) == (Ids{45, 64, 106, 107}));
+    CHECK(list(s.types()) == (Ids{45, 64, 87, 88}));
 
     // Six folders, and one for objects whose folder is not in the table.
     CHECK_EQ(s.folder_count(), 7u);
@@ -200,10 +202,42 @@ CM_TEST(content_object_store, numbers_in_names_sort_by_value) {
 
 CM_TEST(content_object_store, one_type_label_for_everyone) {
     CHECK_EQ(content_type_label(64), std::string("Skill"));
-    CHECK_EQ(content_type_label(106), std::string("Type 106"));
-    CHECK(known_content_type_name(106) == nullptr);
+    CHECK_EQ(content_type_label(87), std::string("Type 87"));
+    CHECK(known_content_type_name(87) == nullptr);
     CHECK_EQ(content_type_label(castlemist::cmap::CONTENT_TYPE_ITEM), std::string("Item"));
     CHECK_EQ(content_type_label(castlemist::cmap::CONTENT_TYPE_SKIN), std::string("Skin"));
     CHECK_EQ(content_type_label(castlemist::cmap::CONTENT_TYPE_OUTFIT), std::string("Outfit"));
-    CHECK_EQ(content_type_label(castlemist::cmap::CONTENT_TYPE_MOUNT_SKIN), std::string("Mount skin"));
+    CHECK_EQ(content_type_label(castlemist::cmap::CONTENT_TYPE_MOUNT_SKIN), std::string("Mount Skin"));
+    // The basic values (whole number, text, time, ...) are not kinds of objects.
+    CHECK(known_content_type_name(436) == nullptr);
+    // A name that is not proven says so wherever it is shown as text.
+    CHECK_EQ(content_type_text(64), std::string("Skill"));
+    CHECK_EQ(content_type_text(109), std::string("Army (?)"));
+    CHECK_EQ(content_type_text(87), std::string("Type 87"));
+}
+
+/// The kinds that were found out from their links and texts. A proven name has no "(?)", and a
+/// kind that is only a good guess has no name at all (docs/research/gw2-content-objects.md).
+CM_TEST(content_object_store, kinds_known_by_their_links_have_a_proven_name) {
+    const std::pair<uint32_t, const char*> known[] = {
+        {158, "Content Function"},  {169, "Creature Decision List"}, {170, "Creature Decision"},
+        {209, "WvW Objective Upgrades"}, {227, "Fractal"},           {242, "Item Stats Choice"},
+        {272, "Map Layer Effect"},  {273, "Map Layer Switch"},       {387, "Creature Strength"},
+        {402, "Step Effect List"},  {403, "Footprint List"},         {485, "Story Chapter"},
+    };
+    for (const auto& [type, name] : known) CHECK_EQ(content_type_text(type), std::string(name));
+    for (const uint32_t guess : {135u, 205u, 258u, 357u, 417u}) CHECK(known_content_type_name(guess) == nullptr);
+}
+
+CM_TEST(content_object_store, the_type_names_are_whole) {
+    const auto names = content_type_names();
+    for (size_t i = 0; i < names.size(); ++i) {
+        const std::string name = names[i].name;
+        CHECK(!name.empty() && name.front() != ' ' && name.back() != ' ' && name.find("Type ") != 0);
+        CHECK(find_content_type_name(names[i].type) == &names[i]);
+        // Two types under one name could not be told apart in a list or a --type filter.
+        for (size_t k = 0; k < i; ++k) CHECK(name != names[k].name);
+    }
+    // Every type whose objects have a name in the game's text has one here too.
+    for (const auto& f : castlemist::cmap::text_name_fields()) CHECK(known_content_type_name(f.type) != nullptr);
 }

@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#include "castlemist/native/file_id_list.h"
+#include "castlemist/native/shared_list.h"
+
 constexpr size_t DAT_MAGIC_NUMBER = 3;
 constexpr size_t MFT_MAGIC_NUMBER = 4;
 constexpr size_t MFT_ENTRY_INDEX_NUM = 1;
@@ -57,7 +60,7 @@ struct MftFileIdData {
 };
 
 struct MftBaseIdData {
-    std::vector<uint32_t> file_id;
+    FileIdList file_id;
     uint32_t base_id;
 };
 
@@ -66,14 +69,16 @@ struct FileInfo {
     uint64_t file_size = 0;
 };
 
+// An opened archive. Each user has one of its own; the three lists in it are the same rows in
+// memory for all who have the same file open (load_dat_file). They read like const vectors;
+// who must change a row does it through edit(), on a copy that only that user sees.
 struct Gw2Dat {
-    std::ifstream dat_file;
     FileInfo file_info;
     DatHeader dat_header{};
     MftHeader mft_header{};
-    std::vector<MftData> mft_data_list;
-    std::vector<MftFileIdData> mft_file_id_data_list;
-    std::vector<MftBaseIdData> mft_base_id_data_list;
+    SharedList<MftData> mft_data_list;
+    SharedList<MftFileIdData> mft_file_id_data_list;
+    SharedList<MftBaseIdData> mft_base_id_data_list;
 };
 
 template <typename T>
@@ -90,13 +95,27 @@ void read_from_file(std::ifstream& file, T (&array)[N]) {
     }
 }
 
-// Parses the whole .dat (header + MFT). Only reads the header/MFT region;
-// entry bytes are read on demand via read_entry_bytes() below, each through
-// its own independent file handle, so this doesn't keep data_gw2.dat_file
-// open (safe to call from multiple threads concurrently on the same archive,
-// and safe to reload/replace a Gw2Dat while background reads of the old one
-// are still in flight). Throws std::runtime_error on any parse failure.
+// Opens an archive: its header and tables (some 55 MB for the game's own). Entry bytes are
+// read on demand by read_entry_bytes() and read_entry() below, each call through a file
+// handle of its own, so nothing here holds the file open.
+//
+// The tables are read once for each file and each state of it (size, time of writing, header):
+// while anybody still has them, the next caller gets the same rows, and the last one to let go
+// frees them. A file that changed since has other tables: who opened it before keeps the old
+// ones, who opens it now gets the new ones, never a mix of the two. Two threads that open the
+// same file at once read it once; the second waits for the first.
+//
+// Any thread, as long as no other uses this same `data_gw2` meanwhile. Throws
+// std::runtime_error when the file is no archive, is damaged, or its tables are being written
+// at this moment.
 void load_dat_file(Gw2Dat& data_gw2, const std::string& file_path);
+
+// The same, but always read from the file and shared with nobody: for who checks what the
+// file holds now.
+void load_dat_file_anew(Gw2Dat& data_gw2, const std::string& file_path);
+
+// How many files' tables load_dat_file() has in memory now, for the tests.
+size_t open_dat_tables();
 
 // Reads the raw, still CRC32C-laced bytes for one MFT entry straight off
 // disk, via a fresh file handle scoped to this call -- thread-safe to call

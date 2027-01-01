@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <tuple>
 
 namespace castlemist::ripper {
 namespace {
@@ -38,10 +39,24 @@ bool identity(const ShaderUniforms& u) {
     return true;
 }
 
-// The diffuse with the dyes applied through the mask, as the springer's colour
-// PS does it: per channel, lerp toward the channel's rows applied to the texel.
-// The mask is sampled nearest at the same UV (it can be smaller than the diffuse).
-ModelTextureCPU bake(const ModelTextureCPU& diffuse, const ModelTextureCPU& mask, const ShaderUniforms& u) {
+// The game has two pixel shader forms, and the order of the uniforms tells them apart: channel by
+// channel (a b c, d e f, ...) dyes one after the other, row by row (a d g l, b e h m, ...) averages.
+// Every dyed shader of the archive follows this (docs/research/gw2-proofs-materials.md).
+bool averaged(const GameMaterial& g) {
+    int a = -1, b = -1, d = -1;
+    for (const GameShaderUniform& u : g.psUniforms) {
+        if (u.name == kDyeUniforms[0][0]) a = u.byteOff;
+        if (u.name == kDyeUniforms[0][1]) b = u.byteOff;
+        if (u.name == kDyeUniforms[1][0]) d = u.byteOff;
+    }
+    return a >= 0 && b >= 0 && d >= 0 && d < b;
+}
+
+// The diffuse with the dyes applied through the mask, as the material's pixel shader does it.
+// Channels 1 and 2 dye the texel, 3 and 4 what those two made of it; or (@p average) all four dye
+// the texel and the mask weighs them. The mask is sampled nearest at the same UV (it can be
+// smaller than the diffuse).
+ModelTextureCPU bake(const ModelTextureCPU& diffuse, const ModelTextureCPU& mask, const ShaderUniforms& u, bool average) {
     ModelTextureCPU out = diffuse;
     std::array<DyeRows, 4> rows{};
     for (size_t ch = 0; ch < 4; ++ch)
@@ -59,14 +74,17 @@ ModelTextureCPU bake(const ModelTextureCPU& diffuse, const ModelTextureCPU& mask
             const uint8_t* mk = mask.rgba.data() + (static_cast<size_t>(my) * mask.width + mx) * 4;
             uint8_t* px = out.rgba.data() + (static_cast<size_t>(y) * w + x) * 4;
             const float base[3] = {px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f};
-            float c[3] = {base[0], base[1], base[2]};
+            float c[3] = {base[0], base[1], base[2]}, from[3] = {base[0], base[1], base[2]};
+            const float sum = (mk[0] + mk[1] + mk[2] + mk[3]) / 255.0f;
+            const float share = average && sum > 1 ? 1 / sum : 1;
             for (size_t ch = 0; ch < 4; ++ch) {
-                const float wgt = mk[ch] / 255.0f;
+                if (ch == 2 && !average) std::copy(c, c + 3, from);
+                const float wgt = mk[ch] / 255.0f * share;
                 if (wgt <= 0) continue;
                 for (size_t i = 0; i < 3; ++i) {
                     const auto& r = rows[ch][i];
-                    const float d = r[0] * base[0] + r[1] * base[1] + r[2] * base[2] + r[3];
-                    c[i] += (d - c[i]) * wgt;
+                    const float d = r[0] * from[0] + r[1] * from[1] + r[2] * from[2] + r[3];
+                    c[i] += (d - (average ? base[i] : c[i])) * wgt;
                 }
             }
             for (int i = 0; i < 3; ++i)
@@ -143,11 +161,12 @@ int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const Sha
     for (GameMaterial& g : model.gameMaterials) dye(g);
 
     // Full mode: a dyed copy of each (diffuse, dyemask) pair, shared by the
-    // materials that use the same pair. As authored needs no copy.
+    // materials that use the same pair the same way. As authored needs no copy.
     const bool authored = identity(uniforms);
-    std::map<std::pair<int, int>, int> baked;
+    std::map<std::tuple<int, int, bool>, int> baked;
     int changed = 0;
-    for (ModelMaterialCPU& m : model.materials) {
+    for (size_t at = 0; at < model.materials.size(); ++at) {
+        ModelMaterialCPU& m = model.materials[at];
         if (!declares_dyes(m)) continue;
         ++changed;
         const auto* e = dye_mask(m);
@@ -155,7 +174,8 @@ int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const Sha
         if (authored || !e || m.diffuseTex < 0 || m.diffuseTex >= n || e->texIndex < 0 || e->texIndex >= n ||
             e->uvIndex != m.diffuseUv)
             continue;
-        const auto key = std::make_pair(m.diffuseTex, e->texIndex);
+        const bool average = at < model.gameMaterials.size() && averaged(model.gameMaterials[at]);   // parallel lists
+        const auto key = std::make_tuple(m.diffuseTex, e->texIndex, average);
         auto it = baked.find(key);
         if (it == baked.end()) {
             const ModelTextureCPU& d = model.textures[static_cast<size_t>(m.diffuseTex)];
@@ -163,7 +183,7 @@ int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const Sha
             if (d.rgba.size() < static_cast<size_t>(d.width) * d.height * 4 ||
                 k.rgba.size() < static_cast<size_t>(k.width) * k.height * 4 || k.width <= 0 || k.height <= 0)
                 continue;
-            ModelTextureCPU dyed = bake(d, k, uniforms);
+            ModelTextureCPU dyed = bake(d, k, uniforms, average);
             dyed.fileId = 0;   // no longer the file: exporters share textures by fileId
             model.textures.push_back(std::move(dyed));
             it = baked.emplace(key, static_cast<int>(model.textures.size()) - 1).first;

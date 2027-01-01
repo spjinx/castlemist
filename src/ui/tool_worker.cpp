@@ -5,24 +5,36 @@
 
 #include "detail/app_state.h"
 
+#include "castlemist/db/index_db.h"
+
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace castlemist::ui {
 namespace {
 
+std::mutex g_windows_lock;   // a test makes them on threads of its own
+std::vector<HWND> g_windows;
+
 constexpr UINT WM_APP_TOOL_DONE = WM_APP + 60;   // results wait in State::done
+constexpr UINT WM_APP_TOOL_ARCHIVE = WM_APP + 61;   // ToolWorker::tell_archive()
 const wchar_t* const kWorkerClass = L"Gw2ToolWorkerWnd";
 
 } // namespace
+
+ArchiveNow archive_now() {
+    return {archive_generation(), g_app && g_app->index_loaded ? castlemist::db::connection_state().connection : 0};
+}
 
 struct ToolWorker::State {
     struct Item {
         int key = 0;
         std::string dat_path;
+        uint64_t opened = 0;   // archive_generation(): the same path can be another state of the file
         Job job;
     };
     std::mutex m;
@@ -58,9 +70,15 @@ ToolWorker::ToolWorker() : state_(std::make_shared<State>()) {
     }
     hwnd_ = CreateWindowExW(0, kWorkerClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, this);
     state_->wnd = hwnd_;
+    seen_ = archive_now();
+    if (hwnd_) {
+        const std::lock_guard<std::mutex> lock(g_windows_lock);
+        g_windows.push_back(hwnd_);
+    }
     std::thread([st = state_] {
         Gw2Dat dat;
         std::string open_path;
+        uint64_t opened = 0;
         bool open = false;
         for (;;) {
             State::Item item;
@@ -74,11 +92,12 @@ ToolWorker::ToolWorker() : state_(std::make_shared<State>()) {
             }
             Done d;
             try {
-                if (!item.dat_path.empty() && (!open || open_path != item.dat_path)) {
+                if (!item.dat_path.empty() && (!open || open_path != item.dat_path || opened != item.opened)) {
                     open = false;
                     dat = Gw2Dat{};
                     load_dat_file(dat, item.dat_path);
                     open_path = item.dat_path;
+                    opened = item.opened;
                     open = true;
                 }
             } catch (const std::exception&) {
@@ -104,6 +123,10 @@ ToolWorker::~ToolWorker() {
     }
     state_->cv.notify_all();
     if (hwnd_) {
+        {
+            const std::lock_guard<std::mutex> lock(g_windows_lock);
+            std::erase(g_windows, hwnd_);
+        }
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         DestroyWindow(hwnd_);
     }
@@ -115,7 +138,7 @@ void ToolWorker::post(int key, std::string dat_path, Job job) {
         if (key != 0)
             for (auto it = state_->queue.begin(); it != state_->queue.end();)
                 it = it->key == key ? state_->queue.erase(it) : it + 1;
-        state_->queue.push_back(State::Item{key, std::move(dat_path), std::move(job)});
+        state_->queue.push_back(State::Item{key, std::move(dat_path), archive_generation(), std::move(job)});
     }
     state_->cv.notify_one();
 }
@@ -136,7 +159,21 @@ void ToolWorker::run(Task task) {
     }).detach();
 }
 
+std::function<void(ToolWorker::Done)> ToolWorker::poster() const {
+    return [st = state_](Done d) {
+        std::lock_guard<std::mutex> lock(st->m);
+        if (!st->wnd || !d) return;
+        st->done.push_back(std::move(d));
+        PostMessageW(st->wnd, WM_APP_TOOL_DONE, 0, 0);
+    };
+}
+
 HWND ToolWorker::window() const { return hwnd_; }
+
+void ToolWorker::tell_archive() {
+    const std::lock_guard<std::mutex> lock(g_windows_lock);
+    for (const HWND w : g_windows) PostMessageW(w, WM_APP_TOOL_ARCHIVE, 0, 0);
+}
 
 void ToolWorker::set_timer(UINT_PTR id, UINT ms) {
     if (hwnd_) SetTimer(hwnd_, id, ms, nullptr);
@@ -188,6 +225,11 @@ LRESULT CALLBACK ToolWorker::proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     case WM_APP_CMAP_DONE:
         if (self->on_content_map) self->on_content_map();
         return 0;
+    case WM_APP_TOOL_ARCHIVE: {
+        const ArchiveNow now = archive_now(), was = std::exchange(self->seen_, now);
+        if (now != was && self->on_archive) self->on_archive(now.archive != was.archive);
+        return 0;
+    }
     case WM_TIMER:
         KillTimer(hwnd, wparam);
         if (self->on_timer) self->on_timer(wparam);

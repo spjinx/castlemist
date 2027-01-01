@@ -62,7 +62,7 @@ Mat4 mat4_translate(const Vec3& t) {
 
 // Ported 1:1 from src/render/detail/math.h's sceneWorld(): row-vector
 // convention, ROTATION IS rotZ(-rot.z) * rotX(-rot.x) * rotY(-rot.y) --
-// verified there against the game client and Tyria3D, not guessed.
+// the game client's own prop transform, read from its program (see there).
 Mat4 scene_world(const Vec3& pos, const Vec3& rot, float scale) {
     Mat4 R = mat4_mul(mat4_mul(mat4_rot_z(-rot.z), mat4_rot_x(-rot.x)), mat4_rot_y(-rot.y));
     return mat4_mul(mat4_mul(mat4_scale(scale), R), mat4_translate(pos));

@@ -122,6 +122,7 @@ StepView game_step(const Inputs& in) {
                    L"Gw2-64.exe.";
     else
         v.detail = where;
+    v.not_open = can_open;
     return v;
 }
 
@@ -152,8 +153,7 @@ StepView template_step(const Inputs& in) {
     if (!in.template_error.empty()) {
         v.state = State::Failed;
         v.detail = in.template_error +
-                   L" Or make it with Ghidra (docs/struct-template.md) and click Load JSON... "
-                   L"(File > Load Struct JSON)." + needs;
+                   L" Or, if you have a template file, click Load JSON... to use it." + needs;
         v.action = L"Try again";
         return v;
     }
@@ -597,6 +597,8 @@ const wchar_t* state_label(State s) {
     }
     return L"";
 }
+
+const wchar_t* state_label(const StepView& v) { return v.not_open ? L"Not open yet" : state_label(v.state); }
 
 std::array<StepView, kStepCount> evaluate(const Inputs& in) {
     return {game_step(in), template_step(in), index_step(in), extras_step(in)};

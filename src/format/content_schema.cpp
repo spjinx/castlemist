@@ -154,9 +154,6 @@ std::vector<std::wstring> read_strings(const Bytes& main, const Array& strings,
     return out;
 }
 
-constexpr uint32_t kItemSkinFixupHint = 176;  // t3d's ITEM_SKIN_FIXUP_HINT
-constexpr uint32_t kPackSearchSpan = 64;      // t3d's PACK_SEARCH_SPAN
-
 } // namespace
 
 uint32_t ContentObject::unique_id() const { return read_u32(bytes, CONTENT_UID_OFFSET); }
@@ -370,6 +367,8 @@ const char* asset_ref_label(uint32_t content_type, uint32_t offset) {
         if (offset >= kSkinVariantFileOffset && (offset - kSkinVariantFileOffset) % 32 == 0) return "model variant";
         break;
     case CONTENT_TYPE_MAPS:
+        // By the files the 1,560 map objects name (2026-12-31): +104 a map in all of them, +96 a list of
+        // portals, +88 and +120 a texture, +56 to +80 a sound script.
         if (offset == 104) return "map data";
         if (offset == 96) return "portal";
         if (offset == 88 || offset == 120) return "image";
@@ -463,54 +462,6 @@ MapFields decode_map_fields(const ContentObject& map, const ContentPack& owning_
     if (codename_idx < owning_pack.strings.size()) f.codename = owning_pack.strings[codename_idx];
     if (region_idx < owning_pack.strings.size()) f.region = owning_pack.strings[region_idx];
     return f;
-}
-
-std::optional<SkinResolution> resolve_item_skin(
-    uint32_t item_base_id, const ContentPack& item_pack, const ContentObject& item,
-    const std::function<std::optional<std::vector<uint8_t>>(uint32_t)>& load_pack_bytes) {
-    // Candidate externalOffsets fixups inside this item's byte range, closest
-    // to +176 first.
-    std::vector<ExternalOffsetFixup> candidates;
-    for (const auto& fx : item_pack.external_offsets) {
-        if (fx.reloc_offset >= item.begin && fx.reloc_offset < item.end) candidates.push_back(fx);
-    }
-    uint64_t hint = static_cast<uint64_t>(item.begin) + kItemSkinFixupHint;
-    auto dist = [&](uint32_t reloc) -> uint64_t { return reloc > hint ? reloc - hint : hint - reloc; };
-    std::sort(candidates.begin(), candidates.end(),
-              [&](const auto& a, const auto& b) { return dist(a.reloc_offset) < dist(b.reloc_offset); });
-    if (candidates.empty()) return std::nullopt;
-
-    // The anchor pack that owns `targetFileIndex`: the nearest baseId at or
-    // below item_base_id whose own cntc pack actually declares file_refs.
-    uint32_t floor_id = item_base_id > kPackSearchSpan ? item_base_id - kPackSearchSpan : 0;
-    std::optional<uint32_t> anchor_base_id;
-    for (uint32_t candidate = item_base_id;; --candidate) {
-        auto bytes = load_pack_bytes(candidate);
-        if (bytes) {
-            auto pack = parse_content_pack(*bytes);
-            if (pack && !pack->file_refs.empty()) {
-                anchor_base_id = candidate;
-                break;
-            }
-        }
-        if (candidate == floor_id) break;
-    }
-    if (!anchor_base_id) return std::nullopt;
-
-    for (const auto& fx : candidates) {
-        uint32_t target_offset = read_u32(item_pack.content, fx.reloc_offset);
-        uint32_t target_base_id = *anchor_base_id + fx.target_file_index;
-        auto bytes = load_pack_bytes(target_base_id);
-        if (!bytes) continue;
-        auto target_pack = parse_content_pack(*bytes);
-        if (!target_pack) continue;
-        for (const auto& obj : get_objects(*target_pack)) {
-            if (target_offset >= obj.begin && target_offset < obj.end) {
-                return SkinResolution{target_base_id, obj.unique_id()};
-            }
-        }
-    }
-    return std::nullopt;
 }
 
 } // namespace castlemist::cschema

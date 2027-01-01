@@ -7,6 +7,7 @@
 /// a synthetic Granny blob (granny_blob_builder.h), so these tests need no Gw2.dat
 /// and never skip. The real-archive checks live in test_extract_dat.cpp.
 
+#include "castlemist/native/gw2model.hpp"
 #include "test_framework.h"
 
 #include <algorithm>
@@ -91,10 +92,10 @@ CM_TEST(extract_anim_view, file_view_lists_own_and_declared_clips) {
     if (idle.events.size() == 6) {
         CHECK(idle.events[0].kind == ex::AnimEventKind::Property);
         CHECK_EQ(idle.events[0].name, std::string("torient"));
-        CHECK(idle.events[0].payload.rfind("1  (type 0", 0) == 0);
-        CHECK_FALSE(idle.events[0].proven);
+        CHECK(idle.events[0].payload.rfind("on  (bool", 0) == 0);
+        CHECK(idle.events[0].proven);   // torient is in the game's own list
         CHECK_EQ(idle.events[1].name, std::string("torientfw"));
-        CHECK(idle.events[1].payload.rfind("80  (type 1", 0) == 0);
+        CHECK(idle.events[1].payload.rfind("80  (float", 0) == 0);
         CHECK(idle.events[2].kind == ex::AnimEventKind::Trigger);
         CHECK_EQ(idle.events[2].name, std::string("lfootdown"));
         CHECK_EQ(idle.events[2].time, 0.25f);
@@ -102,9 +103,10 @@ CM_TEST(extract_anim_view, file_view_lists_own_and_declared_clips) {
         CHECK(idle.events[3].kind == ex::AnimEventKind::Visibility);
         CHECK_EQ(idle.events[3].payload, std::string("hides bone cloak"));
         CHECK_EQ(idle.events[4].name, std::string("aimikpreset"));
-        CHECK(idle.events[4].payload.rfind("\"melee\"  (type 2", 0) == 0);
+        CHECK(idle.events[4].payload.rfind("\"melee\"  (token64", 0) == 0);
         CHECK(idle.events[4].payload.find("file 99") != std::string::npos);
         CHECK_EQ(idle.events[4].fileId, 99u);
+        CHECK(idle.events[4].proven);
         CHECK_EQ(idle.events[5].name, std::string("rfootdown"));
         CHECK_EQ(idle.events[5].time, 1.5f);
     }
@@ -212,6 +214,27 @@ CM_TEST(extract_anim_view, fetch_loads_exactly_the_one_clip) {
     }
 }
 
+CM_TEST(extract_anim_view, a_name_that_plays_three_clips_loads_them_all) {
+    const auto none = [](uint32_t) { return std::vector<uint8_t>(); };
+    std::string err;
+    CHECK_FALSE(ex::fetch_anim_clip(parts_file(), animTemplate(), none, {tok("spin"), -1, 0}, &err).has_value());
+    const auto all = ex::fetch_anim_clip(parts_file(), animTemplate(), none, {tok("spin"), -1, 0, true}, &err);
+    CHECK(all.has_value());
+    if (!all) return;
+    CHECK_EQ(all->part, 0);
+    CHECK_EQ(all->clip.token, part_of("spin", 4));
+    CHECK_EQ(all->next.size(), size_t(2));
+    if (all->next.size() != 2) return;
+    CHECK_EQ(all->next[0].part, 1);
+    CHECK_EQ(all->next[0].clip.token, part_of("spin", 8));
+    CHECK_EQ(all->next[1].part, 2);
+    CHECK_EQ(all->next[1].clip.token, part_of("spin", 12));
+    // One of the three by its own name is that one alone.
+    const auto one = ex::fetch_anim_clip(parts_file(), animTemplate(), none, {part_of("spin", 8), -1, 0, true}, &err);
+    CHECK(one.has_value());
+    if (one) CHECK(one->part == -1 && one->next.empty());
+}
+
 CM_TEST(extract_anim_view, preview_clips_replace_and_fit) {
     Files f;
     const json tpl = animTemplate();
@@ -235,6 +258,9 @@ CM_TEST(extract_anim_view, preview_clips_replace_and_fit) {
     CHECK_EQ(host.animationTokens.size(), size_t(1));
     if (!host.animClipTokens.empty()) CHECK_EQ(host.animClipTokens[0], tok("idle"));
     CHECK_EQ(host.animClipMoveSpeed.size(), size_t(1));
+    // Its feet come down at 1.5 and 0.25 of the clip: the first lies outside, the second is kept, in seconds.
+    CHECK_EQ(idle->clip.marks.size(), size_t(1));
+    CHECK(host.clipFootDowns[tok("idle")] == std::vector<float>{0.25f * host.animClips[0].duration});
     CHECK_EQ(host.animClipVis.size(), size_t(1));
     CHECK_EQ(host.animClipUvs.size(), size_t(1));
     CHECK_EQ(host.animClipConsts.size(), size_t(1));
@@ -245,6 +271,7 @@ CM_TEST(extract_anim_view, preview_clips_replace_and_fit) {
     if (host.animClipBank.size() == 2) CHECK_EQ(host.animClipBank[0], kBankFile);
     ex::set_preview_clips(host, {});
     CHECK(host.animClips.empty());
+    CHECK(host.clipFootDowns.empty());
     CHECK(host.animationTokens.empty());
 
     const ex::AnimFileView v = ex::read_anim_file(model_file(), tpl);
@@ -338,15 +365,32 @@ CM_TEST(extract_anim_view, graph_extras_read_sequences_fallbacks_and_config) {
         CHECK_NEAR(ev[0].length, 0.5f, 1e-6f);
         CHECK(ev[0].payload.rfind("action 500 ms", 0) == 0);
         CHECK(ev[1].kind == ex::AnimEventKind::ChargeStage);
-        CHECK_NEAR(ev[1].length, 0.8f, 1e-6f);
+        CHECK_NEAR(ev[1].length, 1.1f, 1e-6f);   // 500 ms at speed 1, 300 ms at speed 2
         CHECK_EQ(ev[2].name, std::string("trigger 7"));
         CHECK_NEAR(ev[2].time, 0.25f, 1e-6f);
         CHECK_FALSE(ev[2].proven);
         CHECK_NEAR(ev[3].time, 0.5f, 1e-6f);
         CHECK(ev[3].payload.rfind("move 1500 ms, speed 2", 0) == 0);
         CHECK_EQ(ev[4].name, std::string("trigger 3"));
-        CHECK_NEAR(ev[4].time, 2.0f, 1e-6f);
+        // 500 ms at speed 1, then 1500 ms at speed 2: the clip has run 3.5 s.
+        CHECK_NEAR(ev[3].length, 3.0f, 1e-6f);
+        CHECK_NEAR(ev[4].time, 3.5f, 1e-6f);
+        CHECK(ev[4].payload.find("at 2000 ms") != std::string::npos);
+        CHECK(ev[0].proven);         // flags 48: the step repeats
+        CHECK(ev[0].payload.find("this step repeats") != std::string::npos);
+        CHECK_FALSE(ev[4].proven);
     }
+    CHECK_NEAR(ex::sequence_clip_time(d, 250), 0.25, 1e-9);
+    CHECK_NEAR(ex::sequence_clip_time(d, 1000), 1.5, 1e-9);
+    CHECK_NEAR(ex::sequence_clip_time(d, 2500), 4.5, 1e-9);  // past the last step: its speed
+    CHECK_NEAR(ex::sequence_clip_time(s.animationData[1], 700), 0.7, 1e-9);
+    CHECK_EQ(ex::sequence_trigger_text(0), std::string("the cast ends"));
+    CHECK(ex::sequence_trigger_text(7).empty());
+    CHECK(ex::sequence_flags_known(0x30));
+    CHECK_FALSE(ex::sequence_flags_known(0x90));
+    CHECK_FALSE(ex::clip_property_text(tok("torientfw")).empty());
+    CHECK_FALSE(ex::clip_property_text(tok("footikax") | (uint64_t(2) << 60)).empty());  // copy 2 of the name
+    CHECK(ex::clip_property_text(tok("walk")).empty());
     CHECK(ex::sequence_events(s.animationData[1]).empty());
 
     CHECK_EQ(g.extras.fallbacks.size(), size_t(1));

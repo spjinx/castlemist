@@ -44,6 +44,7 @@ using db::kMaps;
 using db::kCinematics;
 using db::kText;
 using db::kMaterials;
+using db::kShaders;
 using db::Kind;
 using db::CatalogInput;
 using db::classify;
@@ -64,6 +65,14 @@ std::vector<const char*> category_icons();
 /// path the taxonomy does not have (a texture size's node).
 uint8_t category_icon(const std::string& path);
 
+/// A branch that is not filed by what the files are.
+enum class NodeSpecial : uint8_t {
+    None,
+    Materials,    ///< the materials on models (ui/shell_material_list.h)
+    GameShaders,  ///< the shaders in the game program, which have a window of their own
+    Favorites,    ///< the files the user starred (ui/shell_favorites.h): the shell lists and counts them
+};
+
 /// One node of the category tree, in display order: a node is followed by its children.
 /// Node 0 is "All entries".
 struct Node {
@@ -74,7 +83,8 @@ struct Node {
     uint8_t icon = 0;              ///< its place in category_icons()
     bool has_children = false;
     std::vector<uint16_t> leaves;  ///< every leaf id under this node, its own included
-    size_t count = 0;              ///< rows under this node
+    size_t count = 0;              ///< rows under this node; a special one's own, 0 when not known
+    NodeSpecial special = NodeSpecial::None;
 };
 
 /// A name as the Name column shows it.
@@ -84,6 +94,21 @@ struct Name {
     std::string path;   ///< the developer asset path it came from, when it did; a folder's whole name
     bool folder = false; ///< only a content folder: sorted last, and found by the classic name search alone
     bool operator==(const Name&) const = default;
+};
+
+/// An immutable index of the catalogue's sorted, distinct base ids. Most archives
+/// number them from 1 without gaps. Sparse ids need no space for the holes.
+class CatalogRows {
+public:
+    using Entry = std::pair<uint32_t, uint32_t>;
+    using Iterator = std::vector<Entry>::const_iterator;
+    void build(const std::vector<uint32_t>& bases);
+    Iterator find(uint32_t base) const;
+    Iterator end() const { return rows_.end(); }
+    uint32_t at(uint32_t base) const;
+
+private:
+    std::vector<Entry> rows_;
 };
 
 struct Catalog {
@@ -99,7 +124,7 @@ struct Catalog {
     std::vector<uint16_t> leaf_node;     ///< leaf id -> the node its rows are filed under
     std::vector<uint8_t> leaf_tone;      ///< leaf id -> tone
     std::vector<Node> nodes;
-    std::unordered_map<uint32_t, uint32_t> row_of_base;  ///< base id -> row
+    CatalogRows row_of_base;  ///< base id -> row
     bool indexed = false;                ///< built from an index (false: the archive alone)
 
     /// Asset paths from the collision manifest (row -> name).
@@ -128,12 +153,18 @@ struct Catalog {
 std::vector<uint32_t> models_of_rig(const Catalog& c, const std::vector<uint32_t>& rig_files, uint32_t except);
 
 
+/// The first list, from the archive alone. No index columns or facts to read. @p favorites: as build_catalog().
+std::shared_ptr<const Catalog> plain_catalog(std::vector<uint32_t> bases, bool favorites = false);
+
 /// Builds a catalogue from @p rows (any order; sorted by base id here) and the
 /// asset paths @p asset_paths (base id -> developer path; the leaf is the name).
-/// With @p indexed false every row lands in "All entries" only.
+/// With @p indexed false every row lands in "All entries" only. @p materials: how many
+/// materials the index has, below 0 when it cannot say. With @p favorites the tree has a
+/// branch for the starred files, below "All entries"; it holds no rows of its own.
 std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
                                              const std::unordered_map<uint32_t, std::string>& asset_paths,
-                                             bool indexed, int clue_revision = db::kModelAnimationClueRevision);
+                                             bool indexed, int clue_revision = db::kModelAnimationClueRevision,
+                                             int64_t materials = -1, bool favorites = false);
 
 /// Where a catalogue came from, kept beside it until the window publishes it.
 struct CatalogSource {
@@ -162,9 +193,9 @@ struct IndexChangedWhileRead : std::runtime_error {
 /// told each stage by name and fraction, from the calling thread. Throws
 /// IndexChangedWhileRead when the connection or its change token moved between the
 /// first read and the built tree; @p source (optional) gets the connection and token
-/// the catalogue was read from (its archive is the caller's to set).
+/// the catalogue was read from (its archive is the caller's to set). @p favorites: as build_catalog().
 std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(const char*, float)>& step,
-                                                       CatalogSource* source = nullptr);
+                                                       CatalogSource* source = nullptr, bool favorites = false);
 
 /// Sort columns, as the list's headers number them.
 enum class SortColumn : int { Name = 0, BaseId = 1, Type = 2, Size = 3 };
@@ -187,6 +218,9 @@ std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>&
                                   const std::vector<uint32_t>& allowed = {},
                                   const std::vector<uint32_t>& name_hits = {},
                                   const std::vector<uint32_t>& guess_hits = {});
+
+/// The rows of @p order that are the entries @p bases (any order), in the order of @p order.
+std::vector<uint32_t> pick_rows(const Catalog& c, const std::vector<uint32_t>& order, const std::vector<uint32_t>& bases);
 
 /// True when @p query is a number (the id search) rather than text.
 bool is_id_query(const std::string& query);

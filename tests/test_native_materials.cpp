@@ -473,6 +473,37 @@ CM_TEST(native_materials, env_light_preset_index) {
     CHECK_EQ(absent.presetIndex, -1);
 }
 
+// The sun is the preset's first light even when a later one is stronger, and also when its own strength
+// is 0: the client takes index 0 and never looks at the strength (docs/research/gw2-day-night.md).
+CM_TEST(native_materials, env_sun_is_the_first_light) {
+    for (const float first : {0.25f, 0.0f}) {
+        Payload p;
+        const size_t root = p.alloc(4), g = p.alloc(16);
+        p.ptr(root, g);
+        const size_t lighting = p.alloc(8), lp = p.alloc(8);
+        p.arr(g, 1, lighting);
+        p.arr(lighting, 2, lp);
+        for (int i = 0; i < 2; ++i) {
+            const size_t l = p.alloc(3 + 4 + 12);
+            p.ptr(lp + 4 * i, l);
+            p.u8(l + 2, i ? 0 : 255);   // red, then blue
+            p.u8(l, i ? 255 : 0);
+            p.f32(l + 3, i ? 2.0f : first);
+            p.f32(l + (i ? 15 : 7), 1.f);
+        }
+        p.arr(g + 8, 0, 0);
+        const json t = envTemplate("ptr_array_ptr");
+        const auto bytes = make_packfile("mapc", "env", 76, p.b);
+        const auto l = Extractor(bytes, t).parseMapEnv();
+        CHECK(l.present);
+        CHECK_NEAR(l.sunIntensity, first, 1e-6);
+        CHECK_NEAR(l.sunColor[0], 1.0, 1e-6);
+        CHECK_NEAR(l.sunDir[0], 1.0, 1e-6);
+        CHECK_NEAR(l.fillIntensity, 2.0, 1e-6);
+        CHECK_NEAR(l.fillColor[2], 1.0, 1e-6);
+    }
+}
+
 // Light colours are stored B, G, R: the client's lighting import puts byte 2
 // in x (red) and byte 0 in z (blue) (Gw2-64.exe 2026-10-14, 0x140c8f60e..0x140c8f64f;
 // world-foliage final review I1). Byte 0 = 0x40, byte 2 = 0xFF reads as red.
@@ -519,6 +550,21 @@ CM_TEST(native_materials, terrain_chunk_uv_data) {
     CHECK_NEAR(c0.uv.rotation, 1.25, 1e-6);
     CHECK_FALSE(tm.chunks[1].hasUvData);
     CHECK_NEAR(tm.chunks[1].uv.rotation, 0.0, 1e-6);
+}
+
+// A glow mask that no file fills is no glow (black). Every other empty slot keeps its stand-in.
+CM_TEST(native_materials, only_an_empty_glow_mask_is_black) {
+    using namespace castlemist::model;
+    MatTexture t;
+    t.blitId = tokenizeBoneName("glowmask");
+    CHECK(is_empty_glow_mask(t));
+    t.fileId = 594038;
+    CHECK_FALSE(is_empty_glow_mask(t));
+    t.fileId = 0;
+    t.blitId = tokenizeBoneName("diffuse");
+    CHECK_FALSE(is_empty_glow_mask(t));
+    t.blitId = 0;
+    CHECK_FALSE(is_empty_glow_mask(t));
 }
 
 // ---- ANIM uvAnimData (R13-5) ----
@@ -880,7 +926,7 @@ CM_TEST(native_vertex, an_isolated_bad_corner_gets_a_frame_about_its_tilted_norm
 }
 
 CM_TEST(native_vertex, cloth_without_tangents_gets_the_frame_of_its_uvs) {
-    // The archive's cloth (FVF 0x109: position, normal, UV0) names no tangent. Left at zero, the preview's
+    // A cloth format that has normals but no tangent (FVF 0x109: position, normal, UV0). Left at zero, the preview's
     // normal-mapped shader drew hanging hair black. Here +u runs along +X and +v along -Y.
     static const json tpl = {
         {"chunks", {{"MODL", {{"1", "Root"}}}}},
@@ -923,6 +969,58 @@ CM_TEST(native_vertex, cloth_without_tangents_gets_the_frame_of_its_uvs) {
         CHECK_NEAR(v.bx, 0.0f, 1e-5f);
         CHECK_NEAR(v.by, -1.0f, 1e-5f);
     }
+}
+
+// The archive's cloth (FVF 0x101: position and UV) has no normals: they come from the faces, but for the pinned
+// vertices the file has them (two sides of a roof here, and a back side that shares a place).
+CM_TEST(native_cloth, normals_come_from_the_faces_and_the_pinned_ones_from_the_file) {
+    const json words = {{"name", "indices"}, {"kind", "array_ptr"}, {"element", "word"}};
+    const auto dwords = [](const char* name) { return json{{"name", name}, {"kind", "array_ptr"}, {"element", "dword"}}; };
+    const json tpl = {
+        {"chunks", {{"MODL", {{"1", "Root"}}}}},
+        {"types", {
+            {"Root", {{"fields", {arrayOf("clothData", "array_ptr", "Cloth")}}}},
+            {"Cloth", {{"fields", {words, {{"name", "mesh"}, {"kind", "struct"}, {"type", "PackVertexType"}},
+                                   dwords("lockedNormals"), dwords("lockedTanegents"), dwords("lockedBitangents")}}}},
+            {"PackVertexType", {{"fields", {field("fvf", "dword"),
+                {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
+        }}
+    };
+    // 0 1 2 lie flat and face +z; 3 4 5 stand on their edge 1 2 (the same places, other UVs) and face +x; 6 7 8 face
+    // back, from the place of 0.
+    const float at[9][5] = {{0, 0, 0, 0, 0}, {1, 0, 0, 1, 0}, {1, 1, 0, 1, 1}, {1, 0, 0, 0, 0}, {1, 1, 0, 1, 0},
+                            {1, 0, -1, 0, 1}, {0, 0, 0, 0, 0}, {0, 1, 0, 0, 1}, {0.5f, 1, 0, 1, 1}};
+    Payload p;
+    const size_t root = p.alloc(8), cloth = p.alloc(44), indices = p.alloc(20);
+    p.arr(root, 1, cloth);
+    p.arr(cloth, 9, indices);
+    const uint16_t order[9] = {0, 1, 2, 3, 5, 4, 6, 7, 8};
+    for (size_t i = 0; i < 9; ++i) p.u16(indices + 2 * i, order[i]);
+    p.u32(cloth + 8, 0x101);
+    const size_t verts = p.alloc(9 * 20);
+    p.arr(cloth + 12, 9 * 20, verts);
+    for (size_t i = 0; i < 9; ++i)
+        for (size_t k = 0; k < 5; ++k) p.f32(verts + 20 * i + 4 * k, at[i][k]);
+    const uint32_t frame[3] = {0x00FF8080, 0x0080FF80, 0x008080FF};   // +x, +y, +z as the file packs them
+    for (size_t k = 0; k < 3; ++k) {
+        const size_t one = p.alloc(4);
+        p.u32(one, frame[k]);
+        p.arr(cloth + 20 + 8 * k, 1, one);
+    }
+    const auto model = Extractor(make_packfile("MODL", "MODL", 1, p.b), tpl).extract();
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    CHECK_EQ(model.clothPieces[0].verts.size(), size_t{9});
+    const auto& v = model.clothPieces[0].verts;
+    CHECK_NEAR(v[0].nx, 1.0f, 0.01f);   // pinned: the file's own frame
+    CHECK_NEAR(v[0].ty, 1.0f, 0.01f);
+    CHECK_NEAR(v[0].bz, 1.0f, 0.01f);
+    const float half = std::sqrt(0.5f);
+    for (size_t i : {1, 2, 3, 4}) {   // the ridge: both slopes, on either side of the UV seam
+        CHECK_NEAR(v[i].nx, half, 0.01f);
+        CHECK_NEAR(v[i].nz, half, 0.01f);
+    }
+    CHECK_NEAR(v[1].tx * v[1].nx + v[1].ty * v[1].ny + v[1].tz * v[1].nz, 0.0f, 0.01f);
+    CHECK_NEAR(v[6].nz, -1.0f, 0.01f);   // the back faces back
 }
 
 CM_TEST(native_cloth, a_piece_names_the_bone_that_shows_it) {

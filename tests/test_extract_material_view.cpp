@@ -8,6 +8,7 @@
 #include "material_view_fixture.h"
 
 #include "castlemist/extract/material_view.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -136,7 +137,10 @@ CM_TEST(material_view, a_pixel_blob_reads_with_its_samplers_and_constants) {
         CHECK_EQ(ex::uniform_type_label(s.uniforms[0]), std::string("sampler"));
     }
     CHECK_EQ(s.samplers.size(), size_t(1));
-    if (!s.samplers.empty()) CHECK_EQ(s.samplers[0].name, std::string("diffuse"));
+    if (!s.samplers.empty()) {
+        CHECK_EQ(s.samplers[0].name, std::string("diffuse"));
+        CHECK_EQ(s.samplers[0].state_index, 1u);
+    }
     CHECK_EQ(s.constant_names.size(), size_t(1));
     if (!s.constant_names.empty()) CHECK_EQ(s.constant_names[0], std::string("high"));
     CHECK_EQ(s.second_binary_size, 5u);
@@ -252,6 +256,9 @@ CM_TEST(material_view, the_stage_code_falls_back_when_the_blob_has_no_magic) {
     CHECK_EQ(legacy.shaders.size(), d.shaders.size());
     for (size_t i = 0; i < std::min(legacy.shaders.size(), d.shaders.size()); ++i)
         CHECK(legacy.shaders[i].stage == d.shaders[i].stage);
+    // Each texture has its own sampler state: the renderer's reader once gave them all the first.
+    CHECK_EQ(legacy.shaders[2].samplers.size(), size_t(1));
+    if (!legacy.shaders[2].samplers.empty()) CHECK_EQ(legacy.shaders[2].samplers[0].stateIndex, 1u);
     CHECK(castlemist::model::amatShaderStage({}, 0x10) == AmatShaderStage::Pixel);
 }
 

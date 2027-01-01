@@ -4,10 +4,16 @@
 #include "detail/app_state.h"
 #include "detail/background_open.h"
 #include "detail/index_side.h"
+#include "detail/index_build.h"
+#include "detail/map_window.h"
 #include "detail/popup_host.h"
 #include "detail/setup_locations.h"
+#include "detail/setup_wizard.h"
+#include "detail/tool_worker.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/db/archive_identity.h"
+#include "castlemist/db/data_status.h"
 #include "castlemist/db/type_names.h"
 
 #include <algorithm>
@@ -18,6 +24,13 @@
 #include <commdlg.h>
 
 namespace castlemist::ui {
+namespace {
+
+std::vector<std::wstring> g_answered;   // the indexes that were in use since the start, the newest first
+bool g_looked = false;                  // the start has looked for an index
+bool g_held = false;                    // hold_index()
+
+} // namespace
 
 // The Type / Container / Content filters back to "all". True when one narrowed the list, which
 // the caller then filters again.
@@ -51,6 +64,14 @@ void reject_open_index() {
     on_index_changed_for_guesses();
     request_data_status_refresh();
     shell::notify(shell::Event{shell::EventKind::IndexChanged});
+    ToolWorker::tell_archive();
+}
+
+void set_aside_open_index() {
+    g_app->rejected_index_path = castlemist::db::path();
+    g_app->rejected_index_reason.clear();
+    castlemist::db::close();
+    g_app->index_loaded = false;
 }
 
 std::wstring asset_path_text(uint32_t mft_index) {
@@ -150,8 +171,8 @@ void apply_index(HWND hwnd, bool silent, IndexSide&& read) {
         });
 
     // Populate the filter combos (sorted distinct values; item 0 = "(all)"). Each
-    // entry is shown as "raw — Friendly Name" when type_names.h knows one (T3D-
-    // style categories: "MODL — Model", "mach — Anim Blend Tree", ...), so the
+    // entry is shown as "raw — Friendly Name" when type_names.h knows one
+    // ("MODL — Model", "mach — Anim Blend Tree", ...), so the
     // dropdown itself can be sorted/scanned by meaning; combo_sel() (file_ops.cpp)
     // strips the suffix back off before the raw value goes into the SQL filter.
     auto fill = [](HWND combo, std::vector<std::string> vals, const char* (*name_of)(const std::string&)) {
@@ -210,6 +231,8 @@ void apply_index(HWND hwnd, bool silent, IndexSide&& read) {
     }
     g_app->rejected_index_path.clear();
     g_app->rejected_index_reason.clear();
+    std::erase(g_answered, castlemist::db::path());
+    g_answered.insert(g_answered.begin(), castlemist::db::path());
     if (narrowed) apply_filters();
     // The entry on show gains its index sections (sizes, chunks, texture mip levels).
     refresh_entry_info();
@@ -235,6 +258,7 @@ void apply_index(HWND hwnd, bool silent, IndexSide&& read) {
     request_video_subtitles();  // a movie on show can be looked up now
     shell::notify(shell::Event{shell::EventKind::IndexChanged});
     renew_content_map(hwnd);
+    tell_archive_now();
 }
 
 // File -> Open Index DB: pick a gw2index/gw2local SQLite, then finish_open_index.
@@ -309,7 +333,62 @@ static void try_index_candidates(HWND hwnd, std::vector<std::wstring> left, std:
     then();
 }
 
-void try_autoload_index(HWND hwnd, std::function<void()> then) { try_index_candidates(hwnd, index_db_candidates(), std::move(then)); }
+void try_autoload_index(HWND hwnd, std::function<void()> then) {
+    g_looked = true;
+    try_index_candidates(hwnd, index_db_candidates(), std::move(then));
+}
+
+// ---- the index of an archive that is opened later ----
+
+void hold_index(bool on) { g_held = on; }
+
+static std::vector<std::wstring> known_indexes() {
+    std::vector<std::wstring> all = g_answered, out;
+    all.push_back(g_app->rejected_index_path);
+    for (std::wstring& c : index_db_candidates()) all.push_back(std::move(c));
+    for (const std::wstring& p : all) {
+        std::error_code error;
+        const std::wstring full = p.empty() ? p : std::filesystem::absolute(p, error).wstring();
+        if (full.empty() || error || GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (std::find(out.begin(), out.end(), full) == out.end()) out.push_back(full);
+    }
+    return out;
+}
+
+void open_index_of_archive(HWND hwnd) {
+    namespace db = castlemist::db;
+    if (!g_app->dat_loaded || db::is_open() || g_held || index_job_running() || (!g_looked && g_answered.empty())) return;
+    const std::string bound = db::bound_archive();
+    const std::filesystem::path dat = castlemist::core::from_ansi(g_app->data_gw2.file_info.file_path);
+    std::wstring older;   // of this very file, before the game changed it
+    for (const std::wstring& path : known_indexes()) {
+        const auto meta = db::index_meta(path);
+        const db::GenerationInfo made = db::classify_generation(meta);
+        if (made.state != db::IndexGeneration::Complete || !made.revision) continue;
+        std::string error;
+        if (made.revision->to_string() == bound && db::open(path, error)) {
+            // Another archive may be open by the time it is read.
+            start_open_index(hwnd, /*silent=*/true, [hwnd, bound] {
+                if (castlemist::db::bound_archive() != bound) open_index_of_archive(hwnd);
+            });
+            return;
+        }
+        const auto from = meta.find("dat_path");
+        if (older.empty() && from != meta.end() && setup::index_owner(true, from->second, dat) == setup::IndexOwner::ThisArchive)
+            older = path;
+    }
+    if (older.empty()) return;
+    // "Update the index" means this one, and not the last one that was closed.
+    g_app->rejected_index_path = older;
+    g_app->rejected_index_reason = "The index was built from a different revision of Gw2.dat than the one open.";
+    request_data_status_refresh();
+}
+
+void tell_archive_now() {
+    ToolWorker::tell_archive();
+    mapwin_follow_archive();
+    texture_gallery_follow_archive();
+}
 
 
 } // namespace castlemist::ui

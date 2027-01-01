@@ -22,7 +22,7 @@ it uses the newest.
 
 Tell Castlemist where it is:
 
-1. Open **Tools > Set up castlemist... > Locations...**.
+1. Open **Help > Set up castlemist > Locations...**.
 2. Set **Blender executable** to your `blender.exe`.
 
 The command line takes `--blender <path to blender.exe>` on every command

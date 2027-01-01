@@ -5,14 +5,17 @@
 #include "castlemist/ui/char_wardrobe.h"
 
 #include "detail/app_state.h"
+#include "detail/entry_picture.h"
 #include "detail/tool_worker.h"
 
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <utility>
 
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/ui/char_editor.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui::char_editor {
 
@@ -128,17 +131,10 @@ std::vector<uint32_t> skin_icon_files(uint32_t skin) {
     return icon_order(std::move(files));
 }
 
-WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files) {
-    WardrobeIcon icon;
-    for (uint32_t f : files) {
-        CappedTexture t;
-        if (!decode_texture_capped(dat, f, CharWardrobe::kIconSide, t) || t.mips.empty()) continue;
-        icon.width = t.width;
-        icon.height = t.height;
-        icon.rgba = std::move(t.mips.front());
-        break;
-    }
-    return icon;
+WardrobeIcon read_icon(Gw2Dat& dat, const std::vector<uint32_t>& files, int side) {
+    for (uint32_t f : files)
+        if (ripper::ImageRgba p = draw_file_icon(dat, f, side); !p.px.empty()) return {p.w, p.h, std::move(p.px)};
+    return {};
 }
 
 bool is_bundle(const cmap::SkinFacts& f) { return f.type == cmap::SkinFacts::kWeapon && (f.part == 17 || f.part == 18); }
@@ -289,7 +285,7 @@ CharWardrobe::~CharWardrobe() = default;
 std::string CharWardrobe::note() const {
     switch (state_) {
     case State::NoRace: return "Build a race first.";
-    case State::NoIndex: return "The list needs the index. Build it in Tools > Set up castlemist, then press Rebuild here.";
+    case State::NoIndex: return "The list needs the index. Build it in " + castlemist::ui::shell::menu_place("tools.setup") + ", then press Rebuild here.";
     case State::NoMap: return "Reading the game's item data. This runs once after a game update.";
     case State::Loading: return "Making the list...";
     case State::NoNames:
@@ -354,13 +350,17 @@ void CharWardrobe::match() {
 
 void CharWardrobe::download_names() {
     if (!g_app || !g_app->hwnd_main) return;
-    PostMessageW(g_app->hwnd_main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, 0);
+    PostMessageW(g_app->hwnd_main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, kNamesAsked);
     downloading_ = true;
     worker_->set_timer(kNamesTimer, kNamesEveryMs);
     if (on_rows) on_rows();
 }
 
-const WardrobeIcon* CharWardrobe::icon(const WardrobeRow& row) {
+const WardrobeIcon* CharWardrobe::icon(const WardrobeRow& row, int side) {
+    if (std::exchange(icon_side_, side) != side) {
+        icons_ = RecentCache<WardrobeIcon>{kIconLimit};
+        wanted_.clear();
+    }
     const uint32_t key = row.icon_key();
     if (const WardrobeIcon* there = icons_.find(key)) return there;
     if (row.icons.empty()) return nullptr;
@@ -382,11 +382,12 @@ void CharWardrobe::next_icons() {
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> now;
     for (; !wanted_.empty() && now.size() < kIconsAtOnce; wanted_.pop_back()) now.push_back(std::move(wanted_.back()));
     decoding_ = true;
-    worker_->post(kIconJob, dat_.file_info.file_path, [this, now = std::move(now)](Gw2Dat* dat) -> ToolWorker::Done {
+    worker_->post(kIconJob, dat_.file_info.file_path, [this, side = icon_side_, now = std::move(now)](Gw2Dat* dat) -> ToolWorker::Done {
         auto icons = std::make_shared<std::vector<std::pair<uint32_t, WardrobeIcon>>>();
-        for (const auto& [skin, files] : now) icons->emplace_back(skin, dat ? read_icon(*dat, files) : WardrobeIcon{});
-        return [this, icons = std::move(icons)] {
+        for (const auto& [skin, files] : now) icons->emplace_back(skin, dat ? read_icon(*dat, files, side) : WardrobeIcon{});
+        return [this, side, icons = std::move(icons)] {
             decoding_ = false;
+            if (side != icon_side_) return next_icons();
             std::vector<uint32_t> came;
             for (auto& [skin, icon] : *icons) {
                 came.push_back(skin);

@@ -4,9 +4,12 @@
 
 #include "test_framework.h"
 
+#include "castlemist/extract/model_types.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/native/gw2model_types.hpp"
 #include "castlemist/render/cine_view.h"
 #include "castlemist/ui/cinematic_player.h"
+#include "detail/cinematic_scene.h"
 #include "removable_device.h"
 
 #include <chrono>
@@ -100,6 +103,71 @@ CM_TEST(cinematic_player, clip_clock) {
             CHECK(q.clip == 0 || q.clip == 1);
             CHECK(std::isfinite(q.seconds));
         }
+}
+
+CM_TEST(cinematic_player, an_editor_helper_is_not_drawn) {
+    ModelPreview m;
+    m.materials.resize(2);
+    m.meshes.resize(3);
+    m.meshes[1].materialIndex = 1;
+    m.meshes[2].materialIndex = 2;   // no such material: `actionpoint`, `scaleref`
+    cine_drop_standins(m);
+    CHECK_EQ(m.meshes.size(), size_t{2});
+    if (m.meshes.size() != 2) return;
+    CHECK(m.meshes[1].materialIndex == 1);
+    m.materials.clear();             // a model without any keeps its shape
+    cine_drop_standins(m);
+    CHECK(m.meshes.size() == 2);
+}
+
+CM_TEST(cinematic_player, a_models_own_clips_come_first) {
+    // Names of the letters a, b and c, the last without its way in (04) and loop (08).
+    const uint64_t a = 1, b = 2, c = 3, c_in = c | (4ull << 60), c_loop = c | (8ull << 60);
+    const std::vector<uint64_t> names = {a, b, /* the other file's: */ b, c_in, c_loop};
+    CHECK(cine_find_clips(names, 2, a) == std::vector<int>{0});
+    CHECK(cine_find_clips(names, 2, b) == std::vector<int>{1});
+    CHECK(cine_find_clips(names, 1, b) == std::vector<int>{1});
+    CHECK(cine_find_clips(names, 0, b) == std::vector<int>{1});
+    CHECK((cine_find_clips(names, 2, c) == std::vector<int>{3, 4}));
+    CHECK(cine_find_clips(names, 2, 99).empty());
+    CHECK(cine_find_clips(names, 99, b) == std::vector<int>{1});
+    CHECK(cine_find_clips({}, 0, a).empty());
+}
+
+CM_TEST(cinematic_player, an_actor_brings_its_lamps) {
+    ModelPreview m;
+    std::vector<castlemist::render::CineLamp> out;
+    std::array<float, 16> world{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 100, 0, 0, 1};
+    cine_add_lamps(m, -1, 0, {}, world, 1, out);
+    CHECK(out.empty());
+    EffectLightCPU l;
+    l.pos[0] = 1, l.pos[1] = 2, l.pos[2] = 3;
+    l.color[0] = 1, l.color[1] = 0.5f, l.color[2] = 0;
+    l.intensity = 4;
+    l.nearDistance = 10;
+    l.farDistance = 50;
+    l.boneJoint = 1;
+    m.effectLights = {l};
+    // The second bone lifts by ten; the actor is twice as large and stands at 100.
+    std::vector<float> palette(32, 0.0f);
+    for (const size_t i : {0, 5, 10, 15, 16, 21, 26, 31}) palette[i] = 1;
+    palette[16 + 14] = 10;
+    cine_add_lamps(m, -1, 0, palette, world, 0.5f, out);
+    CHECK_EQ(out.size(), size_t{1});
+    if (out.size() != 1) return;
+    CHECK_NEAR(out[0].pos[0], 102, 1e-4);
+    CHECK_NEAR(out[0].pos[1], 4, 1e-4);
+    CHECK_NEAR(out[0].pos[2], 26, 1e-4);
+    CHECK_NEAR(out[0].color[0], 2, 1e-5);   // half faded: half the light
+    CHECK_NEAR(out[0].color[1], 1, 1e-5);
+    CHECK_NEAR(out[0].full, 10, 1e-5);
+    CHECK_NEAR(out[0].reach, 50, 1e-5);
+    // A bone the palette does not have: the resting place.
+    out.clear();
+    m.effectLights[0].boneJoint = 7;
+    cine_add_lamps(m, -1, 0, palette, world, 1, out);
+    CHECK_EQ(out.size(), size_t{1});
+    if (!out.empty()) CHECK_NEAR(out[0].pos[2], 6, 1e-4);
 }
 
 CM_TEST(cinematic_player, says_what_is_missing) {
@@ -213,6 +281,101 @@ CM_TEST(cinematic_player, an_actor_made_of_cloth_is_drawn) {
     CHECK(drawn > 300);
 }
 
+/// With the real archive: a model of 305 bones moves, a clip nobody has is told, and the look can
+/// change at any time.
+CM_TEST(cinematic_player, a_big_dragon_plays_and_the_look_changes_while_it_does) {
+    const char* dat = std::getenv("GW2_TEST_DAT");
+    const char* tpl = std::getenv("GW2_TEST_TEMPLATE");
+    std::string err;
+    if (!dat || !tpl || !castlemist::tpl::load_from_file(tpl, err)) SKIP_NO_DATA("set GW2_TEST_DAT and GW2_TEST_TEMPLATE");
+    castlemist::test::RemovableDevices devices;
+    {
+        castlemist::render::CineView probe;
+        if (!probe.create()) SKIP_NO_DATA("no Direct3D 12 software device");
+    }
+    auto scene = a_scene(false);
+    for (auto& g : scene->sequence[0].trackGroup)
+        if (g.kind == ex::CinematicGroupKind::Model) {
+            auto& p = g.prop.emplace_back();
+            p.type = static_cast<uint8_t>(ex::cinematic_file_property(scene->version));
+            p.fileId = 2586609;
+            auto& t = g.track.emplace_back();
+            t.type = 3;
+            for (const auto& [at, name] : {std::pair{1.0f, "shotA010"}, {3.0f, "nosuchclip"}}) {
+                ex::CinematicTrigger k;
+                k.time = at;
+                k.token1 = castlemist::model::tokenizeBoneName(name);
+                t.triggerKey.push_back(k);
+            }
+        }
+    Queue q;
+    struct Idle {
+        ~Idle() { CinematicPlayer::wait_idle(std::chrono::seconds(20)); }
+    } idle;
+    CinePicture shot;
+    bool answered = false;
+    CinematicPlayer::Env env;
+    env.dat_path = dat;
+    env.post = [&q](std::function<void()> f) { q.post(std::move(f)); };
+    env.picture = [&](CinePicture&& p) { shot = std::move(p), answered = true; };
+    CinematicPlayer p(std::move(env));
+    using castlemist::render::WorldShading;
+    p.set_look(WorldShading::Geometry);   // before any scene: kept
+    p.open(scene, 0);
+    CHECK(p.state().look == WorldShading::Geometry);
+    CHECK(q.until([&] { return p.state().ready && !p.state().loading; }, 60000));
+    CHECK(p.state().missing.find("1 animation the models do not have") != std::string::npos);
+    const auto take = [&](double t) {
+        CineShot s;
+        s.time = t;
+        s.camera = p.state().front;
+        s.width = 128;
+        s.height = 128;
+        answered = false;
+        p.want(s);
+        CHECK(q.until([&] { return answered; }, 60000));
+        CHECK_EQ(shot.time, t);
+        CHECK_EQ(shot.rgba.size(), size_t{128 * 128 * 4});
+        return shot.rgba;
+    };
+    const auto differ = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        int n = 0;
+        for (size_t i = 0; i + 3 < std::min(a.size(), b.size()); i += 4) n += std::abs(a[i + 1] - b[i + 1]) > 12;
+        return n;
+    };
+    const auto rest = take(0.5), plain = take(2.0);
+    CHECK(differ(rest, plain) > 300);
+    p.set_look(WorldShading::Materials);
+    const auto materials = take(2.0);
+    CHECK(p.state().look_ready);
+    // The game's shaders come while pictures are asked for: none is left out, Materials shows until then.
+    p.set_look(WorldShading::InGame);
+    CHECK_FALSE(p.state().look_ready);
+    CHECK(p.state().loading);
+    CHECK(differ(take(2.0), materials) < 100);
+    int pictures = 0;
+    while (p.state().loading && pictures < 2000) take(1.0 + 0.001 * ++pictures);
+    CHECK_FALSE(p.state().loading);
+    CHECK(p.state().look_ready);
+    CHECK(q.until([&, seen = uint64_t{0}]() mutable {   // its materials are on the card
+        take(2.0);
+        const bool same = seen == p.state().content;
+        seen = p.state().content;
+        return same;
+    }, 60000));
+    CHECK(p.state().look_note.empty());
+    CHECK(differ(take(2.0), rest) > 300);
+    CHECK(differ(take(2.0), materials) > 300);   // the game's own shaders, not Materials
+    p.set_look(WorldShading::Materials);
+    CHECK(p.state().look_ready);
+    CHECK(take(2.0) == materials);
+    // Picked while the scene still loads, and left again at once.
+    p.set_look(WorldShading::Shader);
+    p.open(scene, 0);
+    CHECK_FALSE(p.state().look_ready);
+    p.close();
+}
+
 /// With the real archive, a scene that is ready while its map is still looked for.
 CM_TEST(cinematic_player, every_shot_is_answered_a_lost_card_comes_back_and_cancel_ends_the_wait) {
     const char* dat = std::getenv("GW2_TEST_DAT");
@@ -290,4 +453,47 @@ CM_TEST(cinematic_player, every_shot_is_answered_a_lost_card_comes_back_and_canc
     }
     CHECK(CinematicPlayer::wait_idle(std::chrono::seconds(5)));
     q.run();
+}
+
+/// A cut or a jump in time starts a new picture; a camera's own flight does not.
+CM_TEST(cinematic_player, tells_a_cut_from_a_flight) {
+    auto v = a_scene();
+    auto& groups = v->sequence[0].trackGroup;
+    groups[0].name = 11;
+    groups[0].track[0].curveKey = {{0, 0, 0, 0}, {2, 6000, 6000, 6000}, {2.01f, 9000, 0, 0}};   // 3,000 a second, then it is elsewhere
+    ex::CinematicGroupView second = groups[0];
+    second.name = 22;
+    second.track[0].curveKey = {{0, 9000, 0, 0}};
+    groups.push_back(second);
+    ex::CinematicGroupView cuts;
+    cuts.kind = ex::CinematicGroupKind::CameraCuts;
+    cuts.track.resize(1);
+    cuts.track[0].type = 6;
+    for (const auto& [time, name] : {std::pair{0.0f, 11}, {4.0f, 22}}) {
+        ex::CinematicTrigger k;
+        k.time = time;
+        k.token1 = static_cast<uint64_t>(name);
+        cuts.track[0].triggerKey.push_back(k);
+    }
+    groups.push_back(cuts);
+    const ex::CinematicPlay play = ex::make_cinematic_play(*v, 0);
+    CHECK_EQ(play.camera_at(4.5), 1);
+    CHECK_FALSE(cine_jumps(play, 1.0, 1.0));
+    CHECK_FALSE(cine_jumps(play, 1.0, 1.016));
+    CHECK_FALSE(cine_jumps(play, 1.0, 1.9));    // a slow computer
+    CHECK(cine_jumps(play, 1.99, 2.02));        // the keys cut
+    CHECK(cine_jumps(play, 3.99, 4.01));        // the cut list does, though both stand in one place
+    CHECK_FALSE(cine_jumps(play, 4.01, 4.03));
+    CHECK(cine_jumps(play, 3.0, 2.9));          // back
+    CHECK(cine_jumps(play, 0.5, 3.0));          // far on
+    CHECK(cine_jumps(play, -1.0, 0.5));         // the first
+}
+
+CM_TEST(cinematic_player, a_fast_flight_is_no_cut) {
+    auto v = a_scene();
+    // 50,000 in four seconds, softly in and out: 18,750 a second in the middle.
+    v->sequence[0].trackGroup[0].track[0].curveKey = {{0, 0, 0, 0}, {4, 50000, 0, 0}};
+    const ex::CinematicPlay play = ex::make_cinematic_play(*v, 0);
+    for (double t = 0; t < 4; t += 1.0 / 60) CHECK_FALSE(cine_jumps(play, t, t + 1.0 / 60));
+    for (double t = 0; t < 3.5; t += 0.5) CHECK_FALSE(cine_jumps(play, t, t + 0.5));
 }

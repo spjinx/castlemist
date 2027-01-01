@@ -24,19 +24,6 @@ constexpr std::string_view kFooter = "end\t";
 /// offset has neither, the record's layout moved.
 constexpr struct { uint32_t map_id, name_text; } kAnchors[] = {{15, 28682}, {50, 18856}};
 
-/// Which of a file's maps it is called after: the places players walk into first.
-int type_rank(uint32_t type) {
-    switch (type) {
-    case 5: return 0;                                        // Public
-    case 16: return 1;                                       // Public, the other kind
-    case 9: case 10: case 11: case 12: case 14: case 15: return 2;   // World versus World
-    case 2: return 3;                                        // PvP
-    case 7: return 4;                                        // Tutorial
-    case 4: return 5;                                        // Instance
-    default: return 6;
-    }
-}
-
 bool all_digits(std::string_view s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
@@ -90,6 +77,18 @@ std::string without_grammar(const std::string& s) {
 const std::string kNone;
 
 } // namespace
+
+int map_type_rank(uint32_t type) {
+    switch (type) {
+    case 5: return 0;                                        // Public
+    case 16: return 1;                                       // Public, the other kind
+    case 9: case 10: case 11: case 12: case 14: case 15: return 2;   // World versus World
+    case 2: return 3;                                        // PvP
+    case 7: return 4;                                        // Tutorial
+    case 4: return 5;                                        // Instance
+    default: return 6;
+    }
+}
 
 uint32_t TextManifest::file_of(uint32_t text_id, uint32_t language) const {
     if (!per_file || language >= languages.size()) return 0;
@@ -158,7 +157,8 @@ MapNames::MapNames(std::vector<MapName> maps) : maps_(std::move(maps)) {
     for (auto& [file, list] : by_file_) {
         std::stable_sort(list.begin(), list.end(), [](const MapName* a, const MapName* b) {
             if (a->name.empty() != b->name.empty()) return b->name.empty();
-            return type_rank(a->type) < type_rank(b->type);
+            if (a->file_id == kContentPlaceholderMapFile) return false;   // no map is more its own than another: by id
+            return map_type_rank(a->type) < map_type_rank(b->type);
         });
         files_.push_back(file);
         if (const std::string& n = file_name(file); !n.empty()) ++files_called_[n];
@@ -184,6 +184,7 @@ const std::string& MapNames::file_name(uint32_t file_id) const {
 }
 
 std::string MapNames::file_label(uint32_t file_id) const {
+    if (file_id == kContentPlaceholderMapFile && !by_file(file_id).empty()) return by_file(file_id).front()->name;
     const std::string& name = file_name(file_id);
     if (name.empty()) return {};
     const auto same = files_called_.find(name);

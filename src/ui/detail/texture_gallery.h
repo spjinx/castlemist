@@ -126,8 +126,10 @@ struct Thumb {
     size_t bytes() const { return bgra.size() + sizeof(Thumb); }
 };
 
-/// @brief Fits @p img into @p box x @p box (box filter, never upscales) over a
-///        checkerboard, so alpha shows. An empty image gives an empty thumb.
+/// @brief Fits @p img into @p box x @p box (box filter, never upscales) and keeps its alpha.
+Rgba shrunk(const Rgba& img, int box);
+
+/// @brief shrunk() over a checkerboard, so alpha shows. An empty image gives an empty thumb.
 Thumb make_thumb(const Rgba& img, int box);
 
 /// @brief A memory-capped LRU of thumbnails by base id. UI thread only.

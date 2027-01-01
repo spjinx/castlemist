@@ -52,6 +52,8 @@
 
 #include "test_framework.h"
 
+#include "castlemist/core/end_process.h"
+
 #include <algorithm>
 #include <chrono>
 #include <ctime>
@@ -702,5 +704,6 @@ int main(int argc, char** argv) {
         } else o.filters.push_back(a);
         if (!ok) return 2;
     }
-    return castlemist::test::run(o);
+    // Threads of a tool that a test has closed may still run.
+    castlemist::core::end_process(castlemist::test::run(o));
 }

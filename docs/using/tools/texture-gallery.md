@@ -1,6 +1,6 @@
 # Texture Gallery
 
-**View > Texture Gallery...**
+**Pictures and sound > Texture Gallery**
 
 Every texture in the archive as thumbnails. It needs the index.
 

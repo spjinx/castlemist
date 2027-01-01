@@ -108,6 +108,33 @@ CM_TEST(cinematic_play_dat, kasmeer_stays_in_the_picture) {
     CHECK(named > 0);
 }
 
+// Base 611301, Soo-Won's three models have more bones than a byte can number, and one
+// actor plays a clip its model does not have, but the animation file beside it.
+CM_TEST(cinematic_play_dat, soo_won_has_her_clips) {
+    const auto p = play_of(FIXTURE_ROW(play_dat(), 2586647, "CINP"));
+    const auto tpl = std::getenv("GW2_TEST_TEMPLATE");
+    std::string err;
+    if (!tpl || !castlemist::tpl::load_from_file(tpl, err)) SKIP_NO_DATA("needs GW2_TEST_TEMPLATE");
+    size_t big = 0, further = 0;
+    for (const auto& a : p.actors) {
+        if (!a.fileId || a.clips.empty()) continue;
+        const auto m = load_model_by_fileid(play_dat(), a.fileId, ModelLoadOptions{false, false});
+        CHECK(m != nullptr);
+        if (!m) continue;
+        big += m->joints.size() > 256;
+        for (const auto& c : a.clips) {
+            if (!castlemist::world::resolve_prop_sequence(m->animClipTokens, c.clip).empty()) continue;
+            CHECK(a.animFileId != 0 && a.animFileId != a.fileId);
+            const auto more = load_model_by_fileid(play_dat(), a.animFileId, ModelLoadOptions{false, false});
+            CHECK(more != nullptr);
+            CHECK(more && !castlemist::world::resolve_prop_sequence(more->animClipTokens, c.clip).empty());
+            ++further;
+        }
+    }
+    CHECK_EQ(big, size_t{3});
+    CHECK_EQ(further, size_t{1});
+}
+
 // Base 611306: the Jade Sea. Fifteen cameras, each cut naming one that exists.
 CM_TEST(cinematic_play_dat, jade_sea_cuts_through_fifteen_cameras) {
     const auto p = play_of(FIXTURE_ROW(play_dat(), 2586650, "CINP"));

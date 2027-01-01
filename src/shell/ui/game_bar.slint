@@ -1,0 +1,464 @@
+// The game's skill bar in the Skill preview (castlemist/ui/bar_page.h): the choices in place of the list, the bar with
+// its fifteen places under the picture, and the list of what can go into a place. C++ fills the global GameBar
+// (src/shell/skill_bar_view.h).
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { PButton, PCheck, PCombo, PScroll } from "popup_widgets.slint";
+import { BdLine, SpecRow } from "spec_row.slint";
+
+export struct GbButton {
+    name: string,
+    word: string,      // the longest one of the name
+    key: string,
+    icon: image,
+    has-icon: bool,
+    has-skill: bool,
+    live: bool,        // a click shows something or changes the bar
+    on: bool,          // the kit, form, element or legend it starts is on
+}
+export struct GbTick {
+    name: string,
+    on: bool,
+}
+export struct GbRow {
+    name: string,
+    about: string,
+    icon: image,
+    has-icon: bool,
+}
+
+export global GameBar {
+    in property <bool> open;
+    in property <bool> ready;
+    in property <[string]> professions;
+    in property <int> profession;
+    in property <[string]> specs;
+    in property <int> spec;
+    in property <bool> water;
+    in property <[string]> mains;
+    in property <int> main;
+    in property <string> main-skin;
+    in property <[string]> offs;
+    in property <int> off;
+    in property <string> off-skin;
+    in property <string> state-title;
+    in property <[string]> states;
+    in property <int> state;
+    in property <string> second-title;
+    in property <[string]> seconds;
+    in property <int> second;
+    in property <[string]> forms;
+    in property <int> form;
+    in property <string> pet;                 // "" = no pet here
+    in property <[GbTick]> ticks;
+    in property <[GbButton]> buttons;
+    // How large the pictures are drawn; they are read as large (../drawn_side.h).
+    out property <length> slot-side: 42px;   // or less when they have no room
+    out property <length> key-side: 26px;
+    out property <length> choice-side: 32px;
+    in property <int> playing: -1;            // the place that plays
+    in property <bool> five;
+
+    in property <string> traits;              // the names of the trait lines
+    in property <[BdLine]> lines;             // three, while they are on show
+
+    // What is chosen in the list over the picture: a place (5 to 9), 20 and 21 the skins of the hands, 22 the pet,
+    // 23 the traits, 30 to 32 what goes into a trait line.
+    in-out property <int> choosing: -1;
+    in-out property <string> typed;           // in its search box
+    in property <string> choose-title;
+    in property <[GbRow]> rows;
+    in property <int> row: -1;
+
+    callback asked();
+    callback back();
+    callback profession-picked(int);
+    callback spec-picked(int);
+    callback water-toggled();
+    callback main-picked(int);
+    callback off-picked(int);
+    callback state-picked(int);
+    callback second-picked(int);
+    callback form-picked(int);
+    callback tick-toggled(int);
+    callback pressed(int);
+    callback play-five();
+    callback choose(int);
+    callback searched(string);
+    callback row-picked(int);
+    callback trait-clicked(int, int);         // the line, the trait
+}
+
+component Head inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+component Pick inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> items;
+    in property <int> current;
+    callback selected(int);
+    spacing: 4px;
+    Head { text: root.title; }
+    PCombo { items: root.items; current: root.current; label: root.title; selected(i) => { root.selected(i); } }
+}
+
+// A line that opens the list: "Skin: Twilight".
+component Opens inherits Rectangle {
+    in property <string> text;
+    in property <string> name;
+    in property <bool> active;
+    callback clicked();
+    height: 26px;
+    border-radius: Theme.radius;
+    background: root.active ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.name + ": " + root.text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text { text: root.name; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.text; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Text { text: Glyph.chevron-right; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+    }
+}
+
+// The choices, in place of the list of all skills.
+export component GameBarPanel inherits Rectangle {
+    background: Theme.panel;
+    VerticalLayout {
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            HorizontalLayout {
+                alignment: start;
+                PButton { text: "All skills"; glyph: Glyph.back; clicked => { GameBar.back(); } }
+            }
+            Text { text: "Skill bar"; color: Theme.text; font-size: 17px; font-weight: 600; }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        body := PScroll {
+            vertical-stretch: 1;
+            content-height: all.preferred-height;
+            if !GameBar.ready : Text { x: 12px; y: 12px; width: parent.width - 24px; text: "Reading the skills..."; color: Theme.muted; font-size: Theme.body; wrap: word-wrap; }
+            all := VerticalLayout {
+                visible: GameBar.ready;
+                width: body.width;
+                alignment: start;
+                padding: 12px;
+                spacing: 10px;
+                Pick { title: "Profession"; items: GameBar.professions; current: GameBar.profession; selected(i) => { GameBar.profession-picked(i); } }
+                Pick { title: "Elite specialization"; items: GameBar.specs; current: GameBar.spec; selected(i) => { GameBar.spec-picked(i); } }
+                HorizontalLayout {
+                    alignment: start;
+                    PCheck { text: "Under water"; checked: GameBar.water; toggled => { GameBar.water-toggled(); } }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Pick { title: GameBar.offs.length > 0 ? "Main hand" : "Weapon"; items: GameBar.mains; current: GameBar.main; selected(i) => { GameBar.main-picked(i); } }
+                    Opens { name: "Skin"; text: GameBar.main-skin; active: GameBar.choosing == 20; clicked => { GameBar.choose(20); } }
+                }
+                if GameBar.offs.length > 0 : VerticalLayout {
+                    spacing: 2px;
+                    Pick { title: "Off hand"; items: GameBar.offs; current: GameBar.off; selected(i) => { GameBar.off-picked(i); } }
+                    Opens { name: "Skin"; text: GameBar.off-skin; active: GameBar.choosing == 21; clicked => { GameBar.choose(21); } }
+                }
+                if GameBar.states.length > 0 : Pick { title: GameBar.state-title; items: GameBar.states; current: GameBar.state; selected(i) => { GameBar.state-picked(i); } }
+                if GameBar.seconds.length > 0 : Pick { title: GameBar.second-title; items: GameBar.seconds; current: GameBar.second; selected(i) => { GameBar.second-picked(i); } }
+                if GameBar.forms.length > 0 : Pick { title: "Kit or form"; items: GameBar.forms; current: GameBar.form; selected(i) => { GameBar.form-picked(i); } }
+                if GameBar.pet != "" : VerticalLayout {
+                    Opens { name: "Pet"; text: GameBar.pet; active: GameBar.choosing == 22; clicked => { GameBar.choose(22); } }
+                }
+                VerticalLayout {
+                    Opens { name: "Traits"; text: GameBar.traits; active: GameBar.choosing >= 23; clicked => { GameBar.choose(23); } }
+                }
+                if GameBar.ticks.length > 0 : VerticalLayout {
+                    Head { text: "These change a skill"; }
+                    for t[i] in GameBar.ticks : HorizontalLayout {
+                        alignment: start;
+                        PCheck { text: t.name; checked: t.on; toggled => { GameBar.tick-toggled(i); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Place inherits Rectangle {
+    in property <GbButton> it;
+    in property <length> side: 44px;          // of the picture
+    in property <length> beyond;              // how far the name may reach past each side
+    out property <string> says: !root.has-hover ? "" : root.it.live || !root.it.has-skill ? root.it.name : root.it.name + ": nothing to see";
+    in property <bool> playing;
+    in property <bool> can-choose;
+    in property <bool> choosing;
+    callback pressed();
+    callback choose();
+    out property <bool> has-hover: touch.has-hover;
+    height: root.side + 31px;
+    opacity: root.it.has-skill ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.it.has-skill ? root.it.key + ", " + root.it.name : root.it.key + ", empty";
+    accessible-enabled: root.it.has-skill;
+    accessible-action-default => { root.pressed(); }
+    frame := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: root.side;
+        height: root.side;
+        border-radius: 5px;
+        border-width: root.playing || root.it.on || root.choosing ? 2px : 1px;
+        border-color: root.playing ? Theme.accent : root.it.on ? Theme.warning : root.choosing ? Theme.accent : touch.has-hover && root.it.has-skill ? Theme.muted : Theme.hairline;
+        background: Theme.raised;
+        clip: true;
+        if root.it.has-icon : Image { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; source: root.it.icon; image-fit: contain; opacity: root.it.live ? 1 : 0.45; }
+        Rectangle {
+            x: 2px;
+            y: parent.height - self.height - 2px;
+            width: key.preferred-width + 6px;
+            height: 13px;
+            border-radius: 3px;
+            background: #000000b0;
+            key := Text { x: 3px; height: parent.height; text: root.it.key; color: #ffffff; font-size: 10px; vertical-alignment: center; }
+        }
+    }
+    longest := Text { visible: false; text: root.it.word; font-size: 10px; }
+    Text {
+        x: 2px - root.beyond;                  // the names beside it have their own room
+        y: root.side + 3px;
+        width: parent.width - 4px + 2 * root.beyond;
+        height: 28px;                          // two lines
+        text: root.it.name;
+        color: root.playing ? Theme.accent : Theme.text;
+        font-size: longest.preferred-width <= self.width ? 10px : max(8.5px, 9.9px * (self.width / longest.preferred-width));   // "Flamethrower" in one line
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.it.has-skill || root.can-choose;
+        mouse-cursor: pointer;
+        clicked => { if root.it.has-skill { root.pressed(); } else { root.choose(); } }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.right && root.can-choose { root.choose(); }
+        }
+    }
+}
+
+// The bar under the picture.
+export component GameBarStrip inherits Rectangle {
+    background: Theme.panel;
+    out property <length> cell: clamp((root.width - 34px) / 10, 38px, 84px);
+    out property <length> left: (root.width - 10 * root.cell - 18px) / 2;
+    out property <length> right: root.left + 5 * root.cell + 18px;
+    out property <length> side: min(root.cell - 8px, GameBar.slot-side + 4px);
+    out property <length> top: 72px;              // of the big row
+    property <string> under;                  // the name of the one the mouse is on
+    height: root.top + root.side + 37px;
+    Rectangle { height: 1px; y: 0; background: Theme.hairline; }
+    if GameBar.buttons.length == 15 : Rectangle {
+        for i in 5 : Place {
+            x: root.left + i * root.cell;
+            y: 8px;
+            width: root.cell;
+            side: GameBar.key-side + 4px;
+            visible: self.it.has-skill;
+            // Alone in its row: "Exit Harbinger" in one line, also in the smallest window.
+            beyond: (i > 0 && GameBar.buttons[9 + i].has-skill) || (i < 4 && GameBar.buttons[11 + i].has-skill) ? 0px : 6px;
+            it: GameBar.buttons[10 + i];
+            playing: GameBar.playing == 10 + i;
+            pressed => { GameBar.pressed(10 + i); }
+            changed says => { root.under = self.says; }
+        }
+        for i in 5 : Place {
+            x: root.left + i * root.cell;
+            y: root.top;
+            width: root.cell;
+            side: root.side;
+            it: GameBar.buttons[i];
+            playing: GameBar.playing == i;
+            pressed => { GameBar.pressed(i); }
+            changed says => { root.under = self.says; }
+        }
+        for i in 5 : Place {
+            x: root.right + i * root.cell;
+            y: root.top;
+            width: root.cell;
+            side: root.side;
+            it: GameBar.buttons[5 + i];
+            playing: GameBar.playing == 5 + i;
+            can-choose: true;
+            choosing: GameBar.choosing == 5 + i;
+            pressed => { GameBar.pressed(5 + i); }
+            choose => { GameBar.choose(5 + i); }
+            changed says => { root.under = self.says; }
+        }
+        // The small arrows over heal, utilities and elite.
+        for i in 5 : Rectangle {
+            x: root.right + i * root.cell + (root.cell - root.side) / 2;
+            y: root.top - 16px;
+            width: root.side;
+            height: 14px;
+            border-radius: 3px;
+            background: arrow.has-hover || GameBar.choosing == 5 + i ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: "Choose another skill for " + GameBar.buttons[5 + i].key;
+            accessible-action-default => { GameBar.choose(5 + i); }
+            Text { width: 100%; height: 100%; text: Glyph.sort-up; font-family: Theme.icons; font-size: 8px; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+            arrow := TouchArea { mouse-cursor: pointer; clicked => { GameBar.choose(5 + i); } }
+        }
+        five := PButton {
+            x: root.right;
+            y: 6px;
+            text: "Play all five";
+            glyph: "\u{E768}";
+            active: GameBar.five;
+            clicked => { GameBar.play-five(); }
+        }
+        Text {
+            x: five.x + five.width + 10px;
+            y: 6px;
+            width: max(0px, root.right + 5 * root.cell - self.x);
+            height: 30px;
+            text: root.under;
+            color: Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The three trait lines, over the picture.
+export component GameBarTraits inherits Rectangle {
+    in property <length> room-w;
+    in property <length> room-h;
+    property <string> under;                  // the name of the trait the mouse is on
+    x: 8px;
+    y: 8px;
+    width: min(root.room-w - 16px, 760px);
+    height: min(root.room-h - 16px, 36px + 3 * 150px + 4px);
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.edge(30%);
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000080;
+    clip: true;
+    TouchArea { }          // nothing goes through to the picture
+    VerticalLayout {
+        padding: 1px;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 4px;
+            padding-top: 4px;
+            height: 36px;
+            spacing: 14px;
+            Text { text: "Traits"; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; }
+            Text {
+                horizontal-stretch: 1;
+                text: root.under != "" ? root.under : "The bar changes when a trait changes a key.";
+                color: root.under != "" ? Theme.text : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            PButton { glyph: Glyph.dismiss; clicked => { GameBar.choose(-1); } }
+        }
+        lines := PScroll {
+            vertical-stretch: 1;
+            content-height: 3 * 150px;
+            for l[i] in GameBar.lines : SpecRow {
+                x: 8px;
+                y: i * 150px;
+                width: lines.width - 20px;
+                line: l;
+                changing: true;
+                spec-clicked => { GameBar.choose(30 + i); }
+                trait-clicked(at, minor) => { if !minor { GameBar.trait-clicked(i, at); } }
+                hovered(on, name, x, y) => { root.under = on ? name : ""; }
+            }
+        }
+    }
+}
+
+// What can go into a place, over the picture.
+export component GameBarChooser inherits Rectangle {
+    in property <length> room-w;
+    in property <length> room-h;
+    property <bool> long: GameBar.choosing >= 20;    // skins and pets have a search box
+    property <bool> line: GameBar.choosing >= 30;    // of a trait line: beside its picture
+    property <length> cell: clamp((root.room-w - 34px) / 10, 38px, 84px);
+    width: min(300px, root.room-w - 16px);
+    height: min(root.room-h - 16px, 420px);
+    x: root.line ? min(160px, root.room-w - root.width - 8px) : root.long ? 8px : clamp((root.room-w - 10 * root.cell - 18px) / 2 + GameBar.choosing * root.cell + 18px - root.width / 2, 8px, max(8px, root.room-w - root.width - 8px));
+    y: root.room-h - root.height - 8px;
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.edge(30%);
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000080;
+    clip: true;
+    TouchArea { }          // nothing goes through to the picture
+    VerticalLayout {
+        padding: 1px;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 4px;
+            padding-top: 4px;
+            height: 36px;
+            Text { horizontal-stretch: 1; text: GameBar.choose-title; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            PButton { glyph: Glyph.dismiss; clicked => { GameBar.choose(root.line ? 23 : -1); } }
+        }
+        if root.long && !root.line : HorizontalLayout {
+            padding: 8px;
+            SearchBox { placeholder: "Name"; text <=> GameBar.typed; edited(t) => { GameBar.searched(t); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                for row[i] in GameBar.rows : Rectangle {
+                    height: 40px;
+                    background: i == GameBar.row ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: row.name + (row.about == "" ? "" : ", " + row.about);
+                    accessible-item-selected: i == GameBar.row;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea { mouse-cursor: pointer; clicked => { GameBar.row-picked(i); } }
+                    Rectangle { x: 0; width: 2px; background: i == GameBar.row ? Theme.accent : transparent; }
+                    if GameBar.choosing != 22 : Rectangle {
+                        x: 10px;
+                        y: 4px;
+                        width: GameBar.choice-side;
+                        height: GameBar.choice-side;
+                        border-radius: 4px;
+                        background: row.has-icon ? transparent : Theme.raised;
+                        if row.has-icon : Image { width: 100%; height: 100%; source: row.icon; image-fit: contain; }
+                    }
+                    Text { x: GameBar.choosing == 22 ? 12px : 50px; y: row.about == "" ? 11px : 4px; width: parent.width - self.x - 8px; text: row.name; color: Theme.text; font-size: Theme.body; overflow: elide; }
+                    if row.about != "" : Text { x: 50px; y: 22px; width: parent.width - 58px; text: row.about; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+            if GameBar.rows.length == 0 : Text { width: 100%; height: 100%; text: "Nothing fits"; color: Theme.muted; font-size: Theme.body; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+}

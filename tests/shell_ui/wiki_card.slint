@@ -1,0 +1,23 @@
+// The Wiki button between two others, and its tip, for tests/test_shell_ui_wiki.cpp.
+import { Wiki, WikiButton, WikiTip } from "../../src/shell/ui/wiki.slint";
+import { PButton } from "../../src/shell/ui/popup_widgets.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { Wiki } from "../../src/shell/ui/wiki.slint";
+
+export component WikiWindow inherits Window {
+    background: Theme.panel;
+    default-font-family: "Segoe UI";
+    in property <bool> wanted: true;
+    in property <length> row-y: 60px;
+    HorizontalLayout {
+        x: 10px;
+        y: root.row-y;
+        height: 30px;
+        spacing: 8px;
+        PButton { text: "Copy link"; }
+        button := WikiButton { wanted: root.wanted; }
+        PButton { text: "Close"; }
+    }
+    out property <length> button-x: button.absolute-position.x;
+    if Wiki.tip : WikiTip { room: root.width; }
+}

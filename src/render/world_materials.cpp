@@ -5,6 +5,7 @@
 #include "world_materials.h"
 
 #include "detail/backlight_hold.h"
+#include "world_ingame.h"
 
 #include "castlemist/exportgltf/blend_mode.h"
 #include "castlemist/exportgltf/shader_profiles.h"
@@ -14,6 +15,7 @@
 #include "castlemist/world/terrain.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -60,19 +62,30 @@ bool TextureCache::Tex::make(ID3D11Device* dev, const CappedTexture& t) {
 void TextureCache::add(ID3D11Device* dev, const CappedTexture& t) {
     if (!dev || t.fileId == 0) return;
     Entry& e = map_[t.fileId];
-    if (e.state != State::Unknown) return;   // once per fileId
-    if (!e.base.make(dev, t)) {
+    const bool again = e.state == State::Ready && std::max(t.width, t.height) > e.size;   // it was taken small before
+    if (e.state != State::Unknown && !again) return;
+    Tex made;
+    if (!made.make(dev, t)) {
+        if (again) return;
+        touch();
         e = Entry{};
         e.state = State::Failed;
         ++failed_;
         return;
     }
+    touch();
+    if (again) {
+        --ready_;
+        bytes_ -= e.base.bytes;
+    }
+    e.base = std::move(made);
     e.state = State::Ready;
     e.size = std::max(t.width, t.height);
     e.info.hasCutout = t.hasCutout;
     e.info.looksLikeEffect = t.looksLikeEffect;
     e.info.darkCoverage = dark_coverage(t.mips[0]);
     e.info.solidWhite = solid_white_mask(t.mips[0], t.width, t.height);
+    e.info.directions = holds_directions(t.mips[0]);
     ++ready_;
     bytes_ += e.base.bytes;
 }
@@ -99,6 +112,7 @@ std::vector<uint32_t> TextureCache::plan_sharp(const std::vector<uint32_t>& want
         sharpBytes_ -= e.sharp.bytes;
         --sharp_;
         e.sharp = Tex{};
+        touch();
     }
     return load;
 }
@@ -118,9 +132,15 @@ void TextureCache::add_sharp(ID3D11Device* dev, const CappedTexture& t, size_t b
         return;
     }
     e.sharp = std::move(x);
+    touch();
     e.sharpBytes = e.sharp.bytes;
     sharpBytes_ += e.sharp.bytes;
     ++sharp_;
+}
+
+void TextureCache::touch() {
+    static std::atomic<uint64_t> last{0};
+    changed_ = ++last;
 }
 
 ID3D11ShaderResourceView* TextureCache::srv(uint32_t fileId, bool srgb) const {
@@ -140,10 +160,32 @@ TextureCache::State TextureCache::state(uint32_t fileId) const {
     return it == map_.end() ? State::Unknown : it->second.state;
 }
 
+void TextureCache::drop(uint32_t from, uint32_t to) {
+    std::erase_if(map_, [&](const auto& kv) {
+        if (kv.first < from || kv.first >= to) return false;
+        const Entry& e = kv.second;
+        if (e.state == State::Ready) --ready_, bytes_ -= e.base.bytes;
+        if (e.state == State::Failed) --failed_;
+        if (e.sharp.tex) --sharp_, sharpBytes_ -= e.sharp.bytes;
+        return true;
+    });
+    touch();
+}
+
 void TextureCache::clear() {
+    touch();
     map_.clear();
     ready_ = failed_ = sharp_ = 0;
     bytes_ = sharpBytes_ = 0;
+}
+
+bool holds_directions(const std::vector<uint8_t>& rgba) {
+    double sum[3] = {0, 0, 0};
+    const size_t n = rgba.size() / 4;
+    for (size_t i = 0; i < n; ++i)
+        for (size_t c = 0; c < 3; ++c) sum[c] += rgba[4 * i + c];
+    const double full = 255.0 * static_cast<double>(n);
+    return n && sum[2] > 0.88 * full && std::abs(sum[0] / full - 0.5) < 0.06 && std::abs(sum[1] / full - 0.5) < 0.06;
 }
 
 std::vector<uint32_t> world_texture_ids(const castlemist::world::WorldScene& s, const WorldMaterialSettings& cfg) {
@@ -158,6 +200,8 @@ std::vector<uint32_t> world_texture_ids(const castlemist::world::WorldScene& s, 
         const std::vector<uint32_t>& tex = s.environment.water[static_cast<size_t>(pi)].textureFileIds;
         if (static_cast<size_t>(ti) < tex.size()) take(tex[static_cast<size_t>(ti)]);
     }
+    for (uint32_t id : world_river_texture_ids(s)) take(id);
+    for (const auto& l : s.environment.lights.lights) take(l.textureFile);   // the pictures in the spots' light
     return out;
 }
 
@@ -185,7 +229,9 @@ std::vector<std::pair<uint32_t, size_t>> world_terrain_amats(const castlemist::w
 
 const castlemist::model::Extractor::MapEnvWater* world_water_preset(const castlemist::world::WorldScene& s) {
     const int pi = s.environment.light.presetIndex;
-    if (!s.water.hasPlane || !std::isfinite(s.water.planeZ) || pi < 0 ||
+    const auto& f = s.water.surfaceShapes;
+    const bool extra = std::any_of(f.begin(), f.end(), [](const auto& x) { return x.ok(); });
+    if ((!extra && (!s.water.hasPlane || !std::isfinite(s.water.planeZ))) || pi < 0 ||
         static_cast<size_t>(pi) >= s.environment.water.size())
         return nullptr;
     const auto& w = s.environment.water[static_cast<size_t>(pi)];
@@ -212,7 +258,7 @@ std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& 
     line("groundRepeatsPerChunk = %g: only for a chunk that stores no ground repeat; every other chunk uses its "
          "stored number (note \xc2\xa7" "1.6)",
          static_cast<double>(s.groundRepeatsPerChunk));
-    line("uvScrollUnitSeconds = %g: UNPROVEN, offset = frac(scroll * t / unit) (note \xc2\xa7" "4)",
+    line("uvScrollUnitSeconds = %g: the game's, a scroll of 1 is one texture length a second (gw2-proofs-maps.md \xc2\xa7" "3)",
          static_cast<double>(s.uvScrollUnitSeconds));
     line("terrainNormalMaps = %s: UNPROVEN sign, tangent +X east, bitangent -Y (increasing t, south) "
          "(note \xc2\xa7" "1.2)",
@@ -223,33 +269,26 @@ std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& 
     out.emplace_back("terrain shSunColor.w = 1: UNPROVEN, the rim term's sun weight (note \xc2\xa7" "1.2)");
     line("maxTextureSize = %d: castlemist's choice, a memory bound (spec, not in the note)", s.maxTextureSize);
     line("waterBumpTextureIndex = %d: UNPROVEN beyond AMAT 187551 (note \xc2\xa7" "6)", s.waterBumpTextureIndex);
-    line("waterTileUnit = %g: UNPROVEN, units of bumpTile/bumpSpeed/bumpAngle: uv = R(bumpAngle, radians) "
-         "* xy * bumpTile / waterTileUnit + (bumpSpeed * t, 0) (note \xc2\xa7" "6)",
+    line("waterTileUnit = %g: the game's, bumpTile repeats per 3072 units (a chunk), moving 32 * bumpSpeed units a "
+         "second toward bumpAngle (gw2-proofs-maps.md \xc2\xa7" "1)",
          static_cast<double>(s.waterTileUnit));
-    out.emplace_back("water colours: UNPROVEN byte order, surfaceShallowColor/surfaceDeepColor bytes 0,1,2 read as "
-                     "R,G,B / 255 (the light and haze colours are B,G,R in the client; the water import is not checked) "
-                     "(note \xc2\xa7" "6)");
     out.emplace_back("water bump: castlemist's choice, textureFileIds[waterBumpTextureIndex] read as UNORM xy*2-1, "
                      "N = normalize((n0.xy + n1.xy) * bumpAmount * waterBumpStrengthScale, -1); no scene depth, "
                      "colour copy or reflection; normal xy sign and sun-direction convention sign UNPROVEN (note \xc2\xa7" "6)");
     line("waterSpecPower = %g: castlemist's choice (note \xc2\xa7" "6)", static_cast<double>(s.waterSpecPower));
-    line("waterBumpAngleDegrees = %s: UNPROVEN, bumpAngle0/1 read as degrees (stored 143.3 / 61.7 on Queensdale); "
-         "no shader transcription settles the unit (note \xc2\xa7" "6)",
-         s.waterBumpAngleDegrees ? on : off);
+    if (!s.waterBumpAngleDegrees) line("waterBumpAngleDegrees = %s: the game reads degrees (gw2-proofs-maps.md \xc2\xa7" "1)", off);
     line("waterBumpStrengthScale = %g: castlemist's choice, bump normal xy gain = bumpAmount * scale (stored "
-         "bumpAmount 23.7 -> ~18 degree rms tilt); bumpAmount's unit UNPROVEN (note \xc2\xa7" "6)",
+         "bumpAmount 23.7 -> ~18 degree rms tilt); in the game bumpAmount bends the picture behind the water instead "
+         "(note \xc2\xa7" "6)",
          static_cast<double>(s.waterBumpStrengthScale));
     line("srgbColourTextures = %s: castlemist's choice, colour textures decode sRGB to linear before the "
          "blend (spec, not in the note)",
          s.srgbColourTextures ? on : off);
-    out.emplace_back("all animated props start at t = 0 and loop: UNPROVEN (note \xc2\xa7" "5)");
-    out.emplace_back("water preset k pairs with lighting preset k: UNPROVEN (note \xc2\xa7" "6)");
     out.emplace_back("dark decals: castlemist's choice, a Clip texture whose visible texels (alpha >= 64) are all black "
                      "(<= 16) blends on its alpha instead; castlemist's own rule, measured on AMAT 58246's decals in "
                      "sub-project 3, not from the research note or the game's shader");
     out.emplace_back("water alpha: castlemist's choice, alpha = lerp(0.45, 1, fresnel) on the preset-driven water "
                      "(flat water uses 0.45); not in the dat (note \xc2\xa7" "6)");
-    out.emplace_back("terrain uvData recorded, not animated: UNPROVEN target and units (note \xc2\xa7" "1.5)");
     return out;
 }
 
@@ -335,13 +374,10 @@ void uv_scroll_offset(const ModelTexTransformCPU& t, double seconds, float unitS
     }
 }
 
-std::vector<PropMaterial> prop_materials(const ModelPreview& m, int* stillEntries) {
+std::vector<PropMaterial> prop_materials(const ModelPreview& m) {
     std::vector<PropMaterial> out(m.materials.size());
     for (size_t i = 0; i < m.materials.size(); ++i) {
         const ModelMaterialCPU& mat = m.materials[i];
-        if (stillEntries)
-            for (const ModelTexTransformCPU& t : mat.texTransforms)
-                if (!tex_transform_animates(t)) ++*stillEntries;
         uint8_t uv = 0;
         const int tex = drawn_texture(mat, uv);
         if (tex < 0 || static_cast<size_t>(tex) >= m.textures.size() || uv > 1) continue;
@@ -350,10 +386,9 @@ std::vector<PropMaterial> prop_materials(const ModelPreview& m, int* stillEntrie
         out[i].textured = true;
         for (size_t k = 0; k < mat.texTransforms.size(); ++k) {   // the diffuse's own UV set only
             const ModelTexTransformCPU& t = mat.texTransforms[k];
-            if (t.uvIndex != uv || !tex_transform_animates(t)) continue;
+            if (t.uvIndex != uv || !tex_transform_moves(t)) continue;
             out[i].scroll = static_cast<int>(k);
-            out[i].scrollRate[0] = t.scroll[0];
-            out[i].scrollRate[1] = t.scroll[1];
+            out[i].motion = t;
             break;
         }
     }
@@ -370,18 +405,14 @@ std::vector<size_t> blend_back_to_front(const std::vector<float>& nearestDistanc
 
 void water_bump_uv(float x, float y, float tile, float speed, float angle, double seconds, float tileUnit,
                    float uv[2]) {
-    // UNPROVEN units (note §6): tile repeats per tileUnit map units, speed in
-    // UV per second along the rotated u axis, angle in radians. The game's
-    // wtrprmv/d/e are client-filled; this is castlemist's reading of the
-    // preset's bumpTile / bumpSpeed / bumpAngle.
     const double c = std::cos(static_cast<double>(angle)), s = std::sin(static_cast<double>(angle));
     const double k = tileUnit > 0 ? static_cast<double>(tile) / static_cast<double>(tileUnit) : 0.0;
-    uv[0] = static_cast<float>((c * x - s * y) * k + static_cast<double>(speed) * seconds);
-    uv[1] = static_cast<float>((s * x + c * y) * k);
+    const double d = static_cast<double>(speed) * kWaterSpeedUnits * seconds;
+    uv[0] = static_cast<float>((x + c * d) * k);
+    uv[1] = static_cast<float>((y + s * d) * k);
 }
 
 float water_bump_angle(float stored, bool degrees) {
-    // UNPROVEN (note §6, ruling P10): Queensdale's 143.3 / 61.7 read as degrees.
     return degrees ? static_cast<float>(static_cast<double>(stored) * 3.14159265358979323846 / 180.0) : stored;
 }
 
@@ -399,20 +430,25 @@ double clip_time(double seconds, float duration) {
     return t < d ? t : 0.0;   // -tiny + d can round to d
 }
 
-void pose_palette(const PoseRig& rig, double seconds, std::vector<float>& palette) {
+void pose_rig(const PoseRig& rig, double seconds, std::vector<castlemist::granny::PoseXform>& world) {
+    const float t = static_cast<float>(clip_time(seconds, rig.clip ? rig.clip->duration : 0.0f));
+    castlemist::granny::composePose(rig.bones, rig.clip, t, world, rig.clip ? &rig.trackByName : nullptr);
+}
+
+void skin_matrix(const castlemist::granny::PoseBone& bone, const castlemist::granny::PoseXform& world, float m[16]) {
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    castlemist::granny::skinMatrix(bone, world, m);
+    bool finite = true;
+    for (int k = 0; k < 16; ++k) finite = finite && std::isfinite(m[k]);
+    if (!finite) std::copy(kIdentity, kIdentity + 16, m);
+}
+
+void pose_palette(const PoseRig& rig, double seconds, std::vector<float>& palette) {
     const size_t n = rig.bones.size();
     palette.resize(n * 16);
     std::vector<castlemist::granny::PoseXform> world;
-    const float t = static_cast<float>(clip_time(seconds, rig.clip ? rig.clip->duration : 0.0f));
-    castlemist::granny::composePose(rig.bones, rig.clip, t, world, rig.clip ? &rig.trackByName : nullptr);
-    for (size_t b = 0; b < n; ++b) {
-        float* m = palette.data() + b * 16;
-        castlemist::granny::skinMatrix(rig.bones[b], world[b], m);
-        bool finite = true;
-        for (int k = 0; k < 16; ++k) finite = finite && std::isfinite(m[k]);
-        if (!finite) std::copy(kIdentity, kIdentity + 16, m);
-    }
+    pose_rig(rig, seconds, world);
+    for (size_t b = 0; b < n; ++b) skin_matrix(rig.bones[b], world[b], palette.data() + b * 16);
 }
 
 } // namespace castlemist::render

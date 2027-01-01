@@ -94,7 +94,7 @@ the manifest changes.
 4. **Terrain lines up with the props**, as in the Map window shot of the same
    place: the paths, the props on them, and the cliffs.
 5. **Animated props play** in Play mode, looping, all starting at t = 0
-   (clipPhase is UNPROVEN).
+   (the game starts every clip at time 0 when its prop is made).
 6. **The colliders work.** Walk in Play mode with a CharacterController. You
    should stand on the terrain and on the havk floors, such as the raid
    platforms. Things to note:

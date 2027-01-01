@@ -83,10 +83,15 @@ cmp::Composite sample() {
     a.skin_patterns = {{32625, 32615, 0, 32621, 32623, 32617}};
     a.anim_overrides = {{tok("raidh"), 1673241}};
     a.body_bone_scale_files = {"Average", "Thin"};
+    // The shared list has them in another order than the race.
     a.body_bone_scales.resize(2);
+    a.body_bone_scales[0].morph_weights = {{1, 0.5f}};
+    a.body_bone_scales[1].morph_weights = {{2, 0.5f}};
+    c.bone_scales[0] = a.body_bone_scales[1];
+    c.bone_scales[1] = a.body_bone_scales[0];
     cmp::CompositeVariant v;
     v.token = tok("guard");
-    v.bone_scale_index = 1;
+    v.bone_scale_index = 0;
     v.components = {{tok("coath"), {}}, {tok("ghost"), {}}};
     v.components[0].colors[0] = {1, 2, 3, 4, 5};
     a.variants.push_back(v);
@@ -98,7 +103,7 @@ cmp::Composite sample() {
     npc.variant_ref_race = 0x51;
     cmp::CompositeVariant w;
     w.token = tok("brute");
-    w.bone_scale_index = 0;
+    w.bone_scale_index = 1;
     w.components = {{tok("coath"), {}}};
     npc.variants.push_back(w);
     c.races.push_back(npc);
@@ -379,6 +384,12 @@ CM_TEST(shell_composite, variants_list_their_looks_and_resolve_parts) {
     CHECK(composite_variant_rows(*doc, 0, "nothing").empty());
     // The NPC race's looks name the physiques of the race they use.
     CHECK_EQ(composite_variant_rows(*doc, 1, "")[0].preset, std::string("Average"));
+    {
+        // One that is no body type of the race keeps its number.
+        auto c = sample();
+        c.races[0].variants[0].bone_scale_index = 2;
+        CHECK_EQ(composite_variant_rows(*make_composite_doc(std::move(c)), 0, "")[0].preset, std::string("build #2"));
+    }
     {
         // A look with no build index (all ones) says so, not a huge number.
         auto c = sample();

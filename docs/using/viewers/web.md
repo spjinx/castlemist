@@ -12,7 +12,7 @@ The game has a small web browser inside it. Its files are under
 | ICU data | the language data inside |
 | V8 snapshots | what the snapshot holds |
 
-![A resource pack: its files by kind, with one picture open](../../assets/v060/web-formats.png)
+![A resource pack: its files by kind, with one picture open](../../assets/v064/web-files.webp)
 
 Resource packs show the first frame of AVIF images. Text filters use the same
 names as the rest of the browser. Look under **xml** for SVG and **plain** for

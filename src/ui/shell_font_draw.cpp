@@ -192,32 +192,7 @@ bool draw_run(const OutlineFont& font, const UINT16* indices, const FLOAT* advan
     run.glyphCount = count;
     run.glyphIndices = indices;
     run.glyphAdvances = advances;
-    IDWriteGlyphRunAnalysis* analysis = nullptr;
-    // Through the base interface: the later factories' overloads hide this one.
-    IDWriteFactory* base = font.factory;
-    if (FAILED(base->CreateGlyphRunAnalysis(&run, 1.0f, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                                                    DWRITE_MEASURING_MODE_NATURAL, x, baseline, &analysis)) ||
-        !analysis)
-        return false;
-    RECT r{};
-    bool ok = SUCCEEDED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &r));
-    const int64_t w = int64_t(r.right) - r.left, h = int64_t(r.bottom) - r.top;
-    if (ok && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
-        std::vector<uint8_t> tex(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
-        ok = SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &r, tex.data(), static_cast<UINT32>(tex.size())));
-        if (ok) {
-            // The three sub-pixel samples of a pixel, averaged to one grey.
-            for (int y = 0; y < h; ++y) {
-                const uint8_t* row = tex.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3;
-                for (int xx = 0; xx < w; ++xx) {
-                    const unsigned v = (unsigned(row[xx * 3]) + row[xx * 3 + 1] + row[xx * 3 + 2] + 1) / 3;
-                    if (v) canvas.put(r.left + xx, r.top + y, static_cast<uint8_t>(v));
-                }
-            }
-        }
-    }
-    analysis->Release();
-    return ok;
+    return detail::draw_glyph_run(run, 1.0f, x, baseline, [&](int cx, int cy, uint8_t v) { canvas.put(cx, cy, v); });
 }
 
 // 5 x 7 digits for the grid's codes: no font of the PC is used for them either.
@@ -246,6 +221,39 @@ void draw_code(Canvas& c, uint32_t code, int cx, int y, int dot) {
 }
 
 } // namespace
+
+namespace detail {
+
+bool draw_glyph_run(const DWRITE_GLYPH_RUN& run, float scale, float x, float baseline, const std::function<void(int, int, uint8_t)>& put) {
+    IDWriteGlyphRunAnalysis* analysis = nullptr;
+    // Through the base interface: the later factories' overloads hide this one.
+    IDWriteFactory* base = dwrite_factory5();
+    if (!base || FAILED(base->CreateGlyphRunAnalysis(&run, scale, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_MEASURING_MODE_NATURAL,
+                                                     x, baseline, &analysis)) ||
+        !analysis)
+        return false;
+    RECT r{};
+    bool ok = SUCCEEDED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &r));
+    const int64_t w = int64_t(r.right) - r.left, h = int64_t(r.bottom) - r.top;
+    if (ok && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+        std::vector<uint8_t> tex(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+        ok = SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &r, tex.data(), static_cast<UINT32>(tex.size())));
+        if (ok) {
+            // The three sub-pixel samples of a pixel, averaged to one grey.
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* row = tex.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3;
+                for (int xx = 0; xx < w; ++xx) {
+                    const unsigned v = (unsigned(row[xx * 3]) + row[xx * 3 + 1] + row[xx * 3 + 2] + 1) / 3;
+                    if (v) put(r.left + xx, r.top + y, static_cast<uint8_t>(v));
+                }
+            }
+        }
+    }
+    analysis->Release();
+    return ok;
+}
+
+} // namespace detail
 
 FontOpened font_open(const uint8_t* d, size_t n) {
     FontOpened out;

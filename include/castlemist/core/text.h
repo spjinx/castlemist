@@ -48,6 +48,10 @@ std::wstring bytes_to_wide(const std::vector<uint8_t>& data, size_t max_bytes = 
 /// partly written buffer.
 std::wstring utf8_label(std::string_view utf8, size_t max_chars, std::wstring_view fallback);
 
+/// @brief A UTF-8 text as a window shows it: without its soft hyphens (U+00AD), marks for where a word
+///        may be split. Slint would draw them. Copies and exports keep the text as it is stored.
+std::string without_soft_hyphens(std::string_view utf8);
+
 /// @brief Heuristic: does @p data look like human-readable text rather than a binary blob?
 ///
 /// Samples the first @p sample_bytes and requires >= 95% of them to be tab,

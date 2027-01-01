@@ -6,7 +6,8 @@ Click a file in the list. The **Preview** tab shows it with the right viewer.
 | --- | --- | --- |
 | [Models](models.md) | 3D models, with materials, dyes, bones and LODs | struct template |
 | [Textures](textures.md) | pictures, icons and atlases | nothing |
-| [Materials](materials.md) | material files and their shaders, and the Materials window | struct template |
+| [Materials](materials.md) | what models wear: the list of materials, each one, and the Materials window | struct template, index |
+| [Shaders](shaders.md) | the shader files: programs, textures and settings, and who uses them | struct template |
 | [Animation](animation.md) | animation clips, graphs, emotes and bone scales | struct template |
 | [Maps and skies](maps.md) | map files, the map list, star fields and skies | struct template |
 | [Sounds](audio.md) | sounds, sound banks, voice banks and sound scripts | nothing |

@@ -13,6 +13,8 @@
 #include <stdexcept>
 
 #include "castlemist/extract/pimg_paged.h"
+#include "castlemist/format/map_pictures.h"
+#include "castlemist/ui/shell_map_pictures.h"
 #include "castlemist/native/gw2_atex.hpp"
 
 namespace castlemist::ui::shell {
@@ -170,6 +172,7 @@ bool image_decode(const ImageRaw& raw, ImagePixels& out, std::string& why) {
     out.height = raw.height;
     out.rgba = std::move(px);
     out.format = raw.format;
+    out.water = raw.water;
     return true;
 }
 
@@ -177,6 +180,13 @@ bool image_decode(const ImageRaw& raw, ImagePixels& out, std::string& why) {
 
 int image_turned_width(const ImagePixels& src, int quarter_turns) { return (quarter_turns & 1) ? src.height : src.width; }
 int image_turned_height(const ImagePixels& src, int quarter_turns) { return (quarter_turns & 1) ? src.width : src.height; }
+
+unsigned image_water_bits(bool water) { return !water ? 0u : map_game_water() ? kImageDepth | kImageGameWater : +kImageDepth; }
+
+void image_apply_water(uint8_t* rgba, size_t pixels) {
+    if (map_game_water()) return castlemist::format::paint_map_water(rgba, pixels);
+    for (size_t i = 0; i < pixels; ++i) rgba[i * 4 + 3] = 255;
+}
 
 void image_compose(const ImagePixels& src, unsigned channels, int quarter_turns, uint8_t* out) {
     if (!src.valid() || !out) return;
@@ -186,7 +196,7 @@ void image_compose(const ImagePixels& src, unsigned channels, int quarter_turns,
     const int colours = int(r) + int(g) + int(b);
     // Which source byte feeds a grey pixel, or -1 for colour.
     const int grey = colours == 1 ? (r ? 0 : g ? 1 : 2) : (colours == 0 && a) ? 3 : -1;
-    const bool keep_alpha = a && colours > 0;
+    const bool keep_alpha = a && colours > 0 && !(channels & kImageDepth), paint = colours > 0 && (channels & kImageGameWater);
     const uint8_t mr = r ? 0xFF : 0, mg = g ? 0xFF : 0, mb = b ? 0xFF : 0;
     const int ow = (turns & 1) ? h : w;
     const uint8_t* s = src.rgba->data();
@@ -205,12 +215,14 @@ void image_compose(const ImagePixels& src, unsigned channels, int quarter_turns,
                 oy = w - 1 - x;
             }
             uint8_t* d = out + (static_cast<size_t>(oy) * ow + ox) * 4;
+            uint8_t from[4] = {s[0], s[1], s[2], s[3]};
+            if (paint) castlemist::format::paint_map_water(from);
             if (grey >= 0) {
-                d[0] = d[1] = d[2] = s[grey];
+                d[0] = d[1] = d[2] = from[grey];
             } else {
-                d[0] = s[0] & mr;
-                d[1] = s[1] & mg;
-                d[2] = s[2] & mb;
+                d[0] = from[0] & mr;
+                d[1] = from[1] & mg;
+                d[2] = from[2] & mb;
             }
             d[3] = keep_alpha ? s[3] : 255;
         }
@@ -315,7 +327,8 @@ ImageEntry image_entry() {
     out.raw.width = static_cast<int>(e.preview_width);
     out.raw.height = static_cast<int>(e.preview_height);
     out.raw.pitch = e.preview_pitch;
-    out.raw.data = e.preview_pixels;
+    out.raw.water = e.map_water;   // the viewer paints the stored pixels itself
+    out.raw.data = e.map_water ? e.stored_pixels : e.preview_pixels;
     // "WebP (lossy)  [libwebp 1.6.0]": the decoder's name is in the inspector; the
     // corner keeps the format.
     out.raw.format = e.preview_format_label.substr(0, e.preview_format_label.find("  ["));

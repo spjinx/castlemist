@@ -22,6 +22,10 @@
 /// shell's shortcuts; a click on the Slint part takes the focus back.
 
 #include "shell_app.h"
+#include "shown_text.h"
+#include "piece_window.h"
+#include "problem_window.h"
+#include "castlemist/core/problem_report.h"
 
 #include "shell_dialogs.h"
 #include "shell_tools.h"
@@ -31,6 +35,9 @@
 #include "shell_anim_docs.h"
 #include "shell_content.h"
 #include "shell_content_tree.h"
+#include "tooltip_card.h"
+#include "search_link.h"
+#include "wiki_hook.h"
 #include "shell_portal.h"
 #include "shell_cinematic.h"
 #include "shell_composite.h"
@@ -38,11 +45,21 @@
 #include "shell_model_collision.h"
 #include "shell_web.h"
 #include "shell_material.h"
+#include "shell_material_list.h"
+#include "shell_first_tour.h"
+#include "windows_panel.h"
+#include "shell_fact_filter.h"
+#include "shell_new_version.h"
 #include "shell_model_facts.h"
 #include "shell_model_parts.h"
+#include "shell_gadget_states.h"
+#include "shell_variants.h"
 #include "shell_model_shapes.h"
+#include "shell_riders.h"
 #include "shell_model_play.h"
+#include "shell_model_maps.h"
 #include "shell_similar.h"
+#include "shell_stars.h"
 #include "shell_tables.h"
 #include "shell_popups.h"
 #include "shell_cli.h"
@@ -51,9 +68,14 @@
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/ripper/avatar_manifest.h"
+#include "castlemist/ui/frame_pacer.h"
+#include "castlemist/ui/frame_meter.h"
 #include "castlemist/ui/list_anchor.h"
 #include "castlemist/ui/shell_map_names.h"
+#include "castlemist/ui/shell_map_pictures.h"
 #include "castlemist/shell/application.h"
+#include "castlemist/ui/shell_windows.h"
+#include "shell_swap.h"
 
 #include <commctrl.h>
 
@@ -80,8 +102,8 @@ constexpr UINT_PTR kTopSubclassId = 0x5354;  // 'ST'
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
-slint::SharedString ss(std::string_view s) { return slint::SharedString(s); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
+slint::SharedString ss(std::string_view s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 slint::Color rgb(uint32_t c) {
@@ -127,6 +149,7 @@ LRESULT CALLBACK key_hook(int code, WPARAM wp, LPARAM lp) {
         if (a && a->core_ready && !a->quitting && (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN)) {
             const HWND core = cm::core_window();
             if (core && (m->hwnd == core || IsChild(core, m->hwnd))) {
+                if (a->first_tour && a->first_tour->key(static_cast<unsigned>(m->wParam))) m->message = WM_NULL;
                 cm::KeyChord chord;
                 if (chord_of_key(m->wParam, chord) && a->on_chord(chord)) m->message = WM_NULL;
             }
@@ -144,6 +167,10 @@ LRESULT CALLBACK top_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, D
     case WM_RBUTTONDOWN:
     case WM_MBUTTONDOWN:
         if (GetFocus() != h) SetFocus(h);
+        break;
+    case WM_SYSCOMMAND:
+        // F10 goes to the menu buttons (ui/shell.slint), not into the title bar's menu.
+        if ((wp & 0xFFF0) == SC_KEYMENU && lp == 0) return 0;
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(h, top_proc, id);
@@ -211,6 +238,7 @@ std::optional<FileRow> RowsModel::row_data(size_t i) const {
     // row of the classic list does; the name arrives as a NamesChanged event.
     // A map row on show is what makes the map names worth reading.
     if (cat->indexed && cat->kind_of_row(r) == cm::Kind::Map) cm::want_map_names();
+    if (cat->indexed && cat->kind_of_row(r) == cm::Kind::MapTiles) cm::want_map_pictures();
     const cm::RowName n = cm::row_name(cat->base_id[r], true);
     f.name = ss(n.text);
     f.guess = n.guess;
@@ -226,7 +254,12 @@ std::optional<FileRow> RowsModel::row_data(size_t i) const {
     f.base_id = ss(std::to_string(cat->base_id[r]));
     f.type = ss(cat->labels[cat->label[r]]);
     f.size = cat->size[r] ? ss(cm::format_size(cat->size[r])) : slint::SharedString();
+    if (fact && facts && *fact != cm::db::Fact::FileSize) {
+        const auto v = facts->value(*fact, cat->base_id[r], cat->size[r]);
+        f.size = v.state == cm::db::FactTable::State::Has ? ss(cm::db::fact_value_text(*fact, v.number)) : slint::SharedString();
+    }
     f.cat = cat->leaf_tone[cat->leaf[r]];
+    f.star = cm::favorites().starred_file(cat->base_id[r]);
     return f;
 }
 
@@ -278,10 +311,17 @@ void ListWorker::run() {
             sort_version_ = j.sort_version;
         }
         const auto t = Clock::now();
-        const int node = j.node >= 0 && j.node < static_cast<int>(j.cat->nodes.size()) ? j.node : 0;
-        r.view = std::make_shared<std::vector<uint32_t>>(
-            cm::filter_rows(*j.cat, *order_, node, j.query, j.file_id_base, *j.names, *j.allowed, *j.name_hits,
+        const int node = !j.only && j.node >= 0 && j.node < static_cast<int>(j.cat->nodes.size()) ? j.node : 0;
+        auto view = std::make_shared<std::vector<uint32_t>>(
+            cm::filter_rows(*j.cat, j.only ? cm::pick_rows(*j.cat, *order_, *j.only) : *order_, node, j.query, j.file_id_base, *j.names, *j.allowed, *j.name_hits,
                             *j.guess_hits));
+        if (j.fact_source) {
+            std::string why;
+            auto table = j.fact_source->table(&why);
+            r.facts = cm::apply_facts(*j.cat, j.facts, std::move(table), *view);
+            r.facts.trouble = std::move(why);
+        }
+        r.view = std::move(view);
         r.filter_ms = ms_since(t);
         j.names.reset();  // before the window hears: it may then add to them in place
         if (done) done(std::move(r));
@@ -332,10 +372,7 @@ void CatalogWorker::run() {
             std::shared_ptr<const cm::Catalog> plain;
             std::string error;
             try {
-                std::vector<cm::CatalogInput> in(job.plain.size());
-                for (size_t i = 0; i < job.plain.size(); ++i) in[i].base_id = job.plain[i];
-                job.plain = {};
-                plain = cm::build_catalog(std::move(in), {}, false);
+                plain = cm::plain_catalog(std::move(job.plain), true);
             } catch (const std::exception& e) {
                 error = e.what();
             } catch (...) {
@@ -360,7 +397,7 @@ void CatalogWorker::run() {
                         }
                         if (quit_) throw std::runtime_error("the window closes");
                     },
-                    &source);
+                    &source, true);
                 error.clear();
                 break;
             } catch (const cm::IndexChangedWhileRead& e) {
@@ -417,6 +454,7 @@ int App::run(int show_command) {
     lister.start();
     cataloguer.start();
     ui->set_status_task(ss(std::string_view("Starting...")));
+    if (frames_bench_asked() || std::getenv("CASTLEMIST_SHELL_DYES_TOUR")) keep_windows_away();
     ui->show();
     shown_at = std::chrono::steady_clock::now();
     // Slint's window has its HWND once the event loop has created it: the classic
@@ -427,8 +465,10 @@ int App::run(int show_command) {
     // Workers end at their next step, which can take a moment: the window goes first.
     if (top) ShowWindow(top, SW_HIDE);
     quitting = true;
+    close_problem_window();
     name_work.reset();
     tour.reset();
+    frames_bench.reset();
     dialog_tour.reset();
     dialogs.reset();
     anim_tour.reset();
@@ -443,6 +483,8 @@ int App::run(int show_command) {
     if (portal) portal->shutdown();
     if (content) content->shutdown();
     if (content_tree) content_tree->shutdown();
+    tooltip.reset();
+    wiki.reset();
     cinematic_tour.reset();
     if (cinematic) cinematic->shutdown();
     composite_tour.reset();
@@ -453,12 +495,19 @@ int App::run(int show_command) {
     if (fonts) fonts->shutdown();
     material_tour.reset();
     if (material) material->shutdown();
+    if (material_list) material_list->shutdown();
     if (tables) tables->shutdown();
     popup_tour.reset();
     catalogue_tour.reset();
     popups.reset();
     cli_tour.reset();
     if (cli) cli->shutdown();
+    new_version.reset();
+    fact_filter.reset();
+    index_tour.reset();
+    first_tour.reset();
+    menus_tour.reset();
+    windows.reset();
     for (slint::Timer* t : {&rest_timer, &search_timer, &work_timer, &names_wait_timer, &names_timer, &pulse_timer, &start_timer, &host_timer, &viewer_timer, &scroll_timer})
         t->stop();
     lister.stop();
@@ -506,11 +555,16 @@ void App::create_core() {
     // An opaque window: GDI-drawn children carry alpha 0 and would show what is
     // behind the window through them (shell_win32.h, make_window_opaque).
     opaque = make_window_opaque(top);
+    castlemist::ui::pace_paints(top);
 
     // Events are handled on the next turn of the loop, never inside the classic code
     // (or the Slint callback) that raised them.
     cm::set_event_sink([this](const cm::Event& e) {
         if (quitting) return;
+        if (e.kind == cm::EventKind::CoreClosing) {
+            if (cinematic) cinematic->shutdown();
+            return;
+        }
         events.push_back(e);
         if (events_scheduled) return;
         events_scheduled = true;
@@ -541,6 +595,7 @@ void App::try_start_core(int show_command) {
     install_map_particle_windows(*this);
     // The popups the classic code opens from here on are the shell's own windows.
     popups = std::make_shared<Popups>(*this);
+    new_version = std::make_shared<NewVersionPanel>(*this);
     // Bare: the shell draws the viewer controls and the info inspector. If viewer.slint
     // and shell_controls.h ever disagree on the control numbers, keep the classic
     // controls rather than drive the wrong ones.
@@ -560,8 +615,12 @@ void App::try_start_core(int show_command) {
                 model_parts->refresh();
                 model_shapes->refresh();
                 similar->refresh();
+                model_maps->refresh();
             }
-            if (model_play && view_kind == 1) model_play->refresh();
+            if (model_play && (view_kind == 1 || view_kind == 6 || view_kind == 7)) model_play->refresh();
+            if (gadget_states && (view_kind == 1 || view_kind == 6)) gadget_states->refresh();
+            if (variants && (view_kind == 1 || view_kind == 6 || view_kind == 7)) variants->refresh();   // after the states: a gadget has those
+            if (model_rider) model_rider->refresh();
         }
     });
     set_window_icon(top);
@@ -574,6 +633,10 @@ void App::try_start_core(int show_command) {
                                ? std::string("The GPU renderer drew no frame, so the shell restarted on the software renderer")
                            : !ctl_ids_ok ? std::string("The viewer controls do not match this build, so the classic ones are shown")
                                          : to_utf8(cm::status_text())));
+    if (report::take_crash_notice(report::crash_folder())) {
+        ui->set_crash_notice(true);   // in the place of what is picked, so not for long
+        crash_timer.start(slint::TimerMode::SingleShot, milliseconds(60000), [this] { ui->set_crash_notice(false); });
+    }
     ui->set_status_badge(ss(to_utf8(cm::data_badge_text())));
     classic_busy = cm::busy();
     update_busy();
@@ -590,7 +653,23 @@ void App::try_start_core(int show_command) {
 
 void App::start_tours() {
     if (quitting) return;
+    if (const char* menus = std::getenv("CASTLEMIST_SHELL_MENUS_TOUR"); menus && *menus) {
+        menus_tour = make_menus_tour(*this, menus);
+        return;
+    }
+    if (const char* archives = std::getenv("CASTLEMIST_SHELL_ARCHIVE_TOUR"); archives && *archives) {
+        menus_tour = make_archive_tour(*this, archives);
+        return;
+    }
+    if (const char* use = std::getenv("CASTLEMIST_SHELL_LONG_TOUR"); use && *use) {
+        menus_tour = make_long_tour(*this, use);
+        return;
+    }
     const char* dir = std::getenv("CASTLEMIST_SHELL_TOUR");
+    if (frames_bench_asked()) {
+        frames_bench = make_frames_bench(*this, dir);
+        return;
+    }
     if (dir && *dir && !(dialog_tour = make_dialog_tour(*this, dir)) && !(popup_tour = make_popup_tour(*this, dir)) &&
         !(catalogue_tour = make_catalogue_tour(*this, dir)))
         tour = make_tour(*this, dir);
@@ -604,6 +683,12 @@ void App::start_tours() {
     const char* homestead_dir = std::getenv("CASTLEMIST_SHELL_TOUR_HOMESTEAD");
     if (homestead_dir && *homestead_dir && !tour && !dialog_tour && !popup_tour && !portal_tour)
         portal_tour = make_homestead_tour(*this, homestead_dir);   // a tour of its own in the same place
+    const char* compare_dir = std::getenv("CASTLEMIST_SHELL_TOUR_COMPARE");
+    if (compare_dir && *compare_dir && !tour && !dialog_tour && !popup_tour && !portal_tour) portal_tour = make_compare_tour(*this, compare_dir);
+    const char* travel_dir = std::getenv("CASTLEMIST_SHELL_TOUR_TRAVEL");
+    if (travel_dir && *travel_dir && !tour && !dialog_tour && !popup_tour && !portal_tour) portal_tour = make_travel_tour(*this, travel_dir);
+    const char* piece_dir = std::getenv("CASTLEMIST_SHELL_TOUR_PIECE");
+    if (piece_dir && *piece_dir && !tour && !dialog_tour && !popup_tour && !portal_tour) portal_tour = make_piece_tour(*this, piece_dir);
     const char* cine_dir = std::getenv("CASTLEMIST_SHELL_TOUR_CINE");
     if (cine_dir && *cine_dir && !tour && !dialog_tour && !popup_tour && !anim_tour && !audio_tour)
         cinematic_tour = make_cinematic_tour(*this, cine_dir);
@@ -655,6 +740,8 @@ void App::wire() {
     ui->global<Theme>().set_icons(ss(icon_font_family()));
     cli = std::make_unique<CliController>(*this);
     cli->wire();
+    first_tour = std::make_shared<FirstTourPanel>(*this);   // before anything can save a setting
+    windows = std::make_shared<WindowsPanel>(*this);
 
     // The viewer chrome: one item per control, numbered alike on both sides.
     const Ctl& ids = ui->global<Ctl>();
@@ -680,14 +767,24 @@ void App::wire() {
     anim = std::make_shared<AnimViewer>(*this);
     model_facts = std::make_shared<ModelFactsPanel>(*this);
     similar = std::make_shared<SimilarPanel>(*this);
+    model_maps = std::make_shared<ModelMapsPanel>(*this);
+    stars = std::make_unique<Stars>(*this);
     model_parts = std::make_shared<ModelPartsPanel>(*this);
     model_shapes = std::make_shared<ModelShapesPanel>(*this);
+    model_rider = std::make_shared<ModelRiderPanel>(*this);
     model_play = std::make_shared<ModelPlayPanel>(*this);
+    gadget_states = std::make_shared<GadgetStatesPanel>(*this);
+    variants = std::make_shared<VariantsPanel>(*this);
+    fact_filter = std::make_shared<FactFilterPanel>(*this);
     pane_viewers = std::make_shared<PaneViewers>(*this);
     pane_viewers->apply_palette(ui->global<Theme>().get_dark());
     audio = std::make_shared<AudioViewer>(*this);
     anim_docs = std::make_shared<AnimDocsViewer>(*this);
     portal = std::make_shared<PortalViewer>(*this);
+    tooltip = std::make_shared<MainTooltip>([this]() -> const TipView& { return ui->global<TipView>(); }, [this] { return ui->window().scale_factor(); }, [this] { return top; });
+    wiki = std::make_shared<WikiHook<Wiki>>();
+    wiki->join(ui->global<Wiki>());
+    search_link = std::make_shared<SearchLink>(*this);
     content = std::make_shared<ContentViewer>(*this);
     content_tree = std::make_shared<ContentTreeViewer>(*this);
     cinematic = std::make_shared<CinematicViewer>(*this);
@@ -696,6 +793,8 @@ void App::wire() {
     web = std::make_shared<WebViewer>(*this);   // after pane_viewers: it adds slots to its hubs
     fonts = std::make_shared<FontViewer>(*this);   // after pane_viewers: it adds an image slot
     material = std::make_shared<MaterialViewer>(*this);
+    material_list = std::make_shared<MaterialBrowser>(*this);
+    index_tour = start_index_tour(*this);
     tables = std::make_shared<TablesViewer>(*this);
     ui->on_control_click([this](int id) {
         if (id < 0 || id >= cm::kControlCount) return;
@@ -740,6 +839,14 @@ void App::wire() {
     shortcut_items->push_back(PaletteItem{"", "Search in the text (click the text first)", "Text viewer", "Ctrl+F"});
     shortcut_items->push_back(PaletteItem{"", "Next match / match before", "Text viewer", "F3 / Shift+F3"});
 
+    ui->global<Theme>().on_rescaled([this] {
+        slint::invoke_from_event_loop([this] {
+            if (quitting) return;
+            tooltip->rescaled();
+            similar->rescaled();
+            material_list->rescaled();
+        });
+    });
     ui->window().on_close_requested([this] {
         if (!core_ready) return slint::CloseRequestResponse::HideWindow;
         // The classic window decides (it may ask about a running export, or wait for an
@@ -750,7 +857,9 @@ void App::wire() {
 
     ui->on_search_edited([this](slint::SharedString t) {
         // A leading ">" is the command bar's (shell_cli.h): the list is not searched.
-        if (cli->on_search(str(t))) {
+        // A chat link is opened with Enter (search_link.h).
+        const bool link = search_link->on_search(str(t));
+        if (cli->on_search(str(t)) || link) {
             if (query.empty()) return;
             t = slint::SharedString();
         }
@@ -765,6 +874,7 @@ void App::wire() {
     });
     ui->on_sort_by([this](int c) {
         const auto col = static_cast<cm::SortColumn>(c);
+        if (fact_filter && fact_filter->header_clicked(c)) return;
         if (col == sort_col) {
             sort_asc = !sort_asc;
         } else {
@@ -777,7 +887,13 @@ void App::wire() {
         ui->set_sort_ascending(sort_asc);
         request_list();
     });
-    ui->on_node_selected([this](int id) { select_node(id); });
+    ui->on_node_selected([this](int id) {
+        select_node(id);
+        // These have a window of their own; the keys only pass over them.
+        if (cat && id >= 0 && static_cast<size_t>(id) < cat->nodes.size() &&
+            cat->nodes[static_cast<size_t>(id)].special == cm::NodeSpecial::GameShaders)
+            slint::invoke_from_event_loop([this] { run_command("tools.exe-shaders"); });
+    });
     // The chevrons and the arrow keys (ui/shell_tree_nav.h): closing the branch that
     // holds the selection selects the branch.
     auto tree_step = [this](const cm::TreeStep& s) {
@@ -811,6 +927,7 @@ void App::wire() {
         const std::string a = str(id);
         slint::invoke_from_event_loop([this, a, x, y] {
             if (a == "@export") show_export_menu(x, y);
+            else if (addon_clicked(a, x, y)) return;
             else run_command(a);
         });
     });
@@ -820,6 +937,7 @@ void App::wire() {
     });
     exports.start(ui);
     ui->on_badge_clicked([this] { run_command("tools.data-status"); });
+    ui->on_status_stop([] { slint::invoke_from_event_loop([] { cm::stop_index_build(); }); });
     ui->on_palette_edited([this](slint::SharedString q) { fill_palette(str(q)); });
     ui->on_palette_run([this](slint::SharedString id) {
         const std::string a = str(id);
@@ -871,11 +989,14 @@ void App::wire() {
 
     // The classic pane follows its Slint placeholder: checked before every frame, so
     // any layout change (splitter, resize, overlay) moves it in the same frame.
-    const auto notifier_error = ui->window().set_rendering_notifier([this](slint::RenderingState state, slint::GraphicsAPI) {
+    const auto notifier_error = ui->window().set_rendering_notifier([this, meter = std::unique_ptr<castlemist::ui::FrameMeter>()](slint::RenderingState state, slint::GraphicsAPI) mutable {
+        swap_without_waiting(state);
         if (state == slint::RenderingState::BeforeRendering) {
+            meter = std::make_unique<castlemist::ui::FrameMeter>(castlemist::ui::MeteredView::Shell);
             sync_host();
             if (on_before_frame) on_before_frame();
         } else if (state == slint::RenderingState::AfterRendering) {
+            meter.reset();
             if (!fake_gpu_stall) ++frames;
             if (on_after_frame) on_after_frame();
         }
@@ -930,7 +1051,9 @@ void App::on_event(const cm::Event& e) {
         // So does the entry on show: the header, its actions and the status bar's
         // selection named the old archive's.
         clear_entry();
+        if (material_list) material_list->archive_closed();
         if (content_tree) content_tree->archive_changed();
+        if (tooltip) tooltip->let_go();
         history.start(e.archive_gen);
         if (content) content->history_cut(0);
         update_history_buttons();
@@ -944,6 +1067,7 @@ void App::on_event(const cm::Event& e) {
         // A material may be open while Build index adds its model references.
         if (material && viewer_id == "material.amat" && applied_base)
             material->index_changed();
+        if (material_list) material_list->index_changed();
         if (content) content->index_changed();
         // Read already, or being read, since IndexOpening?
         if (const uint64_t index = cm::readable_index(); !index || index != catalog_index) rebuild_catalog();
@@ -952,15 +1076,22 @@ void App::on_event(const cm::Event& e) {
     case cm::EventKind::NamesChanged:
         // Coalesced: names arrive in bursts while the list scrolls.
         names_timer.start(slint::TimerMode::SingleShot, milliseconds(40), [this] {
+            if (map_pictures_seen != cm::map_pictures_serial()) {
+                map_pictures_seen = cm::map_pictures_serial();
+                if (pane_viewers) pane_viewers->names_changed();
+                if (!query.empty() && !cm::is_id_query(query)) request_list();
+            }
             if (map_names_seen != cm::map_names_serial()) {
                 map_names_seen = cm::map_names_serial();
                 tables->names_changed();
                 portal->names_changed();
+                show_map_wiki();
                 map_tool_names_changed();
                 // A search that ran before the names came finds the maps now.
                 if (!query.empty() && !cm::is_id_query(query)) request_list();
             }
             refresh_visible_names();
+            if (material_list) material_list->names_changed();
             if (content) content->names_changed();
             list_again_for_names();
         });
@@ -979,6 +1110,17 @@ void App::on_event(const cm::Event& e) {
         classic_progress = e.progress;
         update_busy();
         break;
+    case cm::EventKind::IndexBuild: {
+        const bool was = index_build.running;
+        index_build = cm::index_build_state();
+        update_busy();
+        if (was == index_build.running) break;
+        // What asked for the index says that it is on its way, or offers the update again.
+        if (fact_filter) fact_filter->index_build_changed();
+        if (material_list) material_list->index_build_changed();
+        if (similar) similar->index_build_changed();
+        break;
+    }
     case cm::EventKind::DataBadge:
         ui->set_status_badge(ss(to_utf8(e.text)));
         break;
@@ -989,6 +1131,8 @@ void App::on_event(const cm::Event& e) {
         break;
     case cm::EventKind::ThemeChanged:
         apply_palette();
+        break;
+    case cm::EventKind::CoreClosing:   // answered at once, see create_core
         break;
     case cm::EventKind::CoreClosed:
         core_ready = false;
@@ -1014,6 +1158,7 @@ void App::apply_palette() {
     if (popups) popups->apply_palette();
     if (pane_viewers) pane_viewers->apply_palette(p.dark);
     if (material) material->apply_palette();
+    if (material_list) material_list->apply_palette();
 }
 
 void App::sync_host() {
@@ -1050,6 +1195,9 @@ void App::pulse() {
     const int tab = static_cast<int>(cm::preview_tab());
     if (ui->get_preview_tab() != tab) ui->set_preview_tab(tab);
     refresh_chips();
+    if (new_version) new_version->tick();
+    if (first_tour) first_tour->tick();
+    if (windows) windows->tick();
 }
 
 // The viewer chrome, read off the classic controls (castlemist/ui/shell_controls.h)
@@ -1241,12 +1389,19 @@ void App::on_catalog(std::shared_ptr<const cm::Catalog> c) {
     node = kept;
     ui->set_current_node(kept);
     build_tree();
-    ui->set_tree_caption(cat->indexed ? "CATEGORIES" : "CATEGORIES  (NEEDS AN INDEX)");
+    show_tree_caption();
     ui->set_empty_text("No entries match.");
     if (tables) tables->catalog_changed();
     // An entry opened before the index was read: what it is, and a map's name, are known now.
     if (!refresh_header_loose() && selected_base) refresh_header(selected_base);
+    show_branch();
     request_list();
+}
+
+void App::show_branch() {
+    if (!material_list || !cat) return;
+    const cm::NodeSpecial special = cat->nodes[static_cast<size_t>(node)].special;
+    material_list->branch(special == cm::NodeSpecial::Favorites ? cm::NodeSpecial::None : special);   // files like the others
 }
 
 void App::build_tree() {
@@ -1261,11 +1416,13 @@ void App::select_node(int id) {
     if (id != node) other_node = true;
     node = id;
     ui->set_current_node(id);
+    show_branch();
     request_list();
 }
 
 void App::request_list() {
     if (!cat) return;
+    if (material_list && material_list->listing()) return material_list->search(query);   // it covers the files
     if (name_work && name_work->sort) return;   // it asks for the list as it then should be
     name_work.reset();
     if (!query.empty() && !cm::is_id_query(query)) start_name_work(false);
@@ -1306,6 +1463,11 @@ void App::post_list(const std::string& text, std::vector<uint32_t> hits, std::ve
     j.names = names;
     j.sort_version = sort_version;
     j.allowed = allowed;
+    if (stars) j.only = stars->listed();
+    if (fact_filter) {
+        j.facts = fact_filter->ask();
+        if (fact_filter->wants_table()) j.fact_source = fact_filter->source();
+    }
     j.name_hits = hits.empty() ? no_ids() : std::make_shared<const std::vector<uint32_t>>(std::move(hits));
     j.guess_hits = guesses.empty() ? no_ids() : std::make_shared<const std::vector<uint32_t>>(std::move(guesses));
     if (!text.empty() && cm::is_id_query(text)) {
@@ -1465,7 +1627,12 @@ void App::apply_list(ListResult r) {
         rows->known.clear();
         rows->known_changed.clear();
     }
+    rows->facts = r.facts.table;
+    rows->fact = r.facts.column;
     rows->set_view(r.view);
+    if (stars) ui->set_empty_text(ss(stars->empty_text()));
+    // Other filters make another list, too.
+    if (fact_filter && fact_filter->heard(r.facts, r.view->size())) a.scroll = 0;
     list_busy = false;
     if (!same_cat && cat && sort_col == cm::SortColumn::Name) {
         // The names went with the old catalogue: taken again, and sorted once more.
@@ -1517,12 +1684,22 @@ void App::update_counts() {
         ui->set_status_counts("");
         return;
     }
-    ui->set_status_counts(ss(cm::format_count(cat->rows()) + " entries  \xC2\xB7  " + cm::format_count(rows->view->size()) + " shown"));
+    if (material_list && material_list->listing()) return ui->set_status_counts(ss(material_list->status()));
+    ui->set_status_counts(ss(cm::format_count(cat->rows()) + " entries  \xC2\xB7  " + cm::format_count(rows->view->size()) + " shown" + (stars ? stars->elsewhere() : std::string())));
+}
+
+void App::show_tree_caption() {
+    if (!cat) return;
+    ui->set_tree_caption(cat->indexed                       ? "CATEGORIES"
+                         : catalog_loading && catalog_index ? "CATEGORIES  (READING THE INDEX)"
+                                                            : "CATEGORIES  (NEEDS AN INDEX)");
 }
 
 void App::update_busy() {
-    ui->set_status_busy(classic_busy || list_busy || catalog_loading);
-    ui->set_status_progress(classic_busy ? classic_progress : -1.0f);
+    show_tree_caption();
+    ui->set_status_busy(classic_busy || list_busy || catalog_loading || index_build.running);
+    ui->set_status_progress(index_build.running ? index_build.part : classic_busy ? classic_progress : -1.0f);
+    ui->set_status_can_stop(index_build.can_stop);
 }
 
 // ------------------------------------------------------- selection, history --
@@ -1557,6 +1734,8 @@ void App::run_debounce() {
 
 void App::open_base(uint32_t base) {
     if (!cm::base_exists(base)) return;
+    if (windows) windows->leave_page();
+    if (material_list && base == selected_base) material_list->show_covered();   // it is under the page
     ++opens;
     cm::open_entry(base - 1);  // EntryOpened follows, then EntryApplied
 }
@@ -1570,6 +1749,7 @@ void App::on_entry_opened(uint32_t base, uint64_t gen) {
     if (const auto cut = history.opened(base, gen); cut && content) content->history_cut(*cut);
     update_history_buttons();
     ui->set_has_entry(true);
+    if (windows) windows->leave_page();
     refresh_header(base);
     ui->set_preview_viewer("Loading");
     ui->set_preview_summary("");
@@ -1607,6 +1787,7 @@ void App::close_viewers() {
     if (web) web->entry_opened();
     if (fonts) fonts->entry_opened();
     if (material) material->entry_opened();
+    if (material_list) material_list->entry_opened(selected_base);
     if (tables) tables->entry_opened();
     // The classic pane's own clip (snd::play) is no viewer's: it stopped already, when
     // the selection started (announce_entry_opened) or the archive was installed. Not
@@ -1628,6 +1809,7 @@ void App::clear_entry() {
     ui->set_preview_title("");
     ui->set_preview_title_guess(false);
     ui->set_preview_title_asset(false);
+    ui->set_preview_star(0);
     ui->set_preview_ids("");
     ui->set_preview_badge("");
     ui->set_preview_badge_cat(0);
@@ -1644,8 +1826,10 @@ void App::clear_entry() {
 
 void App::on_entry_applied(uint32_t base) {
     // A loose file (base 0) is applied with no EntryOpened before it.
+    if (base == 0 && windows) windows->leave_page();
     if (base == 0 && anim_docs) anim_docs->entry_opened();
     if (base == 0 && similar) similar->entry_opened(0);
+    if (base == 0 && material_list) material_list->entry_opened(0);
     // Nor is the archive entry before it selected any more: its category note goes.
     if (base == 0) kind_note.clear();
     applied_base = base;
@@ -1674,6 +1858,7 @@ void App::on_entry_applied(uint32_t base) {
 // A file opened from disk: its name and path, not the archive entry shown before it.
 // So too a body a tool dressed: its own name.
 bool App::refresh_header_loose() {
+    if (stars) stars->show_title();
     if (const cm::MadePreview made = cm::made_preview(); !made.title.empty()) {
         ui->set_preview_title(ss(made.title));
         ui->set_preview_title_guess(false);
@@ -1704,6 +1889,7 @@ bool App::refresh_header_loose() {
 }
 
 void App::refresh_header(uint32_t base) {
+    if (stars) stars->show_title();
     const cm::RowName n = cm::row_name(base, true);
     ui->set_preview_title(ss(n.text));
     ui->set_preview_title_guess(n.guess);
@@ -1739,10 +1925,27 @@ void App::refresh_header(uint32_t base) {
     const std::string maps = files.empty() ? std::string() : cm::map_file_note(cm::map_names(), files.front());
     if (!path.empty() && (maps.empty() || path != cm::map_names().file_codename(files.front()))) ids += "   " + path;
     if (!maps.empty()) ids += "   " + maps;
+    // A page of the world map: which picture it belongs to. The picture itself has it as its name.
+    const auto pictures = castlemist::format::loaded_map_pictures();
+    if (std::none_of(files.begin(), files.end(), [&](uint32_t f) { return pictures->find(f) != nullptr; }))
+        if (const std::string page = cm::map_picture_note(*pictures, files); !page.empty()) ids += "   " + page;
     ui->set_preview_ids(ss(ids));
     ui->set_preview_badge(ss(badge));
     ui->set_preview_badge_cat(tone);
     ui->set_status_selection(ss("Selected " + std::to_string(base) + (n.text.empty() ? "" : (n.guess ? "  ~ " : !n.path.empty() ? "  \u25C7 " : "  ") + n.text)));
+}
+
+// The page of the map on show, by the name most of its maps have. Views that are not of a map say
+// for themselves what their Wiki button opens.
+void App::show_map_wiki() {
+    constexpr int kMapView = 5;
+    if (view_kind != kMapView || !wiki) return;
+    const std::vector<uint32_t> files = applied_base ? cm::file_ids_of_base(applied_base) : std::vector<uint32_t>();
+    std::string name;
+    for (const uint32_t f : files)
+        if (name.empty() && !cm::map_names().file_name(f).empty()) name = cm::map_names().file_name(f);
+    if (cm::map_stand_in(files)) name.clear();   // many maps share it, so it is none of them
+    wiki->pick({cm::WikiKind::Map, 0, name});
 }
 
 void App::refresh_viewer() {
@@ -1761,9 +1964,12 @@ void App::refresh_viewer() {
         refresh_controls();
         refresh_info(true);
     }
+    show_map_wiki();
     // Content objects use this file: a button shows them (known once the object tree was read).
     const bool in_tree = selected_base != 0 && applied_base == selected_base && content_tree && content_tree->used(applied_base);
-    const std::string key = std::string(v.id) + "|" + summary + (in_tree ? "|tree" : "");
+    const auto addons = addon_buttons();   // other people's viewers for this file
+    std::string key = std::string(v.id) + "|" + summary + (in_tree ? "|tree" : "");
+    for (const auto& [id, name] : addons) key += "|" + id + "|" + name;
     if (key == viewer_id) return;
     viewer_id = key;
     ui->set_preview_viewer(ss(v.host == cm::ViewerHost::None ? std::string() : v.label));
@@ -1779,13 +1985,14 @@ void App::refresh_viewer() {
         a.push_back(action_item(id, action_label(id)));
     }
     if (in_tree) a.push_back(action_item("go.content-object", action_label("go.content-object")));
+    for (const auto& [id, name] : addons) a.push_back(action_item(id, name));
     if (exports) a.push_back(action_item("@export", "Export..."));
     actions->set_vector(std::move(a));
 }
 
 void App::update_history_buttons() {
     // A link followed inside the Game Content viewer is a step too.
-    ui->set_can_back(history.can_step(-1) || (content && content->can_step(-1)));
+    ui->set_can_back((material_list && material_list->can_back()) || history.can_step(-1) || (content && content->can_step(-1)));
     ui->set_can_forward(history.can_step(1) || (content && content->can_step(1)));
 }
 
@@ -1797,6 +2004,7 @@ void App::go_history(int step) {
     if (quitting) return;
     // The history names entries of one archive: none is opened in another.
     if (history.archive() != archive_seen || history.archive() != cm::archive_generation()) return;
+    if (step < 0 && material_list && material_list->back()) return update_history_buttons();
     if (content && content->step(step)) return;
     const uint32_t base = history.step(step);
     if (!base) return;
@@ -1815,11 +2023,23 @@ POINT App::to_screen(float x, float y) const {
 
 void App::show_menu(int which, float x, float y) {
     if (!core_ready || quitting) return;
-    // File, View and Tools are the classic menu bar's own popups, with their checks and
-    // greyed items; Help is the shell's.
-    const HMENU menu = which < 3 ? GetSubMenu(cm::core_menu(), which) : cm::help_menu();
+    // The classic menu bar's own popups, with their checks and greyed items (build_menu).
+    const HMENU bar = cm::core_menu();
+    HMENU all = nullptr;
+    if (which < 0) {   // a narrow window's one button: the whole bar as one menu
+        all = CreatePopupMenu();
+        for (int i = 0; i < GetMenuItemCount(bar); ++i) {
+            wchar_t name[64]{};
+            GetMenuStringW(bar, static_cast<UINT>(i), name, 64, MF_BYPOSITION);
+            AppendMenuW(all, MF_POPUP, reinterpret_cast<UINT_PTR>(GetSubMenu(bar, i)), name);
+        }
+    }
     const POINT p = to_screen(x, y);
-    const UINT_PTR id = cm::track_menu(menu, p.x, p.y);
+    const UINT_PTR id = cm::track_menu(all ? all : GetSubMenu(bar, which), p.x, p.y);
+    if (all) {
+        while (RemoveMenu(all, 0, MF_BYPOSITION)) {}   // the popups stay the bar's
+        DestroyMenu(all);
+    }
     if (!id) return;
     if (const cm::Command* c = cm::command_for_menu_id(id)) run_command(c->id);
 }
@@ -1839,24 +2059,55 @@ void App::show_filter_menu(int which, float x, float y) {
     refresh_chips();
 }
 
+/// A file in a menu: its name, not too long, else its number. "&" would mark a letter.
+static std::string name_for_menu(uint32_t base) {
+    std::string name = cm::viewer_name(cm::row_name(base, false));
+    if (name.empty()) return "base ID " + std::to_string(base);
+    if (name.size() > 40) {
+        size_t cut = 37;
+        while (cut && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;   // not inside a letter
+        name = name.substr(0, cut) + "\u2026";
+    }
+    for (size_t at = 0; (at = name.find('&', at)) != std::string::npos; at += 2) name.insert(at, 1, '&');
+    return name;
+}
+
 void App::show_row_menu(int pos, float x, float y) {
     if (!core_ready || quitting || !rows->cat || pos < 0 || pos >= static_cast<int>(rows->view->size())) return;
     const uint32_t row = (*rows->view)[static_cast<size_t>(pos)];
     const uint32_t base = rows->cat->base_id[row];
     const uint64_t gen = archive_seen;
-    enum : UINT_PTR { Open = 1, Similar, Manifests, CopyId };
+    const uint32_t first = compare_first();
+    enum : UINT_PTR { Open = 1, Similar, OnMaps, Compare, CompareFirst, Manifests, CopyId, LikeThis, AllAbout };
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, Open, L"Open");
-    if (cm::is_mesh_kind(rows->cat->kind_of_row(row))) AppendMenuW(menu, MF_STRING, Similar, L"Similar models");
+    if (cm::is_mesh_kind(rows->cat->kind_of_row(row))) {
+        AppendMenuW(menu, MF_STRING, Similar, L"Similar models");
+        AppendMenuW(menu, MF_STRING, OnMaps, L"Find it on the maps");
+    }
+    if (first && first != base) AppendMenuW(menu, MF_STRING, Compare, (L"Compare with " + to_wide(name_for_menu(first))).c_str());
+    AppendMenuW(menu, MF_STRING, CompareFirst, first && first != base ? L"Compare with another file\u2026" : L"Compare with\u2026");
+    if (cm::kind_def(rows->cat->kind_of_row(row)).tone == cm::kTextures) AppendMenuW(menu, MF_STRING, LikeThis, L"Find pictures like this");
+    AppendMenuW(menu, MF_STRING, AllAbout, L"All about it");
     AppendMenuW(menu, MF_STRING, Manifests, L"In which manifests?");
     AppendMenuW(menu, MF_STRING, CopyId, L"Copy base ID");
+    if (stars) stars->add_to_menu(menu, base);
     const POINT p = to_screen(x, y);
     const UINT_PTR id = cm::track_menu(menu, p.x, p.y);
     DestroyMenu(menu);
     if (!id || quitting || gen != archive_seen || gen != cm::archive_generation()) return;   // the menu was another archive's
+    if (stars && stars->picked_in_menu(id, base)) return;
     if (id == Open) open_base(base);
     else if (id == Similar) similar->show(base);
-    else if (id == Manifests) open_manifests_window(base);
+    else if (id == OnMaps) open_prop_finder_window(base);
+    else if (id == Compare) open_compare_window(first, base), set_compare_first(0);
+    else if (id == CompareFirst) set_compare_first(base), ui->set_status_task(ss("Now right-click the other file and pick \"Compare with " + name_for_menu(base) + "\"."));
+    else if (id == AllAbout) {
+        const std::vector<uint32_t> files = cm::file_ids_of_base(base);
+        if (!files.empty()) open_one_page_window(cm::PageThing{character::kFileKind, files.front()});
+        else ui->set_status_task("This entry has no file number, so nothing in the game can name it.");
+    } else if (id == Manifests) open_manifests_window(base);
+    else if (id == LikeThis) open_picture_search_window(base);
     else if (copy_text(top, std::to_wstring(base))) ui->set_status_task(ss("Copied base ID " + std::to_string(base)));
 }
 
@@ -1903,6 +2154,8 @@ bool App::run_command(std::string_view id) {
 }
 
 bool App::run_shell_command(std::string_view id) {
+    if (material_list && id.starts_with("view.")) material_list->close_page();   // each shows something it covers
+    if (id.starts_with("view.")) windows->leave_page();
     if (id == "view.tab-preview" || id == "view.tab-structure" || id == "view.tab-hex" || id == "view.tab-raw") {
         const cm::PreviewTab t = id == "view.tab-preview"     ? cm::PreviewTab::Preview
                                  : id == "view.tab-structure" ? cm::PreviewTab::Structure
@@ -1914,6 +2167,7 @@ bool App::run_shell_command(std::string_view id) {
     }
     if (id == "go.back") return go_history(-1), true;
     if (id == "go.forward") return go_history(1), true;
+    if (id == "go.star") return stars && (stars->toggle_current(), true);
     if (id == "go.search") {
         focus_shell();
         ui->invoke_focus_search();
@@ -1926,7 +2180,7 @@ bool App::run_shell_command(std::string_view id) {
     }
     if (id == "go.open-in-map-window") {
         if (!cm::open_map_window_for_current())
-            ui->set_status_task("Select a map entry first (Maps in the tree), or use Tools > Map Window.");
+            ui->set_status_task(ss("Select a map entry first (Maps in the tree), or use " + cm::menu_place("tools.map-window") + "."));
         return true;
     }
     if (id == "view.content-tree" || id == "go.content-object") {
@@ -1966,15 +2220,31 @@ bool App::run_shell_command(std::string_view id) {
         ui->set_shortcuts_open(true);
         return true;
     }
+    if (id == "shell.tour") {
+        if (first_tour) first_tour->start();
+        return true;
+    }
+    if (id == "shell.windows") return windows->show_page(), true;
+    if (id == "shell.hotbar") return windows->toggle_bar(), true;
+    if (id == "shell.settings") {
+        if (new_version) new_version->open_settings();
+        return true;
+    }
+    if (id == "shell.problem-report") {
+        ui->set_crash_notice(false);
+        open_problem_window(top, gpu, static_cast<unsigned>(ui->window().scale_factor() * 100 + 0.5f));
+        return true;
+    }
     if (id == "shell.about") {
         focus_shell();
+        ui->global<NewVersion>().set_settings_open(false);
         ui->set_about_open(true);
         return true;
     }
     if (id == "shell.classic-next") {
         const bool on = !cm::classic_next_time();
         cm::set_classic_next_time(on);
-        cm::check_help_item(cm::find_command("shell.classic-next")->shell_id, on);
+        cm::check_menu_item(cm::find_command("shell.classic-next")->shell_id, on);
         ui->set_status_task(on ? "The classic window opens next time (castlemist.exe --classic does the same once)."
                                : "The browser shell opens next time.");
         return true;
@@ -1983,6 +2253,7 @@ bool App::run_shell_command(std::string_view id) {
 }
 
 bool App::on_chord(const cm::KeyChord& chord) {
+    if (first_tour && first_tour->running()) return true;   // its card is over everything: no other opens
     // Ctrl+I: the inspector beside the viewer (a shell panel, not a classic command).
     if (chord.ctrl && !chord.shift && !chord.alt && (chord.key == "I" || chord.key == "i")) {
         if (!ui->get_has_entry()) return false;
@@ -2001,6 +2272,7 @@ void App::open_palette() {
     focus_shell();
     ui->set_about_open(false);
     ui->set_shortcuts_open(false);
+    ui->global<NewVersion>().set_settings_open(false);
     ui->set_palette_query("");
     fill_palette({});
     ui->set_palette_current(0);
@@ -2031,6 +2303,10 @@ int run(HINSTANCE instance, int show_command) {
     //     restarts the shell on the software renderer (App::try_start_core).
     // Set before the first Slint call: Slint reads it when it creates its backend.
     if (GetEnvironmentVariableW(L"SLINT_BACKEND", nullptr, 0) == 0) SetEnvironmentVariableW(L"SLINT_BACKEND", L"winit-femtovg");
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_PROBLEM_TOUR"); dir && *dir) {
+        keep_windows_away();
+        return problem_tour(dir);
+    }
     cm::prepare_ahead();
     App app(instance);
     return app.run(show_command);

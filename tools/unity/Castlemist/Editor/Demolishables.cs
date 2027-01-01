@@ -387,7 +387,7 @@ namespace Castlemist
 
         /// The UdonSharp assembly definition asset of Castlemist.Runtime and a program asset per
         /// runtime script, made when missing. False without UdonSharp (warned).
-        public static bool EnsurePrograms(List<string> warnings)
+        public static bool EnsurePrograms(List<string> warnings, params string[] more)
         {
             Type asmDefT = SceneSetup.FindType("UdonSharpEditor.UdonSharpAssemblyDefinition");
             Type progT = SceneSetup.FindType("UdonSharp.UdonSharpProgramAsset");
@@ -412,7 +412,7 @@ namespace Castlemist
             }
             foreach (string script in new[] { "GW2Demolishable", "GW2StartAsPlayer", "GW2SoundPlayer", "GW2ProximityDoor", "GW2DayNight", "GW2MapLayer", "GW2Waypoints", "GW2Streamer", "GW2CellSwitcher", "GW2Festival",
                                                   "GW2GroupLink", "GW2ViewDistance", "GW2MenuTabs", "GW2MenuHint", "GW2DayNightSlider", "GW2Dialogue", "GW2HauntedDoor", "GW2HauntedDoors", "GW2MusicPlayer", "GW2GatherNode", "GW2CarvingPumpkin", "GW2DoorHandle", "GW2FloatingPlatform", "PlatformLink",
-                                                  "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker", "GW2MapSounds" })
+                                                  "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker", "GW2MapSounds" }.Concat(more))
             {
                 // v0.6.1: no program asset for a script whose class is not compiled here; UdonSharp would stop on it
                 // ("program asset referencing it must have an UdonSharpBehaviour definition").

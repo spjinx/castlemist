@@ -3,10 +3,12 @@
 ///        (castlemist/ui/shell_dialogs.h, detail/dialog_host.h): the control map,
 ///        the host the shell registers, and reading and driving a model's controls.
 
+#include "castlemist/core/problem_report.h"
 #include "castlemist/ui/shell_dialogs.h"
 
 #include "detail/app_state.h"
 #include "detail/dialog_host.h"
+#include "detail/posted_result.h"
 #include "detail/setup_wizard.h"
 
 #include <commctrl.h>
@@ -77,7 +79,7 @@ std::vector<DialogControl> data_controls() {
         {data_ctl::kIntro, "the introduction", K::Label, "data-intro", nullptr},
         {data_ctl::kList, "the list (File, Status, Details, Used for, Location)", K::List, "data-list", nullptr},
         {data_ctl::kNote, "the summary line", K::Label, "data-note", nullptr},
-        {data_ctl::kFix, "the fix button (Open Gw2.dat..., Build index..., ..., Nothing to fix)", K::Button, "data-fix",
+        {data_ctl::kFix, "the fix button (Open Gw2.dat..., Build index..., Update the index, ..., Nothing to fix)", K::Button, "data-fix",
          nullptr},
         {data_ctl::kKeys, "Check API keys online", K::Button, "data-keys", nullptr},
         {data_ctl::kRefresh, "Refresh", K::Button, "data-refresh", nullptr},
@@ -92,13 +94,13 @@ std::vector<DialogControl> chat_controls() {
         {chat_ctl::kInput, "the link box", K::Edit, "chat-input", nullptr},
         {chat_ctl::kDecode, "Decode", K::Button, "chat-decode", nullptr},
         {chat_ctl::kOutput, "the readout", K::Edit, "chat-output", nullptr},
-        {chat_ctl::kResolve, "Resolve assets via cntc (Item/Skin/Outfit)", K::Button, "chat-resolve", nullptr},
-        {chat_ctl::kRebuild, "Rebuild map", K::Button, "chat-rebuild", nullptr},
+        {chat_ctl::kResolve, "Find its files", K::Button, "chat-resolve", nullptr},
+        {chat_ctl::kRebuild, "Rebuild content map", K::Button, "chat-rebuild", nullptr},
         {chat_ctl::kStatus, "the status line", K::Label, "chat-status", nullptr},
         {chat_ctl::kOpenModel, "Open model", K::Button, "chat-open-model", nullptr},
         {chat_ctl::kOpenIcon, "Open texture", K::Button, "chat-open-texture", nullptr},
-        {chat_ctl::kSearchBase, "id->base", K::Button, "chat-search-base", nullptr},
-        {chat_ctl::kSearchFile, "id->file", K::Button, "chat-search-file", nullptr},
+        {chat_ctl::kSearchBase, "Search as base ID", K::Button, "chat-search-base", nullptr},
+        {chat_ctl::kSearchFile, "Search this number", K::Button, "chat-search-file", nullptr},
         {chat_ctl::kClose, "Close", K::Button, "chat-close", nullptr},
     };
 }
@@ -151,7 +153,7 @@ LRESULT CALLBACK call_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_DESTROY) {
         // Calls still queued are freed, not run.
         MSG m;
-        while (PeekMessageW(&m, hwnd, kCallMessage, kCallMessage, PM_REMOVE))
+        while (take_posted(m, hwnd, kCallMessage, kCallMessage))
             delete reinterpret_cast<std::function<void()>*>(m.lParam);
         g_call_wnd = nullptr;
     }
@@ -179,7 +181,7 @@ const wchar_t* dialog_title(Dialog d) {
     switch (d) {
     case Dialog::Setup: return L"Set up castlemist";
     case Dialog::DataStatus: return L"Data status";
-    case Dialog::ChatLink: return L"Decode Chat Link";
+    case Dialog::ChatLink: return L"Decode a chat link";
     case Dialog::Locations: return L"Optional setup locations";
     case Dialog::Count: break;
     }
@@ -440,6 +442,7 @@ HWND dialog_owner(shell::Dialog d, HWND model) {
 
 void dialog_ask(shell::Dialog d, HWND model, const std::wstring& text, const wchar_t* caption, UINT type,
                 std::function<void(int)> answer) {
+    report::notice(text, type);
     if (shell::g_host.ask) {
         shell::g_host.ask(d, text, type, std::move(answer));
         return;

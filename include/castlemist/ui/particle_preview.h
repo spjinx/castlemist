@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -29,10 +30,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/fxsim/sim.h"
+#include "castlemist/skillfx/body_look.h"
 
 namespace castlemist::ui::pview {
 
@@ -58,6 +61,8 @@ struct Blend {
     bool exact = true;           ///< false: the state asks for something the preview does not run
     /// 2 when the material's own pixel shader writes 2 x texture x colour (ModelMaterialCPU::colourTimesTwo).
     float colour_gain = 1;
+    /// The shader's own rule for colour and opacity, where it is known: then not colour_gain.
+    castlemist::extract::SpriteLaw law;
 };
 /// The colour blend of a bgfx render-state word (bits 12-27: the factors, 28-33:
 /// the equations). Without a state, or with no blend bits, the additive stand-in.
@@ -100,8 +105,9 @@ struct Scene {
     // What the camera frames: the particles' reach over the first seconds.
     float centre[3] = {0, 0, 0};
     float radius = 1;
-    float ground = 0;  ///< the grid's height (the lowest point of that reach)
+    float ground = 0;  ///< the grid's z (under the lowest point of that reach; up is -Z)
     // Counts, for the notes and the details.
+    int silent = 0;   ///< of the periodic ones: make nothing here, without wind and standing still
     int periodic = 0, bursts = 0, mesh_emitters = 0, distortion = 0, streaks = 0, bolts = 0;
     /// What this preview approximates or leaves out for this model. Every line
     /// starts with "UNPROVEN: ".
@@ -112,16 +118,21 @@ struct Scene {
 /// particle emitters gives a scene with no emitters and a note saying so.
 std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file_id = 0);
 
+/// A sim of @p scene as this preview runs it: in still air, and never left empty for that (fxsim::Sim::set_filled).
+fxsim::Sim preview_sim(const Scene& scene, uint32_t seed, bool stats = false);
+
 // ----------------------------------------------------------------- render --
 
-/// An orbit camera about the scene's centre. The axes are the classic model
-/// view's (src/render/detail/state.h, main_camera): at yaw 0 and pitch 0 the eye
-/// looks along +Z with +Y up and +X to the right.
+/// An orbit camera about the scene's centre. It stands as the model view's at home
+/// (render::home_view): at yaw 0 and pitch 0 the eye looks along +Y with -Z, the
+/// game's up, up and +X to the right.
 struct Camera {
-    float yaw = 0.45f;      ///< radians about +Y
+    float yaw = 0.45f;      ///< radians about the upright axis
     float pitch = 0.22f;    ///< radians above the horizon, clamped to +-1.5
     float distance = 2.6f;  ///< in scene radii
     float fov_y = 0.9f;     ///< radians, as the classic view's kMainFovY
+    /// A shake puts the eye this far to the side and up, inches; what it looks at stays.
+    std::array<float, 2> shake{};
 };
 
 struct RenderOptions {
@@ -201,6 +212,9 @@ public:
     void set_loop(bool on);            ///< replay a burst-only effect when it has run out (default on)
     void set_shown(std::vector<bool> shown);
     void set_options(bool grid, bool markers);
+    /// The shakes of the view that belong to the effect, each with its seconds from the effect's start.
+    void set_shakes(std::vector<std::pair<skillfx::CameraShake, float>> shakes);
+    void set_shaking(bool on);         ///< whether they move the view (default off)
     void set_size(int w, int h);       ///< the image size asked for (scaled down to kMaxImageSide)
     void orbit(float dyaw, float dpitch);
     void zoom(float factor);           ///< distance *= factor, clamped
@@ -221,6 +235,8 @@ private:
 // ---------------------------------------------------------------- details --
 
 /// One emitter as the viewer's details show it.
+inline constexpr int kCardPicture = 108;   ///< the side of a card's picture, px: twice what the window draws it on
+
 struct EmitterCard {
     std::string title;      ///< "Emitter 0  -  cloud 0"
     std::string kind;       ///< "camera-facing sprite", "mesh particle (drawn as a sprite)", ...
@@ -231,7 +247,7 @@ struct EmitterCard {
     std::string looping;    ///< "continuous" or "one burst (the preview replays it)"
     std::string colour;     ///< "#ffcc88 to #ff2200, opacity preset 3"
     std::string size;       ///< "half-size 4.0 to 9.0 over the life"
-    Image thumb;            ///< the sprite's texture cell over a checker, at most 64 px
+    Image thumb;            ///< the sprite's texture cell over a checker, at most kCardPicture px
     Image colour_strip;     ///< colour and opacity over the life, left to right
     Image size_plot;        ///< half-size X over the life
     bool drawn = true;      ///< false for a distortion emitter

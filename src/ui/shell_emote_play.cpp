@@ -559,7 +559,9 @@ EmotePlay EmoteResolver::resolve(const EmoteAsk& ask, const Cancelled& cancelled
         // A loop goes round until its time is up; no clip is cut short of one round.
         // Times are stored in whole milliseconds, clips in frames: within a frame of a whole
         // number of rounds, it is that many, not a stutter at the end.
-        p.play = p.seconds;
+        // The game starts the emote's first clip at the start offset (gw2-proofs-movement.md).
+        if (clips.empty() && t.startOffset / 1000.0f < p.seconds) p.from = t.startOffset / 1000.0f;
+        p.play = p.seconds - p.from;
         if (p.kind == EmotePart::Loop && p.seconds > 0 && stored > p.seconds) {
             const float rounds = std::round(stored / p.seconds) * p.seconds;
             p.play = std::fabs(stored - rounds) <= 1.0f / 30 + 1e-3f ? rounds : stored;
@@ -618,10 +620,12 @@ EmoteClock emote_advance(const std::vector<EmotePart>& parts, EmoteClock c, floa
 }
 
 float emote_clip_time(const EmotePart& p, float time) {
-    if (!std::isfinite(time) || !std::isfinite(p.seconds) || time <= 0 || p.seconds <= 0) return 0.0f;
-    if (time <= p.seconds) return time;
+    if (!std::isfinite(time) || !std::isfinite(p.seconds) || p.seconds <= 0) return 0.0f;
+    if (time <= 0) return p.from;
+    const float at = time + p.from;
+    if (at <= p.seconds) return at;
     if (p.kind != EmotePart::Loop) return p.seconds;
-    const float t = std::fmod(time, p.seconds);
+    const float t = std::fmod(at, p.seconds);
     // Stopped at the very end of the last round: its last frame, not the first.
     return time >= p.play && t < 1e-3f ? p.seconds : t;
 }

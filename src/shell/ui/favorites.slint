@@ -1,0 +1,465 @@
+// Tools > Favorites: what the user starred, and the collections they made
+// (castlemist/ui/shell_favorites.h).
+//
+// Left the lists, in the middle the things of one, on the right the one picked. Only the rows on
+// show exist: C++ (src/shell/favorites_window.cpp) fills them in whenever `first`, `shown` or the
+// list changes.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { PButton, PCheck, PField, PScroll } from "popup_widgets.slint";
+import { CategoryIcons } from "category_icons.slint";
+
+export { Theme }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> row: 46px;
+    out property <length> picked: 170px;
+}
+
+export struct FvSide {
+    name: string,
+    count: string,
+    current: bool,
+}
+
+export struct FvRow {
+    at: int,           // its place in the list
+    name: string,
+    about: string,
+    note: string,
+    gone: bool,        // not in the game files any more
+    icon: int,         // of its category; -1: none
+    tone: int,
+    picture: image,
+    state: int,        // 0 loading, 1 there, 2 none
+}
+
+export struct FvIn {
+    name: string,
+    is-in: bool,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+// A thing's picture, or the drawing of what it is.
+component Picture inherits Rectangle {
+    in property <FvRow> of;
+    in property <length> icon-size: 20px;
+    clip: true;
+    border-radius: 4px;
+    background: Theme.raised;
+    if root.of.state == 1 : Image { width: 100%; height: 100%; source: root.of.picture; image-fit: contain; }
+    if root.of.state == 0 : Text { text: "\u{2026}"; color: Theme.muted; font-size: 11px; }
+    if root.of.state == 2 && root.of.icon >= 0 && !root.of.gone : Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        source: CategoryIcons.all[root.of.icon];
+        colorize: Theme.cat-color(root.of.tone);
+    }
+    if root.of.state == 2 && (root.of.icon < 0 || root.of.gone) : Text {
+        text: root.of.gone ? "?" : Glyph.star;
+        font-family: root.of.gone ? Theme.font : Theme.icons;
+        font-size: root.icon-size * 0.9;
+        color: Theme.muted;
+    }
+}
+
+component SideLine inherits Rectangle {
+    in property <FvSide> line;
+    in property <bool> star;
+    callback clicked();
+    height: 30px;
+    background: root.line.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.line.name + ", " + root.line.count;
+    accessible-item-selected: root.line.current;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    Rectangle { x: 0; width: 2px; background: root.line.current ? Theme.accent : transparent; }
+    if root.star : Text {
+        x: 14px;
+        width: 16px;
+        height: parent.height;
+        text: Glyph.star-on;
+        font-family: Theme.icons;
+        font-size: 13px;
+        color: Theme.accent;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.star ? 36px : 14px;
+        width: parent.width - self.x - 58px;
+        height: parent.height;
+        text: root.line.name;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: parent.width - 58px;
+        width: 46px;
+        height: parent.height;
+        text: root.line.count;
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+export component FavoritesWindow inherits Window {
+    title: "Favorites";
+    preferred-width: 1120px;
+    preferred-height: 700px;
+    min-width: 900px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[FvSide]> side;          // the favorites first
+    in property <[FvRow]> rows;
+    in property <int> count;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in property <string> list-name;
+    in property <bool> collection;        // the list on show can be renamed and deleted
+    in-out property <bool> renaming;
+    in-out property <string> new-name;
+    in-out property <bool> with-notes;
+
+    in property <bool> picked;
+    in property <FvRow> one;
+    in property <string> line;
+    in property <string> warning;
+    in property <bool> can-open;
+    in property <bool> can-up;
+    in property <bool> can-down;
+    in-out property <string> note;
+    in property <[FvIn]> lists;
+
+    in property <string> status;
+    in property <bool> problem;
+
+    out property <int> first: list.top;
+    out property <int> shown: list.shown-rows + 1;
+
+    callback side-picked(int);
+    callback side-stepped(int);
+    callback row-picked(int);
+    callback stepped(int);
+    callback rows-moved();
+    callback open-one();
+    callback moved(int);
+    callback take-out();
+    callback note-edited();
+    callback in-toggled(int);
+    callback new-list();
+    callback rename(string);
+    callback delete-list();
+    callback save-list();
+    callback copy-list();
+    callback open-list();
+    callback paste-list();
+    callback close-window();
+    ScaleWatch { }
+    changed first => { root.rows-moved(); }
+    changed shown => { root.rows-moved(); }
+
+    public function to-top() { list.scroll-to(0); }
+    public function reveal(at: int) { list.reveal(at); }
+    public function start-renaming() {
+        if !root.collection { return; }
+        root.new-name = root.list-name;
+        root.renaming = true;
+        name-field.edit-all();
+    }
+    public function focus-list() { keys.focus(); }
+
+    VerticalLayout {
+        x: 0;
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The lists.
+            VerticalLayout {
+                width: 236px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.panel;
+                    PScroll {
+                        content-height: side-box.preferred-height;
+                        side-box := VerticalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            for s[i] in root.side : VerticalLayout {
+                                if i == 1 : HorizontalLayout {
+                                    height: 32px;
+                                    padding-left: 14px;
+                                    Text {
+                                        text: "COLLECTIONS";
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                SideLine { line: s; star: i == 0; clicked => { root.side-picked(i); keys.focus(); } }
+                            }
+                            if root.side.length <= 1 : HorizontalLayout {
+                                padding: 14px;
+                                Text {
+                                    text: "A collection is a list of your own, like \"Dragons\" or \"For my house\".";
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                Line { height: 1px; }
+                Rectangle {
+                    background: Theme.panel;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        PButton { text: "New collection"; clicked => { root.new-list(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PButton { horizontal-stretch: 1; text: "Open file..."; clicked => { root.open-list(); } }
+                            PButton { horizontal-stretch: 1; text: "Paste"; clicked => { root.paste-list(); } }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The things.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding: 9px;
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            Text {
+                                visible: !root.renaming;
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.list-name;
+                                color: Theme.text;
+                                font-size: 16px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            name-field := PField {
+                                visible: root.renaming;
+                                enabled: root.renaming;
+                                width: parent.width;
+                                text <=> root.new-name;
+                                placeholder: "Name of the collection";
+                                accepted(t) => { root.rename(t); }
+                            }
+                        }
+                        if root.renaming : PButton { text: "OK"; primary: true; clicked => { root.rename(root.new-name); } }
+                        if root.renaming : PButton { text: "Cancel"; clicked => { root.renaming = false; keys.focus(); } }
+                        if !root.renaming && root.collection : PButton { text: "Rename"; clicked => { root.start-renaming(); } }
+                        if !root.renaming && root.collection : PButton { text: "Delete..."; clicked => { root.delete-list(); } }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                list := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    property <length> row-h: 56px;
+                    property <length> scroll-y;      // <= 0; whole rows are shown from `top`
+                    property <length> wheel;
+                    property <int> full-rows: max(1, floor(self.height / self.row-h));
+                    property <int> shown-rows: max(1, ceil(self.height / self.row-h));
+                    property <int> max-top: max(0, root.count - self.full-rows);
+                    property <int> top: clamp(round(-self.scroll-y / self.row-h), 0, self.max-top);
+                    property <int> under: touch.has-hover ? self.top + floor(touch.mouse-y / self.row-h) : -1;
+                    function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.row-h; }
+                    function reveal(at: int) {
+                        if at < 0 { return; }
+                        if at < self.top {
+                            self.scroll-to(at);
+                        } else if at >= self.top + self.full-rows {
+                            self.scroll-to(at - self.full-rows + 1);
+                        }
+                    }
+                    function move-to(at: int) {
+                        if root.count == 0 { return; }
+                        root.row-picked(clamp(at, 0, root.count - 1));
+                    }
+
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.modifiers.alt && e.text == Key.UpArrow { root.moved(-1); return accept; }
+                            if e.modifiers.alt && e.text == Key.DownArrow { root.moved(1); return accept; }
+                            if e.modifiers.control || e.modifiers.alt { return reject; }
+                            if e.text == Key.UpArrow { root.stepped(-1); return accept; }
+                            if e.text == Key.DownArrow { root.stepped(1); return accept; }
+                            if e.text == Key.LeftArrow { root.side-stepped(-1); return accept; }
+                            if e.text == Key.RightArrow { root.side-stepped(1); return accept; }
+                            if e.text == Key.PageUp { list.move-to(max(0, root.current - list.full-rows)); return accept; }
+                            if e.text == Key.PageDown { list.move-to(root.current + list.full-rows); return accept; }
+                            if e.text == Key.Home { list.move-to(0); return accept; }
+                            if e.text == Key.End { list.move-to(root.count - 1); return accept; }
+                            if e.text == Key.Return { root.open-one(); return accept; }
+                            if e.text == Key.Delete { root.take-out(); return accept; }
+                            if e.text == Key.F2 { root.start-renaming(); return accept; }
+                            return reject;
+                        }
+                    }
+
+                    for r in root.rows : Rectangle {
+                        y: (r.at - list.top) * list.row-h;
+                        height: list.row-h;
+                        width: parent.width - 12px;
+                        x: 0;
+                        background: r.at == root.current ? Theme.selected : r.at == list.under ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: r.name + ", " + r.about + (r.note == "" ? "" : ", " + r.note);
+                        accessible-item-selected: r.at == root.current;
+                        accessible-item-index: r.at;
+                        accessible-action-default => { root.row-picked(r.at); }
+                        Rectangle { x: 0; width: 2px; background: r.at == root.current ? Theme.accent : transparent; }
+                        Picture { x: 14px; y: 5px; width: Drawn.row; height: Drawn.row; of: r; }
+                        Text {
+                            x: 72px;
+                            y: 9px;
+                            width: parent.width - self.x - 12px;
+                            height: 18px;
+                            text: r.name;
+                            color: r.gone ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: 72px;
+                            y: 30px;
+                            width: parent.width - self.x - 12px;
+                            height: 16px;
+                            text: r.about + (r.note == "" ? "" : "  \u{00B7}  " + r.note);
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            overflow: elide;
+                        }
+                    }
+
+                    touch := TouchArea {
+                        width: parent.width - 12px;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                keys.focus();
+                                if list.under >= 0 && list.under < root.count { root.row-picked(list.under); }
+                            }
+                        }
+                        double-clicked => { if list.under >= 0 && list.under < root.count { root.open-one(); } }
+                        scroll-event(e) => {
+                            // Two rows a notch; a touchpad's small steps add up.
+                            list.wheel += e.delta-y;
+                            if abs(list.wheel / 1px) >= 25 {
+                                list.scroll-to(list.top - round(list.wheel / 30px));
+                                list.wheel = 0;
+                            }
+                            return accept;
+                        }
+                    }
+
+                    if root.count == 0 : Text {
+                        width: min(parent.width - 48px, 360px);
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> list.scroll-y;
+                        content-height: root.count * list.row-h;
+                        visible-height: list.full-rows * list.row-h;
+                    }
+                }
+                Line { height: 1px; }
+                // Sharing the list on show.
+                HorizontalLayout {
+                    padding: 9px;
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    PButton { text: "Save as file..."; enabled: root.count > 0; clicked => { root.save-list(); } }
+                    PButton { text: "Copy as text"; enabled: root.count > 0; clicked => { root.copy-list(); } }
+                    PCheck { text: "With my notes"; checked: root.with-notes; toggled => { root.with-notes = !root.with-notes; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            Line { width: 1px; }
+            // The one picked.
+            Rectangle {
+                width: 316px;
+                background: Theme.panel;
+                if root.picked : VerticalLayout {
+                    PScroll {
+                        vertical-stretch: 1;
+                        content-height: box.preferred-height;
+                        box := VerticalLayout {
+                            width: 316px;
+                            alignment: start;
+                            padding: 14px;
+                            padding-right: 20px;
+                            spacing: 8px;
+                            Picture { height: Drawn.picked; icon-size: 44px; of: root.one; }
+                            Text { text: root.one.name; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                            Text { text: root.line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            if root.warning != "" : Text { text: root.warning; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                            Text { text: "Note"; color: Theme.muted; font-size: Theme.small; height: 22px; vertical-alignment: bottom; }
+                            PField { text <=> root.note; placeholder: "What is it for?"; label: "Note"; edited => { root.note-edited(); } }
+                            if root.lists.length > 0 : Text { text: "Also in"; color: Theme.muted; font-size: Theme.small; height: 24px; vertical-alignment: bottom; }
+                            for l[i] in root.lists : PCheck { text: l.name; checked: l.is-in; toggled => { root.in-toggled(i); } }
+                        }
+                    }
+                    Line { height: 1px; }
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        PButton { text: "Open"; primary: true; enabled: root.can-open; clicked => { root.open-one(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PButton { text: "Up"; enabled: root.can-up; clicked => { root.moved(-1); } }
+                            PButton { text: "Down"; enabled: root.can-down; clicked => { root.moved(1); } }
+                            PButton { horizontal-stretch: 1; text: "Take out"; clicked => { root.take-out(); } }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: root.status;
+                color: root.problem ? Theme.warning : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

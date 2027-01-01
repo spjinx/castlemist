@@ -5,9 +5,11 @@
 #include "detail/effect_alpha.h"
 
 #include "castlemist/extract/clip_material_anim.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include "castlemist/render/model_view.h"
+#include "castlemist/render/plant_view.h"
+#include "world_plants.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,11 +22,11 @@ namespace castlemist::render {
 
 namespace {
 // Every Present here uses sync interval 0: no wait for the vertical blank. This
-// surface paints from WM_PAINT on the UI thread, every 16 ms while anything moves,
+// surface paints from WM_PAINT on the UI thread, per screen refresh while anything moves,
 // and Present(1, 0) held that thread for a whole refresh each time (16.6 ms, 32 ms
 // off-screen; UI2 audit F2), so the list and the keyboard only ran between frames.
-// The swap chain is windowed, so DWM composes it (no tearing) and the timer paces
-// the frames.
+// The swap chain is windowed, so DWM composes it (no tearing) and the frame
+// pacer (castlemist/ui/frame_pacer.h) sets the rate.
 constexpr UINT kPresentSync = 0;
 
 // The reconstruction shaders' vertex layout, with the UV set the material's picture is on.
@@ -67,12 +69,24 @@ void orbit(float dyaw, float dpitch) {
     g_rot = mul(g_rot, inc);
 }
 
-void zoom(float factor) { g_dist = std::clamp(g_dist * factor, 0.2f, 20.0f); }
+void zoom(float factor) {
+    if (g_fov_y == kMainFovY) {
+        g_dist = std::clamp(g_dist * factor, 0.2f, 20.0f);
+        return;
+    }
+    // Before a character (place_character) the lens narrows, about the middle of the frame.
+    const float now = std::tan(0.5f * g_fov_y), then = std::clamp(now * factor, 0.004f, 0.8f);
+    g_fov_y = 2.0f * std::atan(then);
+    g_shift_y *= now / then;
+}
 
 void reset_view() {
+    g_portrait = {};
     g_rot = identity();
     reset_focus();
     g_dist = g_home_dist = kDefaultViewDist;
+    g_fov_y = kMainFovY;
+    g_shift_y = 0.0f;
     g_home_fitted = false;
 }
 
@@ -97,7 +111,20 @@ void home_view(float aspect) {
     g_dist = g_home_dist = std::clamp(1.06f * need / g_radius, 0.2f, 20.0f);   // zoom()'s own range
 }
 
+void frame_box(const float lo[3], const float hi[3]) {
+    if (!g_has_model) return;
+    float* const centre[3] = {&g_center.x, &g_center.y, &g_center.z};
+    float squares = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        *centre[i] = 0.5f * (lo[i] + hi[i]);
+        g_half_extent[i] = 0.5f * (hi[i] - lo[i]);
+        squares += g_half_extent[i] * g_half_extent[i];
+    }
+    g_radius = squares > 1e-6f ? std::sqrt(squares) : 1.0f;
+}
+
 bool refit_home_view(float aspect) {
+    if (refit_portrait(aspect)) return true;
     if (!at_home_view()) return false;
     home_view(aspect);
     return true;
@@ -128,7 +155,8 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     g_ctx->RSSetState(g_rsSolid.Get());
 
     Vec3 eye; Mat4 view, proj;
-    main_camera(eye, view, proj); // shared with the light pre-pass and the grid
+    float planes[2];
+    main_camera(eye, view, proj, planes); // shared with the light pre-pass and the grid
     // Include the editable object (gizmo) transform so the game-shader mesh
     // follows the gizmo just like the reconstruction path and skeleton overlay
     // (and, side by side, this copy's offset).
@@ -144,8 +172,12 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     // read ABSOLUTE world position: AMAT 543769's hologram fades out within ~24
     // units of z = 0 (sea level), and at the origin that was the whole blade.
     // Game-shader uniforms only: the reconstruction fallback below keeps `model`.
-    const Vec3 park = kPreviewPark;
-    const Mat4 gWorld = mul(model, translate(park));
+    // A plant in the wind takes its own moment from where it stands, so that stays put while the view turns.
+    const bool sway = plants_sway();
+    Vec3 park = kPreviewPark;
+    if (sway) park = {kPlantPlace[0] - model.m[12], kPlantPlace[1] - model.m[13], kPlantPlace[2] - model.m[14]};
+    Mat4 gWorld = mul(model, translate(park));
+    if (sway) std::copy_n(kPlantPlace, 3, gWorld.m + 12);
     const Mat4 gView = mul(translate({-park.x, -park.y, -park.z}), view);
     const Mat4 gVp = mul(gView, proj);
     const Vec3 gEye = {eye.x + park.x, eye.y + park.y, eye.z + park.z};
@@ -168,10 +200,18 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     // every variant is skinned falls back to one that does, and then `View` was
     // simply never supplied. Feeding it costs nothing and removes the hole.
     pM(kView, gView);
+    // What a skin's footprint is laid on the ground with, from the scene's depth: from a point of the
+    // picture back into its box. Not transposed, as the program hands it over (shader_standin_values.cpp).
+    float ground[4];
+    const bool on_ground = ground_shown(ground);
+    static const std::string kBack = "WorldViewProjectionInv", kTexel = "TexelOffset";
+    if (!on_ground) g_game_vals.erase(kBack);
+    g_game_vals[kTexel].assign({0, 0, on_ground ? 1.0f : 0.0f, 0});
     g_game_vals[kEye].assign({gEye.x, gEye.y, gEye.z, 1});
-    // ScreenDims = (1/w, 1/h, w, h) -- RECIPROCALS FIRST. Measured directly in the
+    // ScreenDims = (1/w, 1/h, near, far) -- RECIPROCALS FIRST. Measured directly in the
     // capture: a 1344x756 frame binds (0.000744, 0.001323, 1344, 756) (sample1 eid
-    // 1650, cb0[3]).
+    // 1650, cb0[3]). That pass reads x and y alone; the ones that read z and w (role 35, the
+    // scene's depth) take them for the near and far planes: gw2-engine-uniform-values.md.
     //
     // The order is not cosmetic. Every DEFERRED material -- which is what GW2 uses
     // for ordinary world geometry -- fetches its lighting with
@@ -183,13 +223,17 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     // buffer -- one constant value for the whole model. That is what made these
     // materials render dark and flat, and it is the reason a 1.9x post exposure used
     // to be needed to make anything visible at all.
-    g_game_vals[kDims].assign({1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), (float)g_w, (float)g_h});
+    g_game_vals[kDims].assign({1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), planes[0], planes[1]});
     // Wall-clock time for animated material effects (scrolling lava/energy, etc.).
     // set_time_pin replaces it with a fixed time, for shots that must match pixel for pixel.
     double tsec = g_qpc_freq.QuadPart ? double(now_qpc() - g_qpc_start.QuadPart) / g_qpc_freq.QuadPart : 0.0;
     if (g_time_pin >= 0.0f) tsec = g_time_pin;
-    float tf = static_cast<float>(tsec);
-    g_game_vals[kTime].assign({tf, tf, tf, tf});
+    g_game_vals[kTime] = game_time(tsec);
+    static const std::string kWind = "Wind", kGust = "WindGust";
+    const PlantCB wind = sway ? plant_now() : PlantCB{};
+    float windTime = wind.seconds;
+    g_game_vals[kWind].assign(wind.wind, wind.wind + 4);
+    g_game_vals[kGust].assign(wind.gust, wind.gust + 4);
 
     // A material the clips animate takes the selected clip's state at the playhead, or the
     // rest state with no clip selected (clip_material_anim.h). Its plan was resolved at load;
@@ -204,8 +248,20 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
             g.clipFrameClip = clipNow;
             g.clipFrameTime = clipT;
         }
+        if (on_ground && g.depthSlots) {   // the box as the file has it: before its bone moved it
+            const size_t mat = static_cast<size_t>(&g - g_game_mats.data());
+            const auto box = std::find_if(g_subs.begin(), g_subs.end(), [&](const SubMesh& s) { return s.matIndex == mat; });
+            const Mat4 back = inverse(box != g_subs.end() ? mul(posed_by_bone(box->firstVertex), mvp) : mvp);
+            g_game_vals[kBack].assign(back.m, back.m + 16);
+        }
+        const size_t at = static_cast<size_t>(&g - g_game_mats.data());
+        const bool plant = sway && at < g_mats.size() && g_mats[at].plant;   // it goes by the wind's clock, which can stop
+        if (plant) std::swap(g_game_vals[kTime][0], windTime);
         game_update_mat_cbs(g, g_game_vals, tsec, g.clipAnimated ? &g.clipFrame : nullptr);   // scrolls its UV sets by Time
+        if (plant) std::swap(g_game_vals[kTime][0], windTime);
     }
+    if (sway)   // these values serve other pictures too (material_preview.cpp), where nothing sways
+        for (const std::string& n : {kWind, kGust}) std::fill(g_game_vals[n].begin(), g_game_vals[n].end(), 0.0f);
 
     if (normals) {
         draw_normal_maps(vbUse, model, mvp);
@@ -222,14 +278,16 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     // textured approximation is the right answer for "this material has no game
     // shader", an invisible mesh never is. A mesh with no material at all is an editor
     // helper the game never draws (mesh_export.cpp leaves it out too): 17797's covered its
-    // hair, 506639's the whole model.
-    {
+    // hair, 506639's the whole model. Nor is there one for a material that paints nothing
+    // (material_draws_nothing): its hull stood solid around 224 weapons and back items.
+    const auto draw_stand_ins = [&] {
         // Reused scratch (cleared per copy), so a side-by-side frame allocates nothing here.
         static std::vector<const SubMesh*> fallback;
         fallback.clear();
         for (const auto& s : g_subs)
             if (s.drawn() && (s.matIndex < g_mats.size() || g_mats.empty()) &&
-                (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok))
+                (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok) &&
+                !(s.matIndex < g_mats.size() && g_mats[s.matIndex].hidden))
                 fallback.push_back(&s);
         if (!fallback.empty() && g_vs && g_ps && g_il) {
             UINT rstride = sizeof(GVertex), roff = 0;
@@ -278,22 +336,31 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
                 g_ctx->DrawIndexed(s->indexCount, s->indexStart, 0);
             }
         }
-    }
+    };
+    // Glass and soft edges read how far the solid parts are; only when one is on show. The
+    // stand-ins then come after that copy: the game draws nothing there for soft edges to fade
+    // at (2870591: one lies right on the glowing feathers).
+    const bool reads_depth = std::any_of(g_subs.begin(), g_subs.end(), [](const SubMesh& s) {
+        return s.drawn() && s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].depthSlots;
+    });
+    if (!reads_depth) draw_stand_ins();
 
     // The game VS wants pre-skinned vertices (it has no bone inputs). `vbUse` was
     // chosen by render() (CPU-skinned when a rig is posed) and shared with the
     // light pre-pass so both see identical geometry.
     UINT stride = sizeof(GVertex), off = 0;
     ID3D11Buffer* vbs[] = {vbUse};
-    g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
-    g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11SamplerState* samps[16];
-    for (int i = 0; i < 16; i++) samps[i] = g_samp.Get();
-    g_ctx->PSSetSamplers(0, 16, samps);
-    bind_cutoff();
+    const auto bind_game = [&] {
+        g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
+        g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        bind_game_samplers(nullptr);
+        bind_cutoff();
+    };
+    bind_game();
 
     bool behind = false, tried = false;   // g_behindSRV holds the solid parts
+    bool depth = false;                   // g_sceneDepthSRV holds how far they are
     auto drawSub = [&](const SubMesh& s) {
         if (s.matIndex >= g_game_mats.size()) return;
         GameMatGPU& g = g_game_mats[s.matIndex];
@@ -316,8 +383,20 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
         if (behind)
             for (int i = 0; i < 16; i++)
                 if (g.sceneSlots & (1u << i)) srvs[i] = g_behindSRV.Get();
+        if (on_ground)
+            for (int i = 0; i < 16; i++)
+                if (g.eyeSlots & (1u << i)) srvs[i] = nullptr;
+        bind_game_samplers(&g);
+        const uint16_t deep = depth ? g.depthSlots : uint16_t(0);
+        for (UINT i = 0; i < 16; i++)
+            if (deep & (1u << i)) {
+                srvs[i] = g_sceneDepthSRV.Get();
+                g_ctx->PSSetSamplers(i, 1, g_sampPoint.GetAddressOf());
+            }
         g_ctx->PSSetShaderResources(0, 16, srvs);
         draw_game_geometry(s, g.passFlags);
+        for (UINT i = 0; i < 16; i++)
+            if (deep & (1u << i)) g_ctx->PSSetSamplers(i, 1, g_samp.GetAddressOf());
     };
 
     // Opaque first, each with its own effect's write mask (see make_opaque_blend_state).
@@ -326,8 +405,14 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
         if (!s.drawn() || s.matIndex >= g_game_mats.size()) continue;
         const GameMatGPU& gm = g_game_mats[s.matIndex];
         if (!gm.ok || gm.blend || gm.sceneSlots) continue;
-        g_ctx->OMSetBlendState(gm.opaqueBlend ? gm.opaqueBlend.Get() : g_blendOpaque.Get(), bf, 0xffffffff);
+        set_solid_blend(gm.opaqueBlend ? gm.opaqueBlend.Get() : g_blendOpaque.Get());
         drawSub(s);
+    }
+
+    if (reads_depth) {
+        depth = capture_scene_depth(planes[0], planes[1]);   // without it they keep their far stand-in
+        draw_stand_ins();
+        bind_game();
     }
 
     // Then what shows the scene behind it, blended or not: after the solids that scene is made
@@ -347,11 +432,6 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
                                0xffffffff);
         drawSub(s);
     }
-    if (behind) {
-        ID3D11ShaderResourceView* none[16] = {};
-        g_ctx->PSSetShaderResources(0, 16, none);   // the copy is a target again next time
-    }
-
     // Translucent back-to-front (blend from the AMAT bgfx state), depth read-only.
     static std::vector<const SubMesh*> tsubs;   // reused scratch, like `fallback`
     tsubs.clear();
@@ -382,6 +462,10 @@ static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
         g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
         g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     }
+    if (behind || depth) {
+        ID3D11ShaderResourceView* none[16] = {};
+        g_ctx->PSSetShaderResources(0, 16, none);   // the copies are targets again next time
+    }
 }
 
 void render_game(ID3D11Buffer* vbUse) {
@@ -398,37 +482,64 @@ void render_game_normals(ID3D11Buffer* vbUse) {
 
 void render() {
     if (!g_ctx || !g_rtv || device_lost()) return;
+    if (draw_still()) {
+        if (g_swap) g_swap->Present(kPresentSync, 0);
+        return;
+    }
 
     // Advance playback (real time via QPC, so it's frame-rate independent) and
     // re-pose the rig. A WM_TIMER in the host keeps invalidating us while playing.
     bool clipActive = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size()));
-    if (g_anim_playing && clipActive) {
+    const bool clipRuns = g_anim_playing && clipActive;   // its last frame ends it
+    if (clipRuns) {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         double dt = g_qpc_freq.QuadPart ? double(now.QuadPart - g_qpc_last.QuadPart) / g_qpc_freq.QuadPart : 0.0;
         g_qpc_last = now;
         if (g_time_pin >= 0.0f) dt = 0.0;   // set_time_pin: time stands still
         // Real clips wrap at their duration.
+        pass_ground_by_clip(dt * g_playback_speed);
         float dur = g_clips[g_clip_index].duration;
         if (dur > 1e-4f) {
             g_anim_time += static_cast<float>(dt) * g_playback_speed;
-            if (g_anim_time > dur) g_anim_time = std::fmod(g_anim_time, dur);
+            if (!g_clip_run.on() && g_anim_time > dur) g_anim_time = std::fmod(g_anim_time, dur);
+        }
+        if (g_clip_run.on()) {
+            const ClipStep s = step_clip_run(g_clip_run, g_anim_time, animation_duration);
+            g_clip_index = s.clip;
+            g_anim_time = s.time;
+            if (s.ended) g_anim_playing = false;
         }
         rebuild_skel_lines();
     }
+    step_worn();
+    step_stand();
+    step_aim();
+    step_springs();
+    step_plants();
+    if (g_show_skeleton && g_billboards.any()) rebuild_skel_lines();   // the camera turns them, with no clip too
     update_parts();
+    update_shapes();
+    step_riders();
+    if (const auto by = g_ground_pass.take(); by[0] != 0.0f || by[1] != 0.0f) {   // what effects left behind stays with the ground
+        if (g_fxSim) g_fxSim->drift({by[0], by[1], 0.0f});
+        drift_worn(by[0], by[1]);
+    }
 
     // Advance the particle simulation every frame (independent of anim playback)
     // so baked fire/glow effects animate even on an idle model. dt from a
     // dedicated QPC anchor so it isn't disturbed by anim scrubbing.
+    float fdt = 0;
     {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
-        float fdt = 0;
         if (g_fx_qpc_init && g_qpc_freq.QuadPart)
             fdt = static_cast<float>(double(now.QuadPart - g_fx_qpc_last.QuadPart) / g_qpc_freq.QuadPart);
         g_fx_qpc_last = now; g_fx_qpc_init = true;
         if (g_time_pin >= 0.0f) fdt = 0.0f;   // set_time_pin: time stands still
-        update_particles(fdt);
     }
+    g_came = g_clip_way.at(g_clip_index, g_anim_time, clipRuns ? fdt * g_playback_speed : 0.0f);
+    if (g_mix.on()) g_came = fdt > 0.25f ? castlemist::fxsim::Came::Put : castlemist::fxsim::Came::Moving;   // it has no one playhead
+    place_worn();
+    update_particles(fdt);
 
     clear_to_backdrop(g_rtv.Get());
     if (g_dsv) g_ctx->ClearDepthStencilView(g_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
@@ -502,9 +613,8 @@ void render() {
     if (useGame) {
         // CPU-skin once (the game VS take pre-skinned verts); the same buffer feeds
         // both the light pre-pass and the material draw so their geometry matches.
-        bool posed = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size()));
         ID3D11Buffer* vbUse = g_vb.Get();
-        if (g_skin_ok && g_vb_skinned && posed && cpu_skin_into(g_vb_skinned.Get())) vbUse = g_vb_skinned.Get();
+        if (g_skin_ok && g_vb_skinned && rig_posed() && cpu_skin_into(g_vb_skinned.Get())) vbUse = g_vb_skinned.Get();
 
         // Reconstruct the screen-space light-accumulation buffer (Option 2) so the
         // deferred materials get real directional shading. Renders to its own
@@ -519,7 +629,9 @@ void render() {
             ID3D11RenderTargetView* srt[] = {g_sceneRTV.Get()};
             g_ctx->OMSetRenderTargets(1, srt, g_dsv.Get());
             g_ctx->RSSetViewports(1, &vp);
+            for_each_rider(render_game);   // first: what of the model is see-through goes over them
             render_game(vbUse);
+            for_each_worn(render_game);
             post_process_relight();
         } else {
             // No post target: the prepass left its own RT/depth bound -- restore the
@@ -529,9 +641,13 @@ void render() {
             ID3D11RenderTargetView* brt[] = {g_rtv.Get()};
             g_ctx->OMSetRenderTargets(1, brt, g_dsv.Get());
             g_ctx->RSSetViewports(1, &vp);
+            for_each_rider(render_game);   // first: what of the model is see-through goes over them
             render_game(vbUse);
+            for_each_worn(render_game);
         }
     } else {
+    const auto draw_full = [&] {   // the model, or a rider standing in for it
+    g_ctx->RSSetState(wire ? g_rsWire.Get() : g_rsSolid.Get());
     UINT stride = sizeof(GVertex), off = 0;
     // Live cloth: step the sim + stream deformed verts, and draw those instead of
     // the static rest mesh (falls back to g_vb if the sim isn't running).
@@ -580,13 +696,15 @@ void render() {
         for (int pass = 0; pass < passes; ++pass) {
             bool effectPass = textured && (pass == 1);
             g_ctx->OMSetDepthStencilState(effectPass ? g_dssNoWrite.Get() : g_dss.Get(), 0);
-            if (!effectPass) g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+            if (!effectPass) set_solid_blend(g_blendOpaque.Get());
 
             // Reused scratch, one per copy and pass. glassDraws: see-through materials the game
             // draws among its solid ones, with depth; here after them, far ones first.
             static std::vector<EffectDraw> effectDraws, glassDraws;
+            static std::vector<std::pair<const SubMesh*, const MaterialGPU*>> layers;   // second pictures, over the solids
             effectDraws.clear();
             glassDraws.clear();
+            layers.clear();
             for (const auto& s : g_subs) {
                 if (!s.drawn()) continue;   // not at the LOD view's level, or a hidden part
                 if (moving && s.underCloth) continue;
@@ -601,6 +719,7 @@ void render() {
                 // Draws nothing in the game now (state.h). Glass is drawn all the same: a pane with no
                 // diffuse of its own counts as drawing nothing only where there is no glass pass.
                 if (textured && mat && (mat->gateBlack || (mat->hidden && !glass))) continue;
+                if (g_mode == RenderMode::GameShader && mat && mat->hidden) continue;   // a model without any game shader
                 const bool isEffect = mat && (glass ? mat->glass.blended : mat->isEffect);
                 const bool later = isEffect || (mat && mat->flat >= Flat::SeeThrough);
                 if (textured && later != effectPass) continue;
@@ -642,26 +761,51 @@ void render() {
                 auto nrm = mat ? (s.texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
                 ID3D11ShaderResourceView* srvs[2] = {textured ? diff : nullptr, textured ? nrm : nullptr};
                 g_ctx->PSSetShaderResources(0, 2, srvs);
+                const bool sways = bind_plant(PlantPass::Model, s.matIndex);
                 g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+                if (sways) {
+                    g_ctx->VSSetShader(g_vs.Get(), nullptr, 0);
+                    g_ctx->IASetInputLayout(g_il.Get());
+                } else if (textured && mat && mat->layer.on) {   // it lies on the same points: not on moving leaves
+                    layers.emplace_back(&s, mat);
+                }
             }
 
             const auto farFirst = [](const EffectDraw& a, const EffectDraw& b) { return a.viewDepthSq > b.viewDepthSq; };
-            const auto drawGlass = [&](const EffectDraw& d) {
+            const auto fill = [&](const SubMesh& s) {
                 CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode; cb.cbpad2 = ambient_cb();
                 cb.model = model;
                 cb.mvp = mvp;
                 cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
-                cb.hasSkin = (d.sub->hasSkin && g_skin_ok) ? 1.0f : 0.0f;
+                cb.hasSkin = (s.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
                 D3D11_MAPPED_SUBRESOURCE ms;
                 if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
                     std::memcpy(ms.pData, &cb, sizeof cb);
                     g_ctx->Unmap(g_cb.Get(), 0);
                 }
+            };
+            const auto drawGlass = [&](const EffectDraw& d) {
+                fill(*d.sub);
                 draw_glass(*d.sub, *d.mat, eye);
             };
             if (!effectPass) {
+                for (const auto& [sub, mat] : layers) {
+                    fill(*sub);
+                    draw_layer(*sub, *mat, eye);
+                }
                 std::sort(glassDraws.begin(), glassDraws.end(), farFirst);
+                // Each pane hides the farther ones, but most of them write no depth in the game: the glow
+                // inside a shell of heat haze shows. So the depth they leave is taken out again.
+                const bool passing = std::any_of(glassDraws.begin(), glassDraws.end(), [](const EffectDraw& d) { return !d.mat->glass.depth; }) && copy_depth();
                 for (const auto& d : glassDraws) drawGlass(d);
+                if (passing) {
+                    restore_depth();
+                    for (const auto& d : glassDraws) {
+                        if (!d.mat->glass.depth) continue;
+                        fill(*d.sub);
+                        draw_glass_depth(*d.sub, *d.mat, eye);
+                    }
+                }
                 continue;
             }
 
@@ -704,7 +848,8 @@ void render() {
                 auto nrm = mat ? (d.sub->texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
                 ID3D11ShaderResourceView* srvs[2] = {diff, nrm};
                 g_ctx->PSSetShaderResources(0, 2, srvs);
-                g_ctx->IASetInputLayout(layout_of(mat));
+                const bool sways = bind_plant(PlantPass::Model, d.sub->matIndex);
+                if (!sways) g_ctx->IASetInputLayout(layout_of(mat));
                 // Two-pass draw: far (back) facets first, then near (front) facets on
                 // top -> the near side layers over the far side instead of both smearing
                 // together (fixes "depan-belakang jadi satu"). Same triangles total as
@@ -713,11 +858,16 @@ void render() {
                 g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
                 g_ctx->RSSetState(g_rsCullBack.Get());
                 g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
+                if (sways) g_ctx->VSSetShader(g_vs.Get(), nullptr, 0);
             }
             g_ctx->RSSetState(g_rsSolid.Get()); // restore two-sided for later passes
             g_ctx->IASetInputLayout(g_il.Get());
         }
     });
+    };
+    for_each_rider([&](ID3D11Buffer*) { draw_full(); });
+    draw_full();
+    for_each_worn([&](ID3D11Buffer*) { draw_full(); });
     } // end reconstruction path (!useGame)
     } // end hasMesh
 
@@ -748,10 +898,11 @@ void render() {
             g_ctx->IASetVertexBuffers(0, 1, hvbs, &hstride, &hoff);
             g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
             g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            g_ctx->VSSetShader(g_hiVs.Get(), nullptr, 0);
+            if (!bind_plant(PlantPass::Outline, hs.matIndex)) g_ctx->VSSetShader(g_hiVs.Get(), nullptr, 0);
             g_ctx->PSSetShader(g_hiPs.Get(), nullptr, 0);
             CB cb{};
-            cb.mvp = mul(model_matrix(), mul(view, proj));
+            cb.model = model_matrix();
+            cb.mvp = mul(cb.model, mul(view, proj));
             cb.hasSkin = (hs.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
             cb.tintR = 1.0f; cb.tintG = 0.65f; cb.tintB = 0.0f; cb.tintA = 1.0f; // bright orange
             D3D11_MAPPED_SUBRESOURCE ms;
@@ -769,6 +920,8 @@ void render() {
             g_ctx->DrawIndexed(hs.indexCount, hs.indexStart, 0);
             g_ctx->RSSetState(g_rsSolid.Get());
         });
+
+    if (has_ground_picture()) draw_ground_picture(mvp);
 
     // Skeleton overlay: bind-pose bones as green lines, drawn over the mesh with
     // depth test off so the rig stays visible regardless of orientation. Reuses
@@ -808,6 +961,12 @@ void render() {
         g_ctx->RSSetViewports(1, &vp);
         render_particles(mvp);
     }
+    if (worn_has_sprites()) {
+        ID3D11RenderTargetView* frt[] = {g_rtv.Get()};
+        g_ctx->OMSetRenderTargets(1, frt, g_dsv.Get());
+        g_ctx->RSSetViewports(1, &vp);
+        draw_worn_sprites(mvp);
+    }
 
     // Blender-style gizmo + ground grid overlay (single-model path only).
     if (g_gizmo_mode != GizmoMode::None || g_show_grid) {
@@ -816,6 +975,7 @@ void render() {
         g_ctx->RSSetViewports(1, &vp);
         draw_gizmo(gizMVP);
     }
+    if (g_swap) draw_pose_handles();   // over a window only: never on a picture
 
     if (g_swap) g_swap->Present(kPresentSync, 0);
 }

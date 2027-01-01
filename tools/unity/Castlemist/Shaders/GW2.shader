@@ -192,9 +192,6 @@ Shader "Castlemist/GW2"
 
         [Header(Tar GW2 435467)]
         [ToggleUI] _UseFlowEdge ("Flow edge (GW2 1601525: projected flow pattern x colour + view edge; unlit)", Float) = 0
-        [NoScaleOffset] _FeNormal ("normalmap (V8U8 as s + 128, linear)", 2D) = "grey" {}
-        [NoScaleOffset] _FeProj ("projtile (RGBA, linear)", 2D) = "white" {}
-        [NoScaleOffset] _FeFlow ("flow (RG, linear)", 2D) = "black" {}
         _FeLclflw ("lclflw (flow uv offset xy, scroll zw)", Vector) = (0, 0, 0, 0)
         _FeWscoord ("wscoord (pattern scale xy per GW2 unit, scroll zw)", Vector) = (0, 0, 0, 0)
         _FeFlwamt ("flwamt (x: lerp of the flow toward the base coordinate)", Vector) = (0, 0, 0, 0)
@@ -235,7 +232,6 @@ Shader "Castlemist/GW2"
         [ToggleUI] _UseScrollLayer ("Scroll layers (GW2 1728691 / 1728692: Jurisdiction; unlit)", Float) = 0
         [Enum(Premultiplied 1728691, 0, Straight alpha tested 1728692, 1)] _SlMode ("Mode", Float) = 0
         [NoScaleOffset] _SlScroll ("scroll (RGBA, linear)", 2D) = "black" {}
-        [NoScaleOffset] _SlFresnel ("fresnel (by |N.V|, linear)", 2D) = "white" {}
         _SlUvA ("uva (scale xy, scroll zw)", Vector) = (1, 1, 0, 0)
         _SlUvB ("uvb (scale xy, scroll zw)", Vector) = (1, 1, 0, 0)
         _SlUvC ("uvc (scale xy, scroll zw)", Vector) = (1, 1, 0, 0)
@@ -358,7 +354,6 @@ Shader "Castlemist/GW2"
         _RimModelColor ("ModelColor (the prop colour; white)", Vector) = (1, 1, 1, 1)
         [ToggleUI] _UseIsect ("Intersection fade (GW2 53672 / 2476899 / 2476900: the symbols' rings; unlit)", Float) = 0
         [Enum(Modulated colour 53672, 0, Ramp glow premultiplied 2476899, 1, Ramp additive 2476900, 2)] _IsectMode ("Mode", Float) = 0
-        [NoScaleOffset] _IsPerturb ("perturb (UV1, BA, linear)", 2D) = "grey" {}
         [NoScaleOffset] _IsRamp ("ramp (linear)", 2D) = "white" {}
         _IsDepth ("depdist x, depptrb y (GW2 units)", Vector) = (25, 0, 0, 0)
         _IsDifptrb ("difptrb (x)", Vector) = (0, 0, 0, 0)

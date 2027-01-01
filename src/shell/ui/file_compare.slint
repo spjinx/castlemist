@@ -1,0 +1,789 @@
+// Tools > Compare: two files of the archive side by side (castlemist/ui/shell_compare.h).
+//
+// On top the two files and the result in one line. Below, by tab: the two models or the two
+// pictures, the fields, the bytes; on the right the facts. The pictures are those of the map's
+// compare (map_compare.slint). The models are native views that C++
+// (src/shell/compare_window.cpp) lays over the places view-x and the like name. Of the long
+// lists only the rows on show exist.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton } from "widgets.slint";
+import { ToolButton, ToolSep } from "viewer.slint";
+import { PButton, PCheck, PScroll } from "popup_widgets.slint";
+import { ComparePictures, CompareUi } from "map_compare.slint";
+
+export { Theme, CompareUi }
+
+export struct FcSide {
+    any: bool,
+    title: string,
+    about: string,
+    failed: bool,
+}
+
+export struct FcHit {
+    title: string,
+    note: string,
+}
+
+export struct FcFact {
+    name: string,
+    left: string,
+    right: string,
+    differs: bool,
+}
+
+// A line of the lists under the facts.
+export struct FcThing {
+    heading: bool,
+    state: int,        // 0 both sides, 2 only left, 3 only right
+    name: string,
+    click: int,        // what a click does: its number, -1 nothing
+    active: bool,      // the clip that plays
+}
+
+export struct FcField {
+    at: int,
+    depth: int,
+    state: int,        // 0 equal, 1 changed, 2 only left, 3 only right, 4 moved
+    kind: int,         // 0 a field, 1 equal ones folded, 2 "Show more"
+    opens: bool,
+    open: bool,
+    name: string,
+    left: string,
+    right: string,
+    note: string,
+}
+
+export struct FcMark { at: int, count: int }
+
+export struct FcBytes {
+    at: int,
+    state: int,
+    left-at: string,
+    left: string,
+    left-text: string,
+    right-at: string,
+    right: string,
+    right-text: string,
+    marks: [FcMark],
+}
+
+// A difference is told by its sign as well as by its color.
+global Look {
+    pure public function sign(state: int) -> string {
+        return state == 1 ? "\u{2260}" : state == 2 ? "\u{25C0}" : state == 3 ? "\u{25B6}" : state == 4 ? "\u{2195}" : "";
+    }
+    pure public function word(state: int) -> string {
+        return state == 1 ? "different" : state == 2 ? "only left" : state == 3 ? "only right" : state == 4 ? "moved" : "the same";
+    }
+    pure public function ink(state: int) -> color {
+        return state == 1 || state == 4 ? (Theme.dark ? #f0b45a : #96560a) : state == 2 ? (Theme.dark ? #6fc3ff : #0b63b0)
+            : state == 3 ? (Theme.dark ? #d0a2ff : #7a3bb8) : Theme.muted;
+    }
+    pure public function wash(state: int) -> color { return self.ink(state).with-alpha(Theme.dark ? 0.16 : 0.12); }
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+component Cell inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    height: 100%;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Mono inherits Text {
+    color: Theme.text;
+    font-family: "Consolas";
+    font-size: Theme.small;
+    height: 20px;
+    vertical-alignment: center;
+}
+
+// A long list of rows of one height. The rows are its children; they place themselves by `top`.
+component RowList inherits Rectangle {
+    in property <int> count;
+    in property <int> current: -1;
+    in property <length> row-h: 24px;
+    in property <string> name;
+    out property <int> top: clamp(round(-self.scroll-y / self.row-h), 0, self.max-top);
+    out property <int> shown-rows: max(1, ceil(self.height / self.row-h));
+    out property <int> under: touch.has-hover ? self.top + floor(touch.mouse-y / self.row-h) : -1;
+    callback picked(int, length);
+    callback key(KeyEvent) -> EventResult;
+    property <length> scroll-y;
+    property <length> wheel;
+    property <int> full-rows: max(1, floor(self.height / self.row-h));
+    property <int> max-top: max(0, root.count - self.full-rows);
+    public function focus-rows() { keys.focus(); }
+    public function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.row-h; }
+    // Shows a row, with some room around it when it was out of sight.
+    public function reveal(at: int) {
+        if at < 0 { return; }
+        if at < self.top || at >= self.top + self.full-rows { self.scroll-to(at - floor(self.full-rows / 3)); }
+    }
+    function move-to(at: int) {
+        if root.count == 0 { return; }
+        if clamp(at, 0, root.count - 1) < root.top {
+            root.scroll-to(clamp(at, 0, root.count - 1));
+        } else if clamp(at, 0, root.count - 1) >= root.top + root.full-rows {
+            root.scroll-to(clamp(at, 0, root.count - 1) - root.full-rows + 1);
+        }
+        root.picked(clamp(at, 0, root.count - 1), -1px);
+    }
+    clip: true;
+    accessible-role: list;
+    accessible-label: root.name;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if root.key(e) == EventResult.accept { return accept; }
+            if e.text == Key.UpArrow { root.move-to(max(0, root.current - 1)); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(max(0, root.current - root.full-rows)); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.current + root.full-rows); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.count - 1); return accept; }
+            return reject;
+        }
+    }
+    @children
+    touch := TouchArea {
+        width: parent.width - 12px;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                keys.focus();
+                if root.under >= 0 && root.under < root.count { root.picked(root.under, self.mouse-x); }
+            }
+        }
+        scroll-event(e) => {
+            // Three rows a notch; a touchpad's small steps add up.
+            root.wheel += e.delta-y;
+            if abs(root.wheel / 1px) >= 20 {
+                root.scroll-to(root.top - round(root.wheel / 20px));
+                root.wheel = 0;
+            }
+            return accept;
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> root.scroll-y;
+        content-height: root.count * root.row-h;
+        visible-height: root.full-rows * root.row-h;
+    }
+}
+
+// One of the two files: a box to find it, and what it is.
+component SideBox inherits Rectangle {
+    in property <FcSide> side;
+    in property <string> name;
+    in-out property <string> text <=> box.text;
+    callback edited(string);
+    callback accepted;
+    callback show-file;
+    public function focus-box() { box.focus-all(); }
+    VerticalLayout {
+        spacing: 6px;
+        box := SearchBox {
+            placeholder: "Name, number or chat link";
+            name: root.name;
+            edited(t) => { root.edited(t); }
+            key(e) => {
+                if e.text == Key.Return { root.accepted(); return accept; }
+                return reject;
+            }
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text {
+                    height: 19px;
+                    text: root.side.any ? root.side.title : root.name + ": no file yet";
+                    color: root.side.any ? Theme.text : Theme.muted;
+                    font-size: 14px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    height: 17px;
+                    text: root.side.about;
+                    color: root.side.failed ? Theme.warning : Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+            }
+            if root.side.any : VerticalLayout {
+                alignment: center;
+                ToolButton { text: "Show"; tip: "Show this file in the main window"; clicked => { root.show-file(); } }
+            }
+        }
+    }
+}
+
+component Hits inherits Rectangle {
+    in property <[FcHit]> hits;
+    in property <string> note;
+    callback picked(int);
+    visible: root.hits.length > 0 || root.note != "";
+    height: root.hits.length > 0 ? root.hits.length * 40px + 8px : 36px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.edge(20%);
+    background: Theme.raised;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000066;
+    TouchArea { }
+    if root.hits.length == 0 : Text { x: 12px; width: parent.width - 24px; text: root.note; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+    for h[i] in root.hits : Rectangle {
+        x: 4px;
+        y: 4px + i * 40px;
+        width: parent.width - 8px;
+        height: 40px;
+        border-radius: 4px;
+        background: hit-touch.has-hover || i == 0 ? Theme.hover : transparent;
+        accessible-role: button;
+        accessible-label: h.title + ", " + h.note;
+        accessible-action-default => { root.picked(i); }
+        hit-touch := TouchArea { clicked => { root.picked(i); } }
+        Text { x: 8px; y: 3px; width: parent.width - 16px; height: 18px; text: h.title; color: Theme.text; font-size: Theme.body; overflow: elide; }
+        Text { x: 8px; y: 21px; width: parent.width - 16px; height: 16px; text: h.note; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+    }
+}
+
+export component CompareWindow inherits Window {
+    title: "Compare two files";
+    preferred-width: 1320px;
+    preferred-height: 820px;
+    min-width: 1000px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <FcSide> left;
+    in property <FcSide> right;
+    in-out property <string> left-text;
+    in-out property <string> right-text;
+    in property <[FcHit]> left-hits;
+    in property <[FcHit]> right-hits;
+    in property <string> left-note;
+    in property <string> right-note;
+
+    in property <bool> ready;            // there is a result
+    in property <string> words;
+    in property <int> verdict;           // 0 not known yet, 1 the same, 2 not the same
+    in property <int> tab;               // 0 models or pictures, 1 fields, 2 bytes
+    in property <string> look-name;      // of tab 0; "" when there is none
+    in property <bool> has-fields;
+    in property <bool> pictures;         // tab 0 shows pictures, not models
+    in property <[FcFact]> facts;
+    in property <[FcThing]> things;
+
+    in property <int> mode;              // of the models: 0 full, 1 plain, 2 wireframe, 3 the game's shaders
+    in property <bool> shader-ok;
+    in property <string> playing;        // the clip both play
+    in property <int> channel;           // of the pictures: 0 color, 1 alpha
+    in property <string> pictures-note;
+
+    in property <[FcField]> fields;
+    in property <int> field-count;
+    in property <string> fields-note;
+    in property <bool> changes-only;
+    in property <[FcBytes]> bytes;
+    in property <int> byte-count;
+    in property <string> bytes-note;
+    in property <int> current: -1;
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    in property <bool> stopped;
+
+    // The rows on show, and where the models go (window coordinates).
+    out property <int> first: root.tab == 1 ? field-list.top : byte-list.top;
+    out property <int> shown: (root.tab == 1 ? field-list.shown-rows : byte-list.shown-rows) + 1;
+    out property <bool> models-on: root.ready && root.tab == 0 && !root.pictures && !root.hits-open;
+    out property <length> view-x: work.absolute-position.x;
+    out property <length> view-y: work.absolute-position.y + 26px;
+    out property <length> view-w: (work.width - 4px) / 2;
+    out property <length> view-h: work.height - 26px;
+    property <bool> hits-open: left-list.visible || right-list.visible;
+
+    callback searched(int, string);
+    callback accepted(int);
+    callback hit-picked(int, int);
+    callback hits-closed();
+    callback show-file(int);
+    callback swap();
+    callback tab-picked(int);
+    callback mode-picked(int);
+    callback reset-view();
+    callback stop-clip();
+    callback thing-clicked(int);
+    callback channel-picked(int);
+    callback changes-only-toggled();
+    callback go(bool);
+    callback rows-moved();
+    callback row-picked(int, bool);      // and the click was on its arrow
+    callback row-opened(int, bool);      // by the keyboard: open or close
+    callback stop();
+    callback again();
+    callback close-window();
+    changed first => { root.rows-moved(); }
+    changed shown => { root.rows-moved(); }
+
+    public function reveal(at: int) {
+        if root.tab == 1 { field-list.reveal(at); } else { byte-list.reveal(at); }
+    }
+    public function to-top() { field-list.scroll-to(0); byte-list.scroll-to(0); }
+    public function focus-side(side: int) { if side == 0 { left-side.focus-box(); } else { right-side.focus-box(); } }
+    public function focus-list() { if root.tab == 1 { field-list.focus-rows(); } else if root.tab == 2 { byte-list.focus-rows(); } }
+
+    property <length> panel-w: clamp(root.width * 0.27, 300px, 420px);
+    property <length> side-w: (root.width - 24px - 56px) / 2;
+    property <length> work-w: root.width - root.panel-w - 1px;
+    property <length> field-name-w: (root.work-w - 12px) * 0.4;
+    property <length> field-value-w: (root.work-w - 12px) * 0.22;
+
+    // F3 and Shift+F3 go to the next and the last difference from anywhere in the window.
+    window-keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.F3 { root.go(!e.modifiers.shift); return accept; }
+            if e.text == Key.Escape && root.hits-open { root.hits-closed(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            x: 0;
+            // The two files.
+            Rectangle {
+                height: 98px;
+                background: Theme.panel;
+                left-side := SideBox {
+                    x: 12px;
+                    y: 12px;
+                    width: root.side-w;
+                    height: 74px;
+                    name: "Left";
+                    side: root.left;
+                    text <=> root.left-text;
+                    edited(t) => { root.searched(0, t); }
+                    accepted => { root.accepted(0); }
+                    show-file => { root.show-file(0); }
+                }
+                IconButton {
+                    x: (parent.width - self.width) / 2;
+                    y: 14px;
+                    glyph: "\u{E8AB}";
+                    tip: "Swap the two files";
+                    clicked => { root.swap(); }
+                }
+                right-side := SideBox {
+                    x: parent.width - self.width - 12px;
+                    y: 12px;
+                    width: root.side-w;
+                    height: 74px;
+                    name: "Right";
+                    side: root.right;
+                    text <=> root.right-text;
+                    edited(t) => { root.searched(1, t); }
+                    accepted => { root.accepted(1); }
+                    show-file => { root.show-file(1); }
+                }
+            }
+            Line { height: 1px; }
+            // The result.
+            Rectangle {
+                height: 46px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    if root.verdict != 0 : VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.verdict == 1 ? Theme.text.with-alpha(0.12) : Look.wash(1);
+                            Text { text: root.verdict == 1 ? "=" : Look.sign(1); color: root.verdict == 1 ? Theme.text : Look.ink(1); font-size: 15px; font-weight: 700; }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.words;
+                        color: root.ready ? Theme.text : Theme.muted;
+                        font-size: 16px;
+                        font-weight: root.ready ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                        accessible-label: root.words;
+                    }
+                }
+            }
+            Line { height: 1px; }
+            // The tabs and what the open one offers.
+            Rectangle {
+                height: 40px;
+                background: Theme.panel;
+                clip: true;
+                if root.ready : HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+                    alignment: start;
+                    if root.look-name != "" : ToolButton { text: root.look-name; checked: root.tab == 0; clicked => { root.tab-picked(0); } }
+                    if root.has-fields : ToolButton { text: "Fields"; tip: "Compare field by field"; checked: root.tab == 1; clicked => { root.tab-picked(1); } }
+                    ToolButton { text: "Bytes"; tip: "Compare byte by byte"; checked: root.tab == 2; clicked => { root.tab-picked(2); } }
+                    ToolSep { }
+                    if root.tab == 0 && !root.pictures : HorizontalLayout {
+                        spacing: 4px;
+                        ToolButton { text: "Full"; checked: root.mode == 0; tip: "Full shading"; clicked => { root.mode-picked(0); } }
+                        ToolButton { text: "Plain"; checked: root.mode == 1; tip: "Without textures"; clicked => { root.mode-picked(1); } }
+                        ToolButton { text: "Wire"; checked: root.mode == 2; tip: "Wireframe"; clicked => { root.mode-picked(2); } }
+                        ToolButton { text: "Shader"; checked: root.mode == 3; enabled: root.shader-ok; tip: "With the game's own shaders"; clicked => { root.mode-picked(3); } }
+                        ToolSep { }
+                        ToolButton { text: "Reset view"; tip: "Both models as they were at first"; clicked => { root.reset-view(); } }
+                        if root.playing != "" : ToolButton { text: "Stop " + root.playing; tip: "Stop the clip"; clicked => { root.stop-clip(); } }
+                    }
+                    if root.tab == 0 && root.pictures : HorizontalLayout {
+                        spacing: 4px;
+                        for label[k] in ["Side by side", "Wipe", "Flip", "Difference"] : ToolButton {
+                            text: label;
+                            checked: CompareUi.view == k;
+                            clicked => { CompareUi.view = k; CompareUi.focus-ask += 1; }
+                        }
+                        if CompareUi.view == 3 : ToolButton {
+                            text: "Brighter";
+                            checked: CompareUi.boost == 4;
+                            tip: "Four times as bright, to see small differences";
+                            clicked => { CompareUi.boost = CompareUi.boost == 4 ? 1 : 4; }
+                        }
+                        if CompareUi.view == 2 : ToolButton {
+                            text: CompareUi.held ? "Show the right one" : "Show the left one";
+                            tip: "Or hold Space";
+                            clicked => { CompareUi.held = !CompareUi.held; }
+                        }
+                        ToolSep { }
+                        ToolButton { text: "Color"; checked: root.channel == 0; clicked => { root.channel-picked(0); } }
+                        ToolButton { text: "Alpha"; checked: root.channel == 1; tip: "How see-through it is: white is solid"; clicked => { root.channel-picked(1); } }
+                        ToolSep { }
+                        ToolButton { text: "Whole picture"; tip: "Show all of it"; enabled: CompareUi.zoom != 1; clicked => { CompareUi.whole(); } }
+                    }
+                    if root.tab != 0 : HorizontalLayout {
+                        spacing: 4px;
+                        ToolButton { text: "Previous"; tip: "The difference before (Shift+F3)"; clicked => { root.go(false); } }
+                        ToolButton { text: "Next"; tip: "The next difference (F3)"; clicked => { root.go(true); } }
+                        if root.tab == 1 : ToolButton { text: "Changes only"; checked: root.changes-only; tip: "Hide what is the same"; clicked => { root.changes-only-toggled(); } }
+                    }
+                }
+            }
+            Line { height: 1px; }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                work := Rectangle {
+                    width: root.work-w;
+                    clip: true;
+
+                    if !root.ready : Text {
+                        width: parent.width - 80px;
+                        text: root.left.any && root.right.any ? "" : "You can also right-click a file in the main window's list and pick \"Compare with\u{2026}\".";
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    // The models' names; the native views lie under them.
+                    if root.ready && root.tab == 0 && !root.pictures : Rectangle {
+                        y: 0;
+                        height: 26px;
+                        Cell { x: 12px; width: root.view-w - 24px; text: root.left.title; font-weight: 600; }
+                        Cell { x: root.view-w + 16px; width: root.view-w - 24px; text: root.right.title; font-weight: 600; }
+                        Line { x: root.view-w; y: 0; width: 4px; height: work.height; }
+                    }
+
+                    if root.ready && root.tab == 0 && root.pictures : VerticalLayout {
+                        ComparePictures { vertical-stretch: 1; }
+                        if root.pictures-note != "" : Rectangle {
+                            height: 28px;
+                            background: Theme.panel;
+                            Cell { x: 12px; width: parent.width - 24px; text: root.pictures-note; color: Theme.muted; }
+                        }
+                    }
+
+                    // The fields.
+                    Rectangle {
+                        visible: root.ready && root.tab == 1;
+                        Rectangle {
+                            y: 0;
+                            height: 26px;
+                            Cell { x: 30px; width: 200px; text: "Field"; color: Theme.muted; }
+                            Cell { x: root.field-name-w; width: root.field-value-w - 8px; text: "Left"; color: Theme.muted; }
+                            Cell { x: root.field-name-w + root.field-value-w; width: root.field-value-w - 8px; text: "Right"; color: Theme.muted; }
+                            Line { y: 25px; height: 1px; }
+                        }
+                        field-list := RowList {
+                            y: 26px;
+                            height: parent.height - 26px;
+                            count: root.field-count;
+                            current: root.current;
+                            name: "Fields";
+                            picked(at, x) => { root.row-picked(at, x >= 0px); }
+                            key(e) => {
+                                if e.text == Key.RightArrow { root.row-opened(root.current, true); return accept; }
+                                if e.text == Key.LeftArrow { root.row-opened(root.current, false); return accept; }
+                                return reject;
+                            }
+                            for r in root.fields : Rectangle {
+                                y: (r.at - field-list.top) * field-list.row-h;
+                                height: field-list.row-h;
+                                x: 0;
+                                width: parent.width;
+                                property <length> indent: 30px + min(r.depth, 14) * 14px;
+                                background: r.at == root.current ? Theme.selected : r.at == field-list.under ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: r.name + ", " + Look.word(r.state) + ", " + r.left + ", " + r.right;
+                                accessible-item-selected: r.at == root.current;
+                                accessible-item-index: r.at;
+                                accessible-action-default => { root.row-picked(r.at, true); }
+                                Rectangle { x: 0; width: 2px; background: r.at == root.current ? Theme.accent : transparent; }
+                                Cell { x: 8px; width: 18px; text: Look.sign(r.state); color: Look.ink(r.state); font-weight: 700; horizontal-alignment: center; }
+                                if r.opens : Cell {
+                                    x: parent.indent;
+                                    width: 14px;
+                                    text: r.open ? Glyph.chevron-down : Glyph.chevron-right;
+                                    font-family: Theme.icons;
+                                    font-size: 9px;
+                                    color: Theme.muted;
+                                }
+                                Cell {
+                                    x: parent.indent + 16px;
+                                    width: (r.kind == 0 ? root.field-name-w : parent.width) - self.x - 8px;
+                                    text: r.name;
+                                    color: r.kind == 2 ? Theme.accent : r.kind == 1 || r.state == 0 ? Theme.muted : Theme.text;
+                                }
+                                if r.left != "" && r.state != 0 && r.state != 4 : Rectangle {
+                                    x: root.field-name-w - 6px;
+                                    y: 2px;
+                                    width: root.field-value-w - 2px;
+                                    height: parent.height - 4px;
+                                    border-radius: 4px;
+                                    background: Look.wash(r.state);
+                                }
+                                if r.right != "" && r.state != 0 && r.state != 4 : Rectangle {
+                                    x: root.field-name-w + root.field-value-w - 6px;
+                                    y: 2px;
+                                    width: root.field-value-w - 2px;
+                                    height: parent.height - 4px;
+                                    border-radius: 4px;
+                                    background: Look.wash(r.state);
+                                }
+                                Cell { x: root.field-name-w; width: root.field-value-w - 12px; text: r.left; color: r.state == 0 ? Theme.muted : Theme.text; }
+                                Cell { x: root.field-name-w + root.field-value-w; width: root.field-value-w - 12px; text: r.right; color: r.state == 0 ? Theme.muted : Theme.text; }
+                                Cell { x: root.field-name-w + root.field-value-w * 2; width: parent.width - self.x - 16px; text: r.note; color: Look.ink(r.state); }
+                            }
+                        }
+                        if root.fields-note != "" : Text { width: parent.width - 80px; text: root.fields-note; color: Theme.muted; horizontal-alignment: center; wrap: word-wrap; }
+                    }
+
+                    // The bytes.
+                    Rectangle {
+                        visible: root.ready && root.tab == 2;
+                        clip: true;
+                        // The letters get a little smaller when both sides would not fit.
+                        full := Text { visible: false; text: "00000000000000000000"; font-family: "Consolas"; font-size: Theme.small; }
+                        measure := Text { visible: false; text: "00000000000000000000"; font-family: "Consolas"; font-size: parent.letters; }
+                        property <length> letters: max(9px, Theme.small * min(1, (self.width - 64px) / (full.preferred-width * 7.4)));
+                        property <length> letter: measure.preferred-width / 20;
+                        property <length> hex-w: self.letter * 48;
+                        property <length> left-x: 30px;
+                        property <length> side-w: self.letter * (10 + 48 + 16);
+                        property <length> right-x: self.left-x + self.side-w + 16px;
+                        Rectangle {
+                            y: 0;
+                            height: 26px;
+                            Cell { x: byte-list.left-x; width: byte-list.side-w; text: root.left.title; color: Theme.muted; }
+                            Cell { x: byte-list.right-x; width: byte-list.side-w; text: root.right.title; color: Theme.muted; }
+                            Line { y: 25px; height: 1px; }
+                        }
+                        byte-list := RowList {
+                            y: 26px;
+                            height: parent.height - 26px;
+                            count: root.byte-count;
+                            current: root.current;
+                            row-h: 20px;
+                            name: "Bytes";
+                            picked(at, x) => { root.row-picked(at, false); }
+                            property <length> letter: parent.letter;
+                            property <length> letters: parent.letters;
+                            property <length> left-x: parent.left-x;
+                            property <length> right-x: parent.right-x;
+                            property <length> side-w: parent.side-w;
+                            for r in root.bytes : Rectangle {
+                                y: (r.at - byte-list.top) * byte-list.row-h;
+                                height: byte-list.row-h;
+                                x: 0;
+                                width: parent.width;
+                                background: r.at == root.current ? Theme.selected : transparent;
+                                accessible-role: list-item;
+                                accessible-label: r.left-at + ", " + Look.word(r.state) + ", " + r.left + ", " + r.right;
+                                accessible-item-index: r.at;
+                                Rectangle { x: 0; width: 2px; background: r.at == root.current ? Theme.accent : transparent; }
+                                Cell { x: 6px; width: 18px; text: Look.sign(r.state); color: Look.ink(r.state); font-weight: 700; horizontal-alignment: center; }
+                                for m in r.marks : Rectangle {
+                                    if r.left != "" : Rectangle {
+                                        x: byte-list.left-x + byte-list.letter * (10 + m.at * 3) - 2px;
+                                        y: 1px;
+                                        width: byte-list.letter * (m.count * 3 - 1) + 4px;
+                                        height: 18px;
+                                        border-radius: 3px;
+                                        background: Look.wash(r.state);
+                                    }
+                                    if r.left != "" : Rectangle {
+                                        x: byte-list.left-x + byte-list.letter * (58 + m.at);
+                                        y: 1px;
+                                        width: byte-list.letter * m.count;
+                                        height: 18px;
+                                        background: Look.wash(r.state);
+                                    }
+                                    if r.right != "" : Rectangle {
+                                        x: byte-list.right-x + byte-list.letter * (10 + m.at * 3) - 2px;
+                                        y: 1px;
+                                        width: byte-list.letter * (m.count * 3 - 1) + 4px;
+                                        height: 18px;
+                                        border-radius: 3px;
+                                        background: Look.wash(r.state);
+                                    }
+                                    if r.right != "" : Rectangle {
+                                        x: byte-list.right-x + byte-list.letter * (58 + m.at);
+                                        y: 1px;
+                                        width: byte-list.letter * m.count;
+                                        height: 18px;
+                                        background: Look.wash(r.state);
+                                    }
+                                }
+                                Mono { font-size: byte-list.letters; x: byte-list.left-x; text: r.left-at; color: Theme.muted; }
+                                Mono { font-size: byte-list.letters; x: byte-list.left-x + byte-list.letter * 10; text: r.left; }
+                                Mono { font-size: byte-list.letters; x: byte-list.left-x + byte-list.letter * 58; text: r.left-text; color: Theme.muted; }
+                                Mono { font-size: byte-list.letters; x: byte-list.right-x; text: r.right-at; color: Theme.muted; }
+                                Mono { font-size: byte-list.letters; x: byte-list.right-x + byte-list.letter * 10; text: r.right; }
+                                Mono { font-size: byte-list.letters; x: byte-list.right-x + byte-list.letter * 58; text: r.right-text; color: Theme.muted; }
+                            }
+                        }
+                        if root.bytes-note != "" : Text { width: parent.width - 80px; text: root.bytes-note; color: Theme.muted; horizontal-alignment: center; }
+                    }
+                }
+                Line { width: 1px; }
+                // The facts.
+                Rectangle {
+                    width: root.panel-w;
+                    background: Theme.panel;
+                    if root.ready : PScroll {
+                        content-height: facts-box.preferred-height;
+                        facts-box := VerticalLayout {
+                            width: root.panel-w;
+                            alignment: start;
+                            padding-top: 6px;
+                            padding-bottom: 12px;
+                            for f in root.facts : Rectangle {
+                                height: 26px;
+                                property <length> name-w: 100px;
+                                property <length> value-w: (root.panel-w - 14px - self.name-w - 22px - 14px) / 2;
+                                background: f.differs ? Look.wash(1) : transparent;
+                                accessible-role: text;
+                                accessible-label: f.name + ": " + f.left + ", " + f.right + ", " + Look.word(f.differs ? 1 : 0);
+                                Cell { x: 14px; width: parent.name-w; text: f.name; color: Theme.muted; }
+                                Cell { x: 14px + parent.name-w; width: parent.value-w - 4px; text: f.left; }
+                                Cell { x: 14px + parent.name-w + parent.value-w; width: 18px; text: f.differs ? Look.sign(1) : "="; color: Look.ink(f.differs ? 1 : 0); font-weight: f.differs ? 700 : 400; }
+                                Cell { x: 14px + parent.name-w + parent.value-w + 22px; width: parent.value-w; text: f.right; }
+                            }
+                            for t in root.things : Rectangle {
+                                height: t.heading ? 34px : 22px;
+                                background: t.active ? Theme.selected : thing-touch.has-hover && t.click >= 0 ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: t.heading ? t.name : t.name + ", " + Look.word(t.state);
+                                accessible-action-default => { root.thing-clicked(t.click); }
+                                Cell { x: 12px; width: 18px; visible: !t.heading; text: t.state == 0 ? "=" : Look.sign(t.state); color: Look.ink(t.state); font-weight: t.state == 0 ? 400 : 700; }
+                                Cell {
+                                    x: t.heading ? 14px : 34px;
+                                    y: t.heading ? 8px : 0px;
+                                    height: t.heading ? 26px : 22px;
+                                    width: parent.width - self.x - 14px;
+                                    text: t.name;
+                                    color: t.heading || t.state != 0 ? Theme.text : Theme.muted;
+                                    font-weight: t.heading ? 600 : 400;
+                                }
+                                thing-touch := TouchArea {
+                                    enabled: t.click >= 0;
+                                    mouse-cursor: t.click >= 0 ? MouseCursor.pointer : MouseCursor.default;
+                                    clicked => { root.thing-clicked(t.click); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 34px;
+                background: Theme.panel;
+                Line { y: 0; height: 1px; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 12px;
+                    Text { text: root.status; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                    VerticalLayout {
+                        alignment: center;
+                        ProgressBar { visible: root.busy; progress: root.progress; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.ready : HorizontalLayout {
+                        spacing: 12px;
+                    for key in [
+                        { sign: 1, text: "Different" },
+                        { sign: 2, text: "Only left" },
+                        { sign: 3, text: "Only right" },
+                    ] : HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 4px;
+                        Text { text: Look.sign(key.sign); color: Look.ink(key.sign); font-size: Theme.small; font-weight: 700; vertical-alignment: center; }
+                        Text { text: key.text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        if root.busy : ToolButton { text: "Stop"; clicked => { root.stop(); } }
+                        if !root.busy && root.stopped : ToolButton { text: "Go on"; clicked => { root.again(); } }
+                    }
+                }
+            }
+        }
+
+        // What was found, over everything else.
+        if root.hits-open : TouchArea { clicked => { root.hits-closed(); } }
+        left-list := Hits {
+            x: 12px;
+            y: 48px;
+            width: root.side-w;
+            hits: root.left-hits;
+            note: root.left-note;
+            picked(i) => { root.hit-picked(0, i); }
+        }
+        right-list := Hits {
+            x: root.width - self.width - 12px;
+            y: 48px;
+            width: root.side-w;
+            hits: root.right-hits;
+            note: root.right-note;
+            picked(i) => { root.hit-picked(1, i); }
+        }
+    }
+}

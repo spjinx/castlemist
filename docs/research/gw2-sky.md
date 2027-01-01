@@ -261,11 +261,11 @@ The draw (`0x140c6de80`) receives two factors, both clamped to [0, 1]:
   clouds and cards read through EnvContext vtable slot `0xc0`
   (`0x140c431f0: movss xmm0,[rcx+0x1050]`; vtable `0x141d5e590`). **One `t`
   drives every sky layer.**
-  drives every sky layer.**
 - `k` (6th argument, `[rbp+0x68]`): the caller passes
   `EnvContext+0x105c` (`0x140c4543c`, `0x140c45481`), which the frame function
-  gets back as an out-parameter of `0x140c58540` (`0x140c44e55`). What it means
-  is **UNPROVEN**.
+  gets back as an out-parameter of `0x140c58540` (`0x140c44e55`). It is bit 0
+  of the sky's `flags`, blended between zones: **PROVEN**, amendment
+  "picture sets and cube skies".
 
 In steady state (no transition), `0x140c6e7a0` picks the mode
 (`0x140c6e9d9..0x140c6ea47`, calls into `0x140c6d4d0`):
@@ -274,16 +274,17 @@ In steady state (no transition), `0x140c6e7a0` picks the mode
 |---|---|---|---|---|
 | 1 | ≠1 | **0** | `day*` | **day**, PROVEN |
 | ≠1 | ≠1 | **1** | `night*` | **night**, PROVEN |
-| 1 | 1 | 2 | `day*` | day variant of the unknown `k` state, UNPROVEN |
-| ≠1 | 1 | 3 | `night*` | night variant of the unknown `k` state, UNPROVEN |
+| 1 | 1 | **2** | `day*` | **day** where the sky's flag is set, PROVEN |
+| ≠1 | 1 | **3** | `night*` | **night** where the flag is set, PROVEN |
 
 While t or k is changing, the renderer cross-fades between two modes with
 program B (pairs (0,2), (1,3), (2,3), (0,1), set up at `0x140c6eb35`,
 `0x140c6ed1b`, `0x140c6ed26`). The blend weight goes into `skypara.w` (PS 1619:
 `tex = lerp(tex1, tex0, skypara.w)`). A static bake uses no cross-fade.
 
-Data: 187611 stores mode 3 == mode 0. 3264516 fills modes 0–1 only. Both fit
-the table. Neither says what `k` is.
+Data: 187611 stores mode 3 == mode 0 and has the flag, so its night is the
+picture that would be the day of a map without it. 3264516 fills modes 0–1
+only and has no flag.
 
 **Attribute sets per mode:**
 
@@ -310,9 +311,9 @@ the table. Neither says what `k` is.
   third time of day. These 3 sets are not the 3 lighting presets of
   `gw2-map-lighting.md`.
 
-**Output names:** `mode0` → `day`, `mode1` → `night`; `mode2` and `mode3` keep
-their index names. They differ from 0/1 only by `k`, which none of the other
-layers read.
+**Output names:** `day` and `night` are the two sets the map shows (0 and 1, or
+2 and 3 with the flag); the others keep their index names, `mode0` to `mode3`.
+`sky.json` has the number as `set`. No other layer reads `k`.
 
 ---
 
@@ -441,9 +442,9 @@ Evidence: PS 1617/1611 and PS 1619 disassembly; the draw `0x140c6de80`
 
 ## 6. Cube sky faces (skyModeCubeTex E / W / N / S / B / T)
 
-The renderer for `skyModeCubeTex` was not found (`BuildFace` only knows faces
-0..4). The mapping below comes from the textures themselves, whose names are
-compass directions. It is tied to §1's compass frame (N = +Y, E = +X), which
+The renderer was found later and proves the table below, the bottom face
+included: amendment "picture sets and cube skies". This section is the
+earlier, measured way to it: the textures' names are compass directions. It is tied to §1's compass frame (N = +Y, E = +X), which
 §1 derives from the hemicube.
 
 **Ring:** the side faces as stored, upright. Right column of A vs left column
@@ -514,11 +515,11 @@ every layer.
 | Input | Where it lives | Who reads it | Status |
 |---|---|---|---|
 | `t` (day weight) | `EnvContext+0x1050`, getter slot `0xc0` `0x140c431f0` | hemicube (callee `[rbp+0x60]`), stars `0x140c6fd09`, clouds `0x140ca41e7`, cards `0x140caa3de` | **PROVEN** shared; 1 = day, 0 = night |
-| `k` | `EnvContext+0x105c` | hemicube only (callee `[rbp+0x68]`) | value **UNPROVEN** (out-param of `0x140c58540`) |
+| `k` | `EnvContext+0x105c` | hemicube only (callee `[rbp+0x68]`) | bit 0 of the sky's `flags`, blended between zones (**PROVEN**) |
 | `F` (sky distance) | `EnvContext+0x1058`, getter slot `0x80` `0x140c42a00`, setter slot `0x110` `0x140c43a10` | cloud plane size `0x140ca40e5`, card quad distance `0x140ca7320` | **= `F0`** unless the setter runs (§7.1) |
 | `F0` | constructor argument `xmm2` | `+0x1058 = F0` (`0x140c40f54`), hemicube size `R = 0.4·F0` (`0x140c413af`), star radius `0.5·F0` (`0x140c413b2..0x140c413d7`) | **PROVEN**: `3072·max(3, round(swapDistance/3072))` from the map's `trn` chunk (§7.1) |
-| sun direction | `EnvContext+0x4f0..0x4f8`, copied to the frame at `0x140c451ff`/`0x140c45232` | every layer normalizes it into `sunDir.xyz` | source **UNPROVEN** |
-| sun colour | `EnvContext+0x4e4..0x4ec` (+ w = 1), copied at `0x140c45237..0x140c4526a` | `sunClr.rgb` of hemicube, cards, clouds | source **UNPROVEN** |
+| sun direction | `EnvContext+0x4f0..0x4f8`, copied to the frame at `0x140c451ff`/`0x140c45232` | every layer normalizes it into `sunDir.xyz` | the first light of the blended light preset: **PROVEN 2026-12-29** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §4) |
+| sun colour | `EnvContext+0x4e4..0x4ec` (+ w = 1), copied at `0x140c45237..0x140c4526a` | `sunClr.rgb` of hemicube, cards, clouds | the same light, colour x intensity |
 | camera position | frame argument `[rbp+0x240]` | world translation of stars, cards and clouds; cloud plane centre | runtime |
 | `level` | frame argument `[rbp+0x248]` | clouds (`attributes[2]` switch), cards (flags 4 / 0x80) | meaning **UNPROVEN** |
 | sky params | per-frame copy of `PackMapEnvDataSkyV76` at `[rbp+0x70]` (flags, day ×6, night ×6, verticalOffset) | hemicube, stars, cards, clouds | **PROVEN** layout (§5) |
@@ -599,7 +600,7 @@ stars (`0x140c454bf`). bgfx sorts draws before submitting them, so this is not
 proven to be the GPU order. The program creation calls pass different state
 words and sort-like arguments (`0x140aab1f0` 5th/6th arguments: hemicube
 `0x4086400`/3, stars `0x86000`/3, cards `0xc086000`/3, clouds `0x86000`/10),
-and decoding them was not done. **Layer order: UNPROVEN.** The order that
+and decoding them was not done. **Layer order: LIKELY** ([gw2-proofs-maps.md](gw2-proofs-maps.md) §4). The order that
 fits the blend states is hemicube (opaque) → stars (additive) → cards → clouds
 (both alpha-blended), but that is an assumption.
 
@@ -1035,11 +1036,7 @@ from code (`F` included, §7.1), but `cam.z`, `fog` (engine fog uniforms),
 
 Static work still possible:
 
-1. `k` (modes 2/3): `0x140c58540` is a weighted accumulator. It adds
-   `(1 − weight)·x` of each environment's values (`x` from the recursive
-   `0x140c60c00`, out-param `[rbp+0x38]`), then divides by the total weight.
-   So `k` is a zone-blended per-environment scalar, but which env field `x`
-   is was not traced. Next: the leaf case of `0x140c60c00`.
+1. ~~`k` (modes 2/3)~~: closed, the last amendment.
 2. `F`: whether anything calls EnvContext slot `0x110` (`0x140c43a10`). 10
    float-passing `call [reg+0x110]` sites need their receivers identified (§7.1).
 3. Layer order: decode the 5th/6th arguments of `0x140aab1f0` (state word and
@@ -1049,8 +1046,7 @@ Static work still possible:
    get each vertex's colour; the phase then needs only `Time`.
 5. Material cards: run the AMAT's PS on the CPU (castlemist has the AMAT
    reader and token decoder); find which effect `0x140aab550` picks.
-6. Sun direction/colour writers: find the block copy into
-   `EnvContext+0x4e4..0x4f8`.
+6. ~~Sun direction/colour writers~~: closed, the amendment of 2026-12-29.
 
 Runtime captures that would settle the rest (one map, day and night):
 
@@ -1228,7 +1224,9 @@ whose shapes cover most of `parm.rect` (dataGlobal covers what no zone shape
 covers), and dataGlobal's haze when that zone has none of its own. On
 2499169 that is dataLocalArray[2] (27 % of the map against dataGlobal's
 25 %); all its blocks share the same far colour, so the choice does not
-change the sky there. **UNPROVEN** as what a given camera sees.
+change the sky there. **UNPROVEN** as what a given camera sees. The Map
+window no longer shows this block's haze: see the amendments on the sky and on
+haze and light by place. Exports, the sky preview and the cinematic player still do.
 
 ### A.8 The approximate sky (castlemist)
 
@@ -1259,3 +1257,126 @@ ground with the approximate sky's FogColorFar.
 
 Open (static), besides the list above: the reader of `+0x14cfd0` into the
 FogColorFar register; the SH globals; `0x140ca7740` for material cards.
+
+## Amendment 2026-12-29: day and night
+
+From gw2-day-night.md, read in the client of 2026-12-20:
+
+- Slot 2 ("alternate") of haze, lighting, effect and water is **under water**.
+- `EnvContext+0x4e4` (sun colour) is the first light's colour times its strength, `+0x4f0` the way to it. This closes
+  open item 6. `approx_inputs` uses the strength in every mode. By day it is above 1 on 192 of
+  289 maps and below 1 on 48. `LightIntensity` is below 0 on 79 maps by day, Queensdale among them: there a stronger sun
+  makes the sky a little darker.
+- Dusk and dawn are the same mix of day and night. The Map window shows it as **Dusk**.
+- The cards' lens flares and everything that moves: [gw2-sky-motion.md](gw2-sky-motion.md).
+
+## Amendment 2026-12-29: picture sets and cube skies
+
+Read in the client of 2026-12-20 (addresses of that build), counted over the env chunks of all 289 maps.
+
+**Which picture set (PROVEN).** The env import `0x140c93d20` keeps bit 0 of the sky's `flags`. `0x140c6d1b0` turns it into
+k = 1 or 0, `0x140c62fd0` blends it between zones, `0x140c7a850` picks the sets: 0 (day) and 1 (night) at k = 0,
+2 and 3 at k = 1, a cross-fade in between. Four sets are always asserted. A set without pictures shows the client's
+16-pixel black and white squares (`0x140aaf660`).
+
+- **36 maps** have the flag for the whole map; on 35 of them the other two sets hold other pictures by day, at night
+  or both. Before this castlemist showed them sets 0 and 1.
+- 618 zones on 89 maps have another flag than their map. A zone has numbers, cards and clouds of its own but no pictures:
+  it uses the map's four sets. On 16 maps that is the biggest zone (1794574, Crystal Oasis, is one).
+
+**Cube skies (PROVEN).** 14 maps, the Wizard's Tower and later ones, have no hemicube. The import `0x140c95f50` asserts that
+a map stores exactly one of `skyModeTex` and `skyModeCubeTex` and makes one of two objects:
+
+| | hemicube | cube |
+|---|---|---|
+| class | vtable `0x141d81a00`, made by `0x140c79060` | vtable `0x141d7e628`, made by `0x140c74b50` |
+| shaders | A, B, C | the same three, byte for byte |
+| numbers, sets, day and night | §3, §5 | the same |
+| faces | 5, §2 | 6, whole textures, no inset, builder `0x140c746b0` |
+
+With X = 2u − 1 and Y = 2v − 1 a cube face's point is E (1, −X, Y), W (−1, X, Y), N (X, 1, Y), S (−X, −1, Y),
+T (X, Y, −1), B (X, −Y, 1) in map axes. That is §6's table, B included. Below the horizon a cube sky shows its own lower half;
+a hemicube repeats its horizon row.
+
+The 14: 3134712, 3134778 (flag set), 3135285, 3135660, 3135805, 3193573, 3194054, 3264516, 3317434, 3414888, 3559095, 3718508,
+3776392, 3813077.
+
+**No picture at all: 184799** ("Dummy"), the stand-in file of 307 map records. Its four sets are empty, so the client would
+show its squares. Castlemist shows no sky.
+
+**What castlemist does.** `MapSky::setFor` picks the set, for the Map window, the skybox and the world export. Ours, not
+the game's:
+
+- A flagged map without a picture in set 2 or 3 keeps set 0 or 1 (one map: 2076921 at night, and there set 1 is
+  empty too, so the window shows its day).
+- The Map window follows the zones: see "the sky by place" below. The skybox, the world export and the sky preview show the
+  sky of the map's main block, as the client does outside the zones.
+
+## Amendment 2026-12-29: the sky by place
+
+Read in the client of 2026-12-20 (addresses of that build), not run; counted over the env chunks of all 289 maps.
+
+**One weight for all of it (PROVEN).** `0x140c4fde0` runs for every frame and gives each zone near the camera its weight, the
+same one that mixes haze, light and filter ([gw2-day-night.md](gw2-day-night.md), "Light and haze by place").
+
+- **Numbers.** `0x140c6d1b0` takes a block's sky numbers: its own when its `sky` pointer is set, else the map's.
+  `0x140c62fd0` adds the 13 numbers and the picture flag, each times the weight. `0x140c64350` fills up from the map when the
+  sum is below 1. So the flag becomes k = the share of the blocks that have it, from 0 to 1.
+- **Pictures.** A cross-fade, not a switch. `0x140c7a850` shows sets {0, 2} by day and {1, 3} at night with k as the weight
+  of the second. The shader mixes the two texture colors first; brightness, glow and haze come after. When both sets name the
+  same files there is nothing to fade (`0x140c79900`).
+- **A jump.** When k lands in the middle, as after a waypoint, the shown value runs there in 2 x |k - shown| seconds. After
+  that it follows the place with no delay. While day turns to night only {0, 1} or {2, 3} can mix: k first runs to the
+  nearer end and stays there until the change is over.
+- **Cards and clouds.** Each block draws its own, as strongly as its weight: `cardFade` (`0x140c6dbf0`) and `cloudFade`
+  (`0x140c6e3f0`). A zone takes its share off the map's only when it has a list of its own, and an empty list counts: it
+  shows none.
+
+| of the 3,250 zones that count | |
+|---|---|
+| with sky numbers of their own | 1,522 (1,409 differ from the map's, 213 have another picture flag) |
+| with cards of their own | 1,183, of them 525 empty lists |
+| with clouds of their own | 1,578, of them 221 empty |
+| maps that need all four picture sets | 79 of 250 with zones |
+
+**What castlemist does** (`place_sky`, `bake_sky_pictures`, the shader's `PSPlace`), for a map with zones:
+
+- The pictures of every set a place can show, and the stars, are made once while the map loads: the bare texture colors at
+  2048 x 1024, a picture used by two sets once. The shader mixes up to four of them and does brightness, stars, sun glow and
+  haze itself (§5), for the numbers at the camera. Nothing is baked or loaded at a border.
+- The textures of all these zones' cards and clouds are loaded with the map: about 2 MB more on the middle map, 36 MB on the
+  worst (3100947). The pictures take 24 MB with two sets and stars, as the three baked ones did, and 40 MB with four.
+- A map without zones goes the old way and looks the same to the last bit.
+
+Ours, not the game's:
+
+- At dusk all four sets mix by k and the hour. The client holds k at 0 or 1 then.
+- After a jump the sky is right at once.
+- The point is the camera, not the character.
+- The **Approx sky** off picture does not change with the place.
+
+### The second kind of weather
+
+`bindTarget` of a zone is the `guid` of another block, of type 3 and without a shape. The game lays it over the zone while
+something is going on there: a storm, a battle. **When is not in the files** (OPEN; a script decides).
+
+- 680 of the zones that count have one, on 178 maps. Every one is found, none names itself, and 112 of them name a second
+  block in turn.
+- They hold haze (634), light (555), filter (547), particles (633), sky numbers (424), cards (318) and clouds (446).
+- **PROVEN** for sky numbers (`0x140c6d1b0`) and haze (`0x140c6c8f0`): the second block stands in only for the parts it has,
+  and its own second block for that one's. **LIKELY** for light, filter, cards, clouds and particles: the same rule is
+  assumed, their code was not followed.
+- A second block's `nightMods` are not taken: nothing says whether they are its own or just zeros.
+
+The Map window's **Event weather** lays them all over at once (`with_second_weather`). It is off at first. One second block
+shows without it: the night mist of Shaemoor's cemetery, which pictures of the game show ([gw2-day-night.md](gw2-day-night.md)).
+
+## Amendment 2026-12-29: haze and light by place
+
+The client gives its sky the haze and the sun mixed for the camera's place (gw2-day-night.md, "Light and haze by place").
+That was first done by taking the haze and glow out of the baked picture and putting the place's in. Since "the sky by place" the
+pictures hold neither, so nothing has to be taken out, and a color cut off at white comes back where the place is darker.
+
+- Its cards and clouds are always drawn live on a map with zones.
+- Distant ground and the sky below the horizon take the place's far haze color, so they meet.
+- The **Approx sky** off picture has no haze and no glow, and does not change with the place.

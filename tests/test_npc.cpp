@@ -943,7 +943,8 @@ CM_TEST(npc_look, maps_a_variant_to_pieces_face_hair_and_physique) {
     CHECK_EQ(a->options.hair, 2);
     CHECK_EQ(a->options.face, 1);
     CHECK_EQ(a->options.beard, -1);
-    CHECK_EQ(a->options.physique, -1);  // boneScaleIndex is never applied as a physique
+    CHECK_EQ(a->options.physique, -1);  // no such preset
+    CHECK_EQ(a->options.npc_build, -1);
     bool noted = false;
     for (const std::string& n : a->notes) noted = noted || n == "physique 3: not in composite";
     CHECK(noted);
@@ -1025,6 +1026,14 @@ CM_TEST(npc_look, weapons_are_stowed) {
     bool noted = false;
     for (const std::string& t : a->notes) noted = noted || t.find("slot 192") != std::string::npos;
     CHECK(noted);
+}
+
+CM_TEST(npc_look, only_the_ten_player_bodies_are_a_players) {
+    CHECK_EQ(player_race(look_npc("humanfemale", "banditvar"), 0), std::string("HumanFemale"));
+    CHECK_EQ(player_race(look_npc("sylvarifemal", "banditvar"), 0), std::string("SylvariFemale"));
+    CHECK_EQ(player_race(look_npc("sylvarimale", "banditvar"), 0), std::string("SylvariMale"));
+    for (const char* other : {"humanfemalec", "creaturecm", "human", ""}) CHECK_EQ(player_race(look_npc(other, "banditvar"), 0), std::string());
+    CHECK_EQ(player_race(look_npc("humanfemale", "banditvar"), 1), std::string());   // no such look
 }
 
 CM_TEST(npc_look, truncated_race_token_resolves) {
@@ -1166,15 +1175,46 @@ CM_TEST(npc_look, physique_none_is_silent_and_out_of_range_is_a_note) {
         CHECK_EQ(none->options.physique, -1);
         for (const std::string& n : none->notes) CHECK(n.rfind("physique", 0) != 0);
     }
-    c.races[0].variants[0].bone_scale_index = 28;  // beyond the race's 14 physiques
+    c.races[0].variants[0].bone_scale_index = 28;  // beyond the shared list; the race's own is not asked
     auto big = npc_assembly(look_npc("humanfemale", "banditvar"), 0, c);
     CHECK(big.has_value());
     if (big) {
         CHECK_EQ(big->options.physique, -1);
+        CHECK_EQ(big->options.npc_build, -1);
         bool found = false;
         for (const std::string& n : big->notes) found = found || n == "physique 28: not in composite";
         CHECK(found);
     }
+}
+CM_TEST(npc_look, the_body_is_one_of_the_presets_all_races_share) {
+    castlemist::composite::Composite c = look_composite();
+    const auto preset = [](uint64_t bone, float size) {
+        castlemist::composite::BoneScaleSub sub;
+        sub.bone = bone, sub.values[0] = size;
+        castlemist::composite::BoneScalePreset p;
+        p.groups = {{pack_name("legs"), 1.0f, {sub}}};
+        return p;
+    };
+    c.bone_scales = {preset(1, 0.5f), preset(2, 1.5f), preset(3, 2.0f), preset(4, 0.7f)};
+    c.races[0].body_bone_scales = {preset(1, 0.5f), preset(4, 0.7f)};
+    const auto with = [&](uint32_t index) {
+        c.races[0].variants[0].bone_scale_index = index;
+        auto a = npc_assembly(look_npc("humanfemale", "banditvar"), 0, c);
+        CHECK(a.has_value());
+        return a ? a->options : castlemist::ripper::AssemblyOptions{};
+    };
+    // Only NPCs have it.
+    auto o = with(2);
+    CHECK_EQ(o.physique, -1);
+    CHECK_EQ(o.npc_build, 2);
+    CHECK(castlemist::ripper::body_build(c, c.races[0], o) == &c.bone_scales[2]);
+    // The same as the race's second body type.
+    o = with(3);
+    CHECK_EQ(o.physique, 1);
+    CHECK_EQ(o.npc_build, -1);
+    CHECK(castlemist::ripper::body_build(c, c.races[0], o) == &c.races[0].body_bone_scales[1]);
+    o = with(0xFFFFFFFFu);
+    CHECK(castlemist::ripper::body_build(c, c.races[0], o) == nullptr);
 }
 
 // NPC 16265: a human in full armor and a mask that paints the face. The export keeps the body under the armor

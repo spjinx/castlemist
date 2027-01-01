@@ -54,6 +54,9 @@ Flag one(int group, Flag x) {
 }
 
 Flag dat() { return req(f("dat", V::Dat, "<Gw2.dat>", "The archive to read.")); }
+Flag keep_far_copies() {
+    return sw("keep-far-copies", "Keep the far copies: the rough ones the game shows at a distance. Without this they are left out.");
+}
 Flag dat_opt(const char* help) { return f("dat", V::Dat, "<Gw2.dat>", help); }
 Flag tpl() {
     return req(f("template", V::Template, "<gw2_packfile.json>", "The struct template the packfiles are read with."));
@@ -114,7 +117,7 @@ void look_flags(std::vector<Flag>& v) {
     v.push_back(f("pattern", V::Number, "N", "Body pattern (charr fur, sylvari)."));
     v.push_back(f("pattern-color", V::Id, "ID", "Pattern colour id."));
     v.push_back(f("glow-color", V::Id, "ID", "Sylvari glow colour id."));
-    v.push_back(f("glow-intensity", V::Number, "0..1", "Sylvari glow strength."));
+    v.push_back(f("glow-intensity", V::Number, "0..2", "Sylvari glow strength."));
     v.push_back(f("physique", V::Number, "N", "Body physique preset."));
     v.push_back(f("sliders", V::Text, "Name=value,...", "Face sliders by the game's names, 0 to 1 with 0.5 the middle, such as \"Iris Size=1,Jaw Width=0.86\"."));
 }
@@ -155,12 +158,24 @@ std::vector<Flag> with_entry(std::vector<Flag> before, std::vector<Flag> after =
 // ------------------------------------------------------------------ inspect --
 
 void inspect(std::vector<Command>& t) {
+    t.push_back(writes(cmd("problem-report", kInspect, "Save a plain text problem report on this PC. Nothing is sent.",
+                           "gw2dat_cli problem-report --out report.txt",
+                           {req(f("out", V::OutFile, "<report.txt>", "Write the report here.")),
+                            dat_opt("Compare the data files with this game archive."), index_db(), tpl_opt(),
+                            f("cmap", V::InFile, "<content_map.bin>", "Check this content map.", "beside the program")})));
     t.push_back(cmd("info", kInspect, "The archive's header: version, chunk size, MFT place and the entry, file-id and base-id counts.",
                     "gw2dat_cli info --dat Gw2.dat", {dat()}));
-    t.push_back(cmd("list", kInspect, "MFT rows as stored: offset, size, compression flag, entry flag, uncompressed size and CRC.",
-                    "gw2dat_cli list --dat Gw2.dat --offset 1000 --limit 50",
-                    {dat(), f("offset", V::Number, "K", "The first MFT row to list.", "0"),
-                     f("limit", V::Number, "N", "How many rows to list.", "100")}));
+    t.push_back(notes(
+        cmd("list", kInspect, "MFT rows as stored: offset, size, compression flag, entry flag, uncompressed size and CRC. With --filter or --sort: the files that are what you ask for.",
+            "gw2dat_cli list --dat Gw2.dat --index gw2_index.db --filter \"triangles>=50000, glow=yes\" --sort triangles",
+            {dat(), f("offset", V::Number, "K", "The first row to list.", "0"),
+             f("limit", V::Number, "N", "How many rows to list.", "100"),
+             f("filter", V::Text, "FACTS", "What the files have to be, with commas between: a fact, then >=, <= or =, then a number, yes, no or a format."),
+             f("sort", V::Text, "FACT", "Sort by a fact that is a number, the highest first. Files without it are left out."),
+             sw("lowest-first", "With --sort: the lowest first."), index_db()}),
+        "The facts of models: triangles, vertices, size (longest side in metres), parts, materials, clips (in the file itself), bones, has-clips, effects, glow, rig, shapes."
+        " Of pictures: long-side, width and height in pixels, format. Of every file: file-size in KB."
+        " \"couldNotBeRead\" counts the files that may fit but could not be read; they are left out. An index from an older version has to be updated first."));
     t.push_back(notes(
         cmd("lookup", kInspect, "Maps a file id to its base id and MFT row, a base id to its file ids, or searches ids by their leading digits.",
             "gw2dat_cli lookup --dat Gw2.dat --file-id 1200313",
@@ -180,6 +195,58 @@ void inspect(std::vector<Command>& t) {
              f("limit", V::Number, "N", "With --group: how many files to list.", "100"),
              sw("missing", "With --group and --dat: only the files the archive does not have.")}),
         "Only the lists are read from Local.dat, nothing about your account. Close the game if the file cannot be opened."));
+    t.push_back(writes(notes(
+        cmd("unused-files", kInspect, "The files that nothing Castlemist can read uses: counts by kind, and the list.",
+            "gw2dat_cli unused-files --dat Gw2.dat --index gw2_index.db --cache file_links.bin --group Models",
+            {dat(), index_db(), tpl_opt(),
+             f("cache", V::OutFile, "<file>", "Keeps the links between the files here, and reads them from here the next time.",
+               "the whole archive is read each time (1 to 5 minutes)"),
+             f("exe", V::InFile, "<Gw2-64.exe>", "The game's program, for the files it asks for itself. It is read, never run.", "the one beside the archive"),
+             f("local-dat", V::InFile, "<Local.dat>", "The game's load lists.", "%APPDATA%\\Guild Wars 2\\Local.dat"),
+             f("group", V::Text, "NAME", "Only this kind: Models, Effects, Pictures, Sounds, Animations, Movies, Maps, Texts or Other.", "every kind"),
+             f("limit", V::Number, "N", "How many files to list.", "100"),
+             f("save", V::OutFile, "<list.csv>", "Write the whole list, as .csv or .txt.")}),
+        "The game's server, or a part nobody can read yet, may still ask for a listed file. A file that only listed files use stands under them.")));
+    t.push_back(writes(positional(notes(
+        cmd("picture-search", kInspect, "Which textures of the archive look like a picture: a screenshot's part, a saved icon, or another texture.",
+            "gw2dat_cli picture-search icon.png --dat Gw2.dat --index gw2_index.db --cache gw2_picture_prints.bin",
+            {dat(), index_db(),
+             f("image", V::InFile, "<file>", "The picture, in place of the first word."),
+             file_id("A texture of the archive, in place of a picture file."), base_id("The same by its base id (1-based)."),
+             f("cache", V::OutFile, "<file>", "Keeps the descriptions of all textures here (about 100 MB), and reads only new and changed files the next time.",
+               "every texture is read each time (some minutes)"),
+             f("crop", V::Text, "x,y,w,h", "Only this part of the picture, in its pixels.", "all of it"),
+             f("limit", V::Number, "N", "How many results to list. Equal pictures in more files are one.", "20"),
+             f("cmap", V::OutFile, "<file>", "The content map: adds what each result belongs to. It is built when the file is not there.")}),
+        "alike is 0 to 100. same says that it is most likely the same picture. With state \"nothing\" no texture is like it. "
+        "Normal maps and one-channel masks are not compared."), "<image>")));
+    t.push_back(notes(
+        cmd("addons", kInspect, "The add-ons (viewers other people made) in Castlemist's add-ons folder; and for those who write one: check it and try it.",
+            "gw2dat_cli addons --check my-addon",
+            {f("dir", V::InDir, "<folder>", "Lists the add-ons in this folder.", "the add-ons folder beside Castlemist's settings"),
+             f("check", V::InDir, "<folder>", "Checks this one add-on: its addon.json and its files. Nothing is started."),
+             f("run", V::InDir, "<folder>", "Runs this one add-on, switched on or not, and says what it answered."),
+             f("file", V::InFile, "<file>", "With --run: the file it is given."),
+             dat_opt("With --run: the archive its file comes from. Name the file by one of the next three."),
+             one(1, file_id()), one(1, base_id()), one(1, mft_row())}),
+        "An add-on is somebody else's program and can do on this PC what you can do: run only one you trust."));
+    t.push_back(notes(
+        writes(cmd("exe-shaders", kInspect, "The shaders inside the game's program file (Gw2-64.exe): what they take, a guess at their use, pictures of them, and saving them.",
+            "gw2dat_cli exe-shaders --dat Gw2.dat --find water --out shaders",
+            {dat_opt("The archive. The program beside it is read."),
+             f("exe", V::InFile, "<Gw2-64.exe>", "The game's program, when it is somewhere else.", "the one beside --dat"),
+             index_db("With --dat: also lists the shader files of the archive that have the very same code."),
+             choice("kind", "vertex|pixel|compute", "Only shaders of this kind.", "every kind"),
+             f("find", V::Text, "TEXT", "Only shaders with these words in their id, use, values, textures or inputs."),
+             f("limit", V::Number, "N", "The most shaders listed; 0 lists all of them. Saving is not limited.", "100"),
+             f("out", V::OutDir, "<dir>", "Save the shaders found here, each as .dxbc and .txt, with shaders.txt, a table of them."),
+             f("pictures", V::OutDir, "<dir>", "Draw the shaders found and save a PNG of each here, with pictures.txt, a table of them."),
+             f("size", V::Number, "N", "With --pictures: pixels a side, 16 to 1024.", "256"),
+             sw("software", "With --pictures: draw without the graphics card."),
+             tpl_opt()})),
+        "The program is only read, never started or changed. A shader that is in it several times is listed once. "
+        "Without --kind and --find, --out also saves the pictures inside the program. "
+        "--pictures draws each shader on a stand-in shape with stand-in textures and values; the game's own look can differ."));
     t.push_back(cmd("resolve", kInspect, "Reads one number both as a base id and as a file id, and says what each entry is, to tell which kind an id is.",
                     "gw2dat_cli resolve --dat Gw2.dat --id 477426",
                     {dat(), req(f("id", V::Id, "N", "The number to read both ways.")), tpl_opt()}));
@@ -196,6 +263,12 @@ void inspect(std::vector<Command>& t) {
                         f("out", V::OutFile, "<json>", "Write the tree here and print only a short report.", "the tree is printed")},
                        false)),
         "Give --data, or --dat with one of --index, --base-id and --file-id.")));
+    t.push_back(notes(
+        cmd("compare", kInspect, "Two files against each other, as in Tools > Compare two files: the facts, what only one has, the fields and the bytes that differ.",
+            "gw2dat_cli compare --dat Gw2.dat --left 374341 --right 366931 --template gw2_packfile.json",
+            {dat(), req(f("left", V::BaseId, "N", "The first file, by its base id.")), req(f("right", V::BaseId, "N", "The second one.")), tpl_opt(),
+             f("max", V::Number, "N", "At most this many differences in each list.", "50")}),
+        "\"words\" is the result in one line. Models are compared by meshes, clips, textures and bones, textures by their pixels. Records in a list are matched by their id or name when they have one. Without a template only bytes and textures can be compared."));
     t.push_back(positional(notes(
         cmd("similar", kInspect, "The models like one model: the same mesh with other textures, shared meshes, nearly the same shape, look-alikes and the same skeleton.",
             "gw2dat_cli similar 226317 --index gw2_index.db",
@@ -224,13 +297,15 @@ void inspect(std::vector<Command>& t) {
             "gw2dat_cli content --dat Gw2.dat --objects --type 48 --proven",
             {dat(), sw("namespaces", "List the content folders."),
              sw("objects", "List the content objects: type, folder, name and whether the name is proven."),
+             sw("fields", "What is known about the parts of the objects of one type: links, texts, times, ranges. Needs --type."),
+             f("id", V::Text, "N,N", "With --fields: only the objects with these ids (their number, for a type without ids).", "every object of the type"),
              sw("verify-names", "With --namespaces: check candidate names against the folders' hashes."),
-             f("type", V::Text, "N|label", "With --objects: only this content type, by number or by label (Item, Skin, Minipet...).",
+             f("type", V::Text, "N|label", "With --objects or --fields: only this content type, by number or by label (Item, Skin, Minipet...).",
                "every type"),
              f("name", V::Text, "text", "With --objects: only objects whose name contains this text (case ignored)."),
              f("folder", V::Text, "text", "With --objects: only objects whose folder path contains this text (case ignored)."),
              sw("proven", "With --objects: only objects with a proven name."),
-             f("limit", V::Number, "N", "With --objects: the most objects listed; 0 lists all of them.", "1000"),
+             f("limit", V::Number, "N", "With --objects or --fields: the most objects listed; 0 lists all of them.", "1000"),
              sw("guess-names", "With --objects: also try candidate words on unnamed objects. A match is marked name_guess and is not proof."),
              choice("name-source", "combined|schema|name-guess|devtools|strings|word-list",
                     "Where candidate names come from (needs --verify-names or --guess-names).", "combined"),
@@ -239,8 +314,144 @@ void inspect(std::vector<Command>& t) {
              sw("no-known-names", "Leave out the recovered names that ship with the program: the word sources alone."),
              f("max-name-attempts", V::Number, "N", "With --verify-names: the most candidates tried, from 1 to 32000000.",
                "12000000")}),
-        "Give --namespaces or --objects, not both. A name that starts with ~ is the stored code of a name not yet recovered; "
+        "Give one of --namespaces, --objects and --fields. A name that starts with ~ is the stored code of a name not yet recovered; "
         "# and a number is the uid of an object that stores no name."));
+    t.push_back(cmd("skill-search", kInspect, "Find skills by name or by what they do in PvE.",
+                    "gw2dat_cli skill-search --dat Gw2.dat --query \"water field\"",
+                    {dat(), req(f("query", V::Text, "words", "A name or facts, like burning elementalist.")),
+                     f("limit", V::Number, "N", "How many to list. 0 lists all.", "100")}));
+    t.push_back(cmd("skill-compare", kInspect, "Compare two skills at level 80 in PvE. See which has each line and which number is higher.",
+                    "gw2dat_cli skill-compare --dat Gw2.dat --id 5491,5487",
+                    {dat(), req(f("id", V::Text, "N,N", "The two skill ids, with a comma between them."))}));
+    t.push_back(notes(
+        cmd("skill-facts", kInspect, "The game's own tooltip of a skill, buff, trait or item: every line with its number, in one of five languages and for one game mode.",
+            "gw2dat_cli skill-facts --dat Gw2.dat --id 5491,5487 --mode wvw --format text",
+            {dat(), req(f("id", V::Text, "N,N", "The ids, with commas between them.")),
+             choice("kind", "skill|buff|trait|item", "What the ids are.", "skill"),
+             choice("mode", "pve|pvp|wvw|any", "The game mode. A line that is not the same in PvE says so. any: the lines of all modes.", "pve"),
+             choice("language", "English|French|German|Spanish|Chinese", "The language of the words.", "English"),
+             choice("format", "json|text", "text: as you would read it.", "json"),
+             f("power", V::Number, "N", "Your Power, for damage.", "1000"), f("healing", V::Number, "N", "Your Healing Power.", "0"),
+             f("condition", V::Number, "N", "Your Condition Damage.", "0"), f("level", V::Number, "N", "Your level.", "80")}),
+        "Damage is worked out without a weapon in hand, as the game does outside a fight. A name the archive keeps locked shows as its number."));
+    t.push_back(notes(
+        cmd("chat-link", kInspect, "What one chat link holds, in words: an item with its skin and upgrades, a build, a wardrobe or travel template, coins, a text and the rest.",
+            "gw2dat_cli chat-link --link \"[&AgGqtgDgfQ4AAP9fAAAnYAAA]\" --dat Gw2.dat",
+            {req(f("link", V::Text, "link", "The chat link. Put it in quotes.")),
+             dat_opt("The archive, for the names. Without it only the numbers show.")}),
+        "A link the game made for a locked item or text can carry its key. With --dat the command uses such a key to read that text, and nothing else; it never prints or saves the key."));
+    t.push_back(notes(
+        cmd("build-link", kInspect, "One build link as JSON: profession, specializations with their traits, skills, pets or legends, and weapons.",
+            "gw2dat_cli build-link --link \"[&DQQIOSAmNy15AHkApQGlAawBrAG1ALUA7QDtAC89FSsAAAAAAAAAAAAAAAACIwAyAAA=]\" --dat Gw2.dat",
+            {f("link", V::Text, "link", "The build link. Put it in quotes."),
+             f("in", V::InFile, "file", "A text file with one link on each line, in place of --link. The answer is a list."),
+             dat_opt("The archive, for the names, icons and problems. Without it only the numbers show.")}),
+        "problems lists what does not fit together in the build, in words. An empty list means all of it fits."));
+    t.push_back(notes(
+        cmd("chat-links", kInspect, "Every chat link of the archive's items, skills, recipes, skins, achievements, map points, traits and outfits.",
+            "gw2dat_cli chat-links --dat Gw2.dat --kind items --name sword",
+            {dat(),
+             choice("kind", "items|skills|recipes|skins|achievements|map-points|traits|outfits", "Only the links of this kind.", "every kind"),
+             f("name", V::Text, "text", "Only links whose name contains this text (case ignored)."),
+             f("limit", V::Number, "N", "The most links listed; 0 lists all of them.", "0")}),
+        "Prints one line for each link: the link, its kind, its id, what the game files say about it, and its name. The game may not show some of the links."));
+    t.push_back(notes(
+        cmd("achievements", kInspect, "Every achievement of the archive, with its tiers, rewards and steps; its categories, titles, masteries and mastery points.",
+            "gw2dat_cli achievements --dat Gw2.dat --name dragon",
+            {dat(), choice("list", "achievements|categories|titles|masteries|mastery-points", "What to list.", "achievements"),
+             f("name", V::Text, "text", "Only those whose name contains this text (case ignored)."),
+             f("id", V::Number, "N", "Only the one with this number. For an achievement, its texts too."),
+             sw("no-category", "Only achievements that are in no category."),
+             sw("count", "Only count them: names that are open or locked, daily ones, those with steps and more.")}),
+        "Prints one line for each achievement: number, name, points, marks, categories, icon file, tiers (count:points), rewards, steps and chat link."));
+    t.push_back(notes(
+        cmd("stories", kInspect, "The game's stories in the order one plays them: seasons, stories, their quests, and what belongs to each quest.",
+            "gw2dat_cli stories --dat Gw2.dat --story 9",
+            {dat(), choice("list", "quests|stories|seasons", "What to list.", "quests"),
+             f("name", V::Text, "TEXT", "Only those with this in their name. Case does not matter."),
+             f("id", V::Number, "N", "Only the one with this number. For a quest, its steps, goals, letters, scenes and cutscenes too."),
+             f("story", V::Number, "N", "Only the quests of the story with this number."),
+             sw("count", "Only count them: how many have a name, a map, a scene, a cutscene, spoken lines, a letter and texts that can be read.")}),
+        "Prints one line for each quest: number, name, where the name comes from, story, chapter, place in the story, level, who may play it, the quests "
+        "before, the quests after, number of steps and of goals, its own maps, scenes, cutscenes, number of spoken lines, number of letters and picture file."));
+    t.push_back(notes(
+        cmd("collectibles", kInspect, "Every mount skin, mini, novelty, glider and outfit of the archive, with its icon, models, dyes and chat link.",
+            "gw2dat_cli collectibles --dat Gw2.dat --kind mounts --name raptor",
+            {dat(), choice("kind", "mounts|minis|novelties|gliders|outfits", "Only this kind.", "every kind"),
+             f("name", V::Text, "text", "Only those whose name contains this text (case ignored)."),
+             sw("count", "Only count them: how many have a model file, an icon, a name and a chat link.")}),
+        "Prints one line for each: kind, id, mount or slot, name, icon file, model files, dyes (dye id:material) and chat link."));
+    t.push_back(notes(
+        cmd("favorites", kInspect, "Your favorites and collections (Tools > Favorites), and what is in them.",
+            "gw2dat_cli favorites --collection Dragons --dat Gw2.dat",
+            {f("collection", V::Text, "name", "Only this one, by its name (case ignored). \"Favorites\" are the starred things."),
+             f("file", V::InFile, "<favorites.json>", "Another file with favorites, or a shared collection.", "the app's own"),
+             dat_opt("Also say which base ID each file has now, or that it is gone.")}),
+        "Prints a line with the name and count of each list, then one line for each thing: kind, number, name, note, and with --dat its base ID now or \"gone\". It only reads."));
+    t.push_back(notes(
+        cmd("gemstore", kInspect, "What the archive knows about the Gem Store: items, packages, story episodes and account upgrades, with what is inside.",
+            "gw2dat_cli gemstore --dat Gw2.dat --group gliders",
+            {dat(), f("group", V::Text, "group", "Only this group: outfits, armor, gliders, packages and more. A wrong word lists them all."),
+             f("name", V::Text, "text", "Only those whose name contains this text (case ignored)."),
+             f("id", V::Number, "N", "Only the item with this number, with the shop's own words and what is in it."),
+             sw("count", "Only count them: each group, and how many names are open or locked.")}),
+        "Prints one line for each: group, number, name, what it unlocks, which of the game's two shops has it, icon file, parts of a package and chat link. "
+        "Prices and what is on sale come from the game's server; they are not in the archive."));
+    t.push_back(notes(
+        cmd("museum", kInspect, "The pieces of the Museum window as JSON, and whether the archive still has each of them.",
+            "gw2dat_cli museum --dat Gw2.dat --room test-maps",
+            {dat(), f("room", V::Text, "room", "Only this room: test-maps, stand-ins, first-tries, pets, jokes, old-screens or odd-things.")}),
+        "Each piece has its room, title, one sentence, kind (map, model or picture), how sure it is (sure, likely or guess) and its file ids. "
+        "\"there\" is false when an update took one of its files away; \"missing\" names them."));
+    t.push_back(notes(
+        cmd("books", kInspect, "The game's in-game books, letters and notes: a list, or one of them as text.",
+            "gw2dat_cli books --dat Gw2.dat --id 391",
+            {dat(), f("name", V::Text, "text", "Only those whose title contains this text (case ignored)."),
+             f("id", V::Number, "N", "Print the book with this number."),
+             sw("markdown", "With --id: as the game stores it, with its Markdown marks."),
+             sw("count", "Only count them: how many can be read, have a picture, an achievement and an item of the same name.")}),
+        "Prints one line for each: number, title, readable or why not, achievement, item of the same name and the item's chat link."));
+    t.push_back(notes(
+        cmd("one-page", kInspect, "Everything the game files say about one thing: what it is, its looks, sounds and skills, where it comes from and what it is for.",
+            "gw2dat_cli one-page --dat Gw2.dat --link \"[&AgGqtgAA]\"",
+            {dat(), f("link", V::Text, "link", "The thing's chat link. Put it in quotes."),
+             f("type", V::Text, "name", "What the thing is, with --id: a content type's name or number, such as item, creature or quest."),
+             f("id", V::Number, "N", "Its number, with --type."),
+             f("file-id", V::Id, "N", "A file: what it is and what uses it."),
+             f("find", V::Text, "text", "List the things with this name or number."),
+             sw("text", "Print plain lines, not JSON."), cmap(), index_db()}),
+        "Give one of --link, --type with --id, --file-id and --find. A row with \"guess\" is likely, not proven. "
+        "What the game's server decides, such as drops and vendors, is not in the files."));
+    t.push_back(online(notes(
+        cmd("wiki", kInspect, "Whether a game thing has a page on the official wiki, and which.", "gw2dat_cli wiki --kind item --id 30703",
+            {req(choice("kind", "item|skin|skill|trait|achievement|map-point|recipe|outfit|mini|mount-skin|glider|novelty|book|creature|map|quest|story|title|mastery",
+                        "What it is.")),
+             f("id", V::Id, "N", "Its number in the game. The wiki has those of items, skins, skills, traits, achievements and map points."),
+             f("name", V::Text, "text", "Its English name, for the other kinds."),
+             f("item", V::Id, "N", "The item that gives it, or that a recipe makes; for a title the achievement that gives it.")}),
+        "Asks wiki.guildwars2.com and sends only the number or the name. Prints the page's name and address, or that there is none.")));
+    t.push_back(notes(
+        cmd("recipes", kInspect, "The crafting recipes of the archive: a list, one as a tree, or what makes an item and what it goes into.",
+            "gw2dat_cli recipes --dat Gw2.dat --id 6074 --raw",
+            {dat(), f("craft", V::Text, "name", "Only recipes of this craft: weaponsmith, chef, ...", "every craft"),
+             f("name", V::Text, "text", "Only those that make something whose name contains this text (case ignored)."),
+             f("id", V::Id, "N", "One recipe as a tree, opened down to what no recipe makes."),
+             sw("raw", "With --id: all raw materials added up, in place of the tree."),
+             f("item", V::Id, "N", "The recipes that make this item, those it goes into and those it teaches."),
+             sw("count", "Only count them, by craft.")}),
+        "Prints one line for each: id, rating, crafts, what it makes, what goes in, how it is learned and the chat link."));
+    t.push_back(notes(
+        cmd("dialogs", kInspect, "What people in the game say aloud: a list of the dialogs, or one of them line by line.",
+            "gw2dat_cli dialogs --dat Gw2.dat --id 19516",
+            {dat(), f("name", V::Text, "text", "Only those with this text in a line, a speaker's name or the folder (case ignored)."),
+             f("kind", V::Text, "kind", "Only of this kind: ambient, greeting, battle, event, \"meta event\" or story."),
+             f("id", V::Number, "N", "Print the dialog with this number, line by line."),
+             f("limit", V::Number, "N", "Stop after this many."),
+             sw("readable", "Only those with a line that can be read."),
+             sw("count", "Only count them: how many of each kind, and how many lines can be read."),
+             f("keys", V::InFile, "<textkeys.csv>", "The captured string keys. Without them the lines are locked."),
+             f("textbase", V::InFile, "<strs_textbase.csv>", "The table `text-base` writes, for --keys.")}),
+        "Prints one line for each: number, kind, folder, turns, lines, lines that can be read, and the first of these. The windows where you pick an answer are not in the game files."));
     t.push_back(notes(
         cmd("cgraph", kInspect, "The content graph around one object: every object its pointers reach, with string and file slots.",
             "gw2dat_cli cgraph --dat Gw2.dat --content-type 66 --content-id 7562 --depth 2",
@@ -277,7 +488,8 @@ void extract(std::vector<Command>& t) {
                         one(2, req(f("data", V::InFile, "<bin>", "A decompressed texture on disk, instead of an archive entry.")))},
                        {req(f("out", V::OutFile, "<png>", "The PNG to write.")),
                         f("mip", V::Number, "L", "The mip level to decode.", "0, the largest"),
-                        sw("full", "The full-resolution copy, as the Character Ripper bakes it (needs --dat and --file-id).")},
+                        sw("full", "The full-resolution copy, as the Character Ripper bakes it (needs --dat and --file-id)."),
+                        sw("map-water", "For a single page of the world map: its alpha painted as the game's water, solid.")},
                        false)),
         "Give --data, or --dat with one of --index, --base-id and --file-id.")));
     t.push_back(writes(cmd("texbatch", kExtract, "Many textures in one archive load: each one's magic, format and size, and optionally a PNG of each.",
@@ -326,7 +538,7 @@ void models(std::vector<Command>& t) {
                         f("blender", V::InFile, "<blender.exe>", "The Blender that turns the .glb into an .fbx, with --vrchat.", "the Blender found on this machine"),
                         f("blender-script", V::InFile, "<py>", "The Blender script, with --vrchat.", "the script beside the program"),
                         f("clips", V::Text, "auto|none|basic|all|name,...", "With --vrchat: which animations to keep. basic = idle, walk, run and the like; names match from the start.", "auto: all up to 60 clips, else basic"),
-                        sw("blend", "With --vrchat: write the .blend even with more than 150 animations (6 MB each).")},
+                        sw("blend", "With --vrchat: write the .blend even with more than 150 animations (6 MB each)."), keep_far_copies()},
                        false)),
         "--glb and --vrchat need --dat and the model's file id.")));
     t.push_back(online(writes(notes(
@@ -340,10 +552,20 @@ void models(std::vector<Command>& t) {
              f("clips", V::Text, "auto|none|basic|all|name,...", "With --unity-project: which animations to keep. basic = idle, walk, run and the like.", "auto: all up to 60 clips, else basic"),
              f("dyes", V::Text, "c1,c2,c3,c4", "Dye a shader-dyed model (a mount): up to four colour ids, 0 for as authored. Reads the public GW2 API."),
              f("dye-material", V::Text, "NAME", "The dye material the colours are taken for.", "fur"),
+             keep_far_copies(),
              sw("sounds", "Also write the model's sound script and audio (needs --template)."),
              f("sound-script", V::FileId, "N", "A sound script the model does not name (a mount skin's own)."),
              f("template", V::Template, "<gw2_packfile.json>", "The struct template for the model and sounds.")}),
         "--dyes goes online (colours from the public GW2 API, no key)."))));
+    t.push_back(writes(notes(
+        cmd("simple-obj", kModels, "One model as a small .obj without textures, in metres, for the addon RefOBJ.",
+            "gw2dat_cli simple-obj --dat Gw2.dat --file-id 2384857 --out gate.obj",
+            {dat(), one(1, req(file_id("The model's file id."))),
+             one(1, req(f("decoration", V::Number, "N", "A homestead decoration, by its id. Needs the content map."))),
+             req(f("out", V::OutFile, "<file.obj>", "The file to write.")),
+             f("faces", V::Number, "N", "At most this many triangles, 20 to 50000.", "1000"),
+             tpl_opt(), cmap(), index_db()}),
+        "RefOBJ looks in the game's folder, under addons\\ReferenceObjects. Copy the file there yourself.")));
     t.push_back(writes(notes(
         cmd("skel", kModels, "A model's skeleton and animation clips, with checks of the decoder against the bind pose.",
             "gw2dat_cli skel --dat Gw2.dat --file-id 1766522 --template gw2_packfile.json --imports",
@@ -382,17 +604,28 @@ void models(std::vector<Command>& t) {
                        false)),
         "Give one of --index, --base-id and --file-id, or --scan."));
     t.push_back(writes(notes(
-        cmd("amat", kModels, "A material file's shaders: the shader list, the technique picked, its sampler bindings, and the shader bytecode.",
-            "gw2dat_cli amat --dat Gw2.dat --file-id 12345 --template gw2_packfile.json",
-            with_entry({one(2, req(dat_opt("The archive to read the material from."))),
+        cmd("aimik", kModels, "Research: the game's aim settings (which bones turn a head or a spine toward something, and how far) and leg groups; which of them fit a model; or a census.",
+            "gw2dat_cli aimik --dat Gw2.dat",
+            with_entry({dat(), f("template", V::Template, "<gw2_packfile.json>", "The struct template. A model and --scan need it.")},
+                       {sw("scan", "Instead of one entry: count over every model which settings fit and which its clips ask for."),
+                        f("offset", V::Number, "N", "With --scan: the first MFT row.", "0"),
+                        f("count", V::Number, "N", "With --scan: how many rows.", "every row"),
+                        f("step", V::Number, "N", "With --scan: take every Nth row.", "1"),
+                        f("out", V::OutFile, "<jsonl>", "With --scan: write a line for each model here.")},
+                       false)),
+        "With no entry and no --scan it prints the settings.")));
+    t.push_back(writes(notes(
+        cmd("amat", kModels, "What a shader file (AMAT) holds: its programs, the technique picked, its sampler bindings, and the bytecode.",
+            "gw2dat_cli amat --dat Gw2.dat --file-id 13361 --template gw2_packfile.json",
+            with_entry({one(2, req(dat_opt("The archive to read the shader file from."))),
                         one(2, req(f("data", V::InFile, "<bin>", "A decompressed AMAT on disk."))), tpl()},
                        {f("token", V::Number, "T", "A model material's token (`model` prints it), which picks the effect.", "the engine's default token"),
-                        f("out-dir", V::OutDir, "<dir>", "Write the picked shaders' bytecode here."),
-                        sw("dump-all", "Write every shader, not only the picked pair (with --out-dir).")},
+                        f("out-dir", V::OutDir, "<dir>", "Write the picked programs' bytecode here."),
+                        sw("dump-all", "Write every program, not only the picked pair (with --out-dir).")},
                        false)),
         "Give --data, or --dat with one of --index, --base-id and --file-id.")));
-    t.push_back(cmd("amat-recipe", kModels, "One material file's shader facts, the profile derived from them, and the difference from its hand-table row.",
-                    "gw2dat_cli amat-recipe --dat Gw2.dat --template gw2_packfile.json --file-id 12345",
+    t.push_back(cmd("amat-recipe", kModels, "One shader file's facts, the profile derived from them, and the difference from its hand-table row.",
+                    "gw2dat_cli amat-recipe --dat Gw2.dat --template gw2_packfile.json --file-id 13361",
                     {dat(), tpl(), req(file_id("The AMAT's file id.")),
                      f("token", V::Number, "T", "A model material's token, which picks the effect.", "the engine's default token")}));
     t.push_back(cmd("modelscan", kModels, "Finds models by their mesh or material names, the textures they use, or their sound script.",
@@ -401,8 +634,8 @@ void models(std::vector<Command>& t) {
                      f("contains", V::Text, "a,b", "Match a mesh or material name holding one of these (case ignored). Needed unless --textures or --sound-scripts is given."),
                      f("textures", V::Text, "A,B", "Match a model whose materials use one of these texture file ids."),
                      f("sound-scripts", V::Text, "A,B", "Match a model whose sound script is one of these file ids.")}));
-    t.push_back(cmd("amatscan", kModels, "Finds models that use given material files: one line per matching material.",
-                    "gw2dat_cli amatscan --dat Gw2.dat --template gw2_packfile.json --ids models.txt --amats 12345,23456",
+    t.push_back(cmd("amatscan", kModels, "Finds models that use given shader files (AMAT): one line per matching material.",
+                    "gw2dat_cli amatscan --dat Gw2.dat --template gw2_packfile.json --ids models.txt --amats 13361,13362",
                     {dat(), tpl(), req(f("ids", V::InFile, "<file>", "The models to scan: base ids, one per line.")),
                      req(f("amats", V::Text, "A,B", "The AMAT file ids to look for."))}));
 }
@@ -418,20 +651,76 @@ void maps(std::vector<Command>& t) {
              choice("lang", "en|fr|de|es|zh", "The language of the names.", "en")}),
         "A map without a name in the archive has a null name. English names are kept in map_names.tsv beside the program."));
     t.push_back(notes(
+        cmd("map-markers", kMaps, "The world map's markers: waypoints, vistas, landmarks, special places, hearts, hero points, mastery points, adventures and areas.",
+            "gw2dat_cli map-markers --dat Gw2.dat --map-id 15",
+            {dat(), f("map-id", V::Number, "N", "Only the map with this id."), f("file-id", V::FileId, "N", "Only the maps that use this map file."),
+             sw("routes", "Also the ways of the guide arrows: points, and links between them by their place in the points.")}),
+        "Places are in map space (up is -z). Read from the archive alone. A name whose text is locked is left out and says so."));
+    t.push_back(writes(notes(
+        cmd("world-map", kMaps, "The game's own world map: its floors with their pictures and maps, or a piece of one floor saved as a PNG.",
+            "gw2dat_cli world-map --dat Gw2.dat --map-id 18 --zoom 0 --out city.png",
+            {dat(), tpl_opt(), f("world", V::Text, "NAME", "Only this world: Tyria, Mists."), f("floor", V::Text, "N", "Only floors with this number, as the game counts them: 1 is the ground."),
+             f("map-id", V::Number, "N", "Only floors that show this map, and only this map on them."), sw("maps", "Also list the maps of every floor."),
+             f("out", V::OutFile, "<png>", "Write a picture of the first floor that fits, not the list."),
+             f("zoom", V::Number, "N", "The picture's zoom step in the game: 0 is close, 3 is far.", "3"),
+             f("at", V::Text, "L,T,R,B", "The piece to draw, in units of the world map (continent units in the web API)."),
+             sw("no-insides", "Leave out the insides of buildings (zoom 0 and 1 show them)."), sw("borders", "Draw the borders of maps and areas."),
+             sw("shapes", "Draw where the maps have floors and buildings (needs the template).")}),
+        "Read from the archive alone. The land shows with the game's own water; names and markers are not in the picture (map-markers has them).")));
+    t.push_back(notes(
+        cmd("map-pictures", kMaps, "The game's paged pictures (PIMG) and what each is: the world map's floors, the insides of buildings, the terrain's paint.",
+            "gw2dat_cli map-pictures --dat Gw2.dat --name \"Divinity's Reach\"",
+            {dat(), tpl_opt(), f("name", V::Text, "TEXT", "Only pictures whose name holds this (case ignored).")}),
+        "Read from the archive alone. The template is needed for the terrain's pictures only."));
+    t.push_back(writes(notes(
+        cmd("map-picture", kMaps, "One paged picture (PIMG) saved as a PNG: a floor of the world map with the game's water, a building's inside, a terrain's paint.",
+            "gw2dat_cli map-picture --dat Gw2.dat --file-id 100054 --out tyria.png",
+            {dat(), req(file_id("The picture's file id.")), req(f("out", V::OutFile, "<png>", "The PNG to write.")), tpl_opt(),
+             f("max-side", V::Number, "N", "The longest side at most, in pixels (16 to 16384).", "2048"),
+             sw("as-stored", "The stored colours without the water, solid."),
+             sw("full", "Every page, also a plain border the picture leaves out otherwise.")}),
+        "On a floor's picture the alpha is the depth of the water, not see-through. `texture` writes a single page as stored, or painted with --map-water.")));
+    t.push_back(notes(
         cmd("map", kMaps, "A map file's props, terrain, collision and zones: counts, bounds and the placed models.",
             "gw2dat_cli map --dat Gw2.dat --file-id 192711 --template gw2_packfile.json",
             with_entry({one(2, req(dat_opt("The archive to read the map from."))),
                         one(2, req(f("data", V::InFile, "<bin>", "A decompressed map file on disk."))), tpl()},
                        {sw("models", "Add every prop model id, sorted (a map's fingerprint).")}, false)),
         "Give --data, or --dat with one of --index, --base-id and --file-id."));
+    const auto state = [&](const char* what) {
+        return f("state", V::Text, "normal|all|NAME[=STATE],...", what, "normal");
+    };
+    t.push_back(notes(
+        cmd("map-states", kMaps, "What comes and goes on a map: festivals, versions of its buildings, things and lamps that are on or off.",
+            "gw2dat_cli map-states --dat Gw2.dat --file-id 191000 --template gw2_packfile.json",
+            {dat(), req(file_id("The map's file id.")), tpl(), state("What is there now, and counted: a normal day, all of it, or rows by name or code.")}),
+        "A name on top of a normal day: --state halloween, or --state \"building 1=2,G2iza.sO5Pp=on\". A state is its name or its number from 1."));
+    t.push_back(writes(notes(
+        cmd("map-changes", kMaps, "What is another on a map: props that are new, gone, moved or swapped, higher or lower ground, zones, water and markers.",
+            "gw2dat_cli map-changes --dat Gw2.dat --old-dat D:\\old\\Gw2.dat --file-id 191000 --template gw2_packfile.json --text",
+            {dat(), req(file_id("The map's file id.")), tpl(),
+             one(1, req(f("old-dat", V::Dat, "<old Gw2.dat>", "Compare with the same map in this older Gw2.dat."))),
+             one(1, req(f("old-map", V::FileId, "N", "Compare with this other map of the same Gw2.dat."))),
+             one(1, req(f("index", V::IndexDb, "<gw2_index.db>", "Compare with the notes beside this index (map-notes), from before the last game update."))),
+             f("before", V::Number, "N", "With --index: which earlier version, from the \"versions\" list; 1 is the oldest.", "the newest"),
+             f("cmap", V::InFile, "<content_map.bin>", "Name the models from this content map."),
+             sw("text", "Print a readable list, one line for each change, in place of JSON."),
+             f("out", V::OutFile, "<changes.json>", "Write the list here.", "the list is printed")}),
+        "The biggest change comes first. A prop that only got another number, or a new file of the same shape, is no change.")));
+    t.push_back(writes(notes(
+        cmd("map-notes", kMaps, "Writes down what every map is like, in a small file beside the index, so that map-changes and the app can compare after the next game update.",
+            "gw2dat_cli map-notes --dat Gw2.dat --index gw2_index.db --template gw2_packfile.json",
+            {dat(), req(f("index", V::IndexDb, "<gw2_index.db>", "The index of this Gw2.dat. The notes go to <index>.mapnotes.db.")), tpl()}),
+        "The app does the same in the background. Only maps whose files changed are read again.")));
     t.push_back(writes(cmd("world", kMaps, "A whole map as one scene (terrain, props, collision, water, sky): a summary, with a warning for every chunk nothing reads.",
                            "gw2dat_cli world --dat Gw2.dat --file-id 192711 --template gw2_packfile.json --out summary.json",
                            {dat(), req(file_id("The map's file id.")), tpl(),
                             f("out", V::OutFile, "<json>", "Also write the summary here."),
+                            state("What is on the map: a normal day, all of it, or rows of map-states. Give what world-export got: the props' numbers go by it."),
                             sw("model-ids", "Add every distinct prop model's file id."),
                             f("props", V::Text, "A,B", "Add every placement of these prop models: index, matrix and the clip each plays."),
                             sw("env-presets", "Add every lighting preset (day, night, alternate) as the export's manifest would write it."),
-                            sw("particle-fields", "Add the environment's ambient particle fields and cutouts."),
+                            sw("particle-fields", "Add the environment's ambient particle fields and cutouts, the map's and its zones'."),
                             sw("scatter-water-test", "Load the water before the zone scatter, so the scatter's water test runs (unproven).")})));
     t.push_back(writes(notes(
         cmd("world-export", kMaps, "A whole map for Unity or Blender: one .glb, or the cell folder (manifest, cells, models, foliage, terrain tiles, sky).",
@@ -442,9 +731,14 @@ void maps(std::vector<Command>& t) {
              one(1, req(f("unity-project", V::InDir, "<project>", "Write into this Unity project's Assets/Castlemist_Exports instead."))),
              f("unity-name", V::Text, "NAME", "With --unity-project: the name after map_<id>_<the map's name>_.", "World"),
              sw("overwrite", "Folder: allow writing into a folder that already holds an export."),
-             f("region", V::Text, "cx0,cy0,cx1,cy1", "Folder: only these terrain chunks (inclusive chunk coordinates).", "the whole map"),
+             state("What is on the map: a normal day, all the file holds (every festival at once), or rows of map-states."),
+             f("region", V::Text, "x0,y0,x1,y1", "Only this piece of the map: two corners in the map's own numbers (x east, y north, 39.37 to a meter).", "the whole map"),
+             f("around", V::Text, "x,y,size", "Only a square piece of the map: its middle and the length of a side, in the map's own numbers."),
+             sw("keep-place", "With --region or --around: leave the piece where it is in the map. Without it, its middle moves to 0, 0."),
+             f("region-chunks", V::Text, "cx0,cy0,cx1,cy1", "Folder: only these terrain chunks (inclusive chunk coordinates), widened to whole cells.", "the whole map"),
              choice("foliage", "off|colliders|all", "Folder: which zone foliage records are written.", "all"),
              sw("no-unity-terrain", "Folder: leave out the terrain/ tiles the Unity importer's Terrain mode builds from."),
+             sw("no-ground-layers", "Folder: leave out the painted ground layers (terrain-splats~/) that MicroSplat ground in Unity is built from."),
              sw("no-sky", "Folder: leave out the sky."),
              sw("sky-approx", "Folder: bake the approximate sky too (unproven inputs)."),
              sw("stars-3d", "Folder: leave the stars out of the sky pictures; Import World in Unity then builds a real star dome."),
@@ -484,6 +778,9 @@ void maps(std::vector<Command>& t) {
     t.push_back(writes(cmd("terrain-splats", kMaps, "A map's terrain painting alone: tiling ground layers and per-tile blend weights.",
                            "gw2dat_cli terrain-splats --dat Gw2.dat --file-id 1151420 --template gw2_packfile.json --out-dir splats",
                            {dat(), req(file_id("The map's file id.")), tpl(), req(f("out-dir", V::OutDir, "<dir>", "The folder to write into.")),
+                            f("region", V::Text, "x0,y0,x1,y1", "Only this piece of the map: two corners in the map's own numbers.", "the whole map"),
+                            f("around", V::Text, "x,y,size", "Only a square piece of the map: its middle and the length of a side."),
+                            sw("keep-place", "With --region or --around: leave the piece where it is in the map."),
                             f("texels-per-chunk", V::Number, "N", "Weight texels per chunk: a power of two from 32 to 512.", "128"),
                             f("max-texture", V::Number, "N", "The largest layer texture side, a power of two from 64 to 4096.", "1024")})));
     t.push_back(writes(cmd("skybox", kMaps, "A map's sky as Unity skybox images: an equirect, six cube faces and sky.json.",
@@ -530,7 +827,8 @@ void npc(std::vector<Command>& t) {
                            npc_common({req(f("id", V::Id, "N", "The NPC's id.")), dat(),
                                        req(f("out-dir", V::OutDir, "<dir>", "The folder to write into.")),
                                        f("look", V::Number, "N", "Which of the NPC's looks dresses a race body.", "0"),
-                                       sw("hide-under-armor", "A race body: leave out the body and hair that armor covers in game.")}))));
+                                       sw("hide-under-armor", "A race body: leave out the body and hair that armor covers in game."),
+                                       keep_far_copies()}))));
     t.push_back(cmd("npc-model", kNpc, "What the NPC catalogue's Open model shows: the body model, or a race body dressed from a look.",
                     "gw2dat_cli npc-model --dat Gw2.dat --id 12345",
                     npc_common({req(f("id", V::Id, "N", "The NPC's id.")), dat(), f("look", V::Number, "N", "Which of the NPC's looks.", "0")})));
@@ -544,6 +842,7 @@ void npc(std::vector<Command>& t) {
                                        sw("no-fbx", "With --unity-project: skip the .fbx."),
                                        f("look", V::Number, "K", "Which of the NPC's looks dresses a race body.", "0"), tpl_opt(),
                                        sw("hide-under-armor", "A race body: leave out the body and hair that armor covers in game."),
+                                       keep_far_copies(),
                                        sw("fbx", "Also turn the .glb into an .fbx with Blender."),
                                        f("blender", V::InFile, "<blender.exe>", "The Blender for --fbx.", "the Blender found on this machine")}))));
     t.push_back(online(cmd("npc-names", kNpc, "Names the catalogue's minipets from the public GW2 API and saves the catalogue again.",
@@ -563,6 +862,7 @@ void npc(std::vector<Command>& t) {
                          f("tab", V::Number, "N", "Which equipment tab.", "the active tab"),
                          f("out", V::OutFile, "<json>", "Write the manifest here."),
                          sw("plain-keys", "Read the plain api_keys.json instead of the protected store."),
+                         sw("no-guild-emblem", "Do not ask for the guild's emblem when the character wears guild gear."),
                          dat_opt("The archive, for the infusion the character wears and for a missing content map."), cmap(), index_db()});
         c.online = true;
         c.writes = true;
@@ -579,6 +879,7 @@ void npc(std::vector<Command>& t) {
         outfit_flags(v);
         v.push_back(cmap());
         v.push_back(index_db());
+        v.push_back(keep_far_copies());
         t.push_back(writes(cmd("character-export", kNpc, "One .glb per equipped piece on the race's model, dyes baked, with a report.",
                            "gw2dat_cli character-export --manifest m.json --dat Gw2.dat --out pieces", std::move(v))));
     }
@@ -588,6 +889,7 @@ void npc(std::vector<Command>& t) {
                                sw("combined", "One .glb with everything on one skeleton."),
                                sw("hide-under-armor", "With --combined: leave out the body and hair that armor covers in game."),
                                choice("weapons", "stowed|hands|none", "Where the weapons go.", "the exporter's default"),
+                               f("back-parts", V::Text, "a,b", "Keep these parts of the back item, which the game hides while it is worn. The output lists them as back_parts."),
                                sw("metres", "Write in metres instead of game units."),
                                sw("aquatic", "Use the aquatic (underwater) equipment."),
                                sw("no-look", "Ignore the character's saved look."),
@@ -605,6 +907,36 @@ void npc(std::vector<Command>& t) {
                                      "gw2dat_cli character-assemble --manifest m.json --dat Gw2.dat --combined --out char.glb", std::move(v)),
                                  "The look flags override the saved look for this run only.")));
     }
+    {
+        std::vector<Flag> v = {dat(), tpl_opt(), one(1, req(file_id("The model to print."))),
+                               one(1, req(f("manifest", V::InFile, "<json>", "The character to print: the manifest `character` writes."))),
+                               req(f("out", V::OutFile, "<file.stl>", "The file to write: binary, in millimetres, Z up.")),
+                               f("height", V::Number, "MM", "How tall the model is, without its stand.", "its longest side becomes 150 mm"),
+                               choice("turn", "none|upright|other-end", "Stand something that lies, as a sword, on one end or the other.", "none"),
+                               choice("printer", "resin|filament", "Sets the smallest wall: 0.8 or 1.2 mm.", "resin"),
+                               f("wall", V::Number, "MM", "The smallest wall: thinner parts are made this thick.", "the printer's"),
+                               f("detail", V::Number, "MM", "The finest detail. Smaller takes more time and memory.", "a fifth of the wall"),
+                               choice("stand", "none|round|square", "A stand under the model.", "none"),
+                               f("stand-height", V::Number, "MM", "How high the stand is.", "3"),
+                               f("stand-size", V::Number, "MM", "How wide the stand is.", "as wide as the feet need"),
+                               choice("loose", "join|drop|keep", "Pieces that touch nothing: join them with a pin, leave them out, or keep them loose.", "join"),
+                               choice("see-through", "auto|leave-out|solid|separate", "Veils, glass, ghosts: leave them out, make them solid, or put them in a second file, <name>-separate.stl. auto makes them solid, but leaves out a veil over a face and gives glass with something inside its own file.", "auto"),
+                               choice("glow", "leave-out|solid|separate", "The same for flames, auras and other glowing parts.", "solid"),
+                               f("gap", V::Number, "MM", "With separate: the room between the two files.", "0.1"),
+                               f("clip", V::Text, "NAME", "Print this move's pose instead of the rest pose.", "the rest pose"),
+                               f("time", V::Number, "S", "With --clip: this many seconds into the move.", "0"),
+                               choice("weapons", "stowed|hands|none", "With --manifest: where the weapons go.", "stowed"),
+                               sw("no-look", "With --manifest: ignore the character's saved look."),
+                               sw("no-morphs", "With --manifest: leave the face sliders out."),
+                               f("threads", V::Number, "N", "How many threads work on it.", "most of the processor")};
+        look_flags(v);
+        outfit_flags(v);
+        v.push_back(cmap());
+        v.push_back(index_db());
+        t.push_back(writes(notes(cmd("print-stl", kNpc, "A model or a character as one closed .stl for a 3D printer, with walls it can print.",
+                                     "gw2dat_cli print-stl --file-id 57683 --dat Gw2.dat --height 80 --stand round --out chair.stl", std::move(v)),
+                                 "Give one of --file-id and --manifest. The answer lists the size, the smallest wall, what was left out and what to know.")));
+    }
     t.push_back(writes(cmd("character-vrchat", kNpc, "A VRChat avatar: one combined model in metres with humanoid bone names, face keys and visemes, as .glb and .fbx.",
                            "gw2dat_cli character-vrchat --manifest m.json --dat Gw2.dat --out avatar",
                            {req(f("manifest", V::InFile, "<json>", "The manifest `character` writes.")), dat(),
@@ -617,7 +949,8 @@ void npc(std::vector<Command>& t) {
                             f("blender", V::InFile, "<blender.exe>", "The Blender that writes the .fbx.", "the Blender found on this machine"),
                             sw("animator", "Also the race's GW2 locomotion clips and <name>.animator.json for Unity."),
                             f("stance", V::Text, "u,w,g", "With --animator: the stances planned.", "u"),
-                            f("extra-clips", V::Text, "a,b", "With --animator: more clips, by name prefix."), cmap(), index_db()})));
+                            f("extra-clips", V::Text, "a,b", "With --animator: more clips, by name prefix."),
+                            f("back-parts", V::Text, "a,b", "Keep these parts of the back item, which the game hides while it is worn. The output lists them as back_parts."), cmap(), index_db()})));
     t.push_back(cmd("look-options", kNpc, "What a race can look like: face and hair style counts, its skin and hair palettes, and the infusions that show on it.",
                     "gw2dat_cli look-options --race human --gender female --dat Gw2.dat",
                     {req(f("race", V::Text, "R", "The race.")), req(f("gender", V::Text, "G", "male or female.")), dat(), cmap(), index_db()}));
@@ -707,8 +1040,21 @@ void text(std::vector<Command>& t) {
                      req(f("textbase", V::InFile, "<strs_textbase.csv>", "The table `text-base` writes.")),
                      f("voices-file-id", V::FileId, "N", "The voice table's file id.", "198300"),
                      f("around", V::Number, "N", "Also the N text ids either side of each captured one.", "0")}));
+    t.push_back(cmd("spoken-lines", kText, "Finds spoken lines by their words and who says them, as Pictures and sound > Spoken lines does.",
+                    "gw2dat_cli spoken-lines --dat Gw2.dat --index gw2_index.db --words \"by the six\" --race human",
+                    {dat(), f("words", V::Text, "TEXT", "Words of the line, in any order. Put \\\"quotes\\\" around an exact phrase."),
+                     f("who", V::Text, "TEXT", "Words of the speaker's name, or \"voice 40\"."),
+                     choice("race", "asura|charr|human|norn|sylvari|none", "Only voices of this race; none: the race is not told."),
+                     choice("sex", "male|female", "Only male or only female voices."),
+                     sw("plays", "Only lines with a sound that plays. It checks every sound, which takes up to half a minute."),
+                     sw("text", "Only lines whose text reads."),
+                     f("language", V::Text, "NAME", "The language of the text.", "English"),
+                     f("limit", V::Number, "N", "How many lines to print.", "100"), f("offset", V::Number, "N", "How many to leave out first.", "0"),
+                     index_db("The index database. With it the lines of the cutscenes are found too."),
+                     f("keys", V::InFile, "<textkeys.csv>", "The captured string keys."),
+                     f("textbase", V::InFile, "<strs_textbase.csv>", "The table `text-base` writes, for --keys.")}));
     t.push_back(writes(cmd("voice-export", kText, "One spoken line's audio, from its voice bank.",
-                           "gw2dat_cli voice-export --dat Gw2.dat --voice-id 123456 --out line",
+                           "gw2dat_cli voice-export --dat Gw2.dat --voice-id 188189 --out line",
                            {dat(), req(f("voice-id", V::Id, "N", "The voice id.")),
                             req(f("out", V::OutFile, "<stem>", "The file to write, without its extension (the codec adds it).")),
                             f("index-file-id", V::FileId, "N", "The voice bank index's file id.", "184691"),
@@ -729,6 +1075,16 @@ void text(std::vector<Command>& t) {
                     "gw2dat_cli amsp-token --dat Gw2.dat --tokens bossmusic",
                     {dat(), req(f("tokens", V::Text, "a,b", "The token names (lower case).")),
                      f("min-size", V::Number, "N", "Also list every sound script of at least N bytes.", "0"), index_db()}));
+    t.push_back(cmd("sound-code", kText, "What the handlers of a sound script do, which sounds they start, and the sounds a skin has of its own.",
+                    "gw2dat_cli sound-code --dat Gw2.dat --template gw2_packfile.json --file-id 13211 --handler hwalkheel --set terraintype=grs",
+                    {dat(), tpl(), f("file-id", V::FileId, "N", "The sound script. Needed unless --check or --skin is given."),
+                     f("skin", V::Text, "N|all", "The sounds this skin has of its own when the weapon is drawn and put away. all: how many skins have some."),
+                     sw("json", "With --skin: print JSON."),
+                     f("cmap", V::InFile, "<content_map.bin>", "With --skin: the content map to use.", "beside the program"),
+                     f("handler", V::Text, "a,b", "Only these handlers."),
+                     f("set", V::Text, "name=value,...", "The values to run them with, such as terraintype=snd,foottype=hd."),
+                     sw("raw", "Print the instructions instead of plain lines."),
+                     sw("check", "Read every sound script of the index and count the handlers that decode."), index_db()}));
     t.push_back(cmd("map-sounds", kText, "Which sound scripts the content packs bind to a map's props, and the weather sounds.",
                     "gw2dat_cli map-sounds --dat Gw2.dat --template gw2_packfile.json --file-id 187611",
                     {dat(), tpl(), f("file-id", V::FileId, "N", "The map file. Without it: every prop sound script of the archive."),
@@ -783,6 +1139,7 @@ void effects(std::vector<Command>& t) {
             v.push_back(f("pairings-file", V::InFile, "<json>", "A stored, reviewed pairing table (evtc-pairs writes one), instead of --logs."));
             v.push_back(f("report", V::OutFile, "<json>", "Where --pairings validate writes its report.", "<out>/pairings_report.json"));
             v.push_back(f("extra-asset", V::Text, "SKILL:MODEL,...", "A model the content graph does not reach from its skill, added by hand."));
+            v.push_back(keep_far_copies());
             v.push_back(sw("fbx", "Also turn every .glb into an .fbx with Blender."));
             v.push_back(f("blender", V::InFile, "<blender.exe>", "The Blender for --fbx.", "the Blender found on this machine"));
             v.push_back(sw("dry-run", "Print how the pairings resolve (mode, source, table counts) and stop before the archive loads."));
@@ -842,13 +1199,13 @@ void census(std::vector<Command>& t) {
         std::vector<Flag> v = {dat(), tpl()};
         for (Flag x : range("every row")) v.push_back(x);
         v.push_back(f("out-dir", V::OutDir, "<dir>", "Write each distinct shader blob here once, as <hash>.bgfxsh."));
-        t.push_back(writes(cmd("amat-census", kCensus, "Every material file in a range: a hash of its opaque and transparent pixel shaders, one line each.",
+        t.push_back(writes(cmd("amat-census", kCensus, "Every shader file (AMAT) in a range: a hash of its opaque and transparent pixel shaders, one line each.",
                                "gw2dat_cli amat-census --dat Gw2.dat --template gw2_packfile.json --out-dir shaders", std::move(v))));
     }
-    t.push_back(writes(cmd("amat-recipe-audit", kCensus, "Every material file of the hand table: its derived profile against its row, one line each.",
+    t.push_back(writes(cmd("amat-recipe-audit", kCensus, "Every shader file of the hand table: its derived profile against its row, one line each.",
                            "gw2dat_cli amat-recipe-audit --dat Gw2.dat --template gw2_packfile.json --out audit.jsonl",
                            {dat(), tpl(), f("out", V::OutFile, "<jsonl>", "Write the lines here.", "the lines are printed")})));
-    t.push_back(writes(cmd("amat-hashes", kCensus, "For each listed material file: its default recipe's pixel shader hashes, one line each.",
+    t.push_back(writes(cmd("amat-hashes", kCensus, "For each listed shader file: its default recipe's pixel shader hashes, one line each.",
                            "gw2dat_cli amat-hashes --dat Gw2.dat --template gw2_packfile.json --ids-file amats.txt --out hashes.jsonl",
                            {dat(), tpl(), req(f("ids-file", V::InFile, "<file>", "The AMAT file ids, separated by spaces, commas or lines.")),
                             f("out", V::OutFile, "<jsonl>", "Write the lines here.", "the lines are printed")})));
@@ -870,7 +1227,7 @@ void census(std::vector<Command>& t) {
                     {dat(), index_db(), tpl_opt(), f("offset", V::Number, "N", "The first model of the slice.", "0"),
                      f("count", V::Number, "N", "How many models.", "all of them"),
                      f("examples", V::Number, "N", "Examples kept per format.", "4")}));
-    t.push_back(cmd("morph-census", kCensus, "Every model with blend shapes, with their names and sizes, and every animation that moves blend shapes.",
+    t.push_back(cmd("morph-census", kCensus, "Every model with blend shapes, with their names and sizes, and every animation that moves blend shapes, with how far each weight goes.",
                     "gw2dat_cli morph-census --dat Gw2.dat --index gw2_index.db --template gw2_packfile.json",
                     {dat(), index_db(), tpl_opt(), f("offset", V::Number, "N", "The first model of the slice.", "0"),
                      f("count", V::Number, "N", "How many models.", "all of them")}));

@@ -168,7 +168,7 @@ std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer
 // Composite an atlas into a single RGBA preview (downscaled to fit kMaxDim, tiles
 // capped so huge map atlases still preview quickly). Fills result.preview_* + returns
 // a summary line. `dat` must be loaded.
-std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas) {
+std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas, bool water) {
     const int kMaxDim = 2048;   // max preview dimension
     const int kMaxTiles = 300;  // cap on tiles actually decoded (subsample beyond) -- keeps
                                 // giant map atlases (1000+ tiles) previewing in reasonable time.
@@ -195,7 +195,8 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     // The paged viewer draws a cell's pages with the same function (paged_blend,
     // castlemist/extract/pimg_paged.h), so both show the same picture.
     // Data layers are copied: their alpha is one more value, not an opacity.
-    const bool data = a.isData();
+    // So is a world map's, whose alpha is the depth of its water (PagedImage::water).
+    const bool data = a.isData() || water;
     auto blend = [data](uint8_t* o, const uint8_t* s) { data ? (void)std::memcpy(o, s, 4) : paged_blend(o, s); };
     // Destination rectangle of a page in the downscaled canvas, from its own edge to
     // the next page's, so neighbours meet without the one-pixel seams a rounded-down
@@ -229,6 +230,7 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     // A picture too large to show whole is handed on as a grid of pages, each located
     // in the archive, for a viewer that loads them as it needs them (pimg_paged.h).
     PagedImage grid = paged_image_of(a, full_atlas);
+    grid.water = water;
     const bool paged = grid.paged();
     if (paged) {
         paged_locate(grid, dat);
@@ -263,6 +265,7 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     result.preview_width = outW;
     result.preview_height = outH;
     result.preview_pitch = outW * 4;
+    if (water) paint_preview_water(result);
     const std::string format = a.formatLabel();
     result.preview_format_label = "PIMG atlas " + format;
     result.is_pimg_atlas = true;

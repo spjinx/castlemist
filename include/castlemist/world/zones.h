@@ -37,16 +37,25 @@ struct ZoneLayer {
     int8_t materialTakesColor = -1; ///< zone_tint.h: 1 / 0 = its own material does / does not take the plants' colour; -1 = none
 };
 
-/// @brief One `zoneArray` entry (spec D2).
+/// Cells along one side of a painted page: a 1536-unit chunk of 48-unit cells.
+inline constexpr int32_t kZonePageCells = 32;
+
+/// @brief One `zoneArray` entry (spec D2), or one painted page of a zone def (`painted`).
+///
+/// A painted page is ground cover the map's makers brushed on: a 32 x 32-cell chunk of cells in the
+/// def's `pageTable`, beside its zones. The client expands it with the rules of a zone whose vertRect
+/// is that chunk, whose seed is the page's and whose zoneFlags are 0
+/// (docs/research/gw2-terrain-to-unity.md §1.3, "Painted pages").
 struct Zone {
     uint32_t defToken = 0; int32_t vertRect[4]{}; uint8_t seed = 0; float range[2]{}, zPos = 0, waterHeight = 0;
     uint32_t zoneFlags = 0; uint16_t broadId = 0;
     uint32_t firstPlacement = 0, placementCount = 0;    ///< into ZoneScatter::placements
     std::vector<float> collideData;                     ///< normalX, normalY, zPos triples, as stored
     std::vector<uint16_t> offsetData;                   ///< as stored
+    bool painted = false;                               ///< from a def's pageTable, not from zoneArray
 };
 
-/// @brief One non-zero cell of a zone's `flags` (spec D2; the client decode,
+/// @brief One non-zero cell of a zone's or painted page's `flags` (spec D2; the client decode,
 ///        Extractor::walkZoneFlags).
 struct ZonePlacement {
     uint32_t zone = 0, layer = UINT32_MAX;              ///< layer: index into ZoneScatter::layers; UINT32_MAX = unresolved
@@ -75,8 +84,8 @@ enum class ZoneScatterMode : uint8_t { Colliders, Exact, DensityMatched };
 struct ZoneScatter {
     bool present = false;
     std::vector<ZoneLayer> layers;              ///< every layer of every def, in def order
-    std::vector<Zone> zones;
-    std::vector<ZonePlacement> placements;      ///< zoneArray order, then walk order
+    std::vector<Zone> zones;                    ///< zoneArray order, then the painted pages in def order
+    std::vector<ZonePlacement> placements;      ///< zones order, then walk order
     std::vector<ZoneInstance> instances;
     /// zonePlacementsLinked: zoneModels entries linked by anchor (D3 step 2);
     /// collidersLinkedByGeometry: unmatched entries given their geometry's model (step 3);
@@ -87,6 +96,7 @@ struct ZoneScatter {
     /// those whose prop has another fileId; placementsUnresolved: def or layer did not resolve (step 1).
     uint32_t colliderEntries = 0, colliderGeometries = 0, propCrossChecks = 0, propDisagreements = 0,
              placementsUnresolved = 0;
+    uint32_t paintedPages = 0, paintedPlacements = 0;   ///< the part of `zones` and `placements` that is painted
     ZoneScatterMode mode = ZoneScatterMode::Colliders;
 };
 

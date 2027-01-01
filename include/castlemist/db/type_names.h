@@ -1,9 +1,8 @@
 /// @file
 /// @brief Human labels for the coarse `entries.type` and packfile `entries.container`
 /// values a gw2index DB carries, so the index-mode type/container filters can show a
-/// real category ("Model", "Anim Blend Tree", ...) instead of a bare fourcc -- the
-/// same idea as T3D's own content-browser type list (see content_store.cpp's
-/// content_type_name(), which already does this for cntc content-object types).
+/// real category ("Model", "Anim Blend Tree", ...) instead of a bare fourcc.
+/// content_type_name() (content_store.cpp) does the same for cntc content objects.
 
 #pragma once
 
@@ -30,8 +29,7 @@ const char* coarse_type_name(const std::string& type);
 /// resolve_variant() already resolved for that exact container from
 /// dumps/packfile/gw2_packfile.json, e.g. container "anic" carries chunks
 /// mach/fall/seqn/cnfg resolving to PackAnimMachine/PackAnimFallback/
-/// PackAnimSequence/PackAnimConfig -- GW2's animation-graph container (what
-/// T3D calls an anim blend tree). This is deliberately NOT "look up a fourcc
+/// PackAnimSequence/PackAnimConfig -- GW2's animation-graph container. This is deliberately NOT "look up a fourcc
 /// in the JSON and assume its top-level key is a container" -- an earlier
 /// version of this function did that and got several containers wrong (it
 /// named nested chunk fourccs -- "mach", "havk", "CSCN", "GRMT", ... -- as if

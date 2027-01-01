@@ -13,7 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/native/granny_pose.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::ui::shell {
 namespace {

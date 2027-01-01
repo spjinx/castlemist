@@ -8,7 +8,7 @@
 // exist here: C++ fills `cells` for the rows from `top-row` (it reads `cols`,
 // `rows-visible` and `top-row`, and view-changed tells it they moved).
 
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
 import { ScrollThumb } from "widgets.slint";
 import { PCtl, PButton, PCheck, PField, PCombo, PFooter } from "popup_widgets.slint";
 
@@ -41,6 +41,8 @@ export component GalleryPopup inherits Window {
     out property <int> cols: tg-grid.cols;
     out property <int> rows-visible: tg-grid.shown-rows;
     out property <int> top-row: tg-grid.top;
+    out property <length> box: tg-grid.box;   // of a thumbnail
+    ScaleWatch { }
     callback clicked(int);
     callback edited(int, string);
     callback chosen(int, int);
@@ -62,7 +64,7 @@ export component GalleryPopup inherits Window {
     title: root.caption;
     preferred-width: 1120px;
     preferred-height: 740px;
-    min-width: 640px;
+    min-width: 1120px;
     min-height: 360px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -122,7 +124,7 @@ export component GalleryPopup inherits Window {
                     tg-search := PField {
                         horizontal-stretch: 1;
                         max-width: 520px;
-                        placeholder: "IDs: an id, a range (21900-22100) or a pasted list";
+                        placeholder: "File IDs: a number, a range (21900-22100) or a pasted list";
                         label: "IDs";
                         edited(t) => { root.edited(root.ctl[12].key, t); }
                     }

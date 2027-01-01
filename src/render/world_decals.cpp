@@ -80,12 +80,13 @@ std::vector<DecalPart> model_decal_parts(const cw::WorldScene& s, uint32_t model
     auto it = std::lower_bound(on.begin(), on.end(), model, [](const cw::DecalOnProp& x, uint32_t v) { return x.model < v; });
     std::vector<float> tris;
     while (it != on.end() && it->model == model) {
-        const uint32_t k = it->decal;
+        const uint32_t k = it->decal, prop = (it++)->prop;
+        if (k >= s.extras.decals.decals.size() || prop >= s.props.size() || !drawn(s, k)) continue;
         tris.clear();
-        for (; it != on.end() && it->model == model && it->decal == k; ++it)
-            if (k < s.extras.decals.decals.size() && it->prop < s.props.size())
-                cw::decal_model_triangles(m, s.props[it->prop].world, s.extras.decals.decals[k], tris);
-        if (k < s.extras.decals.decals.size() && drawn(s, k)) add_part(s, k, false, tris, out);
+        cw::decal_model_triangles(m, s.props[prop].world, s.extras.decals.decals[k], tris);
+        const size_t had = out.size();
+        add_part(s, k, false, tris, out);
+        if (out.size() > had) out.back().prop = prop;
     }
     return out;
 }

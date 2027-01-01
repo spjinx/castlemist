@@ -1,0 +1,357 @@
+// Tools > Dialogs: what people in the game say aloud (castlemist/ui/shell_talks.h).
+//
+// Left the kinds and places, in the middle the dialogs, right the one picked, line by line. C++
+// (src/shell/talks_window.cpp) sets everything.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, SideStop, TabStop } from "widgets.slint";
+import { PButton, PCheck, PScroll } from "popup_widgets.slint";
+import { Star, TitleStar } from "star.slint";
+import { SwitchTip, SwitchTipBox } from "switch_tip.slint";
+
+export { Theme, Star }
+
+export struct TaGroup {
+    label: string,
+    count: string,
+    head: bool,
+    current: bool,
+}
+
+export struct TaRow {
+    title: string,
+    about: string,
+    faint: bool,       // no line can be read
+}
+
+export struct TaSay {
+    who: string,       // "" when the row before has the same speaker
+    words: string,
+    why: string,       // why it cannot be read
+    note: string,
+    player: bool,
+    gap: bool,         // another turn starts
+    can-hear: bool,
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+export component TalksWindow inherits Window {
+    title: "Dialogs";
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[TaGroup]> groups;
+    in property <[TaRow]> rows;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <bool> readable;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <string> picked-line;
+    in property <string> note;
+    in property <[TaSay]> says;
+    in property <bool> copied;               // for a moment
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    callback search-edited(string);
+    callback readable-toggled();
+    callback group-picked(int);
+    callback row-picked(int);
+    callback copy-text();
+    callback show-object();
+    callback hear(int);
+
+    property <length> row-h: 46px;
+    property <length> detail-w: max(340px, root.width * 0.4);
+
+    public function to-top() { list.content-y = 0; }
+    public function says-to-top() { script.content-y = 0; }
+    public function reveal(row: int) {
+        if row * root.row-h < -list.content-y {
+            list.content-y = -row * root.row-h;
+        } else if (row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * root.row-h - list.visible-height);
+        }
+    }
+    function move-to(wanted: int) {
+        if root.rows.length == 0 { return; }
+        root.reveal(clamp(wanted, 0, root.rows.length - 1));
+        root.row-picked(clamp(wanted, 0, root.rows.length - 1));
+    }
+    property <int> list-page: max(1, floor(list.visible-height / root.row-h) - 1);
+
+    init => { box.focus-input(); }
+
+    VerticalLayout {
+        x: 0;   // else its size and detail-w ask for each other
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The kinds and places.
+            Rectangle {
+                width: 210px;
+                background: Theme.panel;
+                PScroll {
+                    content-height: side.preferred-height;
+                    side := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-bottom: 8px;
+                        for g[i] in root.groups : Rectangle {
+                            height: g.head ? 34px : 26px;
+                            background: g.current ? Theme.selected : !g.head && group-touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: tab;
+                            accessible-label: g.head ? g.label : g.label + ", " + g.count;
+                            accessible-enabled: !g.head;
+                            accessible-item-selected: g.current;
+                            accessible-action-default => { if !g.head { root.group-picked(i); } }
+                            group-touch := TouchArea { enabled: !g.head; clicked => { root.group-picked(i); } }
+                            SideStop { current: g.current; step(d) => { if i + d < 0 || i + d >= root.groups.length || root.groups[i + d].head { return false; } root.group-picked(i + d); return true; } }
+                            Rectangle { x: 0; width: 2px; background: g.current ? Theme.accent : transparent; }
+                            Text {
+                                x: 14px;
+                                y: g.head ? 10px : 0px;
+                                width: parent.width - 80px;
+                                height: parent.height - self.y;
+                                text: g.label;
+                                color: g.head ? Theme.muted : Theme.text;
+                                font-size: g.head ? 11px : Theme.body;
+                                font-weight: g.head ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 66px;
+                                width: 50px;
+                                height: parent.height;
+                                text: g.count;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The list.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding: 9px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 14px;
+                        box := SearchBox {
+                            horizontal-stretch: 1;
+                            text <=> root.search-text;
+                            placeholder: "Words, speaker, number or text link";
+                            name: "Search the dialogs";
+                            edited(t) => { root.search-edited(t); }
+                            key(e) => {
+                                if e.text == Key.DownArrow { keys.focus(); root.move-to(root.current + 1); return accept; }
+                                if e.text == Key.UpArrow { keys.focus(); root.move-to(max(0, root.current - 1)); return accept; }
+                                if e.text == Key.Return { keys.focus(); return accept; }
+                                reject
+                            }
+                        }
+                        PCheck { text: "Readable"; checked: root.readable; toggled => { root.readable-toggled(); } }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                            if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                            if e.text == Key.PageUp { root.move-to(root.current - root.list-page); return accept; }
+                            if e.text == Key.PageDown { root.move-to(root.current + root.list-page); return accept; }
+                            if e.text == Key.Home { root.move-to(0); return accept; }
+                            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                            if e.modifiers.control && e.text == "c" { root.copy-text(); return accept; }
+                            reject
+                        }
+                        list := ListView {
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "Dialogs";
+                            for row[i] in root.rows : Rectangle {
+                                height: root.row-h;
+                                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: row.title + (row.about == "" ? "" : ", " + row.about);
+                                accessible-item-selected: i == root.current;
+                                accessible-item-index: i;
+                                accessible-action-default => { touch.clicked(); }
+                                touch := TouchArea { clicked => { keys.focus(); root.row-picked(i); } }
+                                Rectangle { x: 0; width: 2px; background: i == root.current ? Theme.accent : transparent; }
+                                Text {
+                                    x: 14px;
+                                    y: 5px;
+                                    width: parent.width - 30px;
+                                    height: 18px;
+                                    text: row.title;
+                                    color: row.faint ? Theme.muted : Theme.text;
+                                    font-size: Theme.body;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: 14px;
+                                    y: 24px;
+                                    width: parent.width - 30px;
+                                    height: 16px;
+                                    text: row.about;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    if root.rows.length == 0 : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> list.content-y;
+                        content-height: list.content-height;
+                        visible-height: list.visible-height;
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The dialog.
+            VerticalLayout {
+                width: root.detail-w;
+                VerticalLayout {
+                    padding: 14px;
+                    padding-left: 18px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        TitleStar { }
+                        Text { horizontal-stretch: 1; text: root.picked-title + " "; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                    }
+                    Text { text: root.picked-line + " "; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                }
+                Line { height: 1px; }
+                script := PScroll {
+                    vertical-stretch: 1;
+                    content-height: lines.preferred-height;
+                    lines := VerticalLayout {
+                        width: root.detail-w;
+                        alignment: start;
+                        padding: 8px;
+                        padding-right: 16px;
+                        padding-bottom: 14px;
+                        if root.note != "" : VerticalLayout {
+                            padding: 10px;
+                            Text { text: root.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                        }
+                        for s[i] in root.says : VerticalLayout {
+                            padding-top: s.gap ? 6px : 0px;
+                            Rectangle {
+                                border-radius: Theme.radius;
+                                background: say-touch.has-hover && s.can-hear ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: s.who + ": " + (s.why == "" ? s.words : s.why) + (s.can-hear ? ". Find it in Spoken lines" : "");
+                                accessible-enabled: s.can-hear;
+                                accessible-action-default => { if s.can-hear { root.hear(i); } }
+                                TabStop { enabled: s.can-hear; pressed => { root.hear(i); } }
+                                say-touch := TouchArea {
+                                    enabled: s.can-hear;
+                                    mouse-cursor: s.can-hear ? pointer : default;
+                                    clicked => { root.hear(i); }
+                                }
+                                VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 4px;
+                                    padding-bottom: 4px;
+                                    spacing: 2px;
+                                    if s.who != "" : HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: s.who;
+                                            color: s.player ? Theme.accent : Theme.muted;
+                                            font-size: Theme.small;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Text { text: s.note; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                                    }
+                                    Text {
+                                        text: s.why == "" ? s.words : s.why;
+                                        color: s.why == "" ? Theme.text : Theme.muted;
+                                        font-size: s.why == "" ? 14px : Theme.small;
+                                        font-italic: s.why != "";
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Line { height: 1px; }
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 18px;
+                    spacing: 8px;
+                    Text { text: root.says.length > 0 ? "Click a line to find it in Spoken lines. A few can be heard there." : " "; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        PButton { text: root.copied ? "Copied" : "Copy text"; primary: true; enabled: root.says.length > 0; clicked => { root.copy-text(); } }
+                        PButton { text: "Show in object tree"; enabled: root.picked; clicked => { root.show-object(); } }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ProgressBar { visible: root.busy; progress: root.progress; }
+                }
+            }
+        }
+    }
+
+    if SwitchTip.text != "" : SwitchTipBox { room: root.width; }
+}

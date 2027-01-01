@@ -34,7 +34,7 @@ inline bool is_cloth_mesh(const ModelMeshCPU& m) { return m.sourceIndex >= kClot
 ClothPieceCPU cloth_piece(const castlemist::model::ClothPiece& from, const std::vector<int>& bones);
 
 /// @brief Piece number @p k at rest, as a mesh named "cloth": skinned when the piece has the file's
-///        weights, its normals on the side its triangles face (many pieces store them the other way).
+///        weights and with the tangent frame it was read with.
 ///        No vertices when the piece has nothing to draw.
 ModelMeshCPU cloth_mesh(const ClothPieceCPU& piece, size_t k);
 

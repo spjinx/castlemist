@@ -12,17 +12,39 @@
 /// next turn of the event loop. The action may rebuild the model of the list that
 /// was clicked, open a system dialog with a loop of its own, or close the window.
 
+#include "closet_panel.h"
 #include "export_strip.h"
+#include "move_pad_feed.h"
+#include "dyes_window.h"
 #include "photo_window.h"
+#include "pose_window.h"
+#include "print_window.h"
+#include "simple_obj_window.h"
 #include "tool_windows.h"
 
+#include "drawn_side.h"
+
 #include "shell_app.h"
+#include "shell_model_facts.h"
+#include "shell_tools.h"
 #include "shell_win32.h"
+#include "shown_text.h"
+#include "star_join.h"
+#include "wiki_hook.h"
 #include "tools.h"  // generated from ui/tools.slint, in namespace cmtools
 
+#include "castlemist/ripper/move_data.h"
 #include "castlemist/render/character_rig.h"
+#include "castlemist/ui/frame_pacer.h"
+#include "castlemist/ui/char_closet.h"
 #include "castlemist/ui/char_creator.h"
+#include "castlemist/ui/char_export.h"
+#include "castlemist/ui/char_face_code.h"
+#include "castlemist/ui/char_npc_look.h"
+#include "castlemist/ui/char_poses.h"
+#include "castlemist/ui/char_wardrobe_link.h"
 #include "castlemist/ui/char_wardrobe.h"
+#include "castlemist/ui/model_sounds.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/owner_listeners.h"
 #include "castlemist/ui/shell_armor.h"
@@ -30,18 +52,21 @@
 #include "castlemist/ui/shell_npc.h"
 #include "castlemist/ui/shell_tools.h"
 #include "castlemist/ui/shell_whats_new.h"
+#include "shell_swap.h"
 
 #include <filesystem>
 #include <algorithm>
 #include <commctrl.h>
 #include <commdlg.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
 #include <cctype>
+#include <charconv>
 #include <map>
 
 namespace castlemist::shell {
@@ -49,13 +74,14 @@ namespace ce = castlemist::ui::char_editor;
 namespace {
 
 using std::chrono::milliseconds;
+using castlemist::ui::CharacterView;
 using castlemist::ui::ModelSurface;
 namespace anchor = castlemist::ui::anchor;
 
 constexpr UINT_PTR kToolSubclassId = 0x5454;  // 'TT'
 constexpr UINT_PTR kToolSyncTimer = 0x5453;   // 'TS'
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 slint::Color rgb(uint32_t c) {
     return slint::Color::from_rgb_uint8(static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c));
@@ -124,6 +150,7 @@ struct Frame {
         palette = cm::palette();
         apply_theme(ui, palette);
         const auto error = ui->window().set_rendering_notifier([this](slint::RenderingState state, slint::GraphicsAPI) {
+            swap_without_waiting(state);
             if (state == slint::RenderingState::BeforeRendering && on_sync) on_sync();
             if (state == slint::RenderingState::AfterRendering) ++frames;
         });
@@ -137,9 +164,9 @@ struct Frame {
             top = h;
             SetWindowLongPtrW(top, GWL_STYLE, GetWindowLongPtrW(top, GWL_STYLE) | WS_CLIPCHILDREN);
             make_window_opaque(top);
+            castlemist::ui::pace_paints(top);
             if (owner && owner != top) SetWindowLongPtrW(top, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
-            set_window_icon(top);
-            cm::apply_titlebar(top);
+            dress_tool_window(top, owner);   // over the browser, and whole on a small or scaled screen
             SetWindowSubclass(top, tool_proc, kToolSubclassId, reinterpret_cast<DWORD_PTR>(&on_sync));
             // The software renderer has no rendering notifier, so this timer is all that
             // follows the placeholders there; with one it only covers a stopped frame loop.
@@ -244,6 +271,8 @@ struct ScrollSetter {
         v.viewport_h = static_cast<int>(visible());
         return v;
     }
+    /// Brings a row on show, with some rows above it.
+    void show(int row, size_t old_rows) { apply(std::max(0.0f, static_cast<float>(row) * kRowHeight - visible() / 3), old_rows); }
     void apply(float scroll, size_t old_rows) {
         target = -scroll;
         old_bottom = -std::max(0.0f, old_rows * kRowHeight - visible());
@@ -278,7 +307,10 @@ void refresh_view(const slint::ComponentHandle<W>& ui, ModelSurface* s) {
 // The preview toolbar's four callbacks, the same for both windows.
 template <class W>
 void wire_view(const slint::ComponentHandle<W>& ui, std::function<ModelSurface*()> surface) {
-    const auto refresh = [ui, surface] { refresh_view(ui, surface()); };
+    // A callback that held the window would keep it, and its picture on the graphics card, after it closed.
+    const auto refresh = [weak = slint::ComponentWeakHandle<W>(ui), surface] {
+        if (const auto ui = weak.lock()) refresh_view(*ui, surface());
+    };
     ui->on_view_mode_picked([surface, refresh](int m) {
         if (ModelSurface* s = surface(); s && m >= 0 && m <= 3) s->set_mode(static_cast<ModelSurface::Mode>(m));
         refresh();
@@ -296,6 +328,17 @@ void wire_view(const slint::ComponentHandle<W>& ui, std::function<ModelSurface*(
     });
 }
 
+// A camera button of a character window: remembered, and from now on the choice is the user's.
+bool g_face_shown = false;
+CharacterView::Camera camera_picked(int button) {
+    const auto camera = static_cast<CharacterView::Camera>(std::clamp(button, 0, 2));
+    CharacterView::save_camera(camera);
+    return camera;
+}
+// Whether the face sliders are opened for the first time: the camera then goes to the face by
+// itself, once in a run of the program.
+bool first_look_at_a_face() { return !std::exchange(g_face_shown, true); }
+
 // A native popup menu of @p items at (@p x, @p y) of the window's Slint coordinates;
 // the row picked, or -1.
 int pick_from_menu(HWND top, float scale, float x, float y, const std::vector<std::string>& items, int current) {
@@ -311,21 +354,126 @@ int pick_from_menu(HWND top, float scale, float x, float y, const std::vector<st
     return static_cast<int>(id) - 1;
 }
 
+// ---- the sounds of a character's moves (SoundRow in ui/viewer.slint): the main window's switches ----
+
+template <class Ui>
+void show_sounds(Ui& ui, const std::string& note) {
+    const cm::ModelSoundState s = cm::sound_switches();
+    ui.set_sounds_on(s.on);
+    ui.set_sound_volume(s.volume);
+    ui.set_sound_ground(ss(cm::sound_ground_labels()[static_cast<size_t>(std::max(0, cm::sound_ground_row(s.ground)))]));
+    ui.set_sound_note(ss(note));
+}
+
+/// @p w has a `ui`, a `frame`, a `tool` and follow_sounds().
+template <class Win>
+void wire_sounds(Win& w) {
+    w.ui->on_sounds_toggled([&w] {
+        w.frame.later([&w] {
+            cm::set_model_sounds(!cm::sound_switches().on);
+            if (w.tool) w.follow_sounds();
+        });
+    });
+    w.ui->on_sound_volume_moved([&w](int volume) {
+        cm::set_model_sound_volume(volume);
+        if (w.tool) w.follow_sounds();
+    });
+    w.ui->on_sound_ground_open([&w](float x, float y) {
+        w.frame.later([&w, x, y] {
+            const std::weak_ptr<bool> there = w.frame.alive;   // the menu runs a loop of its own
+            const int row = pick_from_menu(w.frame.top, w.ui->window().scale_factor(), x, y, cm::sound_ground_labels(),
+                                           cm::sound_ground_row(cm::sound_switches().ground));
+            if (row >= 0) cm::set_model_sound_ground(castlemist::extract::character_grounds()[static_cast<size_t>(row)].first);
+            if (!there.expired() && w.tool) w.follow_sounds();
+        });
+    });
+}
+
+/// The export buttons (ExportButtons in ui/tools.slint) and the line of the exports that run, for a window with a
+/// character: the choosers, then CharacterExporter. @p w has a `ui`, a `frame` and `exports`. @p files: its exporter,
+/// null when it is gone; it is asked again after each chooser, which runs a loop of its own.
+template <class Win>
+void wire_exports(Win& w, castlemist::ui::ExportOwner owner, std::function<castlemist::ui::CharacterExporter*()> files) {
+    using Exporter = castlemist::ui::CharacterExporter;
+    w.exports.start(w.ui, owner);
+    w.ui->on_combine_toggled([&w, files](bool on) {
+        if (Exporter* const e = files()) e->set_combine(on);
+        w.ui->set_combine(on);
+    });
+    // Why not comes first, then the chooser, then the export.
+    const auto to = [&w, files](std::function<std::optional<std::wstring>(HWND, const Exporter&)> choose, void (Exporter::*save)(const std::wstring&)) {
+        return [&w, files, choose, save] {
+            w.frame.later([&w, files, choose, save] {
+                const Exporter* const e = files();
+                if (!e) return;
+                if (const std::string why = e->blocker(); !why.empty()) return w.ui->set_status(ss(why));
+                const auto target = choose(w.frame.top, *e);
+                if (Exporter* const still = files(); still && target) (still->*save)(*target);
+            });
+        };
+    };
+    w.ui->on_save_manifest([&w, files] {
+        w.frame.later([&w, files] {
+            Exporter* const e = files();
+            if (!e) return;
+            if (e->file_name().empty()) return e->save_manifest({});   // nobody there: it says so, and writes nothing
+            const auto path = cm::pick_save_file(w.frame.top, L"Save character manifest", L"Character manifest (*.json)\0*.json\0All files\0*.*\0",
+                                                 L"json", e->file_name() + L".json");
+            if (Exporter* const still = files(); still && path) still->save_manifest(*path);
+        });
+    });
+    w.ui->on_export_pieces(to([](HWND top, const Exporter&) { return cm::pick_folder(top, L"Export the character's pieces (.glb) into:"); },
+                              &Exporter::export_pieces));
+    w.ui->on_export_character(to(
+        [](HWND top, const Exporter& e) {
+            return e.combine() ? cm::pick_save_file(top, L"Export the whole character as one rigged .glb",
+                                                    L"glTF binary (*.glb)\0*.glb\0All files\0*.*\0", L"glb", e.file_name() + L".glb")
+                               : cm::pick_folder(top, L"Export the body and each piece (.glb, one skeleton) into:");
+        },
+        &Exporter::export_character));
+    w.ui->on_export_vrchat(to([](HWND top, const Exporter&) { return cm::pick_folder(top, L"Export the VRChat avatar (.fbx + .glb + setup notes) into:"); },
+                              &Exporter::export_vrchat));
+    w.ui->on_export_unity([&w, files] {
+        w.frame.later([&w, files] {
+            Exporter* const e = files();
+            if (!e) return;
+            if (const std::string why = e->blocker(); !why.empty()) return w.ui->set_status(ss(why));
+            e->export_unity(w.frame.top);
+        });
+    });
+}
+
 std::string seconds_text(float s) {
     char b[32];
     std::snprintf(b, sizeof b, "%.2f s", static_cast<double>(s));
     return b;
 }
 
+slint::Image to_image(const ce::WardrobeIcon& icon) {
+    if (icon.width <= 0) return {};
+    slint::SharedPixelBuffer<slint::Rgba8Pixel> px(static_cast<uint32_t>(icon.width), static_cast<uint32_t>(icon.height));
+    std::memcpy(px.begin(), icon.rgba.data(), icon.rgba.size());
+    return slint::Image(px);
+}
+
+const char kRipperEmblem = 0, kCreatorEmblem = 0;   // their addresses: whose emblem the Guild emblem window makes
+
 // ============================================================ NPC catalogue ==
+
+/// What a window was asked to show before it was ready: a favorite's kind and id.
+using AskedFavorite = std::optional<std::pair<std::string, int64_t>>;
 
 struct NpcWin {
     slint::ComponentHandle<cmtools::NpcWindow> ui = cmtools::NpcWindow::create();
+    castlemist::shell::WikiHook<cmtools::Wiki> wiki;
+    castlemist::shell::StarJoin<cmtools::Star> star;
+    AskedFavorite asked;
     Frame frame;
     castlemist::shell::ExportStripFeed<cmtools::ExportJobRow> exports;
     std::unique_ptr<cm::NpcTool> tool;
     std::shared_ptr<Rows> groups = std::make_shared<Rows>(), npcs = std::make_shared<Rows>(), clips = std::make_shared<Rows>(),
-                          uses = std::make_shared<Rows>(), lines = std::make_shared<Rows>();
+                          uses = std::make_shared<Rows>(), lines = std::make_shared<Rows>(), about = std::make_shared<Rows>();
+    std::shared_ptr<SkinRows> skills = std::make_shared<SkinRows>();
     ScrollSetter group_scroll, npc_scroll;
     size_t group_rows = 0, npc_rows = 0;
     uint32_t details_of = 0;            ///< the NPC the uses and lines are of
@@ -349,6 +497,7 @@ struct NpcWin {
             ui->set_group(tool->group());
             group_scroll.apply(static_cast<float>(tool->scroll(T::Creatures)), group_rows);
             group_rows = tool->groups().size();
+            ui->set_families(tool->families_shown());
         }
         if (c & T::Npcs) {
             npcs->reset();
@@ -357,16 +506,27 @@ struct NpcWin {
             npc_scroll.apply(static_cast<float>(tool->scroll(T::Npcs_)), npc_rows);
             npc_rows = tool->npc_count();
             ui->set_has_npc(tool->current() != nullptr);
+            ui->set_wear_why(ss(tool->wear_blocker()));
+            wiki.pick(tool->wiki());
+            star.refresh();
         }
-        if (c & (T::Uses | T::Lines)) {
+        if (c & (T::Uses | T::Lines | T::About | T::Skills)) {
             if (const uint32_t id = tool->preview_id(); id != details_of) {
                 details_of = id;
                 ui->set_use(-1);
                 ui->set_line(-1);
+                ui->set_about_scroll_y(0);
+                ui->set_skills_scroll_y(0);
                 ui->set_uses_scroll_y(0);
                 ui->set_lines_scroll_y(0);
             }
         }
+        if (c & T::About) about->reset();
+        if (c & T::Skills) {
+            skills->reset();
+            ui->set_skills_count(static_cast<int>(tool->skills().size()));
+        }
+        if (c & (T::Skills | T::Status)) ui->set_skills_note(ss(tool->skills_note()));
         if (c & T::Uses) uses->reset();
         if (c & T::Lines) {
             lines->reset();
@@ -375,7 +535,7 @@ struct NpcWin {
             ui->set_lines_note(ss(tool->lines_note()));
             if (search_shows_lines && tool->found_by_line()) {
                 search_shows_lines = false;
-                ui->set_tab(2);
+                ui->set_tab(4);
             }
         }
         if (c & T::Clips) {
@@ -387,6 +547,9 @@ struct NpcWin {
             ui->set_busy(tool->busy());
             ui->set_whole_body(tool->whole_body());
             ui->set_named_only(tool->named_only());
+            ui->set_has_skills(tool->has_skills());
+            ui->set_has_body(tool->has_model());
+            ui->set_rank_name(tool->rank() < 0 ? "" : castlemist::npc::rank_name(static_cast<castlemist::npc::Rank>(tool->rank())));
             ui->set_reading(tool->reading());
             const std::vector<std::string>& languages = tool->languages();
             ui->set_has_languages(!languages.empty());
@@ -400,13 +563,30 @@ struct NpcWin {
         }
     }
 
+    void rescaled() {
+        if (!tool) return;
+        tool->set_icon_side(drawn_side(ui, ui->global<cmtools::Drawn>().get_skin()));
+        skills->reset();
+    }
+
     void ready() {
         tool = std::make_unique<cm::NpcTool>(frame.top);
+        rescaled();
         tool->on_change = [this](unsigned c) { changed(c); };
+        tool->on_skill_icon = [this](int row) { skills->changed(static_cast<size_t>(row)); };
+        tool->show_skill = [](uint32_t skill) { show_skill_link(skill); };
+        tool->play_skill = play_creature_skill;
+        tool->set_by_family(true);
+        tool->on_shown = [this](int row) {
+            if (tool->typed().empty()) ui->set_filter_text({});
+            npc_scroll.show(row, npc_rows);
+        };
         tool->view_of = [this](cm::NpcTool::List l) { return l == cm::NpcTool::Creatures ? group_scroll.view() : npc_scroll.view(); };
         changed(~0u);
         ui->invoke_focus_filter();
         tool->start();
+        if (asked) tool->show_favorite(asked->first, asked->second);
+        asked.reset();
     }
 
     void sync() {
@@ -416,7 +596,10 @@ struct NpcWin {
     }
 
     void wire() {
+        star.join(ui->global<cmtools::Star>(), [this] { return tool ? tool->picked_thing() : std::nullopt; },
+                  [this](const std::string& words) { ui->set_status(ss(words)); });
         exports.start(ui, castlemist::ui::ExportOwner::Npc);
+        wiki.join(ui->global<cmtools::Wiki>());
         groups->count = [this] { return tool ? tool->groups().size() : size_t(0); };
         groups->make = [this](size_t i) {
             const cm::NpcTool::GroupRow& g = tool->groups()[i];
@@ -426,7 +609,22 @@ struct NpcWin {
         npcs->make = [this](size_t i) {
             const cm::NpcTool::NpcRow n = tool->npc_row(static_cast<int>(i));
             const auto count = [](int v) { return v ? std::to_string(v) : std::string(); };
-            return table_row({n.name, n.race, count(n.lines), count(n.weapons), count(n.skills), std::to_string(n.id)}, !n.named);
+            return table_row({n.name.empty() ? "No name" : n.name, n.rank, n.family, count(n.skills), count(n.lines), std::to_string(n.id)}, !n.named);
+        };
+        about->count = [this] { return tool ? tool->about().size() : size_t(0); };
+        about->make = [this](size_t i) {
+            const cm::NpcTool::AboutRow& a = tool->about()[i];
+            return table_row({a.what, a.value}, a.unsure);
+        };
+        skills->count = [this] { return tool ? tool->skills().size() : size_t(0); };
+        skills->make = [this](size_t i) {
+            const cm::NpcTool::SkillRow& s = tool->skills()[i];
+            cmtools::SkinRow r{};
+            r.name = ss(s.name);
+            r.detail = ss(s.detail);
+            r.dim = !s.named;
+            if (const ce::WardrobeIcon* icon = tool->skill_icon(static_cast<int>(i))) r.picture = to_image(*icon);
+            return r;
         };
         uses->count = [this] { return tool ? tool->uses().size() : size_t(0); };
         uses->make = [this](size_t i) {
@@ -449,6 +647,8 @@ struct NpcWin {
         ui->set_clips(clips);
         ui->set_uses(uses);
         ui->set_lines(lines);
+        ui->set_about(about);
+        ui->set_skills(skills);
         group_scroll.get = [this] { return ui->get_groups_scroll_y(); };
         group_scroll.set = [this](float y) { ui->set_groups_scroll_y(y); };
         group_scroll.visible = [this] { return ui->get_groups_visible_height(); };
@@ -466,6 +666,40 @@ struct NpcWin {
         ui->on_named_only_toggled([this](bool on) {
             frame.later([this, on] {
                 if (tool) tool->set_named_only(on);
+            });
+        });
+        ui->on_has_skills_toggled([this](bool on) {
+            frame.later([this, on] {
+                if (tool) tool->set_has_skills(on);
+            });
+        });
+        ui->on_has_body_toggled([this](bool on) {
+            frame.later([this, on] {
+                if (tool) tool->set_has_model(on);
+            });
+        });
+        ui->on_families_picked([this](bool on) {
+            frame.later([this, on] {
+                if (tool) tool->set_by_family(on);
+            });
+        });
+        ui->on_rank_open([this](float x, float y) {
+            frame.later([this, x, y] {
+                if (!tool) return;
+                std::vector<std::string> ranks{"Any rank"};
+                for (int r = 0; r < castlemist::npc::kRanks; ++r) ranks.push_back(castlemist::npc::rank_name(static_cast<castlemist::npc::Rank>(r)));
+                const int pick = pick_from_menu(frame.top, ui->window().scale_factor(), x, y, ranks, tool->rank() + 1);
+                if (pick >= 0 && tool) tool->set_rank(pick - 1);
+            });
+        });
+        ui->on_skill_picked([this](int row) {
+            frame.later([this, row] {
+                if (tool) tool->open_skill(row);
+            });
+        });
+        ui->on_watch_fight([this] {
+            frame.later([this] {
+                if (tool) tool->watch_fight();
             });
         });
         ui->on_language_open([this](float x, float y) {
@@ -502,6 +736,13 @@ struct NpcWin {
         ui->on_open_model([this] {
             frame.later([this] {
                 if (tool) tool->open_model();
+            });
+        });
+        ui->on_wear_look([this](float x, float y) {
+            frame.later([this, x, y] {
+                if (!tool) return;
+                const int what = pick_from_menu(frame.top, ui->window().scale_factor(), x, y, {"Clothes only", "Whole look"}, -1);
+                if (what >= 0 && tool) tool->wear(what == 1);
             });
         });
         ui->on_whole_body_toggled([this](bool on) {
@@ -546,15 +787,10 @@ void close_npc() {
 
 // =============================================================== Armor sets ==
 
-slint::Image to_image(const ce::WardrobeIcon& icon) {
-    if (icon.width <= 0) return {};
-    slint::SharedPixelBuffer<slint::Rgba8Pixel> px(static_cast<uint32_t>(icon.width), static_cast<uint32_t>(icon.height));
-    std::memcpy(px.begin(), icon.rgba.data(), icon.rgba.size());
-    return slint::Image(px);
-}
-
 struct ArmorWin {
     slint::ComponentHandle<cmtools::ArmorSetsWindow> ui = cmtools::ArmorSetsWindow::create();
+    castlemist::shell::StarJoin<cmtools::Star> star;
+    AskedFavorite asked;
     Frame frame;
     castlemist::shell::ExportStripFeed<cmtools::ExportJobRow> exports;
     std::unique_ptr<cm::ArmorTool> tool;
@@ -573,6 +809,7 @@ struct ArmorWin {
     }
 
     void fill_page() {
+        star.refresh();
         ui->set_has_set(tool->current() != nullptr);
         ui->set_set_title(ss(tool->title()));
         ui->set_race_name(ss(cm::ArmorTool::races()[static_cast<size_t>(tool->race())]));
@@ -648,13 +885,26 @@ struct ArmorWin {
         }
     }
 
+    void rescaled() {
+        if (!tool) return;
+        tool->set_icon_side(drawn_side(ui, ui->global<cmtools::Drawn>().get_piece()));
+        fill_page();
+    }
+
     void ready() {
         tool = std::make_unique<cm::ArmorTool>(frame.top);
+        rescaled();
         tool->on_change = [this](unsigned c) { changed(c); };
         tool->view_of = [this] { return set_scroll.view(); };
+        tool->on_shown = [this](int row) {
+            if (tool->filter().empty()) ui->set_filter_text({});
+            set_scroll.show(row, set_rows);
+        };
         changed(~0u);
         ui->invoke_focus_filter();
         tool->start();
+        if (asked) tool->show_favorite(asked->first, asked->second);
+        asked.reset();
     }
 
     void sync() {
@@ -691,6 +941,8 @@ struct ArmorWin {
     }
 
     void wire() {
+        star.join(ui->global<cmtools::Star>(), [this] { return tool ? tool->picked_thing() : std::nullopt; },
+                  [this](const std::string& words) { ui->set_status(ss(words)); });
         exports.start(ui, castlemist::ui::ExportOwner::Armor);
         sets->count = [this] { return tool ? tool->set_count() : size_t(0); };
         sets->make = [this](size_t i) {
@@ -770,6 +1022,7 @@ slint::Image to_image(const castlemist::ripper::ImageRgba& im) {
 
 struct RipperWin {
     slint::ComponentHandle<cmtools::RipperWindow> ui = cmtools::RipperWindow::create();
+    castlemist::shell::WikiHook<cmtools::Wiki> wiki;
     Frame frame;
     castlemist::shell::ExportStripFeed<cmtools::ExportJobRow> exports;
     std::unique_ptr<cm::RipperTool> tool;
@@ -780,6 +1033,7 @@ struct RipperWin {
     std::shared_ptr<slint::VectorModel<cmtools::FaceSlider>> sliders = std::make_shared<slint::VectorModel<cmtools::FaceSlider>>();
     std::shared_ptr<Rows> clips = std::make_shared<Rows>();
     std::shared_ptr<slint::VectorModel<bool>> armor_on = std::make_shared<slint::VectorModel<bool>>();
+    std::shared_ptr<slint::VectorModel<cmtools::BackPart>> back_parts = std::make_shared<slint::VectorModel<cmtools::BackPart>>();
     unsigned clips_shown = ~0u;   // RipperTool::clips_version of the list
     slint::Timer frame_tick;   // the View page's frame slider follows a playing clip
     std::shared_ptr<Rows> dress_slots = std::make_shared<Rows>();
@@ -790,6 +1044,7 @@ struct RipperWin {
     std::shared_ptr<slint::VectorModel<cmtools::ArmorDye>> dress_dyes = std::make_shared<slint::VectorModel<cmtools::ArmorDye>>();
     std::shared_ptr<slint::VectorModel<cmtools::PaletteCell>> dress_palette = std::make_shared<slint::VectorModel<cmtools::PaletteCell>>();
     std::string dress_named;                  // the look whose name is in the name field
+    bool dress_seen = false;                  // the page was opened: until then nothing is looked up for it
 
     // The Dress up page.
     void dress_changed(unsigned c) {
@@ -802,11 +1057,15 @@ struct RipperWin {
             ui->set_dress_slot(d.slot());
             ui->set_dress_changed(d.changed());
             ui->set_dress_slot_changed(d.slot_changed());
+            ui->set_emblem_place(tool->has_character() && d.takes_emblem());
+            ui->set_emblem_set(d.emblem().any());
+            ui->set_emblem_changed(d.emblem_changed());
             ui->set_dress_slot_worn(tool->has_character() && d.slot_worn());
             std::string label = d.slot_label();
             for (char& ch : label) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             ui->set_dress_label(ss(label));
             ui->set_outfit_helm(d.outfit_helm());
+            if (dress_seen) wiki.pick(tool->has_character() ? d.wiki() : cm::WikiThing{});
         }
         if (c & D::Skins) {
             if (dress_shown != d.found()) {
@@ -885,7 +1144,7 @@ struct RipperWin {
             r.detail = ss(ce::wardrobe_detail(skin, d.race()));
             r.dim = !skin.fits;
             r.worn = d.on_now(skin);
-            if (const ce::WardrobeIcon* icon = d.wardrobe()->icon(skin)) r.picture = to_image(*icon);
+            if (const ce::WardrobeIcon* icon = d.wardrobe()->icon(skin, drawn_side(ui, ui->global<cmtools::Drawn>().get_skin()))) r.picture = to_image(*icon);
             return r;
         };
         ui->set_dress_slots(dress_slots);
@@ -897,7 +1156,14 @@ struct RipperWin {
                 if (tool) fn(tool->dress());
             });
         };
-        ui->on_dress_opened([act] { act([](D& d) { d.open(); }); });
+        wiki.join(ui->global<cmtools::Wiki>());
+        ui->on_dress_opened([this, act] {
+            act([this](D& d) {
+                d.open();
+                dress_seen = true;
+                wiki.pick(tool->has_character() ? d.wiki() : cm::WikiThing{});
+            });
+        });
         ui->on_dress_slot_picked([act](int i) { act([i](D& d) { d.select_slot(i); }); });
         ui->on_dress_take_off([act] { act([](D& d) { d.take_off(); }); });
         ui->on_dress_reset_slot([act] { act([](D& d) { d.reset_slot(); }); });
@@ -925,6 +1191,19 @@ struct RipperWin {
         });
         ui->on_dress_look_save([this, act] { act([name = str(ui->get_dress_look_name())](D& d) { d.save_look(name); }); });
         ui->on_dress_look_rename([this, act] { act([name = str(ui->get_dress_look_name())](D& d) { d.rename_look(name); }); });
+        ui->on_emblem_choose([act] {
+            act([](D& d) {
+                open_emblem_window_for(&kRipperEmblem, d.emblem(), [](const castlemist::character::GuildEmblem& e) {
+                    if (!ripper_tool()) return std::string("The Character Ripper was closed.");
+                    D& now = ripper_tool()->dress();
+                    if (!now.takes_emblem()) return std::string("Nothing the character wears shows an emblem.");
+                    now.set_emblem(e);
+                    return std::string("The character wears it now.");
+                });
+            });
+        });
+        ui->on_emblem_off([act] { act([](D& d) { d.set_emblem({}); }); });
+        ui->on_emblem_reset([act] { act([](D& d) { d.reset_emblem(); }); });
         ui->on_dress_look_delete([act] { act([](D& d) { d.delete_look(); }); });
     }
 
@@ -936,6 +1215,18 @@ struct RipperWin {
         if (armor_on->row_count() != on.size()) armor_on->set_vector(on);
         for (size_t i = 0; i < on.size(); ++i)
             if (*armor_on->row_data(i) != on[i]) armor_on->set_row_data(i, on[i]);
+        std::vector<cmtools::BackPart> back;
+        for (const auto& p : tool->back_parts()) {
+            cmtools::BackPart row{};
+            row.name = ss(p.name);
+            row.shown = p.shown;
+            back.push_back(row);
+        }
+        ui->set_back_parts_all(!back.empty() && std::all_of(back.begin(), back.end(), [](const auto& p) { return p.shown; }));
+        // Row by row while the parts are the same: the list keeps its place.
+        if (back_parts->row_count() != back.size()) back_parts->set_vector(back);
+        for (size_t i = 0; i < back.size(); ++i)
+            if (!(*back_parts->row_data(i) == back[i])) back_parts->set_row_data(i, back[i]);
         ui->set_outfit_name(ss(tool->outfit_name()));
         ui->set_outfit_helm(tool->outfit_helm_shown());
         const pv::Light& l = tool->light();
@@ -944,6 +1235,8 @@ struct RipperWin {
         ui->set_light_bright((int)std::lround(l.brightness * 100.0f));
         ui->set_light_ambient((int)std::lround(l.ambient * 100.0f));
         ui->set_light_default(l.is_default());
+        ui->set_combat_ok(tool->surface() && tool->surface()->has_combat_look());
+        ui->set_in_combat(tool->surface() && tool->surface()->in_combat());
         ui->set_preview_moves(tool->preview_moves());
         if (clips_shown != tool->clips_version()) {
             clips_shown = tool->clips_version();
@@ -956,17 +1249,32 @@ struct RipperWin {
         ui->set_frame(tool->frame());
         if (pose.kind == pv::Pose::Kind::Playing) {
             if (!frame_tick.running())
-                frame_tick.start(slint::TimerMode::Repeated, milliseconds(100), [this] {
-                    if (tool) ui->set_frame(tool->frame());
+                frame_tick.start(slint::TimerMode::Repeated, milliseconds(33), [this] {   // short: a step is heard on time
+                    if (!tool) return;
+                    ui->set_frame(tool->frame());
+                    follow_sounds();
                 });
         } else {
             frame_tick.stop();
         }
+        follow_sounds();
+    }
+
+    void follow_sounds() {
+        tool->follow_sounds();
+        show_sounds(*ui, tool->sound_note());
+    }
+
+    cmtools::LookOption look_option(int i) const {
+        static const char* const kNames[cm::RipperTool::kLookTabs] = {"Face", "Hair", "Ears", "Pattern", "Face details", "Beard"};
+        cmtools::LookOption o{};
+        o.picture = to_image((*tool->options())[static_cast<size_t>(i)]);
+        o.label = ss(std::string(kNames[tool->look_tab()]) + " " + std::to_string(i + 1) + (tool->option_available(i) ? "" : " (no model)"));
+        return o;
     }
 
     void fill_options() {
         using T = cm::RipperTool;
-        static const char* const kNames[T::kLookTabs] = {"Face", "Hair", "Ears", "Pattern", "Face details", "Beard"};
         std::vector<cmtools::LookOption> v;
         const auto* shown = tool->options();
         const int tab = tool->look_tab();
@@ -978,20 +1286,12 @@ struct RipperWin {
                 o.label = tab == T::kBeardTab ? "No beard" : "No pattern";
                 v.push_back(o);
             }
-            int i = 0;
-            for (const auto& im : *shown) {
-                cmtools::LookOption o{};
-                o.picture = to_image(im);
-                o.label = ss(std::string(kNames[tab]) + " " + std::to_string(i + 1) +
-                             (tool->option_available(i) ? "" : " (no model)"));
-                ++i;
-                v.push_back(o);
-            }
+            for (int i = 0; i < static_cast<int>(shown->size()); ++i) v.push_back(look_option(i));
         }
         const bool have = !v.empty();
         options->set_vector(std::move(v));
         ui->set_look_tab(tab);
-        ui->set_option_w(tab == T::kPatternTab ? 224.0f : 112.0f);
+        ui->set_option_w((tab == T::kPatternTab ? 2 : 1) * ui->global<cmtools::Drawn>().get_look_h());
         ui->set_look_option(have ? tool->option() + (none ? 1 : 0) : -1);
         ui->set_look_pending(tool->options_pending());
     }
@@ -1083,13 +1383,28 @@ struct RipperWin {
         if (c & T::Look) fill_look();
         if (c & T::Options) fill_options();
         if (c & T::Palette) fill_palette();
-        if (c & (T::View | T::Preview)) fill_view();
+        if (c & (T::View | T::Preview)) {
+            ui->set_camera(static_cast<int>(tool->camera()));
+            fill_view();
+        }
+    }
+
+    void rescaled() {
+        if (!tool) return;
+        tool->set_look_side(drawn_side(ui, ui->global<cmtools::Drawn>().get_look_h()));
+        dress_skins->reset();
     }
 
     void ready(HWND owner) {
         tool = std::make_unique<cm::RipperTool>(frame.top);
         tool->on_change = [this](unsigned c) { changed(c); };
         tool->dress().on_change = [this](unsigned c) { dress_changed(c); };
+        tool->on_option = [this](int i) {
+            const size_t row = static_cast<size_t>(i + (tool->options_have_none() ? 1 : 0));
+            if (row < options->row_count()) options->set_row_data(row, look_option(i));
+        };
+        tool->set_look_side(drawn_side(ui, ui->global<cmtools::Drawn>().get_look_h()));
+        tool->set_camera(CharacterView::saved_camera());
         changed(~0u);
         dress_changed(~0u);
         if (ui->get_page() == 4) tool->dress().open();
@@ -1102,20 +1417,11 @@ struct RipperWin {
                      ui->get_host_h());
     }
 
-    /// An export: the classic refusals first, then the chooser, then the tool.
-    void exporting(std::function<void()> ask) {
-        frame.later([this, ask = std::move(ask)] {
-            if (!tool) return;
-            if (const std::string why = tool->export_blocker(); !why.empty()) {
-                ui->set_status(ss(why));
-                return;
-            }
-            ask();
-        });
-    }
-
     void wire() {
-        exports.start(ui, castlemist::ui::ExportOwner::Character);
+        wire_exports(*this, castlemist::ui::ExportOwner::Character, [] {
+            cm::RipperTool* const t = ripper_tool();
+            return t ? &t->exporter() : nullptr;
+        });
         wire_dress();
         characters->count = [this] { return tool ? tool->characters().size() : size_t(0); };
         characters->make = [this](size_t i) { return table_row({tool->characters()[i]}); };
@@ -1145,6 +1451,7 @@ struct RipperWin {
         };
         ui->set_clips(clips);
         ui->set_armor_on(armor_on);
+        ui->set_back_parts(back_parts);
 
         const auto act = [this](std::function<void(cm::RipperTool&)> fn) {
             frame.later([this, fn = std::move(fn)] {
@@ -1186,48 +1493,20 @@ struct RipperWin {
         });
         ui->on_open_model([act] { act([](cm::RipperTool& t) { t.open_model(); }); });
         ui->on_build_map([act] { act([](cm::RipperTool& t) { t.build_map(); }); });
-        ui->on_combine_toggled([this](bool on) {
-            if (tool) tool->set_combine(on);
-            ui->set_combine(on);
-        });
         ui->on_hide_covered_toggled([act](bool on) { act([on](cm::RipperTool& t) { t.set_hide_covered(on); }); });
         ui->on_look_toggled([](bool) {});   // the page changes in the window itself
-        ui->on_save_manifest([this] {
-            frame.later([this] {
-                if (!tool) return;
-                if (!tool->has_character()) return ui->set_status("Fetch a character first.");
-                if (auto path = cm::pick_save_file(frame.top, L"Save character manifest",
-                                                   L"Character manifest (*.json)\0*.json\0All files\0*.*\0", L"json",
-                                                   tool->file_name() + L".json"))
-                    tool->save_manifest(*path);
-            });
-        });
-        ui->on_export_pieces([this] {
-            exporting([this] {
-                if (auto folder = cm::pick_folder(frame.top, L"Export the character's pieces (.glb) into:")) tool->export_pieces(*folder);
-            });
-        });
-        ui->on_export_character([this] {
-            exporting([this] {
-                std::optional<std::wstring> target =
-                    tool->combine() ? cm::pick_save_file(frame.top, L"Export the whole character as one rigged .glb",
-                                                         L"glTF binary (*.glb)\0*.glb\0All files\0*.*\0", L"glb",
-                                                         tool->file_name() + L".glb")
-                                    : cm::pick_folder(frame.top, L"Export the body and each piece (.glb, one skeleton) into:");
-                if (target) tool->export_character(*target);
-            });
-        });
-        ui->on_export_vrchat([this] {
-            exporting([this] {
-                if (auto folder = cm::pick_folder(frame.top, L"Export the VRChat avatar (.fbx + .glb + setup notes) into:"))
-                    tool->export_vrchat(*folder);
-            });
-        });
-        ui->on_export_unity([this] {
-            exporting([this] { tool->export_unity(frame.top); });
-        });
+        ui->on_export_print([this] { frame.later([] { ripper_print(); }); });
 
-        ui->on_look_tab_picked([act](int tab) { act([tab](cm::RipperTool& t) { t.set_look_tab(tab); }); });
+        ui->on_look_tab_picked([act](int tab) {
+            act([tab](cm::RipperTool& t) {
+                t.set_look_tab(tab);
+                if (tab == cm::RipperTool::kFaceDetailsTab && t.has_character() && first_look_at_a_face()) t.set_camera(CharacterView::Camera::Face);
+            });
+        });
+        ui->on_camera_picked([act](int c) { act([c](cm::RipperTool& t) { t.set_camera(camera_picked(c)); }); });
+        ui->on_look_in_view([this](int first, int count) {
+            if (tool) tool->set_options_in_view(first - (tool->options_have_none() ? 1 : 0), count);
+        });
         ui->on_look_option_picked([act](int cell) {
             act([cell](cm::RipperTool& t) { t.pick_option(cell - (t.options_have_none() ? 1 : 0)); });
         });
@@ -1265,6 +1544,11 @@ struct RipperWin {
         wire_view(ui, [this]() -> ModelSurface* { return tool ? tool->surface() : nullptr; });
         // The View page.
         ui->on_armor_toggled([act](int i, bool on) { act([i, on](cm::RipperTool& t) { t.set_armor_shown(i, on); }); });
+        ui->on_in_combat_toggled([this](bool on) {
+            if (!tool || !tool->surface()) return;
+            tool->surface()->set_in_combat(on);
+            fill_view();
+        });
         ui->on_outfit_open([this](float x, float y) {
             frame.later([this, x, y] {
                 if (!tool) return;
@@ -1281,6 +1565,7 @@ struct RipperWin {
             });
         });
         ui->on_outfit_helm_toggled([act](bool on) { act([on](cm::RipperTool& t) { t.show_outfit_helm(on); }); });
+        ui->on_back_part_toggled([act](int i, bool on) { act([i, on](cm::RipperTool& t) { t.show_back_part(i, on); }); });
         ui->on_armor_all([act](bool on) { act([on](cm::RipperTool& t) { t.set_all_armor(on); }); });
         ui->on_light_moved([this](int which, int v, bool) {
             // Live while dragging: a light change is cheap (no recomposition).
@@ -1304,7 +1589,13 @@ struct RipperWin {
         ui->on_frame_moved([this](int f, bool) {
             if (tool) tool->pause_on_frame(f);
         });
+        wire_sounds(*this);
         ui->on_open_game11([act] { act([](cm::RipperTool& t) { t.open_game11(); }); });
+        ui->on_add_to_closet([act] {
+            act([](cm::RipperTool& t) {
+                if (t.add_to_closet() && char_closet()) char_closet()->refresh();
+            });
+        });
     }
 };
 
@@ -1364,6 +1655,11 @@ struct KeysWin {
         ui->on_save_key([act] { act([](cm::KeysTool& t) { t.save(); }); });
         ui->on_rename_key([act] { act([](cm::KeysTool& t) { t.rename(); }); });
         ui->on_remove_key([act] { act([](cm::KeysTool& t) { t.remove(); }); });
+        ui->set_ask_guild(cm::KeysTool::ask_guild_emblem());
+        ui->on_ask_guild_toggled([this](bool on) {
+            cm::KeysTool::set_ask_guild_emblem(on);
+            ui->set_ask_guild(on);
+        });
     }
 };
 
@@ -1380,7 +1676,9 @@ void close_keys() {
 void close_ripper() {
     if (!g_ripper) return;
     close_keys();   // owned by the Ripper's window when opened from it
+    forget_emblem_owner(&kRipperEmblem);
     close_photo_of(g_ripper->frame.top);   // it shows this window's character
+    close_print_of(g_ripper->frame.top);
     g_ripper->frame.stop();
     g_ripper->tool.reset();
     g_ripper->ui->hide();
@@ -1396,9 +1694,11 @@ namespace chr = castlemist::render::character;
 // layout's placeholder like the other previews.
 struct CharEditWin {
     slint::ComponentHandle<cmtools::CharEditorWindow> ui = cmtools::CharEditorWindow::create();
+    castlemist::shell::WikiHook<cmtools::Wiki> wiki;
     Frame frame;
     std::unique_ptr<ce::CharCreator> tool;
     std::unique_ptr<ce::CharWardrobe> wardrobe;
+    std::unique_ptr<ClosetPanel> closet;         // goes before the tool: it holds on to it
     std::vector<uint32_t> found;                 // the wardrobe's rows on the list
     int found_slot = -1;                         // for this slot
     std::map<uint32_t, size_t> icon_rows;        // the icons awaited (WardrobeRow::icon_key) -> their row
@@ -1410,28 +1710,67 @@ struct CharEditWin {
     std::shared_ptr<Rows> draws = std::make_shared<Rows>();
     std::shared_ptr<slint::VectorModel<cmtools::FaceSlider>> face = std::make_shared<slint::VectorModel<cmtools::FaceSlider>>();
     slint::Timer frame_tick;   // the frame slider follows a playing clip
+    castlemist::shell::ExportStripFeed<cmtools::ExportJobRow> exports;
+    castlemist::shell::MovePadFeed<cmtools::MovePadView, cmtools::MovePadDot, cmtools::MovePadRing> pad;
+    std::vector<ce::ReadyPose> poses;
+    int weapon_pose = -1;      // the clip of a picked pose that goes with the weapon: another weapon, another clip
+    std::shared_ptr<slint::VectorModel<slint::SharedString>> pose_names = std::make_shared<slint::VectorModel<slint::SharedString>>();
+    std::shared_ptr<slint::VectorModel<bool>> weapon_sets = std::make_shared<slint::VectorModel<bool>>(std::vector<bool>(ce::kWeaponSets));
     std::string infusion_said; // when the infusion on its way is on
     std::string building;      // the ripped character being built, "" for a race by hand
     std::map<int, std::pair<ce::SlotRequest, std::string>> trying;   // by slot: what is being put on, and a skin's name
     std::map<int, std::pair<std::string, uint32_t>> worn;            // by slot: the skin on it, and its model
+    std::optional<ce::RandomPick> picked_what;   // the last random button; none: the dye helper
     // From the Ripper, before ready().
     std::optional<std::tuple<castlemist::character::CharacterManifest, castlemist::ripper::AssemblyOptions, castlemist::character::WornOutfit>> pending;
+    std::optional<castlemist::look::SavedLook> saved_look, coming_look;   // the numbers the character on show, or on its way, was made from
+    std::string look_said;     // for when a character from a face code or a wardrobe link is there
+    // The wardrobe link the character on show, or on its way, was dressed with.
+    std::optional<castlemist::chat::LookLink> wardrobe_link, coming_link;
+    // The same for an NPC's look.
+    struct NpcLook {
+        std::string who;
+        std::vector<castlemist::character::ManifestPiece> kept;   // the clothes the race on show has no model of
+    };
+    std::optional<NpcLook> npc_look, coming_npc;
+    // All that a character on show was made from, for when an undo brings it back (CharCreator::keep).
+    struct Kept {
+        std::optional<castlemist::look::SavedLook> saved_look;
+        std::optional<castlemist::chat::LookLink> wardrobe_link;
+        std::optional<NpcLook> npc_look;
+        std::string link_note;
+    };
+    int on_race = -1;          // the race of the character on show
+    std::string link_note;     // what of coming_link or coming_npc did not go on
+    ce::Editor::EmblemPicture emblem_shown;   // the picture beside "Guild emblem..."
+    // The character on show when another archive was opened: it comes back as soon as that one can build it.
+    std::optional<castlemist::character::ClosetLook> kept;
+    slint::Timer kept_wait;
+    std::function<void()> waiting;   // a look that waits for the window or the game's item data
+    slint::Timer link_wait;
 
-    static inline const CharEditWin* open = nullptr;
+    static inline CharEditWin* open = nullptr;
     CharEditWin() { open = this; }
     ~CharEditWin() { open = nullptr; }
     // After a menu or a dialog, which run messages: whether @p w still is there, with its character.
     static bool there(const CharEditWin* w) { return w == open && w->tool; }
 
     // Builds a ripped character (the Character Ripper's "Show in Game 1:1").
-    void build(const castlemist::character::CharacterManifest& m, const castlemist::ripper::AssemblyOptions& look, castlemist::character::WornOutfit outfit) {
+    void build(const castlemist::character::CharacterManifest& m, const castlemist::ripper::AssemblyOptions& look, castlemist::character::WornOutfit outfit,
+               const castlemist::look::SavedLook* numbers = nullptr, std::shared_ptr<const ce::Extras> extras = nullptr,
+               const std::string& step = "Character from the Ripper") {
+        coming_look = numbers ? std::optional(*numbers) : std::nullopt;
         if (!tool) {
             pending.emplace(m, look, outfit);
             return;
         }
         building = m.name;
+        look_said.clear();
+        coming_link.reset();
+        coming_npc.reset();
+        link_note.clear();
         std::string error;
-        if (!tool->build(m, look, error, outfit)) return changed("Could not build " + m.name + ": " + error);
+        if (!tool->build(m, look, error, outfit, std::move(extras), step)) return changed("Could not build " + m.name + ": " + error);
         changed();
     }
 
@@ -1443,10 +1782,21 @@ struct CharEditWin {
         source_slot = -1;
         trying.clear();
         worn.clear();
-        race = ed().race();
+        race = on_race = ed().race();
         if (slot() < 0) ui->set_slot(static_cast<int>(chr::Slot::Chest));   // the wardrobe shows something
         wardrobe->load(ed());
-        std::string msg = name.empty() ? std::string() : "Built " + name + " from the Character Ripper.";
+        if (!tool->building()) {
+            kept.reset();
+            saved_look = std::exchange(coming_look, std::nullopt);
+            wardrobe_link = std::exchange(coming_link, std::nullopt);
+            npc_look = std::exchange(coming_npc, std::nullopt);
+            for (const std::string& n : notes) link_note += (link_note.empty() ? "" : " ") + n + ".";
+            ui->set_link_note(ss(wardrobe_link || npc_look ? link_note : std::string()));
+            tool->keep(std::make_shared<Kept>(Kept{saved_look, wardrobe_link, npc_look, link_note}));
+        } else {
+            tool->keep(std::make_shared<Kept>());
+        }
+        std::string msg = name.empty() ? tool->building() ? std::string() : std::exchange(look_said, {}) : "Built " + name + " from the Character Ripper.";
         if (!notes.empty()) msg += " Left out: " + notes.front() + (notes.size() > 1 ? " (+" + std::to_string(notes.size() - 1) + " more)" : "");
         changed(msg);
     }
@@ -1471,6 +1821,9 @@ struct CharEditWin {
         if (on_infusion())
             for (size_t i = 0; i < found.size(); ++i) skins->changed(i);   // which one is worn
     }
+    void emblem_on(const std::string& error) {
+        changed(!error.empty() ? "The guild emblem: " + error + "." : ed().emblem().any() ? "The guild emblem is on." : "No guild emblem.");
+    }
     std::string infusion_name(uint32_t id) const {
         if (wardrobe)
             for (const ce::WardrobeRow& r : wardrobe->rows())
@@ -1478,14 +1831,42 @@ struct CharEditWin {
         return "Infusion " + std::to_string(id);
     }
 
+    // What the slot on show wears, for the button to its page.
+    cm::WikiThing wiki_thing() const {
+        if (!live()) return {};
+        if (on_infusion()) return ed().infusion() ? cm::WikiThing{cm::WikiKind::Item, ed().infusion(), {}} : cm::WikiThing{};
+        if (slot() == static_cast<int>(chr::Slot::Outfit)) {
+            const uint32_t id = ed().outfit();
+            if (id && wardrobe)
+                for (const ce::WardrobeRow& r : wardrobe->rows())
+                    if (r.outfit && r.skin == id) return {cm::WikiKind::Outfit, id, r.name};
+            return {};
+        }
+        const auto on = worn.find(slot());
+        uint32_t skin = 0;
+        if (on != worn.end()) std::from_chars(on->second.first.data(), on->second.first.data() + on->second.first.size(), skin);
+        return skin ? cm::WikiThing{cm::WikiKind::Skin, skin, {}} : cm::WikiThing{};
+    }
+
     static constexpr uint32_t kBundlesHead = UINT32_MAX;   // in found: the line over the bundles
     // The wardrobe's list: what the slot can wear, by what is typed.
+    void rescaled() {
+        if (!tool) return;
+        skins->reset();
+        ui->set_emblem_picture(emblem_image(emblem_shown, drawn_side(ui, ui->global<cmtools::Drawn>().get_emblem())));
+        if (closet) closet->rescaled();
+    }
+
     void find_skins() {
         using State = ce::CharWardrobe::State;
         const int s = slot();
         const bool infusions = s == kInfusionSlot, any = s >= 0 && s < chr::kSlotCount + 1;
         const std::string query = str(ui->get_skin_filter());
         found = any && wardrobe ? ce::find_in_wardrobe(wardrobe->rows(), 1u << s, query) : std::vector<uint32_t>{};
+        const bool hand = is_hand(s), water = tool && ce::is_water_set(ed().weapon_set());
+        const bool taken = hand && water && s != static_cast<int>(chr::Slot::MainHand);   // a water weapon needs both hands
+        if (hand)
+            std::erase_if(found, [&](uint32_t i) { return taken || !ce::fits_water(wardrobe->rows()[i].facts.part, water); });
         found_slot = s;
         const size_t count = found.size();
         const auto bundle = std::find_if(found.begin(), found.end(), [this](uint32_t i) { return ce::is_bundle(wardrobe->rows()[i].facts); });
@@ -1504,6 +1885,7 @@ struct CharEditWin {
         ui->set_skins_empty(ss(!listed && wardrobe                                ? wardrobe->note()
                                : !any                                             ? "Pick a slot on the left."
                                : infusions                                        ? "No infusion with that name."
+                               : taken                                            ? "A water weapon needs both hands."
                                : at == chr::Slot::Hair || at == chr::Slot::Face   ? "This slot has no skins. Use < and > on the Slot page."
                                : !query.empty()                                   ? (at == chr::Slot::Outfit ? "No outfit with that name." : "No skin with that name for this slot.")
                                : at == chr::Slot::Outfit                          ? "No outfits in this archive."
@@ -1519,12 +1901,148 @@ struct CharEditWin {
             return changed(!skin.model ? ce::wardrobe_name(skin) + ": " + (skin.facts.type == castlemist::cmap::SkinFacts::kArmor ? "no race has a piece for it." : "no model was found for it.")
                                        : ce::wardrobe_name(skin) + " is not made for " + ce::race_label(ed().races()[static_cast<size_t>(ed().race())]) + ".");
         ce::SlotRequest rq = request();
+        rq.version = 0;   // it was of the weapon before
         rq.kind = skin.outfit ? ce::SourceKind::Outfit : ce::SourceKind::Skin;
         rq.text = std::to_string(skin.skin);
         const std::string name = ce::wardrobe_name(skin);
         trying[slot()] = {rq, name};
         changed("Putting on " + name + "...");
         tool->wear(static_cast<chr::Slot>(slot()), rq);
+        view_changed();
+    }
+
+    // A skin the dye helper found: into the slot on show when it can go there. "" when it is on its way.
+    std::string wear_skin(uint32_t skin) {
+        if (!live() || tool->building()) return "Build a character first.";
+        const auto facts = castlemist::cmap::skin_facts().find(skin);
+        const uint32_t slots = facts == castlemist::cmap::skin_facts().end() ? 0 : ce::wardrobe_slots(facts->second);
+        if (!slots) return "There is no place for this skin.";
+        const int s = slot() >= 0 && slot() < chr::kSlotCount && (slots >> slot() & 1) ? slot() : std::countr_zero(slots);
+        ce::SlotRequest rq = requests[s];
+        rq.version = 0;
+        rq.kind = ce::SourceKind::Skin;
+        rq.text = std::to_string(skin);
+        trying[s] = {rq, {}};
+        tool->wear(static_cast<chr::Slot>(s), rq);
+        view_changed();
+        return {};
+    }
+
+    // A face code on the character on show.
+    void use_code(const std::string& text) {
+        if (!tool || tool->building()) return changed("Wait until the character is built.");
+        tool->settle();
+        castlemist::look::SavedLook look;
+        std::string why;
+        if (!castlemist::look::read_face_code(text, look, why)) return changed(why);
+        const std::string who = ce::saved_look_who(look);
+        const std::string now = live() ? ce::race_label(ed().races()[static_cast<size_t>(ed().race())]) : who;
+        if (who != now) {
+            const std::wstring ask = to_wide("This face code is for a " + who + ". The character on show is a " + now + ".\n\nSwitch to " + who + "?");
+            const int answer = MessageBoxW(frame.top, ask.c_str(), L"Face code", MB_YESNO | MB_ICONQUESTION);
+            if (!there(this) || tool->building()) return;
+            if (answer != IDYES) return changed("The face code was not used: it is for a " + who + ".");
+        }
+        wear_look(look);
+    }
+    void wear_look(const castlemist::look::SavedLook& look) {
+        tool->settle();
+        ce::LookChange to = ce::with_saved_look(ed(), *dat, look);
+        if (!to.error.empty()) return changed(to.error);
+        const std::string note = str(ui->get_link_note());
+        build(to.manifest, to.options, to.outfit, &look, to.extras, "Face code");
+        coming_link = wardrobe_link;   // the armor stays
+        coming_npc = npc_look;
+        link_note = note;
+        look_said = "The face code is on." + (to.left_out.empty() ? std::string() : " Not used: " + ce::words_of(to.left_out) + ".");
+        ui->set_code_open(false);
+        ui->set_face_code("");
+    }
+
+    // Whether a look has to wait for the window, for a character on its way or for the game's item data. @p then
+    // runs once they are there; the last one that waits is the one.
+    bool has_to_wait(std::function<void()> then) {
+        if (tool && !ce::wardrobe_links_ready())
+            if (const std::string missing = ce::want_wardrobe_links(frame.top); !missing.empty()) return changed(missing), true;
+        waiting = nullptr;
+        if (tool && !tool->building() && ce::wardrobe_links_ready()) return tool->settle(), false;
+        waiting = std::move(then);
+        link_wait.start(slint::TimerMode::Repeated, milliseconds(200), [this] {
+            if (waiting && !(tool && !tool->building() && ce::wardrobe_links_ready())) return;
+            link_wait.stop();
+            if (const auto now = std::exchange(waiting, nullptr)) now();
+        });
+        if (tool && !tool->building()) changed("Reading the game's item data. The look comes right after.");
+        return true;
+    }
+
+    // An NPC's look (the NPC catalogue's "Wear this look"): its clothes on the race chosen, or all of it.
+    void wear_npc(const castlemist::npc::NpcRecord& npc, const std::string& who, bool whole) {
+        if (has_to_wait([this, npc, who, whole] { wear_npc(npc, who, whole); })) return;
+        const ce::NpcLookChange to = ce::with_npc_look(ed(), npc, whole, race >= 0 ? race : ed().race());
+        if (!to.error.empty()) return changed(to.error);
+        put_clothes(to, who, whole, (whole ? "Look of " : "Clothes of ") + who);
+    }
+    // @p step: for undo, "" for another race.
+    void put_clothes(const ce::NpcLookChange& to, const std::string& who, bool whole, const std::string& step) {
+        const auto numbers = !whole && live() && ed().race() == to.race ? saved_look : std::nullopt;
+        race = to.race;
+        build(to.manifest, to.options, to.outfit, numbers ? &*numbers : nullptr, nullptr, step);
+        coming_npc = NpcLook{who, to.kept};
+        link_note = to.said;
+        look_said = whole ? "This is the look of " + who + "." : "The clothes of " + who + " are on the " + ce::race_label(ed().races()[static_cast<size_t>(to.race)]) + ".";
+        ui->set_page(2);
+        ui->set_link_open(false);
+    }
+
+    // A wardrobe link on the race chosen, once everything it needs is there.
+    void wear_link(const castlemist::chat::LookLink& link, const std::string& step = "Wardrobe link") {
+        if (has_to_wait([this, link, step] { wear_link(link, step); })) return;
+        const auto& races = ed().races();
+        int on = race >= 0 ? race : ed().race();
+        const bool chosen = on >= 0;
+        if (!chosen) {   // a link has no race; somebody has to wear it
+            const auto human = std::find(races.begin(), races.end(), "HumanFemale");
+            on = races.empty() ? -1 : human == races.end() ? 0 : static_cast<int>(human - races.begin());
+        }
+        ce::WardrobeChange to = ce::with_wardrobe_link(ed(), link, on);
+        if (!to.error.empty()) return changed(to.error);
+        race = on;
+        const auto numbers = live() && ed().race() == on ? saved_look : std::nullopt;
+        build(to.manifest, to.options, to.outfit, numbers ? &*numbers : nullptr, nullptr, step);
+        coming_link = link;
+        link_note = to.said;
+        look_said = "The wardrobe link is on the " + ce::race_label(races[static_cast<size_t>(on)]) + "." +
+                    (chosen ? std::string() : " For another race, pick it on the left and press Rebuild.") +
+                    (to.hidden.empty() ? std::string() : " " + to.hidden);
+        ui->set_page(2);
+        ui->set_link_open(false);
+        ui->set_wardrobe_link("");
+    }
+    void use_link(const std::string& text) {
+        std::string why;
+        const auto link = ce::read_wardrobe_link(text, why);
+        if (!link) return changed(why);
+        wear_link(*link);
+    }
+    void copy_link() {
+        if (!live()) return changed("Build a character first.");
+        if (!ce::wardrobe_links_ready()) return changed("The game's item data is still being read. Try again in a moment.");
+        std::vector<std::string> left_out;
+        bool close_dyes = false;
+        const auto link = ce::wardrobe_link_on_show(ed(), wardrobe_link, left_out, &close_dyes);
+        const std::string text = link ? castlemist::chat::encode_look(*link) : std::string();
+        if (text.empty() || !copy_text(frame.top, to_wide(text))) return changed("Could not reach the clipboard.");
+        changed("Wardrobe link copied." + (left_out.empty() ? std::string() : " Not in it, as players have no such skin: " + ce::words_of(left_out) + ".") +
+                (close_dyes ? " Some colors are no dyes: the link has the closest ones." : ""));
+    }
+
+    std::string face_code_on_show(std::string& said) {
+        std::vector<std::string> close_to;
+        const auto look = live() ? ce::saved_look_on_show(ed(), *dat, saved_look, close_to) : std::nullopt;
+        if (!look) return {};
+        said = close_to.empty() ? std::string() : " Only close to it: " + ce::words_of(close_to) + ".";
+        return castlemist::look::face_code(*look);
     }
 
     // The race's face sliders. Row by row where the list is the same, as the Ripper's: a new
@@ -1566,23 +2084,179 @@ struct CharEditWin {
         if (!error.empty()) return changed(name.empty() ? error : name + ": " + error);
         // A step or Remove: another model is no longer that skin.
         if (const auto it = worn.find(s); it != worn.end() && it->second.second != ed().equipped((chr::Slot)s)) worn.erase(it);
+        if (is_hand(s))   // a weapon for both hands took the other one off
+            for (const chr::Slot h : kHands)
+                if (!ed().equipped(h)) worn.erase(static_cast<int>(h)), requests[static_cast<int>(h)].text.clear();
         std::string said = name.empty() ? std::string() : "Wearing " + name + ".";
         const chr::Slot at = static_cast<chr::Slot>(s);
-        if (!said.empty() && at != chr::Slot::Outfit && at >= chr::Slot::Head && ed().equipped(chr::Slot::Outfit)) said += " The outfit hides it.";
+        if (!said.empty() && at != chr::Slot::Outfit && at >= chr::Slot::Head && ed().outfit_seen()) said += " The outfit hides it.";
+        changed(said);
+        for (size_t i = 0; i < found.size(); ++i) skins->changed(i);   // which one is worn
+    }
+
+    static constexpr chr::Slot kHands[] = {chr::Slot::MainHand, chr::Slot::OffHand, chr::Slot::Shield};
+    static bool is_hand(int s) { return std::find(std::begin(kHands), std::end(kHands), static_cast<chr::Slot>(s)) != std::end(kHands); }
+    void show_weapon_set(int set) {
+        if (!live() || set == ed().weapon_set()) return;
+        tool->show_weapon_set(set);
+        view_changed();
+    }
+    // Another weapon set is in the hands (CharCreator::on_weapon_set).
+    void weapon_set_shown(const std::string& error) {
+        if (!error.empty()) return changed("The weapons stay as they are: " + error + ".");
+        hands_changed();
+        const int set = ed().weapon_set();
+        changed(std::string(ce::weapon_set_label(set)) + (ed().weapon_set_filled(set) ? " is in the hands." : " is empty. Pick Main hand and a weapon to fill it."));
+        for (size_t i = 0; i < found.size(); ++i) skins->changed(i);   // which one is worn
+    }
+    void hands_changed() {
+        for (const chr::Slot h : kHands) trying.erase(static_cast<int>(h));
+        read_back({std::begin(kHands), std::end(kHands)});
+        if (is_hand(found_slot)) found_slot = -1;   // land and water have lists of their own
+    }
+
+    // The round pad: it came, went, or has the moves of another stance (CharCreator::on_moves).
+    void moves_changed() {
+        const auto& p = ui->global<cmtools::MovePadView>();
+        pad.open(tool->pad());
+        ui->set_moving(tool->moving_about());
+        ui->set_move_note(ss(tool->move_note()));
+        const castlemist::ripper::MoveModel* const m = tool->moves();
+        p.set_has_stances(m && m->stances.size() > 1);
+        if (m) p.set_stance(ss(cm::stance_choice(m->setup.stance) + (tool->move_note().empty() ? "" : " (reading)")));
+        if (tool->pad()) pad.show_dots(*tool->pad());
+        view_changed();
+    }
+    void pose_picked(int i) {
+        if (!live() || i < 0 || static_cast<size_t>(i) >= poses.size()) return;
+        const ce::ReadyPose& p = poses[static_cast<size_t>(i)];
+        tool->play_clip(p.clip);
+        weapon_pose = p.of_weapon ? p.clip : -1;
+        if (tool->camera() == CharacterView::Camera::Face) tool->set_camera(CharacterView::Camera::Preview);   // the whole body, to see it
+        view_changed();
+    }
+    // The poses the race has, for the weapon in its hands.
+    void fill_poses() {
+        std::vector<std::string> clips;
+        for (int i = 0; live() && i < ed().clip_count(); ++i) clips.push_back(ed().clip_name(i));
+        poses = clips.empty() ? std::vector<ce::ReadyPose>{} : ce::ready_poses(clips, ed().weapon_drawn(), ce::is_water_set(ed().weapon_set()));
+        std::vector<slint::SharedString> names;
+        for (const ce::ReadyPose& p : poses) names.push_back(ss(p.label));
+        castlemist::shell::fill_rows(*pose_names, std::move(names));
+        if (weapon_pose < 0 || !live() || tool->clip() != weapon_pose) return;
+        for (const ce::ReadyPose& p : poses)
+            if (p.of_weapon && p.clip != weapon_pose) tool->play_clip(weapon_pose = p.clip);
+    }
+
+    // A random button. The list decides what fits, so it has to be there.
+    void random(ce::RandomPick what) {
+        if (!live()) return;
+        using State = ce::CharWardrobe::State;
+        if (!wardrobe || (wardrobe->state() != State::Ready && wardrobe->state() != State::NoNames))
+            return changed(wardrobe ? wardrobe->note() : std::string());
+        picked_what = what;
+        tool->randomize(what, wardrobe->rows());
+        view_changed();
+    }
+    void undo(bool again) {
+        if (again) tool->redo();
+        else tool->undo();
+        view_changed();
+    }
+    // The character is as it was at another step (CharCreator::on_undone).
+    void undone(const std::string& what, bool again, const std::string& error) {
+        if (!error.empty()) return changed((again ? "Could not redo: " : "Could not undo: ") + error + ".");
+        const auto kept = std::static_pointer_cast<const Kept>(tool->kept());
+        const Kept now = kept ? *kept : Kept{};
+        saved_look = now.saved_look;
+        wardrobe_link = now.wardrobe_link;
+        npc_look = now.npc_look;
+        link_note = now.link_note;
+        ui->set_link_note(ss(wardrobe_link || npc_look ? link_note : std::string()));
+        trying.clear();
+        if (std::exchange(on_race, ed().race()) != ed().race()) {
+            race = ed().race();
+            requests.clear();
+            source_slot = -1;
+            wardrobe->load(ed());
+        }
+        std::vector<chr::Slot> all;
+        for (int i = 0; i < chr::kSlotCount; ++i) all.push_back(static_cast<chr::Slot>(i));
+        read_back(all);
+        if (is_hand(found_slot)) found_slot = -1;   // another weapon set can be in the hands
+        changed((again ? "Redone: " : "Undone: ") + what + ".");
+        for (size_t i = 0; i < found.size(); ++i) skins->changed(i);   // which one is worn
+    }
+    // Undo stopped what was still being read (CharCreator::on_stopped).
+    void stopped(std::optional<chr::Slot> at) {
+        if (at) trying.erase(static_cast<int>(*at));
+        else infusion_said.clear();
+        changed("Stopped. The character stays as it was.");
+    }
+
+    // What the slots @p at say now, from the editor; the names of what is on them.
+    std::string read_back(const std::vector<chr::Slot>& at) {
+        std::string names;
+        for (const chr::Slot s : at) {
+            const int i = static_cast<int>(s);
+            const ce::SlotRequest* now = ed().equipped(s) ? ed().request(s) : nullptr;
+            worn.erase(i);
+            if (now) requests[i] = *now;
+            else requests[i].text.clear();
+            if (i == source_slot) ui->set_source(ss(requests[i].text));
+            if (!now || (now->kind != ce::SourceKind::Skin && now->kind != ce::SourceKind::Outfit)) continue;
+            if (now->kind == ce::SourceKind::Skin) worn[i] = {now->text, ed().equipped(s)};
+            const auto row = std::find_if(wardrobe->rows().begin(), wardrobe->rows().end(), [&](const ce::WardrobeRow& r) {
+                return !r.infusion && r.outfit == (now->kind == ce::SourceKind::Outfit) && std::to_string(r.skin) == now->text;
+            });
+            if (row != wardrobe->rows().end() && s != chr::Slot::Back) names += (names.empty() ? "" : " and ") + ce::wardrobe_name(*row);
+        }
+        return names;
+    }
+
+    // What a random pick or the dye helper put on (CharCreator::on_picked).
+    void picked(const std::vector<chr::Slot>& at, const std::string& error) {
+        const std::string names = read_back(at);
+        std::string said;
+        if (at.empty()) said = error.empty() ? "Nothing was changed." : "Nothing picked: " + error + ".";
+        else if (!picked_what) said = "The dyes are on.";
+        else if (*picked_what == ce::RandomPick::Weapons) said = "Random weapons: " + names + ".";
+        else if (*picked_what == ce::RandomPick::Look) said = "A random look.";
+        else if (*picked_what == ce::RandomPick::Dyes) said = "Random dyes.";
+        else if (ed().outfit_seen()) said = "A random outfit: " + names + ".";
+        else said = "Random armor.";
+        if (!at.empty() && !error.empty()) said += " Not changed: " + error + ".";
+        dyes_character_changed(error);
         changed(said);
         for (size_t i = 0; i < found.size(); ++i) skins->changed(i);   // which one is worn
     }
 
     // The pane's buttons, its line, and the clip's place.
     void view_changed() {
+        ui->set_can_undo(tool->can_undo());
+        ui->set_can_redo(tool->can_redo());
+        ui->set_undo_tip(ss(tool->undo_tip()));
+        ui->set_redo_tip(ss(tool->redo_tip()));
         ui->set_view_mode(static_cast<int>(tool->mode()));
+        ui->set_camera(static_cast<int>(tool->camera()));
         ui->set_grid_ok(tool->has_grid());
         ui->set_view_grid(tool->grid());
+        ui->set_ground(tool->ground().on);
+        ui->set_ground_slope(static_cast<int>(tool->ground().slope));
+        ui->set_ground_turn(static_cast<int>(tool->ground().turn));
+        ui->set_ground_step(static_cast<int>(tool->ground().step));
+        ui->set_combat_ok(tool->has_combat_look());
+        ui->set_in_combat(tool->in_combat());
         ui->set_view_skeleton(tool->skeleton());
-        ui->set_preview_busy(tool->busy());
-        ui->set_preview_note(ss(tool->note()));
+        const bool two = closet && closet->comparing();
+        if (two && tool->moving_about()) return tool->move_about(false);   // the other one can't follow; this comes again
+        if (closet) closet->pose_changed();
+        ui->set_preview_busy(tool->busy() || (two && closet->side()->busy()));
+        ui->set_preview_note(ss(two && !tool->busy() ? closet->note() : tool->note()));
         ui->set_clip_name(ss(live() && tool->clip() >= 0 ? ed().clip_label(tool->clip()) : std::string()));
         ui->set_has_clip(live() && tool->clip() >= 0);
+        const auto pose = std::find_if(poses.begin(), poses.end(), [this](const ce::ReadyPose& p) { return p.clip == tool->clip(); });
+        ui->set_pose(live() && pose != poses.end() ? static_cast<int>(pose - poses.begin()) : -1);
         ui->set_playing(tool->playing());
         frame_changed();
         if (!tool->playing()) frame_tick.stop();
@@ -1595,12 +2269,29 @@ struct CharEditWin {
         ui->set_frame_count(frames);
         ui->set_frame(at);
         ui->set_frame_text(ss(ce::frame_text(at, frames)));
+        follow_sounds();
     }
 
-    // The character was changed: the pane draws it, then everything is read again.
-    void edited(const std::string& message = {}) {
-        tool->edited();
-        changed(message);
+    void follow_sounds() {
+        tool->follow_sounds();
+        show_sounds(*ui, tool->sound_note());
+    }
+
+    // Changes the character at once: a step for undo, then everything is read again.
+    void edit(const std::function<void(ce::Editor&)>& fn) {
+        tool->edit(fn);
+        changed();
+    }
+
+    // The versions of the weapon in the slot, and the place of the one on show.
+    std::pair<std::vector<castlemist::extract::ItemVersion>, size_t> versions_on_show() {
+        const int s = slot();
+        if (!live() || s < 0 || s >= chr::kSlotCount || !chr::is_socket_slot((chr::Slot)s)) return {};
+        auto list = ed().versions((chr::Slot)s);
+        const ce::SlotRequest* on = ed().request((chr::Slot)s);
+        for (size_t i = 0; on && on->version && i < list.size(); ++i)
+            if (list[i].letter == on->version) return {std::move(list), i};
+        return {std::move(list), 0};
     }
 
     // Everything the window shows, from the editor and the surface.
@@ -1609,6 +2300,10 @@ struct CharEditWin {
         if (race < 0) race = ed().race();
         ui->set_race_name(ss(race >= 0 && race < (int)races.size() ? ce::race_label(races[(size_t)race]) : std::string()));
         ui->set_live(live());
+        ui->set_weapon_set(live() ? ed().weapon_set() : 0);
+        for (int i = 0; i < ce::kWeaponSets; ++i) weapon_sets->set_row_data(static_cast<size_t>(i), live() && ed().weapon_set_filled(i));
+        ui->set_export_note(ss(live() ? ce::not_in_files(ed()) : std::string()));
+        fill_poses();
         slots->reset();
         draws->reset();
         const int s = slot();
@@ -1622,18 +2317,30 @@ struct CharEditWin {
         ui->set_socket_slot(any && chr::is_socket_slot((chr::Slot)s));
         ui->set_kind_name(ss(ce::source_label(rq.kind)));
         ui->set_wield_name(rq.wield == (int)chr::Wield::Stowed ? "Stowed" : "Held");
+        const auto [versions, version] = versions_on_show();
+        ui->set_version_name(ss(versions.size() > 1 ? versions[version].name : std::string()));
         ui->set_socket_name(ss(rq.socket));
         ui->set_grip_name(ss(rq.grip));
         ui->set_item_pose(rq.item_pose);
         ui->set_note(ss(any ? ed().note((chr::Slot)s) : std::string()));
+        ui->set_piece_can_hide(any && live() && ce::Editor::can_hide((chr::Slot)s) && ed().equipped((chr::Slot)s));
+        ui->set_piece_seen(!any || ed().piece_shown((chr::Slot)s));
+        ui->set_piece_seen_text(s == (int)chr::Slot::Outfit ? "Show the outfit" : "Show this piece");
         ui->set_outfit_headgear(s == (int)chr::Slot::Outfit && live() && ed().outfit_has_helm());
         ui->set_outfit_headgear_on(ed().outfit_helm_shown());
+        wiki.pick(wiki_thing());
         const auto swatch = [](std::optional<ce::Rgb> c) { return c ? slint::Color::from_rgb_uint8(c->r, c->g, c->b) : slint::Color{}; };
         const std::optional<ce::Rgb> piece = any ? ed().piece_color((chr::Slot)s) : std::nullopt;
         ui->set_piece_set(piece.has_value());
         ui->set_piece_swatch(swatch(piece));
         ui->set_skin_set(ed().skin_tone().has_value());
         ui->set_skin_swatch(swatch(ed().skin_tone()));
+        ui->set_emblem_place(live() && !tool->building() && ed().takes_emblem());
+        ui->set_emblem_set(ed().emblem().any());
+        if (emblem_shown != ed().emblem_picture()) {
+            emblem_shown = ed().emblem_picture();
+            ui->set_emblem_picture(emblem_image(emblem_shown, drawn_side(ui, ui->global<cmtools::Drawn>().get_emblem())));
+        }
         std::string status = message;
         if (status.empty())
             status = tool->building() ? "Building the character..." : !live() ? "Choose a race, then Build." : any ? ed().status((chr::Slot)s) : on_infusion() ? "An infusion changes the body and what is worn on it, not weapons and back items." : "Pick a slot to change what it holds.";
@@ -1641,6 +2348,15 @@ struct CharEditWin {
         if (s != found_slot) find_skins();
         fill_face();
         view_changed();
+        if (closet) closet->character_changed();
+        dyes_character_changed();
+    }
+
+    // A look of the closet: everything of it, or its clothes.
+    void wear_saved(const ce::ClosetChange& to, const std::string& said) {
+        ui->invoke_take_keys();
+        build(to.manifest, to.options, to.outfit, nullptr, to.extras, "Look from the closet");
+        look_said = said;
     }
 
     void ready() {
@@ -1651,11 +2367,35 @@ struct CharEditWin {
             ui->set_status(ss(why));
             return;
         }
+        tool->set_camera(CharacterView::saved_camera());
         tool->on_change = [this] { view_changed(); };
         tool->on_emptied = [this] { changed(tool->note()); };
         tool->on_changed = [this](chr::Slot s, const std::string& error) { slot_changed(static_cast<int>(s), error); };
         tool->on_infused = [this](const std::string& error) { infused(error); };
+        tool->on_emblem = [this](const std::string& error) { emblem_on(error); };
+        tool->on_picked = [this](const std::vector<chr::Slot>& at, const std::string& error) { picked(at, error); };
         tool->on_built = [this](const std::string& error, const std::vector<std::string>& notes) { built(error, notes); };
+        tool->on_undone = [this](const std::string& what, bool again, const std::string& error) { undone(what, again, error); };
+        tool->on_stopped = [this](std::optional<chr::Slot> at) { stopped(at); };
+        tool->on_weapon_set = [this](const std::string& error) { weapon_set_shown(error); };
+        tool->on_moves = [this] { moves_changed(); };
+        tool->on_moved = [this] {
+            if (tool->pad()) pad.show_dots(*tool->pad());
+        };
+        tool->on_export_said = [this](const std::string& text) { ui->set_status(ss(text)); };
+        tool->on_export_busy = [this] { ui->set_export_busy(tool->exporter().busy()); };
+        tool->exporter().set_combine(ui->get_combine());   // as they were set, for another archive too
+        tool->exporter().set_hide_covered(ui->get_hide_covered());
+        ui->set_export_busy(false);
+        moves_changed();
+        tool->on_key = [this](WPARAM key) {
+            const auto down = [](int vk) { return GetKeyState(vk) < 0; };
+            if ((key != 'Z' && key != 'Y') || !down(VK_CONTROL) || down(VK_MENU)) return false;
+            frame.later([this, again = key == 'Y' || down(VK_SHIFT)] {
+                if (tool) undo(again);
+            });
+            return true;
+        };
         wardrobe = std::make_unique<ce::CharWardrobe>(*dat);
         wardrobe->on_rows = [this] { find_skins(); };
         wardrobe->on_icons = [this](const std::vector<uint32_t>& came) {
@@ -1668,43 +2408,90 @@ struct CharEditWin {
         };
         find_skins();
         if (ed().races().empty()) return changed("No playable race in this archive's Composite file.");
+        closet = std::make_unique<ClosetPanel>(ui, ClosetHost{frame.top, dat, tool.get(), [this](const std::string& s) { changed(s); },
+                                                              [this](const ce::ClosetChange& to, const std::string& said) { wear_saved(to, said); },
+                                                              [this] { sync(); }});
         changed();
         if (pending) {
             const auto [m, look, outfit] = std::move(*pending);
             pending.reset();
-            build(m, look, outfit);
+            const auto numbers = coming_look;
+            build(m, look, outfit, numbers ? &*numbers : nullptr);
         }
     }
 
-    // Another archive is in *dat now: the character, its lists and what is being read are the old
-    // one's. All of it goes, and the window starts over.
+    // The character from before, from the files that are open now. It stays kept where they cannot build it.
+    void bring_back() {
+        if (!kept) return kept_wait.stop();
+        if (!tool || tool->building()) return;
+        const auto comp = tool->live() || ed().races().empty() ? nullptr : ed().composite_file();
+        if (tool->live()) kept.reset();   // another one was built meanwhile
+        const std::string race_key = kept ? kept->race + kept->gender : std::string();
+        if (!comp || !comp->race(race_key)) {
+            kept_wait.stop();
+            if (kept) changed("This Gw2.dat does not have the race of your character. It comes back when you open one that does.");
+            return;
+        }
+        if (!ce::wardrobe_links_ready()) return;   // its armor is found with the index: the timer asks again
+        kept_wait.stop();
+        const ce::ClosetChange to = ce::with_closet_look(*kept, *comp);
+        if (!to.error.empty()) return changed(to.error);
+        build(to.manifest, to.options, to.outfit, nullptr, to.extras, "Another Gw2.dat");
+        look_said = "Another Gw2.dat was opened. Your character is made from it now." +
+                    (to.left_out.empty() ? std::string() : " Not in these files: " + ce::words_of(to.left_out) + ".");
+    }
+
+    // Another archive is in *dat now: the lists and what is being read are the old one's. They go, the
+    // window starts over, and the character on show is made again from the new files.
     void archive_changed() {
         if (!tool) return;   // not ready yet: nothing read
+        if (live())
+            if (auto look = ce::closet_look_on_show(ed())) kept = std::move(*look);
         frame_tick.stop();
         building.clear();
+        look_said.clear();
+        saved_look.reset();
+        coming_look.reset();
+        wardrobe_link.reset();
+        coming_link.reset();
+        npc_look.reset();
+        coming_npc.reset();
+        waiting = nullptr;
+        ui->set_link_note("");
         trying.clear();
         requests.clear();
         worn.clear();
         icon_rows.clear();
         found.clear();
-        found_slot = race = source_slot = -1;
+        found_slot = race = on_race = source_slot = -1;
         close_photo_of(frame.top);   // it shows the character that goes now
+        closet.reset();
+        close_dyes_of(frame.top);
         wardrobe.reset();
         tool.reset();
         ready();
         sync();
-        if (tool) changed("Another Gw2.dat was opened. Choose a race, then Build.");
+        if (!tool) return;
+        changed(!kept ? "Another Gw2.dat was opened. Choose a race, then Build." : "Another Gw2.dat was opened. Your character waits for its index.");
+        if (!kept) return;
+        kept_wait.start(slint::TimerMode::Repeated, milliseconds(300), [this] {
+            frame.later([this] { bring_back(); });
+        });
+        bring_back();
     }
 
     void sync() {
         if (!tool || !frame.top) return;
         const RECT r = frame.rect(ui->window().scale_factor(), ui->get_host_x(), ui->get_host_y(), ui->get_host_w(), ui->get_host_h());
-        if (IsIconic(frame.top) || r.right - r.left < 8 || r.bottom - r.top < 8) return tool->hide();
-        tool->place(r);
+        const bool two = closet && closet->comparing();
+        if (IsIconic(frame.top) || r.right - r.left < 8 || r.bottom - r.top < 8) return two ? closet->hide() : tool->hide();
+        if (two) closet->place(r);
+        else tool->place(r);
     }
 
     // A choice from a native popup menu at (x, y) of this window.
     int pick(float x, float y, const std::vector<std::string>& items, int current) {
+        ui->invoke_take_keys();
         return pick_from_menu(frame.top, ui->window().scale_factor(), x, y, items, current);
     }
 
@@ -1728,7 +2515,8 @@ struct CharEditWin {
         slots->make = [this](size_t i) {
             if (i == (size_t)kInfusionSlot) return table_row({"Infusion", ed().infusion() ? infusion_name(ed().infusion()) : std::string("-")}, !ed().infusion());
             const uint32_t m = ed().equipped((chr::Slot)i);
-            return table_row({chr::slot_label((chr::Slot)i), m ? ed().model_label(m) : std::string("-")}, m == 0);
+            const bool seen = ed().piece_shown((chr::Slot)i);
+            return table_row({chr::slot_label((chr::Slot)i), !m ? std::string("-") : seen ? ed().model_label(m) : "hidden  " + ed().model_label(m)}, m == 0 || !seen);
         };
         ui->set_slots(slots);
         draws->count = [this] { return tool ? (size_t)ed().draw_count() : size_t(0); };
@@ -1754,7 +2542,7 @@ struct CharEditWin {
             r.dim = !skin.fits;
             const auto on = worn.find(found_slot);
             r.worn = skin.infusion ? ed().infusion() == skin.skin : skin.outfit ? ed().outfit() == skin.skin : on != worn.end() && on->second.first == std::to_string(skin.skin);
-            if (const ce::WardrobeIcon* icon = wardrobe->icon(skin)) {
+            if (const ce::WardrobeIcon* icon = wardrobe->icon(skin, drawn_side(ui, ui->global<cmtools::Drawn>().get_skin()))) {
                 r.picture = to_image(*icon);
             } else {
                 icon_rows[skin.icon_key()] = i;
@@ -1762,10 +2550,16 @@ struct CharEditWin {
             return r;
         };
         ui->set_skins(skins);
-        const auto act = [this](std::function<void(CharEditWin&)> fn) {
+        // A list has the keyboard itself, for its arrows.
+        const auto act_in_list = [this](std::function<void(CharEditWin&)> fn) {
             frame.later([this, fn = std::move(fn)] {
                 if (tool) fn(*this);
             });
+        };
+        // A button has none: it goes from a text field to the window, whose Ctrl+Z is the character's.
+        const auto act = [this, act_in_list](std::function<void(CharEditWin&)> fn) {
+            ui->invoke_take_keys();
+            act_in_list(std::move(fn));
         };
         ui->on_race_open([this](float x, float y) {
             frame.later([this, x, y] {
@@ -1781,8 +2575,23 @@ struct CharEditWin {
         ui->on_build([act] {
             act([](CharEditWin& w) {
                 if (w.race < 0) return w.changed("Choose a race first.");
+                w.tool->settle();
+                // Another race for a character dressed by a wardrobe link or as an NPC: the clothes come along.
+                if (w.npc_look && w.live() && w.race != w.ed().race() && ce::wardrobe_links_ready()) {
+                    const std::string who = w.npc_look->who;
+                    const ce::NpcLookChange to = ce::with_clothes_on(w.ed(), w.npc_look->kept, w.race);
+                    return to.error.empty() ? w.put_clothes(to, who, false, "") : w.changed(to.error);
+                }
+                if (w.wardrobe_link && w.live() && w.race != w.ed().race() && ce::wardrobe_links_ready()) {
+                    std::vector<std::string> left_out;
+                    return w.wear_link(ce::wardrobe_link_on_show(w.ed(), w.wardrobe_link, left_out).value_or(*w.wardrobe_link), "");
+                }
                 std::string error;
                 w.building.clear();
+                w.look_said.clear();
+                w.coming_look.reset();
+                w.coming_link.reset();
+                w.coming_npc.reset();
                 if (!w.tool->build(w.race, error)) return w.changed("Could not build: " + error);
                 w.changed();
             });
@@ -1810,19 +2619,54 @@ struct CharEditWin {
                 w.view_changed();
             });
         });
+        ui->on_ground_toggled([act] {
+            act([](CharEditWin& w) {
+                castlemist::extract::SlopedGround g = w.tool->ground();
+                g.on = !g.on;
+                if (g.on && g.slope == 0.0f && g.step == 0.0f) g.slope = 20.0f;
+                w.tool->set_ground(g);
+                w.view_changed();
+            });
+        });
+        ui->on_in_combat_toggled([act] {
+            act([](CharEditWin& w) {
+                w.tool->set_in_combat(!w.tool->in_combat());
+                w.view_changed();
+            });
+        });
+        ui->on_ground_moved([this](int slope, int turn, int step) {
+            if (!tool) return;
+            tool->set_ground({true, static_cast<float>(slope), static_cast<float>(turn), static_cast<float>(step)});
+            view_changed();
+        });
         ui->on_view_grid_toggled([act] { act([](CharEditWin& w) { w.tool->set_grid(!w.tool->grid()); w.view_changed(); }); });
         ui->on_view_skeleton_toggled([act] { act([](CharEditWin& w) { w.tool->set_skeleton(!w.tool->skeleton()); w.view_changed(); }); });
         ui->on_view_reset([act] { act([](CharEditWin& w) { w.tool->reset_view(); }); });
+        ui->on_camera_picked([act](int c) {
+            act([c](CharEditWin& w) {
+                if (!c && w.closet && w.closet->comparing()) return w.changed("Two looks turn together with Game preview and Face only.");
+                w.tool->set_camera(camera_picked(c));
+                w.view_changed();
+            });
+        });
+        ui->on_page_shown([act](int page) {
+            act([page](CharEditWin& w) {
+                if (page != 3 || !w.live() || !first_look_at_a_face()) return;
+                w.tool->set_camera(CharacterView::Camera::Face);
+                w.view_changed();
+            });
+        });
         ui->on_photo_mode([act] {
             act([](CharEditWin& w) {
                 if (w.tool->live()) open_photo_window(w.frame.top, w.tool->photo());
             });
         });
+        wire_sounds(*this);
         ui->on_speed_moved([this](int v, bool) {
             ui->set_speed(v);
             if (tool) tool->set_speed((float)v / 100.0f);
         });
-        ui->on_slot_picked([act](int) { act([](CharEditWin& w) { w.changed(); }); });
+        ui->on_slot_picked([act_in_list](int) { act_in_list([](CharEditWin& w) { w.changed(); }); });
         ui->on_kind_open([this](float x, float y) {
             frame.later([this, x, y] {
                 if (!tool || slot() < 0) return;
@@ -1841,6 +2685,11 @@ struct CharEditWin {
             act([](CharEditWin& w) {
                 if (w.slot() < 0) return;
                 w.request().text = str(w.ui->get_source());
+                if (std::string why; const auto link = ce::read_wardrobe_link(w.request().text, why)) {   // it is for all slots
+                    w.request().text.clear();
+                    w.ui->set_source("");
+                    return w.wear_link(*link);
+                }
                 if (w.on_infusion()) {
                     const uint32_t id = static_cast<uint32_t>(std::strtoul(w.request().text.c_str(), nullptr, 10));
                     return id ? w.infuse(id) : w.changed("Type an infusion's item number, or pick one in the Wardrobe.");
@@ -1851,6 +2700,8 @@ struct CharEditWin {
                     w.request().text = link;
                     w.changed();
                 }
+                if (const ce::SlotRequest* on = w.ed().request((chr::Slot)w.slot()); !on || on->kind != w.request().kind || on->text != w.request().text)
+                    w.request().version = 0;   // it was of the weapon before
                 w.trying[w.slot()] = {w.request(), {}};
                 w.tool->wear((chr::Slot)w.slot(), w.request());
                 w.view_changed();
@@ -1885,27 +2736,57 @@ struct CharEditWin {
             w.tool->wear(s, w.request());
             w.view_changed();
         };
-        ui->on_face_slider_moved([this](int i, int v, bool) {   // live while dragging
+        ui->on_face_slider_moved([this](int i, int v, bool let_go) {   // live while dragging
             const castlemist::face::SliderSet* set = live() ? ed().face_sliders() : nullptr;
             if (!set || i < 0 || static_cast<size_t>(i) >= set->sliders.size()) return;
-            ed().set_face_slider(set->sliders[static_cast<size_t>(i)].name, static_cast<float>(v) / 100.0f);
+            tool->edit([&, name = set->sliders[static_cast<size_t>(i)].name](ce::Editor& e) { e.set_face_slider(name, static_cast<float>(v) / 100.0f); }, !let_go);
             fill_face();
-            tool->edited();
             view_changed();
         });
         ui->on_face_reset([act] {
             act([](CharEditWin& w) {
                 if (!w.live()) return;
-                w.ed().reset_face();
-                w.edited();
+                w.edit([](ce::Editor& e) { e.reset_face(); });
+            });
+        });
+        ui->on_face_code_use([act] { act([](CharEditWin& w) { w.use_code(str(w.ui->get_face_code())); }); });
+        ui->on_face_code_file([this] {
+            frame.later([this] {
+                if (!tool) return;
+                wchar_t path[2048] = L"";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = frame.top;
+                ofn.lpstrTitle = L"Open a face code";
+                ofn.lpstrFilter = L"Text files (*.txt)\0*.txt\0All files\0*.*\0";
+                ofn.lpstrFile = path;
+                ofn.nMaxFile = 2048;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+                if (!GetOpenFileNameW(&ofn) || !there(this)) return;
+                use_code(ce::face_code_file(path));
+            });
+        });
+        ui->on_face_code_copy([act] {
+            act([](CharEditWin& w) {
+                std::string said;
+                const std::string code = w.face_code_on_show(said);
+                if (code.empty()) return w.changed("Build a character first.");
+                w.changed(copy_text(w.frame.top, to_wide(code)) ? "Face code copied." + said : "Could not reach the clipboard.");
             });
         });
         ui->on_skin_filter_edited([this](slint::SharedString) { find_skins(); });
-        ui->on_skin_picked([act](int i) { act([i](CharEditWin& w) { w.wear(i); }); });
+        ui->on_skin_picked([act_in_list](int i) { act_in_list([i](CharEditWin& w) { w.wear(i); }); });
         ui->on_outfit_headgear_toggled([act](bool on) {
+            act([on](CharEditWin& w) { w.edit([on](ce::Editor& e) { e.show_outfit_helm(on); }); });
+        });
+        wiki.join(ui->global<cmtools::Wiki>());
+        ui->on_wardrobe_link_use([act] { act([](CharEditWin& w) { w.use_link(str(w.ui->get_wardrobe_link())); }); });
+        ui->on_from_npc([act] { act([](CharEditWin& w) { open_npc_window(GetWindow(w.frame.top, GW_OWNER)); }); });
+        ui->on_wardrobe_link_copy([act] { act([](CharEditWin& w) { w.copy_link(); }); });
+        ui->on_piece_seen_toggled([act](bool on) {
             act([on](CharEditWin& w) {
-                w.ed().show_outfit_helm(on);
-                w.edited();
+                if (w.slot() < 0 || w.on_infusion()) return;
+                w.edit([on, s = static_cast<chr::Slot>(w.slot())](ce::Editor& e) { e.show_piece(s, on); });
             });
         });
         ui->on_skins_get_names([act] { act([](CharEditWin& w) { w.wardrobe->download_names(); }); });
@@ -1916,6 +2797,22 @@ struct CharEditWin {
                 if (r < 0 || !there(this) || slot() != s) return;
                 request().wield = r;
                 rewield(*this);
+            });
+        });
+        ui->on_version_open([this](float x, float y) {
+            frame.later([this, x, y] {
+                if (!tool) return;
+                const auto [versions, on] = versions_on_show();
+                std::vector<std::string> items;
+                for (const auto& v : versions) items.push_back(v.name);
+                if (items.empty()) return;
+                const int s = slot();
+                const uint32_t model = ed().equipped((chr::Slot)s);
+                const int r = pick(x, y, items, (int)on);
+                if (r < 0 || !there(this) || !live() || slot() != s || ed().equipped((chr::Slot)s) != model) return;
+                trying.erase(s);
+                tool->wear((chr::Slot)s, ed().with_version((chr::Slot)s, versions[(size_t)r].letter));
+                view_changed();
             });
         });
         const auto bone_menu = [this, rewield](float x, float y, bool socket) {
@@ -1946,49 +2843,108 @@ struct CharEditWin {
         ui->on_piece_colour([act] {
             act([](CharEditWin& w) {
                 if (w.slot() < 0) return;
-                if (w.on_infusion()) return w.changed("An infusion has its own colours.");
+                if (w.on_infusion()) return w.changed("An infusion has its own colors.");
                 const chr::Slot s = (chr::Slot)w.slot();
                 std::string error;
                 const std::optional<ce::Rgb> c = w.choose(w.ed().piece_color(s));
                 if (!there(&w)) return;
-                if (c)
-                    if (!w.ed().set_piece_color(s, c, error)) return w.changed(error);
-                w.edited();
+                if (c) w.tool->edit([&](ce::Editor& e) { e.set_piece_color(s, c, error); });
+                w.changed(error);
             });
         });
         ui->on_piece_reset([act] {
             act([](CharEditWin& w) {
-                std::string error;
-                if (w.slot() >= 0 && !w.on_infusion()) w.ed().set_piece_color((chr::Slot)w.slot(), std::nullopt, error);
-                w.edited();
+                if (w.slot() < 0 || w.on_infusion()) return;
+                w.edit([s = static_cast<chr::Slot>(w.slot())](ce::Editor& e) {
+                    std::string error;
+                    e.set_piece_color(s, std::nullopt, error);
+                });
             });
         });
         ui->on_skin_colour([act] {
             act([](CharEditWin& w) {
                 const std::optional<ce::Rgb> c = w.choose(w.ed().skin_tone());
                 if (!there(&w)) return;
-                if (c) w.ed().set_skin_tone(c);
-                w.edited();
+                w.edit([&](ce::Editor& e) {
+                    if (c) e.set_skin_tone(c);
+                });
             });
         });
-        ui->on_skin_reset([act] { act([](CharEditWin& w) { w.ed().set_skin_tone(std::nullopt); w.edited(); }); });
-        ui->on_draw_toggled([act](int i) {
-            act([i](CharEditWin& w) {
-                w.ed().hide_draw(i, !w.ed().draw_hidden(i));
-                w.edited();
+        ui->on_skin_reset([act] { act([](CharEditWin& w) { w.edit([](ce::Editor& e) { e.set_skin_tone(std::nullopt); }); }); });
+        ui->on_emblem_choose([act] {
+            act([](CharEditWin& w) {
+                open_emblem_window_for(&kCreatorEmblem, w.ed().emblem(), [](const castlemist::character::GuildEmblem& e) {
+                    if (!open || !open->tool || !open->live()) return std::string("There is no character to put it on.");
+                    if (!open->ed().takes_emblem()) return std::string("Nothing the character wears shows an emblem.");
+                    open->tool->wear_emblem(e);
+                    return std::string("The character wears it now.");
+                });
             });
+        });
+        ui->on_emblem_off([act] { act([](CharEditWin& w) { w.tool->wear_emblem({}); }); });
+        ui->on_draw_toggled([act_in_list](int i) {
+            act_in_list([i](CharEditWin& w) { w.edit([i](ce::Editor& e) { e.hide_draw(i, !e.draw_hidden(i)); }); });
         });
         ui->on_show_all([act] {
+            act([](CharEditWin& w) { w.edit([](ce::Editor& e) { e.show_all_draws(); }); });
+        });
+        ui->on_random([act](int what) { act([what](CharEditWin& w) { w.random(static_cast<ce::RandomPick>(what)); }); });
+        ui->on_dye_helper([act] {
             act([](CharEditWin& w) {
-                w.ed().show_all_draws();
-                w.edited();
+                open_dyes_window(w.frame.top, [] { return open ? open->tool.get() : nullptr; }, [] {
+                    if (open) open->picked_what.reset();
+                }, [](uint32_t skin) { return open ? open->wear_skin(skin) : std::string("Build a character first."); });
             });
         });
-        ui->on_flip([act] {
+        ui->set_weapon_sets(weapon_sets);
+        ui->on_weapon_set_picked([act](int set) { act([set](CharEditWin& w) { w.show_weapon_set(set); }); });
+        ui->set_poses(pose_names);
+        ui->on_pose_picked([act](int i) { act([i](CharEditWin& w) { w.pose_picked(i); }); });
+        ui->on_move_toggled([act] {
             act([](CharEditWin& w) {
-                w.ed().flip();
-                w.edited();
+                if (w.closet && w.closet->comparing()) return w.changed("Two looks side by side cannot walk. Close the comparison first.");
+                w.tool->move_about(!w.tool->moving_about());
             });
+        });
+        pad.start([this]() -> const cmtools::MovePadView& { return ui->global<cmtools::MovePadView>(); }, [this] { return tool ? tool->pad() : nullptr; },
+                  [this](float right, float ahead) {
+                      if (!tool || !tool->pad()) return;
+                      tool->ask(right, ahead);
+                      pad.show_ring(*tool->pad());
+                  });
+        ui->global<cmtools::MovePadView>().on_stance_open([this](float x, float y) {
+            frame.later([this, x, y] {
+                if (!tool || !tool->moves()) return;
+                const std::vector<char> stances = tool->moves()->stances;
+                std::vector<std::string> names;
+                for (const char c : stances) names.push_back(cm::stance_choice(c));
+                const auto now = std::find(stances.begin(), stances.end(), tool->moves()->setup.stance);
+                const int r = pick(x, y, names, static_cast<int>(now - stances.begin()));
+                if (r >= 0 && there(this)) tool->set_stance(stances[static_cast<size_t>(r)]);
+            });
+        });
+        wire_exports(*this, castlemist::ui::ExportOwner::Creation, []() -> castlemist::ui::CharacterExporter* {
+            if (!open || !open->tool) return nullptr;
+            open->tool->settle();
+            return &open->tool->exporter();
+        });
+        ui->on_hide_covered_toggled([this](bool on) {
+            if (tool) tool->exporter().set_hide_covered(on);
+            ui->set_hide_covered(on);
+        });
+        ui->on_export_print([act] {
+            act([](CharEditWin& w) {
+                if (!w.live()) return;
+                const std::string name = castlemist::shell::to_utf8(w.tool->exporter().file_name());
+                if (auto source = cm::print_source_of(w.tool->model_view(), name)) return open_print_window(w.frame.top, std::move(*source));
+                w.changed(w.tool->mode() == ce::PaneMode::Game11 ? "For a 3D print, pick Full or Plain over the character first."
+                                                                 : "Wait until the character is in the 3D view.");
+            });
+        });
+        ui->on_undo([act] { act([](CharEditWin& w) { w.undo(false); }); });
+        ui->on_redo([act] { act([](CharEditWin& w) { w.undo(true); }); });
+        ui->on_flip([act] {
+            act([](CharEditWin& w) { w.edit([](ce::Editor& e) { e.flip(); }); });
         });
     }
 };
@@ -1998,8 +2954,11 @@ std::unique_ptr<CharEditWin> g_char_edit;
 void close_char_edit() {
     if (!g_char_edit) return;
     close_photo_of(g_char_edit->frame.top);
+    close_dyes_of(g_char_edit->frame.top);
+    forget_emblem_owner(&kCreatorEmblem);
     g_char_edit->frame_tick.stop();
     g_char_edit->frame.stop();
+    g_char_edit->closet.reset();
     g_char_edit->wardrobe.reset();
     g_char_edit->tool.reset();   // its 3D windows go before the window that holds them
     g_char_edit->ui->hide();
@@ -2056,11 +3015,14 @@ struct WhatsNewWin {
     std::shared_ptr<NewsRows> rows = std::make_shared<NewsRows>();
     bool asked_again = false;
 
-    static cmtools::NewsSide side(const T::Side& s) {
+    cmtools::NewsSide side(const T::Side& s) {
         cmtools::NewsSide out{};
         out.state = static_cast<int>(s.state);
         out.caption = ss(s.caption);
-        if (s.state == T::PictureState::Ready) out.picture = to_clear_image(s.picture);
+        if (s.state == T::PictureState::Ready) {
+            const float box = ui->get_side_box() - 8;
+            out.picture = fitted_image(ui, box, box, s.picture.w, s.picture.h, s.picture.px);
+        }
         return out;
     }
 
@@ -2101,6 +3063,7 @@ struct WhatsNewWin {
             ui->set_picked_line(ss(p.line));
             ui->set_picked_note(ss(p.note));
             ui->set_can_open(p.can_open);
+            ui->set_can_show(p.can_show);
             ui->set_before(side(p.before));
             ui->set_now(side(p.now));
             const bool any = p.any && tool->picked_row() >= 0;
@@ -2109,6 +3072,13 @@ struct WhatsNewWin {
             ui->set_has_now(any && change != dbn::Change::Gone);
             ui->set_picked(any);
         }
+    }
+
+    void rescaled() {
+        if (!tool) return;
+        rows->reset();
+        ui->set_before(side(tool->picked().before));
+        ui->set_now(side(tool->picked().now));
     }
 
     void ready() {
@@ -2145,7 +3115,7 @@ struct WhatsNewWin {
             r.detail = ss(row.detail);
             r.change = static_cast<int>(row.change);
             r.glyph = slint::SharedString(news_glyph(row.category));
-            if (const auto* picture = tool->picture(i)) {
+            if (const auto* picture = tool->picture(i, drawn_side(ui, ui->global<cmtools::Drawn>().get_skin()))) {
                 r.picture = to_clear_image(*picture);
                 r.pictured = true;
             }
@@ -2170,6 +3140,7 @@ struct WhatsNewWin {
                 t.open_picked();
             });
         });
+        ui->on_show_row([this] { act([](T& t) { t.show_picked(); }); });
     }
 };
 
@@ -2195,6 +3166,7 @@ void open_whats_new_window(HWND owner) {
     g_whats_new = std::make_unique<WhatsNewWin>();
     WhatsNewWin& w = *g_whats_new;
     w.wire();
+    w.ui->global<cmtools::Theme>().on_rescaled([&w] { w.frame.later([&w] { w.rescaled(); }); });
     w.ui->on_close_window([] { slint::invoke_from_event_loop([] { close_whats_new(); }); });
     w.ui->window().on_close_requested([] {
         slint::invoke_from_event_loop([] { close_whats_new(); });
@@ -2204,11 +3176,12 @@ void open_whats_new_window(HWND owner) {
     w.frame.open(w.ui, root_of(owner));
 }
 
-void open_npc_window(HWND owner) {
+void open_npc_window(HWND owner, const RECT* at) {
     if (g_npc) return bring_up(g_npc->frame.top);
     g_npc = std::make_unique<NpcWin>();
     NpcWin& w = *g_npc;
     w.wire();
+    w.ui->global<cmtools::Theme>().on_rescaled([&w] { w.frame.later([&w] { w.rescaled(); }); });
     w.ui->on_close_window([] { slint::invoke_from_event_loop([] { close_npc(); }); });
     w.ui->window().on_close_requested([] {
         slint::invoke_from_event_loop([] { close_npc(); });
@@ -2216,6 +3189,10 @@ void open_npc_window(HWND owner) {
     });
     w.frame.on_ready = [&w] { w.ready(); };
     w.frame.on_sync = [&w] { w.sync(); };
+    if (at) {
+        w.ui->window().set_position(slint::PhysicalPosition({at->left, at->top}));
+        w.ui->window().set_size(slint::PhysicalSize({static_cast<uint32_t>(at->right), static_cast<uint32_t>(at->bottom)}));
+    }
     w.frame.open(w.ui, root_of(owner));
 }
 
@@ -2224,6 +3201,7 @@ void open_armor_window(HWND owner) {
     g_armor = std::make_unique<ArmorWin>();
     ArmorWin& w = *g_armor;
     w.wire();
+    w.ui->global<cmtools::Theme>().on_rescaled([&w] { w.frame.later([&w] { w.rescaled(); }); });
     w.ui->on_close_window([] { slint::invoke_from_event_loop([] { close_armor(); }); });
     w.ui->window().on_close_requested([] {
         slint::invoke_from_event_loop([] { close_armor(); });
@@ -2239,6 +3217,7 @@ void open_ripper_window(HWND owner) {
     g_ripper = std::make_unique<RipperWin>();
     RipperWin& w = *g_ripper;
     w.wire();
+    w.ui->global<cmtools::Theme>().on_rescaled([&w] { w.frame.later([&w] { w.rescaled(); }); });
     w.ui->on_close_window([] { slint::invoke_from_event_loop([] { close_ripper(); }); });
     w.ui->window().on_close_requested([] {
         slint::invoke_from_event_loop([] { close_ripper(); });
@@ -2278,6 +3257,7 @@ void open_char_editor_window(HWND owner, Gw2Dat& dat) {
     CharEditWin& w = *g_char_edit;
     w.dat = &dat;
     w.wire();
+    w.ui->global<cmtools::Theme>().on_rescaled([&w] { w.frame.later([&w] { w.rescaled(); }); });
     w.ui->on_close_window([] { slint::invoke_from_event_loop([] { close_char_edit(); }); });
     w.ui->window().on_close_requested([] {
         slint::invoke_from_event_loop([] { close_char_edit(); });
@@ -2295,23 +3275,116 @@ void install_tool_windows(App& app) {
     o.armor = [](HWND owner) { open_armor_window(owner); };
     o.whats_new = [](HWND owner) { open_whats_new_window(owner); };
     o.manifests = [](HWND) { open_manifests_window(); };
+    o.music = [](HWND) { open_music_window(); };
+    o.unused = [](HWND) { open_unused_window(); };
+    o.picture_search = [](HWND) { open_picture_search_window(); };
+    o.exe_shaders = [](HWND) { open_exe_shaders_window(); };
+    o.spoken = [](HWND) { open_spoken_window(); };
+    o.chat_links = [](HWND) { open_chat_links_window(); };
+    o.achievements = [](HWND) { open_achievements_window(); };
+    o.gem_store = [](HWND) { open_gem_store_window(); };
+    o.compare = [](HWND) { open_compare_window(); };
+    o.mounts = [](HWND) { open_mounts_window(); };
+    o.museum = [](HWND) { open_museum_window(); };
+    o.emotes = [](HWND) { open_emotes_window(); };
+    o.one_page = [](HWND) { open_one_page_window(); };
+    o.builds = [](HWND) { open_builds_window(); };
+    o.world_map = [](HWND) { open_world_map_window(); };
+    // From the menu it starts with the model on show.
+    o.find_prop = [&app](HWND) {
+        const bool model = !prop_finder_top() && app.model_facts && app.ui->get_has_entry() && (app.view_kind == 1 || app.view_kind == 6 || app.view_kind == 7);
+        open_prop_finder_window(model ? app.model_facts->shown_base() : 0);
+    };
+    o.collectibles = [](HWND) { open_collectibles_window(); };
+    o.books = [](HWND) { open_books_window(); };
+    o.talks = [](HWND) { open_talks_window(); };
+    o.guild_emblem = [](HWND) { open_emblem_window(); };
+    o.skill_preview = [](HWND) { open_skill_preview_window(); };
+    o.transformations = [](HWND) { open_transformations_window(); };
+    o.addons = [](HWND) { open_addons_window(); };
+    o.recipes = [](HWND) { open_recipes_window(); };
+    o.stories = [](HWND) { open_stories_window(); };
+    o.favorites = [](HWND) { open_favorites_window(); };
     o.whats_new_again = [] {
         if (g_whats_new) g_whats_new->again();
     };
     o.keys = [](HWND owner, std::function<void()> on_changed) { open_keys_window(owner, std::move(on_changed)); };
     o.char_editor = [](HWND owner, Gw2Dat& dat) { open_char_editor_window(owner, dat); };
     o.char_editor_build = [](const castlemist::character::CharacterManifest& m,
-                             const castlemist::ripper::AssemblyOptions& look, const castlemist::character::WornOutfit& outfit) {
-        if (g_char_edit) g_char_edit->build(m, look, outfit);
+                             const castlemist::ripper::AssemblyOptions& look, const castlemist::character::WornOutfit& outfit,
+                             const castlemist::look::SavedLook* numbers) {
+        if (g_char_edit) g_char_edit->build(m, look, outfit, numbers);
+    };
+    o.char_editor_wardrobe = [](const castlemist::chat::LookLink& link) {
+        if (g_char_edit) g_char_edit->wear_link(link);
+    };
+    o.char_editor_npc = [](const castlemist::npc::NpcRecord& npc, const std::string& name, bool whole) {
+        if (g_char_edit) g_char_edit->wear_npc(npc, name, whole);
     };
     o.char_editor_archive = [] {
         if (g_char_edit) g_char_edit->archive_changed();
         return g_char_edit != nullptr;
     };
+    o.print3d = [](HWND owner) {
+        if (auto source = cm::print_source_of_viewer()) open_print_window(owner, std::move(*source));
+    };
+    o.simple_obj = [](HWND owner) {
+        if (auto source = cm::simple_obj_model_of_viewer()) open_simple_obj_window(owner, std::move(*source));
+    };
+    o.pose = [](HWND owner) { open_pose_window(owner, cm::viewer_pose()); };
     cm::set_tool_openers(std::move(o));
     install_manifests_window(app);
+    install_music_window(app);
+    install_unused_window(app);
+    install_picture_search_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_PICTURE_TOUR"); dir && *dir) return start_picture_search_tour(app, dir);
+    install_exe_shaders_window(app);
+    if (const char* exe = std::getenv("CASTLEMIST_SHELL_EXE_SHADERS_TOUR"); exe && *exe) return start_exe_shaders_tour(app, exe);
+    install_spoken_window(app);
+    install_chat_links_window(app);
+    install_achievements_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_ACHIEVEMENTS_TOUR"); dir && *dir) return start_achievements_tour(app, dir);
+    install_transformations_window(app);
+    if (const char* all = std::getenv("CASTLEMIST_SHELL_TRANSFORMATIONS_TOUR"); all && *all) return start_transformations_tour(app, all);
+    install_stories_window(app);
+    if (const char* stories = std::getenv("CASTLEMIST_SHELL_STORIES_TOUR"); stories && *stories) return start_stories_tour(app, stories);
+    install_addons_window(app);
+    if (const char* all = std::getenv("CASTLEMIST_SHELL_ADDONS_TOUR"); all && *all) return start_addons_tour(app, all);
+    install_favorites_window(app);
+    install_collectibles_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_FAVORITES_TOUR"); dir && *dir) return start_favorites_tour(app, dir);
+    install_gem_store_window(app);
+    install_world_map_window(app);
+    install_prop_finder_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_FIND_PROP_TOUR"); dir && *dir) return start_prop_finder_tour(app, dir);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_WORLD_MAP_TOUR"); dir && *dir) return start_world_map_tour(app, dir);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_GEM_STORE_TOUR"); dir && *dir) return start_gem_store_tour(app, dir);
+    install_compare_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_FILE_COMPARE_TOUR"); dir && *dir) return start_file_compare_tour(app, dir);
+    install_builds_window(app);
+    install_emotes_window(app);
+    install_mounts_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_MOUNTS_TOUR"); dir && *dir) return start_mounts_tour(app, dir);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_EMOTES_TOUR"); dir && *dir) return start_emotes_tour(app, dir);
+    install_one_page_window(app);
+    install_museum_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_MUSEUM_TOUR"); dir && *dir) return start_museum_tour(app, dir);
+    install_books_window(app);
+    if (const char* books = std::getenv("CASTLEMIST_SHELL_BOOKS_TOUR"); books && *books) return start_books_tour(app, books);
+    install_recipes_window(app);
+    if (const char* made = std::getenv("CASTLEMIST_SHELL_RECIPES_TOUR"); made && *made) return start_recipes_tour(app, made);
+    install_talks_window(app);
+    if (const char* talks = std::getenv("CASTLEMIST_SHELL_DIALOGS_TOUR"); talks && *talks) return start_talks_tour(app, talks);
+    if (const char* all = std::getenv("CASTLEMIST_SHELL_COLLECTIBLES_TOUR"); all && *all) return start_collectibles_tour(app, all);
+    install_emblem_window(app);
+    install_skill_preview_window(app);
+    if (const char* dir = std::getenv("CASTLEMIST_SHELL_ONE_PAGE_TOUR"); dir && *dir) return start_one_page_tour(app, dir);
+    if (const char* builds = std::getenv("CASTLEMIST_SHELL_BUILDS_TOUR"); builds && *builds) return start_builds_tour(app, builds);
+    if (const char* dyes = std::getenv("CASTLEMIST_SHELL_DYES_TOUR"); dyes && *dyes) return start_dyes_tour(app, dyes);
+    if (const char* stars = std::getenv("CASTLEMIST_SHELL_STARS_TOUR"); stars && *stars) return start_stars_tour(app, stars);
     const char* dir = std::getenv("CASTLEMIST_SHELL_TOOLS_TOUR");
     if (dir && *dir) return start_tools_tour(app, dir);
+    if (const char* npcs = std::getenv("CASTLEMIST_SHELL_NPC_TOUR"); npcs && *npcs) return start_npc_tour(app, npcs);
     const char* armor = std::getenv("CASTLEMIST_SHELL_ARMOR_TOUR");
     if (armor && *armor) return start_armor_tour(app, armor);
     const char* chars = std::getenv("CASTLEMIST_SHELL_CHAR_TOUR");
@@ -2320,18 +3393,76 @@ void install_tool_windows(App& app) {
     if (news && *news) return start_whats_new_tour(app, news);
     const char* photo = std::getenv("CASTLEMIST_SHELL_PHOTO_TOUR");
     if (photo && *photo) return start_photo_tour(app, photo);
+    const char* pose = std::getenv("CASTLEMIST_SHELL_POSE_TOUR");
+    if (pose && *pose) return start_pose_tour(app, pose);
+    const char* print = std::getenv("CASTLEMIST_SHELL_PRINT_TOUR");
+    if (print && *print) return start_print_tour(app, print);
+    const char* simple = std::getenv("CASTLEMIST_SHELL_SIMPLE_OBJ_TOUR");
+    if (simple && *simple) return start_simple_obj_tour(app, simple);
     const char* lists = std::getenv("CASTLEMIST_SHELL_MANIFESTS_TOUR");
-    if (lists && *lists) start_manifests_tour(app, lists);
+    if (lists && *lists) return start_manifests_tour(app, lists);
+    const char* music = std::getenv("CASTLEMIST_SHELL_MUSIC_TOUR");
+    if (music && *music) start_music_tour(app, music);
+    const char* unused = std::getenv("CASTLEMIST_SHELL_UNUSED_TOUR");
+    if (unused && *unused) start_unused_tour(app, unused);
+    const char* lines = std::getenv("CASTLEMIST_SHELL_SPOKEN_TOUR");
+    if (lines && *lines) start_spoken_tour(app, lines);
+    const char* links = std::getenv("CASTLEMIST_SHELL_CHAT_LINKS_TOUR");
+    if (links && *links) start_chat_links_tour(app, links);
+    if (const char* all = std::getenv("CASTLEMIST_SHELL_SMALL_TOUR"); all && *all) start_small_windows_tour(app, all);
+    const char* tips = std::getenv("CASTLEMIST_SHELL_TOOLTIP_TOUR");
+    if (tips && *tips) start_tooltip_tour(app, tips);
+    const char* emblem = std::getenv("CASTLEMIST_SHELL_EMBLEM_TOUR");
+    if (emblem && *emblem) start_emblem_tour(app, emblem);
+    const char* skills = std::getenv("CASTLEMIST_SHELL_SKILLS_TOUR");
+    if (skills && *skills) start_skill_preview_tour(app, skills);
 }
 
 void close_tool_windows() {
     stop_tools_tour();
+    stop_npc_tour();
     stop_char_tour();
+    stop_dyes_tour();
     stop_whats_new_tour();
     stop_photo_tour();
+    stop_pose_tour();
+    stop_print_tour();
+    stop_simple_obj_tour();
     stop_manifests_tour();
+    stop_music_tour();
+    stop_unused_tour();
+    stop_picture_search_tour();
+    stop_exe_shaders_tour();
+    stop_spoken_tour();
+    stop_chat_links_tour();
+    stop_small_windows_tour();
+    stop_achievements_tour();
+    stop_gem_store_tour();
+    stop_file_compare_tour();
+    stop_mounts_tour();
+    stop_museum_tour();
+    stop_emotes_tour();
+    stop_one_page_tour();
+    stop_builds_tour();
+    stop_world_map_tour();
+    stop_prop_finder_tour();
+    stop_collectibles_tour();
+    stop_books_tour();
+    stop_talks_tour();
+    stop_tooltip_tour();
+    stop_emblem_tour();
+    stop_skill_preview_tour();
+    stop_transformations_tour();
+    stop_recipes_tour();
+    stop_stories_tour();
+    stop_addons_tour();
+    stop_favorites_tour();
+    stop_stars_tour();
     cm::set_tool_openers({});
+    close_pose_window();
     close_photo_window();
+    close_print_window();
+    close_simple_obj_window();
     close_keys();
     close_ripper();
     close_npc();
@@ -2339,6 +3470,32 @@ void close_tool_windows() {
     close_char_edit();
     close_whats_new();
     close_manifests_window();
+    close_music_window();
+    close_unused_window();
+    close_picture_search_window();
+    close_exe_shaders_window();
+    close_spoken_window();
+    close_chat_links_window();
+    close_achievements_window();
+    close_gem_store_window();
+    close_compare_window();
+    close_mounts_window();
+    close_museum_window();
+    close_emotes_window();
+    close_one_page_window();
+    close_builds_window();
+    close_prop_finder_window();
+    close_world_map_window();
+    close_collectibles_window();
+    close_books_window();
+    close_talks_window();
+    close_emblem_window();
+    close_skill_preview_window();
+    close_transformations_window();
+    close_recipes_window();
+    close_stories_window();
+    close_addon_windows();
+    close_favorites_window();
 }
 
 HWND npc_top() { return g_npc ? g_npc->frame.top : nullptr; }
@@ -2349,10 +3506,27 @@ void npc_tab(int tab) {
 void npc_search_box(const std::string& text) {
     if (g_npc) g_npc->ui->set_filter_text(ss(text));
 }
+void npc_show_favorite(const std::string& kind, int64_t id) {
+    if (!g_npc) return;
+    if (g_npc->tool) g_npc->tool->show_favorite(kind, id);
+    else g_npc->asked = {kind, id};
+}
+void armor_show_favorite(const std::string& kind, int64_t id) {
+    if (!g_armor) return;
+    if (g_armor->tool) g_armor->tool->show_favorite(kind, id);
+    else g_armor->asked = {kind, id};
+}
 HWND armor_top() { return g_armor ? g_armor->frame.top : nullptr; }
 cm::ArmorTool* armor_tool() { return g_armor ? g_armor->tool.get() : nullptr; }
 HWND ripper_top() { return g_ripper ? g_ripper->frame.top : nullptr; }
 cm::RipperTool* ripper_tool() { return g_ripper ? g_ripper->tool.get() : nullptr; }
+const slint::Window* ripper_ui() { return g_ripper ? &g_ripper->ui->window() : nullptr; }
+void ripper_print() {
+    cm::RipperTool* t = ripper_tool();
+    if (!t) return;
+    if (auto source = cm::print_source_of(t->surface(), t->photo().name)) return open_print_window(g_ripper->frame.top, std::move(*source));
+    g_ripper->ui->set_status("Wait until the character is in the 3D view.");
+}
 void ripper_show_page(int page) {
     if (g_ripper) g_ripper->ui->set_page(page);
 }
@@ -2362,8 +3536,13 @@ cm::KeysTool* keys_tool() { return g_keys ? g_keys->tool.get() : nullptr; }
 HWND whats_new_top() { return g_whats_new ? g_whats_new->frame.top : nullptr; }
 cm::WhatsNewTool* whats_new_tool() { return g_whats_new ? g_whats_new->tool.get() : nullptr; }
 
+void npc_point(float x, float y) {
+    if (g_npc) g_npc->ui->window().dispatch_pointer_move_event(slint::LogicalPosition({x, y}));
+}
+
 HWND char_top() { return g_char_edit ? g_char_edit->frame.top : nullptr; }
 ce::CharCreator* char_tool() { return g_char_edit ? g_char_edit->tool.get() : nullptr; }
+ClosetPanel* char_closet() { return g_char_edit ? g_char_edit->closet.get() : nullptr; }
 void char_find(const std::string& query) {
     if (!g_char_edit || !g_char_edit->tool) return;
     g_char_edit->ui->set_skin_filter(ss(query));
@@ -2382,11 +3561,83 @@ void char_wear(int row) {
     if (g_char_edit && g_char_edit->tool) g_char_edit->wear(row);
 }
 
+void char_point(float x, float y) {
+    if (g_char_edit) g_char_edit->ui->window().dispatch_pointer_move_event(slint::LogicalPosition({x, y}));
+}
+
+void char_click(float x, float y) {
+    if (!g_char_edit) return;
+    slint::Window& w = g_char_edit->ui->window();
+    w.dispatch_pointer_press_event(slint::LogicalPosition({x, y}), slint::PointerEventButton::Left);
+    w.dispatch_pointer_release_event(slint::LogicalPosition({x, y}), slint::PointerEventButton::Left);
+}
+void char_key(const std::string& key, bool ctrl, bool shift) {
+    if (!g_char_edit) return;
+    slint::Window& w = g_char_edit->ui->window();
+    const slint::SharedString c = slint::platform::key_codes::Control, s = slint::platform::key_codes::Shift, k = ss(key);
+    if (ctrl) w.dispatch_key_press_event(c);
+    if (shift) w.dispatch_key_press_event(s);
+    w.dispatch_key_press_event(k);
+    w.dispatch_key_release_event(k);
+    if (shift) w.dispatch_key_release_event(s);
+    if (ctrl) w.dispatch_key_release_event(c);
+}
+std::string char_typed() { return g_char_edit ? str(g_char_edit->ui->get_skin_filter()) : std::string(); }
+
+const slint::Window* char_ui() { return g_char_edit ? &g_char_edit->ui->window() : nullptr; }
+void char_emblem_window() {
+    if (g_char_edit) g_char_edit->ui->invoke_emblem_choose();
+}
+void char_dye_helper() {
+    if (g_char_edit) g_char_edit->ui->invoke_dye_helper();
+}
+void char_random(int what) {
+    if (!g_char_edit || !g_char_edit->tool) return;
+    g_char_edit->random(static_cast<ce::RandomPick>(what));
+}
+void char_undo(bool again) {
+    if (g_char_edit && g_char_edit->tool) g_char_edit->undo(again);
+}
+void char_weapon_set(int set) {
+    if (g_char_edit) g_char_edit->ui->invoke_weapon_set_picked(set);
+}
+void char_pose(int pose) {
+    if (g_char_edit) g_char_edit->ui->invoke_pose_picked(pose);
+}
+void char_move() {
+    if (g_char_edit) g_char_edit->ui->invoke_move_toggled();
+}
+void char_versions() {
+    if (g_char_edit && g_char_edit->tool) g_char_edit->ui->invoke_version_open(560, 420);
+}
+
+void char_exports(bool open) {
+    if (g_char_edit) g_char_edit->ui->set_export_open(open);
+}
+
+void char_pick_skin_tone() {
+    if (g_char_edit && g_char_edit->tool) g_char_edit->ui->invoke_skin_colour();
+}
+
 void char_show(int page, int slot) {
     if (!g_char_edit || !g_char_edit->tool) return;
     g_char_edit->ui->set_page(page);
     g_char_edit->ui->set_slot(slot);
     g_char_edit->changed();
+}
+
+void char_link(const std::string& text, bool use) {
+    if (!g_char_edit || !g_char_edit->tool) return;
+    g_char_edit->ui->set_page(2);
+    g_char_edit->ui->set_link_open(true);
+    g_char_edit->ui->set_wardrobe_link(ss(text));
+    if (use) g_char_edit->ui->invoke_wardrobe_link_use();
+}
+
+void char_build(int race) {
+    if (!g_char_edit || !g_char_edit->tool) return;
+    g_char_edit->race = race;
+    g_char_edit->ui->invoke_build();
 }
 
 void close_tool_window(HWND top) {

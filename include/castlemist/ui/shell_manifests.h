@@ -111,7 +111,7 @@ public:
         std::function<void(const std::filesystem::path&)> keep_local_dat;   ///< the user chose this one
         std::function<std::string()> dat_path;                              ///< "" when none is open
         std::function<uint64_t()> archive;                                  ///< moves when another one is opened
-        std::function<std::vector<MftFileIdData>(size_t& rows)> file_ids;   ///< a copy of the archive's table
+        std::function<SharedList<MftFileIdData>(size_t& rows)> file_ids;   ///< the archive's table
         std::function<std::shared_ptr<const Catalog>()> catalog;            ///< of the open archive; null: none yet
         std::function<std::vector<std::pair<uint32_t, std::string>>()> maps;  ///< the map files that have a name
         std::function<uint64_t()> maps_serial;                              ///< moves when those change

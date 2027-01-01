@@ -33,6 +33,7 @@ struct PreviewUi {
     sky::Image raw;               // equirect of the mode as the game draws it (skirt below the horizon)
     std::vector<float> rowY;      // per row: the Unity direction's y (only y sets the fill weight)
     std::vector<uint8_t> bgra;    // composed preview, top-down
+    std::wstring setName;         // the picture set shown, as the export names it
     sky::GroundOptions ground;
     bool done = false, accepted = false;
 };
@@ -151,18 +152,20 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-// The preview's picture for @p in into @p ui: the first mode that bakes, which is
-// what the preview shows (@p mode). False when nothing will be baked.
+// The preview's picture for @p in into @p ui: the day's set, else the first that
+// bakes, which is what the preview shows (@p mode). False when nothing will be baked.
 bool sp_prepare(const sky::SkyInputs& in, PreviewUi& ui, size_t& mode) {
     const auto& s = in.sky;
     mode = s.modes.size();
     sky::BakeResult bake;
-    for (size_t j = 0; j < s.modes.size() && mode == s.modes.size(); ++j) {
-        if (!s.modes[j].hasPanorama()) continue;
+    for (size_t i = 0; i <= s.modes.size() && mode == s.modes.size(); ++i) {
+        const size_t j = i ? i - 1 : s.setFor(false);
+        if (j >= s.modes.size() || !(s.modes[j].hasPanorama() || s.modes[j].hasCube())) continue;
         bake = sky::make_sky_sampler(s, j, in.textures, &in.stars);
         if (bake.ok) mode = j;
     }
     if (mode == s.modes.size()) return false;
+    ui.setName = utf8_to_wide(sky::mode_name(s, mode));
     ui.ground = g_last_ground;
     {
         HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -175,7 +178,7 @@ bool sp_prepare(const sky::SkyInputs& in, PreviewUi& ui, size_t& mode) {
 }
 
 // The window and its controls for @p ui (g_sp must already point at it), not shown yet.
-bool sp_create(HWND owner, PreviewUi& ui, size_t mode) {
+bool sp_create(HWND owner, PreviewUi& ui) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSW wc{};
@@ -189,7 +192,7 @@ bool sp_create(HWND owner, PreviewUi& ui, size_t mode) {
     }
 
     const int W = kPrevW + 36, H = kPrevH + 170;
-    const std::wstring title = L"Skybox below the horizon - preview: " + utf8_to_wide(sky::mode_name(mode));
+    const std::wstring title = L"Skybox below the horizon - preview: " + ui.setName;
     ui.wnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"Gw2SkyPreviewWnd", title.c_str(),
                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner, nullptr,
                              g_hinstance, nullptr);
@@ -234,7 +237,7 @@ void begin_sky_ground_preview(HWND owner, const sky::SkyInputs& in,
         return;
     }
     g_sp = ui.get();
-    if (!sp_create(owner, *ui, mode)) {
+    if (!sp_create(owner, *ui)) {
         g_sp = nullptr;
         then(true, g_last_ground);
         return;
@@ -259,7 +262,7 @@ bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOpt
         return true;
     }
     g_sp = &ui;
-    if (!sp_create(owner, ui, mode)) {
+    if (!sp_create(owner, ui)) {
         g_sp = nullptr;
         ground = g_last_ground;
         return true;

@@ -1,0 +1,153 @@
+// The round pad of the "Move" panel: the movement tree of the Unity export, seen from above.
+// Every clip is a dot, by its way and its speed. Drag the ring, and the clips that play for that
+// speed light up with their share.
+//
+// Everything shown comes from the MovePadView global, which C++ fills (src/shell/shell_move.cpp
+// over castlemist/ripper/move_pad.h). Places go from -1 to 1, to the right and ahead.
+
+import { Theme } from "theme.slint";
+import { ToolButton } from "viewer.slint";
+
+export struct MovePadDot {
+    x: float,
+    y: float,
+    share: float,       // 0..1; 0 = it does not play
+    text: string,       // "62 %"
+}
+
+export struct MovePadRing {
+    r: float,           // 0..1
+    text: string,       // "Run 5.3"
+    left: bool,         // its name stands to the left: close rings would write over each other
+}
+
+export global MovePadView {
+    in property <bool> shown;               // the model has such a tree
+    in property <bool> on;                  // the pad moves it, not the game's rules
+    in property <[MovePadDot]> dots;
+    in property <[MovePadRing]> rings;
+    in property <float> x;                  // where the ring is
+    in property <float> y;
+    in property <string> speed;             // "3.7 m/s, forward left"
+    in property <string> about;
+    in property <string> stance;
+    in property <bool> has-stances;         // more than one to choose from
+
+    callback mode-picked(bool);             // true = the pad
+    callback moved(float, float);
+    callback nudged(int, int);              // steps to the right and ahead
+    callback middle();
+    callback stance-open(length, length);
+
+    // A key of the pad; the panel around it passes its keys on as well.
+    public function key(t: string) -> bool {
+        if t == Key.LeftArrow { root.nudged(-1, 0); return true; }
+        if t == Key.RightArrow { root.nudged(1, 0); return true; }
+        if t == Key.UpArrow { root.nudged(0, 1); return true; }
+        if t == Key.DownArrow { root.nudged(0, -1); return true; }
+        if t == Key.Home { root.middle(); return true; }
+        false
+    }
+}
+
+export component RoundPad inherits VerticalLayout {
+    forward-focus: keys;
+    spacing: 4px;
+    Text { text: "Forward"; color: Theme.muted; font-size: 11px; horizontal-alignment: center; }
+    Rectangle {
+        height: disc.height;
+        disc := Rectangle {
+            width: min(parent.width, 256px);
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            property <length> mid: self.width / 2;
+            property <length> r: self.mid - 10px;
+            border-radius: self.mid;
+            border-width: keys.has-focus ? 2px : 1px;
+            border-color: keys.has-focus ? Theme.accent : Theme.edge(20%);
+            background: Theme.bg;
+            accessible-role: slider;
+            accessible-label: "Way and speed";
+            accessible-value: MovePadView.speed;
+
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.modifiers.control || e.modifiers.alt { return reject; }
+                    MovePadView.key(e.text) ? accept : reject
+                }
+                touch := TouchArea {
+                    function follow() {
+                        MovePadView.moved((self.mouse-x - disc.mid) / disc.r, (disc.mid - self.mouse-y) / disc.r);
+                    }
+                    mouse-cursor: self.pressed ? grabbing : grab;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { keys.focus(); self.follow(); }
+                    }
+                    moved => { if self.pressed { self.follow(); } }
+                }
+            }
+
+            // The two lines through the middle.
+            Rectangle { x: disc.mid - 0.5px; y: 10px; width: 1px; height: 2 * disc.r; background: Theme.hairline; }
+            Rectangle { x: 10px; y: disc.mid - 0.5px; width: 2 * disc.r; height: 1px; background: Theme.hairline; }
+            for ring in MovePadView.rings : Rectangle {
+                width: 2 * disc.r * ring.r;
+                height: self.width;
+                x: disc.mid - self.width / 2;
+                y: disc.mid - self.height / 2;
+                border-radius: self.width / 2;
+                border-width: 1px;
+                border-color: Theme.edge(20%);
+            }
+            // Their names stand behind it, where few clips lie.
+            for ring in MovePadView.rings : Rectangle {
+                width: name.preferred-width + 6px;
+                height: 14px;
+                x: disc.mid + ((disc.r * ring.r + 9px) * 0.5 + 8px) * (ring.left ? -1 : 1) - self.width / 2;
+                y: disc.mid + (disc.r * ring.r + 9px) * 0.866 - self.height / 2;
+                background: Theme.bg;
+                name := Text { text: ring.text; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+            }
+            for dot in MovePadView.dots : Rectangle {
+                width: dot.share > 0 ? 8px + 8px * dot.share : 7px;
+                height: self.width;
+                x: disc.mid + disc.r * dot.x - self.width / 2;
+                y: disc.mid - disc.r * dot.y - self.height / 2;
+                border-radius: self.width / 2;
+                background: dot.share > 0 ? Theme.accent : Theme.muted.with-alpha(0.55);
+            }
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                x: disc.mid + disc.r * MovePadView.x - 11px;
+                y: disc.mid - disc.r * MovePadView.y - 11px;
+                border-radius: 11px;
+                border-width: 2px;
+                border-color: Theme.text;
+                background: touch.pressed ? Theme.text.with-alpha(0.2) : transparent;
+            }
+            // Beside its dot, away from the middle line; over the ring, so it hides no number.
+            for dot in MovePadView.dots : Rectangle {
+                visible: dot.share > 0;
+                width: number.preferred-width + 4px;
+                height: 13px;
+                x: disc.mid + disc.r * dot.x + (dot.x > 0.01 ? 11px : -11px - self.width);
+                y: disc.mid - disc.r * dot.y - self.height / 2;
+                border-radius: 3px;
+                background: Theme.bg.with-alpha(0.75);
+                number := Text { text: dot.text; color: Theme.text; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Text { horizontal-stretch: 1; text: MovePadView.speed; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        ToolButton {
+            text: "Middle";
+            tip: "Put the ring back in the middle (Home)";
+            enabled: MovePadView.x != 0 || MovePadView.y != 0;
+            clicked => { keys.focus(); MovePadView.middle(); }
+        }
+    }
+    Text { text: "Drag the ring, or use the arrow keys. Home: the middle."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+}

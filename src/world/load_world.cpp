@@ -8,6 +8,7 @@
 
 #include "castlemist/world/load_world.h"
 
+#include "castlemist/core/packfile.h"
 #include "castlemist/world/collision.h"
 #include "castlemist/world/dat_read.h"
 #include "castlemist/world/decal_mesh.h"
@@ -18,6 +19,7 @@
 #include "castlemist/world/zone_scatter.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <map>
@@ -43,6 +45,13 @@ std::string num(float v) {
     return s;
 }
 
+/// The baked shadow the `shex` chunk of a map names (PackMapShadowExtV1 {filename, shadowDims}), or 0.
+uint32_t read_shadow_file(const std::vector<uint8_t>& map) {
+    castlemist::core::PackfileReader r;
+    size_t root = 0;
+    return castlemist::core::open_chunk(map, "shex", r, root) ? r.fileref(root) : 0;
+}
+
 } // namespace
 
 void build_water(const WaterSources& in, WorldScene& out) {
@@ -54,32 +63,30 @@ void build_water(const WaterSources& in, WorldScene& out) {
     if (in.watr.chunk && in.watr.problem.empty() && !in.watr.hasSurfacesField)
         warn.push_back("watr: V0 not read (version " + std::to_string(in.watr.version) +
                        ": no waterSurfaces field; its waterChunks/waterFoamData are not decoded)");
+    // The game (gw2-proofs-maps.md §1): waterFlags bit 0 turns the plane on, at waterPlaneZ and with no edge.
+    // A map with no watr chunk gets one at height 0.
     if (in.watr.hasPlane) {
-        w.hasPlane = true;
+        w.hasPlane = (in.watr.flags & 1u) != 0;
         w.planeZ = in.watr.planeZ;
         w.planeFlags = in.watr.flags;
-        warn.push_back("watr: waterPlaneZ has no outline: stored z " + num(in.watr.planeZ) +
-                       ". The visible water is at about z 0 on the test maps (terrain below 0 traces their lakes, "
-                       "rivers and sea, note §6.2), but every test map stores 0, so that the game draws its water at "
-                       "waterPlaneZ is UNPROVEN (proof: a map with a non-zero value that agrees with its terrain); "
-                       "the area it covers is UNPROVEN too");
-        warn.push_back("watr: waterFlags " + std::to_string(in.watr.flags) + " kept as stored; meaning UNPROVEN");
+        if (!w.hasPlane) warn.push_back("watr: waterFlags " + std::to_string(in.watr.flags) + ": this map has no water plane");
+    } else if (!in.watr.chunk && in.watr.problem.empty()) {
+        w.hasPlane = true;
+        w.planeFlags = 1;
     }
     w.surfaces = in.watr.surfaces;
-    if (!w.surfaces.empty())
-        warn.push_back("watr: " + std::to_string(w.surfaces.size()) +
-                       " waterSurfaces kept as stored; waterSurfaceFlags meaning UNPROVEN (no test map has a surface)");
 
     // havk (§6.1).
     if (in.havk.hasSurfaceZ) {
         w.hasHavkSurfaceZ = true;
         w.havkSurfaceZ = in.havk.surfaceZ;
+        w.havkFlags = in.havk.flags;
     }
     if (w.hasPlane && w.hasHavkSurfaceZ && w.planeZ != w.havkSurfaceZ)
         warn.push_back("water: watr waterPlaneZ " + num(w.planeZ) + " differs from havk waterSurfaceZ " +
                        num(w.havkSurfaceZ) + "; both kept, which one the game draws is UNPROVEN");
     // WP07: the waterVolumes are read by field name (guid, name, flags, verticalRange, vertices) and kept as
-    // stored; what the game does with them (swim / underwater volumes?) is UNPROVEN.
+    // stored: pools and dry rooms (docs/research/gw2-day-night.md, "Under water"). The export's warning keeps its words.
     w.volumes = in.havk.volumes;
     if (in.havk.waterVolumes && w.volumes.size() != in.havk.waterVolumes)
         warn.push_back("havk: " + std::to_string(in.havk.waterVolumes - std::min<size_t>(in.havk.waterVolumes, w.volumes.size())) +
@@ -98,12 +105,6 @@ void build_water(const WaterSources& in, WorldScene& out) {
         rv.reaches = r.reaches;
         w.rivers.push_back(std::move(rv));
     }
-    if (!w.rivers.empty())
-        warn.push_back("rive: " + std::to_string(w.rivers.size()) +
-                       " rivers read as centrelines with their properties bags kept raw (keyed by unnamed hashes in "
-                       "rive v" + std::to_string(in.rivers.version) +
-                       "); width, tessellation and materials are not decoded from them, so no river surface can be "
-                       "built; whether a river is drawn as water is UNPROVEN (note §6.3)");
     if (in.rivers.droppedPoints)
         warn.push_back("rive: " + std::to_string(in.rivers.droppedPoints) +
                        " rivers' points not read (element size is not 12 bytes / float3)");
@@ -112,8 +113,8 @@ void build_water(const WaterSources& in, WorldScene& out) {
     w.shore = in.shore;
     if (w.shore.present)
         warn.push_back("shor: " + std::to_string(w.shore.chains.size()) +
-                       " shore chains read with field names after T3D's SHOR.ts, UNPROVEN on real data "
-                       "(no test map has a shor chunk)");
+                       " shore chains read by the game's own field names, UNPROVEN on real data "
+                       "(no map of the archive has a shor chunk)");
 
     // env (§6.5).
     if (in.envWaterPresets)
@@ -164,7 +165,7 @@ void build_environment(const EnvSources& in, WorldScene& out) {
                                " per-zone blocks (" + std::to_string(in.counts.localBlocks) + " dataLocalArray, " +
                                std::to_string(in.counts.overrideBlocks) +
                                " dataOverrideArray: their own sky and lighting) not attached; only the dataGlobal "
-                               "sky and the brightest lighting preset are");
+                               "sky and the day lighting preset are");
     out.environment = std::move(env);
 }
 
@@ -176,7 +177,7 @@ void attach_environment(castlemist::model::Extractor& ex, WorldScene& out) {
         out.warnings.push_back(std::string("environment: sky not read: ") + e.what());
     }
     try {
-        in.light = ex.parseMapEnv();   // auto preset: the brightest (the day rig)
+        in.light = ex.parseMapEnv();   // auto preset: the day rig
     } catch (const std::exception& e) {
         out.warnings.push_back(std::string("environment: light not read: ") + e.what());
     }
@@ -266,6 +267,61 @@ std::vector<std::string> absent_chunk_warnings(const std::vector<std::pair<std::
     return out;
 }
 
+namespace {
+
+// load_world's first two sections, load_world_ground's only ones.
+void read_terrain(castlemist::model::Extractor& ex, WorldScene& w) {
+    const castlemist::model::Extractor::MapTerrain trn = ex.parseTerrain();
+    w.terrain = build_terrain(trn, w.warnings);
+    if (trn.hasRect) {   // bounds = parm.rect as stored (§2); build_terrain warns when there is none
+        std::copy(trn.rect, trn.rect + 4, w.bounds);
+        w.hasBounds = true;
+    }
+}
+
+void read_terrain_materials(castlemist::model::Extractor& ex, Gw2Dat& dat, const nlohmann::json& tpl, WorldScene& w) {
+    if (!w.terrain.present) return;
+    resolve_terrain_materials(w.terrain, ex.parseTerrainMaterials(), dat, tpl, w.warnings);
+}
+
+/// Where the `trn` chunk of the packfile that starts with @p head ends; 0 when its header is not in @p head.
+size_t terrain_end(const std::vector<uint8_t>& head) {
+    if (head.size() < 8 || head[0] != 'P' || head[1] != 'F') return 0;
+    uint16_t at = 0;
+    std::memcpy(&at, &head[6], sizeof at);
+    size_t pos = at;
+    while (pos + 8 <= head.size()) {
+        uint32_t size = 0;
+        std::memcpy(&size, &head[pos + 4], sizeof size);
+        const size_t end = pos + 8 + size;
+        if (std::memcmp(&head[pos], "trn", 4) == 0) return end;
+        pos = end;
+    }
+    return 0;
+}
+
+} // namespace
+
+std::optional<WorldScene> load_world_ground(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl) {
+    constexpr size_t kHead = 64 * 1024;   // parm, a few hundred bytes, is all that comes before trn
+    try {
+        const auto head = read_file_bytes(dat, mapFileId, kHead);
+        const size_t end = head ? terrain_end(*head) : 0;
+        if (end == 0) return std::nullopt;
+        const auto bytes = read_file_bytes(dat, mapFileId, end);
+        if (!bytes || bytes->size() < end) return std::nullopt;
+        castlemist::model::Extractor ex(*bytes, tpl);
+        WorldScene w;
+        w.mapFileId = mapFileId;
+        read_terrain(ex, w);
+        if (!w.terrain.present) return std::nullopt;
+        run_section(w.warnings, "terrain materials", [&] { read_terrain_materials(ex, dat, tpl, w); });
+        return w;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl, const LoadWorldOptions& opts) {
     using Ex = castlemist::model::Extractor;
     const std::string id = std::to_string(mapFileId);
@@ -308,18 +364,8 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
     // One failing section leaves its part empty and is named; the rest still load.
     auto section = [&](const char* name, const std::function<void()>& run) { run_section(w.warnings, name, run); };
 
-    section("terrain", [&] {
-        const Ex::MapTerrain trn = ex->parseTerrain();
-        w.terrain = build_terrain(trn, w.warnings);
-        if (trn.hasRect) {   // bounds = parm.rect as stored (§2); build_terrain warns when there is none
-            std::copy(trn.rect, trn.rect + 4, w.bounds);
-            w.hasBounds = true;
-        }
-    });
-    section("terrain materials", [&] {
-        if (!w.terrain.present) return;
-        resolve_terrain_materials(w.terrain, ex->parseTerrainMaterials(), dat, tpl, w.warnings);
-    });
+    section("terrain", [&] { read_terrain(*ex, w); });
+    section("terrain materials", [&] { read_terrain_materials(*ex, dat, tpl, w); });
     // The props and havk placements are kept for the zones section's link (zones.h).
     std::vector<Ex::MapProp> props;
     Ex::MapHavok havok;
@@ -339,7 +385,7 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
     // (pack flag 0x1000, UNPROVEN) has a water height. Off keeps the old order: zones, then water.
     w.scatterWaterTest = opts.scatterWaterTest;
     if (opts.scatterWaterTest) {
-        section("water", [&] { attach_water(*ex, w); });
+        section("water", [&] { attach_water(*ex, w); build_water_shapes(w); });
         w.warnings.push_back("zone: --scatter-water-test: water loaded before the zone scatter, so its water test "
                              "(pack flag 0x1000) runs; UNPROVEN, off by default");
     }
@@ -349,7 +395,7 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
         // Phase 2 (world foliage spec D5): the placements without a collider, by the rule in force.
         scatter_instances(w, zone_scatter_rule_in_force());
     });
-    if (!opts.scatterWaterTest) section("water", [&] { attach_water(*ex, w); });
+    if (!opts.scatterWaterTest) section("water", [&] { attach_water(*ex, w); build_water_shapes(w); });
     section("environment", [&] { attach_environment(*ex, w); });
     section("layers", [&] {
         w.environment.layers = ex->parseMapLayers();
@@ -363,9 +409,10 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
             w.warnings.push_back("lights: " + std::to_string(L.lights.size()) + " point/spot lights in " +
                                  std::to_string(L.groups.size()) + " groups, " + std::to_string(L.portals.size()) +
                                  " portal and " + std::to_string(L.volumes.size()) +
-                                 " volume lights read as stored; colour byte order (read B, G, R), the flag bits, "
-                                 "the curve units and the portal / volume records' meaning are UNPROVEN");
+                                 " volume lights read as stored; colour byte order (read B, G, R) and the flag bits "
+                                 "beyond 2, 0x20 and 0x40 are UNPROVEN");
     });
+    section("shadow", [&] { w.environment.shadowFile = read_shadow_file(bytes); });
     // WP07: the map's own cubemap samples (cube chunk), as stored.
     section("cubemaps", [&] {
         w.environment.cubemaps = ex->parseMapCubeMaps();
@@ -390,7 +437,7 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
             for (size_t k = 0; k < D.decals.size(); ++k) switch (decal_skip(D.decals[k])) {
                 case DecalSkip::None:
                     if (w.extras.decalLooks[k].ok) ++drawn;
-                    else ++unknown["AMAT " + std::to_string(D.decals[k].material) + ": " + w.extras.decalLooks[k].why];
+                    else ++unknown["shader " + std::to_string(D.decals[k].material) + ": " + w.extras.decalLooks[k].why];
                     break;
                 case DecalSkip::NoSurface: ++noSurface; break;
                 case DecalSkip::Hidden: ++hidden; break;
@@ -496,6 +543,8 @@ nlohmann::json world_summary(const WorldScene& w) {
                                                                           : "colliders";
         j["zones"] = {{"present", z.present},
                       {"placementsByType", json::array({byType[0], byType[1], byType[2]})},
+                      {"paintedPages", z.paintedPages},
+                      {"paintedPlacements", z.paintedPlacements},
                       {"colliders",
                        {{"entries", z.colliderEntries},
                         {"anchor", z.zonePlacementsLinked},

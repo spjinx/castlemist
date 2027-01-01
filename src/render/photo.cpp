@@ -2,12 +2,16 @@
 /// @brief Photo mode's part of the model renderer (castlemist/render/photo.h).
 
 #include "castlemist/render/photo.h"
+#include "castlemist/render/aim_view.h"
+#include "castlemist/render/ground_view.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iterator>
 #include <utility>
+
+#include "castlemist/render/soft_light.h"
 
 #include "detail/shader_compile.h"
 #include "detail/state.h"
@@ -90,7 +94,7 @@ Backdrop backdrop() { return g_backdrop; }
 
 void move_view(float right, float up) {
     if (!std::isfinite(right) || !std::isfinite(up)) return;
-    const float frame = 2.0f * std::tan(0.5f * kMainFovY) * g_dist;   // the frame's height there, in radii
+    const float frame = 2.0f * std::tan(0.5f * g_fov_y) * g_dist;   // the frame's height there, in radii
     g_focus[0] = std::clamp(g_focus[0] - right * frame, -3.0f, 3.0f);
     g_focus[1] = std::clamp(g_focus[1] - up * frame, -3.0f, 3.0f);
 }
@@ -98,8 +102,9 @@ void move_view(float right, float up) {
 void orbit_in_focus(float yaw, float pitch) {
     orbit(yaw, pitch);
     const Mat4 inc = mul(rotY(yaw), rotX(pitch));   // what orbit() added
-    const Vec3 p = transformPoint({g_focus[0], g_focus[1], g_focus[2]}, inc);
-    g_focus[0] = p.x; g_focus[1] = p.y; g_focus[2] = p.z;
+    const float off = g_shift_y * std::tan(0.5f * g_fov_y) * g_dist;   // from the frame's middle to the point looked at
+    const Vec3 p = transformPoint({g_focus[0], g_focus[1] - off, g_focus[2]}, inc);
+    g_focus[0] = p.x; g_focus[1] = p.y + off; g_focus[2] = p.z;
 }
 
 void reset_focus() { std::fill(std::begin(g_focus), std::end(g_focus), 0.0f); }
@@ -109,23 +114,137 @@ bool at_home_view() {
            std::equal(std::begin(g_rot.m), std::end(g_rot.m), std::begin(g_home_rot.m));
 }
 
+// ---- the model as another view shows it --------------------------------------------------
+
+ModelLook model_look() {
+    ModelLook l;
+    l.parts.reserve(g_subs.size());
+    for (size_t i = 0; i < g_subs.size(); ++i)
+        l.parts.push_back({g_subs[i].lod, g_subs[i].texReduced, g_parts.picked(i), g_parts.shown(i)});
+    // What the clip shows comes from the clip: only a pick is the user's.
+    for (ModelLook::Part& p : l.parts)
+        if (!p.picked) p.shown = true;
+    l.lod_level = g_lod_level;
+    l.alpha_cutoff = g_alpha_cutoff;
+    get_object_transform(l.position, l.rotation, l.scale);
+    l.effects = g_show_effects;
+    l.at_camera = looks_at_camera();
+    l.ground = ground();
+    l.shapes = g_shapes.model.held();
+    return l;
+}
+
+void set_model_look(const ModelLook& l) {
+    if (l.parts.size() == g_subs.size()) {
+        set_lod_level(l.lod_level);
+        g_parts.clear_picks();
+        for (size_t i = 0; i < l.parts.size(); ++i) {
+            const int sub = static_cast<int>(i);
+            set_submesh_lod(sub, l.parts[i].lod);
+            if (g_subs[i].texReduced != l.parts[i].reduced) set_submesh_tex_reduced(sub, l.parts[i].reduced);
+            if (l.parts[i].picked) g_parts.pick(i, l.parts[i].shown);
+        }
+        update_parts();
+    }
+    set_alpha_cutoff(l.alpha_cutoff);
+    set_object_transform(l.position, l.rotation, l.scale);
+    set_show_effects(l.effects);
+    set_look_at_camera(l.at_camera, true);
+    set_ground(l.ground);
+    g_shapes.model.set_held(l.shapes);
+}
+
+StudioLight studio_light() { return {g_preview_rig, g_lightprepass_on, g_rig_turn.turn, g_rig_turn.height, g_sun_scale}; }
+
+void set_studio_light(const StudioLight& l) {
+    set_preview_rig(l.rig);
+    set_lightprepass(l.prepass);
+    set_rig_turn(l.turn, l.height);
+    set_sun_scale(l.sun);
+}
+
+ModelEdits model_edits() { return {g_model_generation, g_edited_materials, g_edited_clips, g_edited_vertices}; }
+std::vector<GVertex> model_vertices() { return vertices_without_shapes(); }
+
 // ---- the picture ------------------------------------------------------------------------
+
+namespace {
+
+const char* const kNoRoom = "There is not enough memory for a picture this big. Pick a smaller size.";
+
+/// Which of the view's lights are on.
+enum class Lit { None, Sky, Even, Back, All };
+
+/// With so little light from all around, bounced light is drawn by a strong one (PhotoLayers::even).
+bool hardly_any_sky() { return g_ambient < 0.35f; }
+
+/// Some of the view's lights off, as long as this lives. Both ways of drawing take theirs from here:
+/// the game's shaders from g_game_vals, our own from the two sliders.
+class Lights {
+public:
+    explicit Lights(Lit on) : intensity_(g_light_intensity), ambient_(g_ambient) {
+        if (on == Lit::All) return;
+        const auto off = [&](const char* name) {
+            const auto it = g_game_vals.find(name);
+            if (it == g_game_vals.end()) return;
+            values_.emplace_back(name, it->second);
+            std::fill(it->second.begin(), it->second.end(), 0.0f);
+        };
+        off("shSunColor");
+        off("SunColor");
+        if (on != Lit::Back) off("BacklightColor");
+        g_light_intensity = 0.00101f;   // 0 would be "not set" to the shader
+        if (on == Lit::None || on == Lit::Even) {
+            for (const char* const name : {"shRed", "shGreen", "shBlue"}) {
+                off(name);
+                if (const auto it = g_game_vals.find(name); on == Lit::Even && it != g_game_vals.end() && it->second.size() > 3)
+                    it->second[3] = kEven;
+            }
+            off("AmbientColor");
+            g_ambient = on == Lit::Even ? 1.0f : 0.0f;
+        }
+    }
+    ~Lights() {
+        g_light_intensity = intensity_;
+        g_ambient = ambient_;
+        for (auto& [name, value] : values_) g_game_vals[name] = std::move(value);
+    }
+    Lights(const Lights&) = delete;
+    Lights& operator=(const Lights&) = delete;
+
+    static constexpr float kEven = 0.6f;
+
+private:
+    float intensity_, ambient_;
+    std::vector<std::pair<std::string, std::vector<float>>> values_;
+};
+
+} // namespace
 
 struct PhotoShot::Impl {
     // The picture's own frame targets; exchanged with the view's while a frame is drawn.
     int w = 1, h = 1;
     ComPtr<IDXGISwapChain> swap;   // none: nothing is shown
-    ComPtr<ID3D11RenderTargetView> rtv, sceneRTV, behindRTV, nrmRTV, lightRTV;
+    ComPtr<ID3D11RenderTargetView> rtv, sceneRTV, behindRTV, sceneDepthRTV, nrmRTV, lightRTV;
     ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11Texture2D> sceneTex, behindTex, nrmTex, lightTex;
-    ComPtr<ID3D11ShaderResourceView> sceneSRV, behindSRV, nrmSRV, lightSRV;
+    ComPtr<ID3D11Texture2D> sceneTex, behindTex, sceneDepthTex, depthCopy, nrmTex, lightTex;
+    ComPtr<ID3D11ShaderResourceView> sceneSRV, behindSRV, sceneDepthSRV, depthCopySRV, nrmSRV, lightSRV;
 
     ComPtr<ID3D11Texture2D> picture, staging;
     ComPtr<ID3D11Device> device;
     float time = 0;     // the materials' clock as the picture began
     Mat4 rot;           // and the camera: the view may be turned meanwhile
-    float dist = 1, focus[3] = {0, 0, 0};
+    float dist = 1, focus[3] = {0, 0, 0}, fov = kMainFovY, shift = 0;
+    castlemist::extract::AimPose::State aim;   // and where the model looks
+    castlemist::extract::GroundedRig stand;    // and stands
     int samples = 1, drawn = 0;
+    bool layered = false;
+    Layered what;
+    struct Layer {
+        Lit lit;
+        std::vector<uint16_t>* sums;
+    };
+    std::vector<Layer> layers;   // drawn one after the other
 
     void exchange() {
         std::swap(w, g_w);
@@ -139,6 +258,11 @@ struct PhotoShot::Impl {
         behindTex.Swap(g_behindTex);
         behindRTV.Swap(g_behindRTV);
         behindSRV.Swap(g_behindSRV);
+        sceneDepthTex.Swap(g_sceneDepthTex);
+        sceneDepthRTV.Swap(g_sceneDepthRTV);
+        sceneDepthSRV.Swap(g_sceneDepthSRV);
+        depthCopy.Swap(g_nvDepth);
+        depthCopySRV.Swap(g_nvDepthSRV);
         nrmTex.Swap(g_nrmTex);
         nrmRTV.Swap(g_nrmRTV);
         nrmSRV.Swap(g_nrmSRV);
@@ -148,6 +272,12 @@ struct PhotoShot::Impl {
         std::swap(rot, g_rot);
         std::swap(dist, g_dist);
         std::swap(focus, g_focus);
+        std::swap(fov, g_fov_y);
+        std::swap(shift, g_shift_y);
+        castlemist::extract::AimPose::State now = g_aim.state();
+        g_aim.set_state(aim);
+        aim = std::move(now);
+        std::swap(stand, g_stand);
     }
 
     bool make() {
@@ -193,7 +323,7 @@ struct PhotoShot::Impl {
 PhotoShot::PhotoShot() : impl_(std::make_unique<Impl>()) {}
 PhotoShot::~PhotoShot() = default;
 
-std::unique_ptr<PhotoShot> PhotoShot::begin(int width, int height, bool clear, int samples, std::string& error) {
+std::unique_ptr<PhotoShot> PhotoShot::start(int width, int height, int samples, std::string& error) {
     if (width < 16 || height < 16 || width > kMaxSide || height > kMaxSide) {
         error = "A picture can be 16 to 3840 pixels on each side.";
         return nullptr;
@@ -211,16 +341,29 @@ std::unique_ptr<PhotoShot> PhotoShot::begin(int width, int height, bool clear, i
     im.rot = g_rot;
     im.dist = g_dist;
     std::copy(std::begin(g_focus), std::end(g_focus), im.focus);
+    im.fov = g_fov_y;
+    im.shift = g_shift_y;
+    im.aim = g_aim.state();
+    im.stand = g_stand;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     im.time = g_time_pin >= 0.0f ? g_time_pin
               : g_qpc_freq.QuadPart ? static_cast<float>(double(now.QuadPart - g_qpc_start.QuadPart) / g_qpc_freq.QuadPart)
                                     : 0.0f;
+    if (!im.make()) {
+        error = kNoRoom;
+        return nullptr;
+    }
+    return shot;
+}
+
+std::unique_ptr<PhotoShot> PhotoShot::begin(int width, int height, bool clear, int samples, std::string& error) {
+    auto shot = start(width, height, samples, error);
+    if (!shot) return nullptr;
     PhotoSums& s = shot->sums_;
     s.width = width;
     s.height = height;
     s.clear = clear;
-    const char* const kNoRoom = "There is not enough memory for a picture this big. Pick a smaller size.";
     try {
         const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
         s.black.resize(n);
@@ -229,18 +372,49 @@ std::unique_ptr<PhotoShot> PhotoShot::begin(int width, int height, bool clear, i
         error = kNoRoom;
         return nullptr;
     }
-    if (!im.make()) {
+    return shot;
+}
+
+std::unique_ptr<PhotoShot> PhotoShot::begin_layers(int width, int height, bool clear, int samples, const Layered& what,
+                                                   std::string& error) {
+    if (!what.model || !soft::can_light()) {
+        error = "Soft light needs a model that is drawn with its light.";
+        return nullptr;
+    }
+    auto shot = start(width, height, samples, error);
+    if (!shot) return nullptr;
+    Impl& im = *shot->impl_;
+    im.layered = true;
+    im.what = what;
+    if (im.what.width < 1 || im.what.height < 1) {
+        im.what.width = width;
+        im.what.height = height;
+    }
+    if (what.time >= 0) im.time = what.time;
+    PhotoLayers& l = shot->layers_;
+    l.width = width;
+    l.height = height;
+    l.clear = clear;
+    im.layers = {{Lit::All, &l.full}, {Lit::None, &l.dark}, {Lit::None, &l.behind}, {Lit::Sky, &l.sky}};
+    if (hardly_any_sky()) im.layers.push_back({Lit::Even, &l.even});
+    if (g_mode == RenderMode::GameShader && g_game_any_ok) {
+        const auto it = g_game_vals.find("BacklightColor");
+        if (it != g_game_vals.end() && std::any_of(it->second.begin(), it->second.end(), [](float v) { return v > 0; }))
+            im.layers.push_back({Lit::Back, &l.back});
+    }
+    try {
+        for (const Impl::Layer& layer : im.layers) layer.sums->resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
+    } catch (const std::bad_alloc&) {
         error = kNoRoom;
         return nullptr;
     }
     return shot;
 }
 
-bool PhotoShot::done() const { return impl_->drawn >= impl_->samples * (sums_.clear ? 2 : 1); }
-
-float PhotoShot::progress() const {
-    return static_cast<float>(impl_->drawn) / static_cast<float>(impl_->samples * (sums_.clear ? 2 : 1));
-}
+int PhotoShot::frames() const { return impl_->samples * (impl_->layered ? static_cast<int>(impl_->layers.size()) : sums_.clear ? 2 : 1); }
+bool PhotoShot::done() const { return impl_->drawn >= frames(); }
+float PhotoShot::progress() const { return static_cast<float>(impl_->drawn) / static_cast<float>(frames()); }
+float PhotoShot::time() const { return impl_->time; }
 
 bool PhotoShot::step() {
     if (done()) return true;
@@ -250,7 +424,11 @@ bool PhotoShot::step() {
         error_ = "The graphics card was reset, so the picture was not finished. Try again.";
         return false;
     }
-    const bool white = sums_.clear && im.drawn >= im.samples;
+    const Impl::Layer* const layer = im.layered ? &im.layers[static_cast<size_t>(im.drawn / im.samples)] : nullptr;
+    const bool clear = im.layered ? layers_.clear : sums_.clear;
+    // Every layer is over black, but the one with what is behind the model.
+    const bool backed = layer && layer->sums == &layers_.behind;
+    const bool white = layer ? backed && clear : clear && im.drawn >= im.samples;
     const int i = im.drawn % im.samples;
 
     // What only a picture has, and what a picture never shows.
@@ -259,7 +437,7 @@ bool PhotoShot::step() {
     const GizmoMode gizmo = g_gizmo_mode;
     const int highlight = g_highlight_submesh;
     const float pin = g_time_pin;
-    if (sums_.clear) {
+    if (clear || (layer && !backed)) {
         Backdrop flat;
         std::fill(std::begin(flat.top), std::end(flat.top), white ? 1.0f : 0.0f);
         g_backdrop = flat;
@@ -275,10 +453,28 @@ bool PhotoShot::step() {
         g_jitter[1] = static_cast<float>(2.0 * (v - std::floor(v) - 0.5) / im.h);
     }
 
+    ComPtr<ID3D11ShaderResourceView> still;
+    still.Swap(g_stillSRV);
     im.exchange();
-    render();
+    {
+        const Lights lights(layer ? layer->lit : Lit::All);
+        render();
+    }
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    if (layer && im.drawn == 0) {   // the frame has posed the model
+        const auto scene = soft::capture_scene(im.what.model, im.what.width, im.what.height, im.what.floor);
+        if (scene) {
+            std::copy(&scene->sky[0][0], &scene->sky[0][0] + 12, &scene->even[0][0]);
+            if (!layers_.even.empty()) {
+                const float own = ambient_cb();
+                for (int c = 0; c < 3; ++c)
+                    for (int k = 0; k < 4; ++k) scene->even[c][k] = scene->tonemapped ? scene->sky[c][k] / own : k == 3 ? Lights::kEven : 0.0f;
+            }
+        }
+        scene_ = scene;
+    }
     im.exchange();
+    still.Swap(g_stillSRV);
 
     g_jitter[0] = g_jitter[1] = 0.0f;
     g_backdrop = shown;
@@ -288,12 +484,12 @@ bool PhotoShot::step() {
     g_highlight_submesh = highlight;
     g_time_pin = pin;
 
-    if (!im.add(white ? sums_.white : sums_.black)) {
+    if (!im.add(layer ? *layer->sums : white ? sums_.white : sums_.black)) {
         error_ = "The graphics card did not hand over the picture. Try again.";
         return false;
     }
     ++im.drawn;
-    sums_.frames = im.samples;
+    sums_.frames = layers_.frames = im.samples;
     return true;
 }
 

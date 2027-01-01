@@ -1,0 +1,699 @@
+// The way to the program's windows: the menu buttons of the top bar, the hotbar under them
+// with the user's own windows, the list that adds one, and the start page with all windows
+// by subject. What there is comes from one table (castlemist/ui/shell_windows.h) by way of
+// C++ (src/shell/windows_panel.cpp); this file only lays out, and says what was asked for.
+
+import { Theme, Glyph } from "theme.slint";
+import { IconButton, ScrollThumb, SearchBox } from "widgets.slint";
+import { PButton } from "popup_widgets.slint";
+import { TourBox } from "first_tour.slint";
+
+export struct WindowItem {
+    id: string,         // its command
+    name: string,
+    line: string,       // what it is for, in one plain line
+    icon: string,       // a letter of Theme.icons
+    subject: string,
+    needs: bool,        // of no use without a Gw2.dat
+    pinned: bool,       // on the hotbar
+    at: int,            // its place among all cards on the start page
+}
+
+export struct WindowGroup {
+    name: string,
+    items: [WindowItem],
+}
+
+export global Windows {
+    in property <bool> archive: true;       // a Gw2.dat is open
+    // The hotbar
+    in property <bool> bar-on: true;
+    in property <[WindowItem]> bar;
+    // The list that adds one
+    in-out property <bool> picker-open;
+    in-out property <string> picker-query;
+    in-out property <int> picker-current;
+    in property <[WindowItem]> picker;
+    // The start page
+    in-out property <bool> page-asked;      // over the file on show
+    in property <int> page-focus;           // counts up: the search field gets the keys
+    in-out property <string> query;
+    in-out property <int> current;
+    in property <[WindowGroup]> groups;
+
+    callback open(string);
+    callback run(string);                   // any other command
+    callback pin(string, bool);
+    callback bar-move(int, int);            // from, to
+    callback bar-menu(int, length, length);
+    callback pick-asked();                  // the list is about to open
+    callback picker-edited(string);
+    callback query-edited(string);          // puts current on the best one
+    callback enter();                       // open the card that is current
+    // The card one key on: 0 left, 1 right, 2 up, 3 down, 4 first, 5 last. -1: the search field.
+    pure callback step(int, int, int) -> int;   // card, key, cards in a row
+}
+
+global Icons {
+    out property <string> menu: "\u{E700}";
+    out property <string> add: "\u{E710}";
+    out property <string> pin: "\u{E718}";
+    out property <string> pinned: "\u{E842}";
+}
+
+// -------------------------------------------------------------- the menus --
+
+component MenuButton inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <bool> shown: true;
+    in property <bool> focused;
+    callback clicked(length, length);
+    public function open() { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); }
+    out property <TourBox> box: { x: self.absolute-position.x, y: self.absolute-position.y, w: self.width, h: self.height };
+    visible: root.shown;
+    width: root.shown ? row.preferred-width : 0px;
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: root.focused ? 2px : 0px;
+    border-color: Theme.accent;
+    background: touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.text + (root.glyph == "" ? " menu" : "");
+    accessible-enabled: root.shown;
+    accessible-action-default => { root.open(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            font-family: Theme.icons;
+            font-size: 12px;
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.open(); } }
+}
+
+// The menus in the order of the menu bar (build_menu, src/ui/window_proc.cpp); one button
+// with all of them where the window is narrow.
+export component MenuBar inherits HorizontalLayout {
+    horizontal-stretch: 0;
+    in property <bool> folded;
+    callback requested(int, length, length);    // -1: all of them in one
+    out property <TourBox> file-box: root.folded ? all.box : file.box;
+    out property <TourBox> windows-box: root.folded ? all.box
+        : { x: characters.box.x, y: characters.box.y, w: tools.box.x + tools.box.w - characters.box.x, h: characters.box.h };
+    out property <TourBox> help-box: root.folded ? all.box : help.box;
+    property <int> current;
+    property <int> on: keys.has-focus ? (root.folded ? 8 : root.current) : -1;
+    public function focus-first() { root.current = 0; keys.focus(); }
+    function open(at: int) {
+        if at == 8 { all.open(); }
+        else if at == 0 { file.open(); }
+        else if at == 1 { view.open(); }
+        else if at == 2 { characters.open(); }
+        else if at == 3 { lists.open(); }
+        else if at == 4 { world.open(); }
+        else if at == 5 { pictures.open(); }
+        else if at == 6 { tools.open(); }
+        else if at == 7 { help.open(); }
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.modifiers.control || e.modifiers.alt { return reject; }
+            if e.text == Key.LeftArrow { root.current = Math.mod(root.current + 7, 8); return accept; }
+            if e.text == Key.RightArrow { root.current = Math.mod(root.current + 1, 8); return accept; }
+            if e.text == Key.Return || e.text == " " || e.text == Key.DownArrow { root.open(root.on); return accept; }
+            reject
+        }
+        HorizontalLayout {
+            all := MenuButton { shown: root.folded; focused: root.on == 8; text: "Menu"; glyph: Icons.menu; clicked(x, y) => { root.requested(-1, x, y); } }
+            file := MenuButton { shown: !root.folded; focused: root.on == 0; text: "File"; clicked(x, y) => { root.requested(0, x, y); } }
+            view := MenuButton { shown: !root.folded; focused: root.on == 1; text: "View"; clicked(x, y) => { root.requested(1, x, y); } }
+            characters := MenuButton { shown: !root.folded; focused: root.on == 2; text: "Characters"; clicked(x, y) => { root.requested(2, x, y); } }
+            lists := MenuButton { shown: !root.folded; focused: root.on == 3; text: "Game lists"; clicked(x, y) => { root.requested(3, x, y); } }
+            world := MenuButton { shown: !root.folded; focused: root.on == 4; text: "World"; clicked(x, y) => { root.requested(4, x, y); } }
+            pictures := MenuButton { shown: !root.folded; focused: root.on == 5; text: "Pictures and sound"; clicked(x, y) => { root.requested(5, x, y); } }
+            tools := MenuButton { shown: !root.folded; focused: root.on == 6; text: "Tools"; clicked(x, y) => { root.requested(6, x, y); } }
+            help := MenuButton { shown: !root.folded; focused: root.on == 7; text: "Help"; clicked(x, y) => { root.requested(7, x, y); } }
+        }
+    }
+}
+
+// -------------------------------------------------------------- the hotbar --
+
+export component HotbarRow inherits Rectangle {
+    in property <bool> narrow;
+    property <int> current;             // of the keys; bar.length is the "+"
+    property <length> current-x;
+    property <length> press-x;
+    property <length> drag-x;           // in the row of items
+    property <int> drag-from: -1;
+    property <int> drop-to: -1;
+    property <bool> dragged;            // this press moved one: it is no click
+    property <bool> scrolls: items.preferred-width > root.room;
+    property <length> before: root.narrow ? 12px : 92px;
+    property <length> room: root.width - root.before - add.width - 20px;
+    out property <length> add-x: add.absolute-position.x;
+    out property <TourBox> box: { x: self.absolute-position.x, y: self.absolute-position.y, w: self.width, h: self.height };
+
+    function scroll-by(by: length) {
+        flick.content-x = clamp(flick.content-x + by, min(0px, flick.width - flick.content-width), 0px);
+    }
+    function show(x: length, w: length) {
+        if x < -flick.content-x { flick.content-x = -x; }
+        else if x + w > -flick.content-x + flick.width { flick.content-x = flick.width - x - w; }
+    }
+    public function focus-bar() { keys.focus(); }
+    function ask-picker() {
+        Windows.pick-asked();
+        Windows.picker-open = true;
+    }
+
+    visible: Windows.bar-on;
+    height: Windows.bar-on ? 36px : 0px;
+    max-width: 100000px;   // a line on its own bounds the width of the window
+    background: Theme.panel;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Hotbar";
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+
+    if !root.narrow : Text {
+        x: 14px;
+        height: parent.height - 1px;
+        text: "HOTBAR";
+        color: Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.8px;
+        vertical-alignment: center;
+    }
+
+    keys := FocusScope {
+        enabled: Windows.bar-on;
+        key-pressed(e) => {
+            if e.modifiers.alt { return reject; }
+            if e.text == Key.LeftArrow || e.text == Key.RightArrow {
+                root.current = clamp(root.current, 0, Windows.bar.length);
+                if e.modifiers.control {
+                    if e.text == Key.LeftArrow && root.current > 0 && root.current < Windows.bar.length {
+                        Windows.bar-move(root.current, root.current - 1);
+                        root.current -= 1;
+                    } else if e.text == Key.RightArrow && root.current + 1 < Windows.bar.length {
+                        Windows.bar-move(root.current, root.current + 1);
+                        root.current += 1;
+                    }
+                    return accept;
+                }
+                root.current = clamp(root.current + (e.text == Key.LeftArrow ? -1 : 1), 0, Windows.bar.length);
+                return accept;
+            }
+            if e.modifiers.control { return reject; }
+            if e.text == Key.Home { root.current = 0; return accept; }
+            if e.text == Key.End { root.current = Windows.bar.length; return accept; }
+            if e.text == Key.Return || e.text == " " {
+                if root.current >= Windows.bar.length { root.ask-picker(); } else { Windows.open(Windows.bar[root.current].id); }
+                return accept;
+            }
+            if root.current < Windows.bar.length {
+                if e.text == Key.Delete { Windows.pin(Windows.bar[root.current].id, false); return accept; }
+                if e.text == Key.Menu || (e.text == Key.F10 && e.modifiers.shift) {
+                    Windows.bar-menu(root.current, root.current-x, root.absolute-position.y + root.height - 4px);
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        flick := Flickable {
+            x: root.before;
+            y: 4px;
+            width: root.scrolls ? root.room - 52px : items.preferred-width;
+            height: 27px;
+            interactive: false;     // a drag sorts
+            content-width: items.preferred-width;
+            content-height: self.height;
+            items := HorizontalLayout {
+                x: 0px;
+                width: self.preferred-width;
+                height: 27px;
+                for w[i] in Windows.bar : item := Rectangle {
+                    property <bool> here: keys.has-focus && root.current == i;
+                    property <bool> over: root.drag-from >= 0 && root.drag-x >= self.x && root.drag-x < self.x + self.width;
+                    changed over => { if self.over { root.drop-to = i; } }
+                    changed here => {
+                        if self.here {
+                            root.show(self.x, self.width);
+                            root.current-x = self.absolute-position.x;
+                        }
+                    }
+                    width: row.preferred-width + 6px;
+                    pin := Rectangle {
+                        x: 0px;
+                        width: parent.width - 6px;
+                        border-radius: Theme.radius;
+                        border-width: item.here ? 2px : 1px;
+                        border-color: item.here ? Theme.accent : Theme.hairline;
+                        background: touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.selected : Theme.raised;
+                        opacity: root.drag-from == i ? 0.45 : 1;
+                        animate background { duration: Theme.fade; }
+                        accessible-role: button;
+                        accessible-label: w.name;
+                        accessible-description: w.line;
+                        accessible-item-index: i;
+                        accessible-item-count: Windows.bar.length;
+                        accessible-action-default => { Windows.open(w.id); }
+                        row := HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Text { text: w.icon; font-family: Theme.icons; font-size: 13px; color: Theme.accent; vertical-alignment: center; }
+                            Text { text: w.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; }
+                        }
+                        touch := TouchArea {
+                            clicked => { if !root.dragged { root.current = i; Windows.open(w.id); } }
+                            moved => {
+                                if !self.pressed { return; }
+                                if root.drag-from < 0 && abs(self.mouse-x - root.press-x) > 6px {
+                                    root.dragged = true;
+                                    root.drop-to = i;
+                                    root.drag-from = i;
+                                }
+                                if root.drag-from >= 0 { root.drag-x = clamp(item.x + self.mouse-x, 0px, items.width - 1px); }
+                            }
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.cancel { root.drag-from = -1; }
+                                if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                                    root.current = i;
+                                    Windows.bar-menu(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                                if e.button != PointerEventButton.left { return; }
+                                if e.kind == PointerEventKind.down {
+                                    root.press-x = self.mouse-x;
+                                    root.dragged = false;
+                                } else if e.kind == PointerEventKind.up && root.drag-from >= 0 {
+                                    if root.drop-to != root.drag-from { Windows.bar-move(root.drag-from, root.drop-to); }
+                                    root.drag-from = -1;
+                                }
+                            }
+                        }
+                    }
+                    // Where the dragged one will go.
+                    if item.over && root.drag-from != i : Rectangle {
+                        x: root.drag-from > i ? -4px : parent.width - 4px;
+                        width: 2px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+        }
+        if root.scrolls : Rectangle {       // more than fit: the wheel or these
+            x: root.before + flick.width;
+            y: 3px;
+            width: 52px;
+            height: 29px;
+            background: Theme.panel;
+            IconButton { x: 0px; y: 1px; width: 26px; height: 26px; glyph: Glyph.chevron-left; tip: "Hotbar: back"; enabled: flick.content-x < 0px; clicked => { root.scroll-by(200px); } }
+            IconButton { x: 26px; y: 1px; width: 26px; height: 26px; glyph: Glyph.chevron-right; tip: "Hotbar: more"; enabled: flick.content-x > flick.width - flick.content-width; clicked => { root.scroll-by(-200px); } }
+        }
+        add := Rectangle {
+            property <bool> here: keys.has-focus && root.current >= Windows.bar.length;
+            x: root.before + (root.scrolls ? root.room : flick.width);
+            y: 4px;
+            width: add-row.preferred-width;
+            height: 27px;
+            border-radius: Theme.radius;
+            border-width: self.here ? 2px : 1px;
+            border-color: self.here ? Theme.accent : add-touch.has-hover ? Theme.hairline : transparent;
+            background: add-touch.has-hover ? Theme.raised : transparent;
+            accessible-role: button;
+            accessible-label: "Add a window to the hotbar";
+            accessible-action-default => { root.ask-picker(); }
+            add-row := HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                spacing: 6px;
+                Text { text: Icons.add; font-family: Theme.icons; font-size: 11px; color: Theme.muted; vertical-alignment: center; }
+                if !root.narrow : Text { text: "Add a window"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            }
+            add-touch := TouchArea { clicked => { root.ask-picker(); } }
+        }
+    }
+}
+
+// The windows that are not on the hotbar yet, with a search. It opens under the "+".
+export component WindowPicker inherits Rectangle {
+    callback done();        // picked, or closed
+    init => { search.focus-input(); }
+    function take(i: int) {
+        if i < 0 || i >= Windows.picker.length { return; }
+        Windows.pin(Windows.picker[i].id, true);
+        root.done();
+    }
+    width: 330px;
+    border-radius: Theme.radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #0009;
+    accessible-role: groupbox;
+    accessible-label: "Add a window to the hotbar";
+    TouchArea { }   // clicks inside do not close
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        search := SearchBox {
+            text <=> Windows.picker-query;
+            placeholder: "Find a window";
+            name: "Find a window to add";
+            edited(t) => { Windows.picker-current = 0; Windows.picker-edited(t); }
+            key(e) => {
+                if e.text == Key.Escape { root.done(); return accept; }
+                if e.text == Key.DownArrow { Windows.picker-current = max(0, min(Windows.picker.length - 1, Windows.picker-current + 1)); return accept; }
+                if e.text == Key.UpArrow { Windows.picker-current = max(0, Windows.picker-current - 1); return accept; }
+                if e.text == Key.Return { root.take(Windows.picker-current); return accept; }
+                reject
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            Text {
+                visible: Windows.picker.length == 0;
+                text: Windows.picker-query == "" ? "All windows are on your hotbar." : "No window like that.";
+                color: Theme.muted;
+                font-size: Theme.body;
+            }
+            flick := Flickable {
+                content-height: col.preferred-height;
+                col := VerticalLayout {
+                    alignment: start;
+                    for w[i] in Windows.picker : Rectangle {
+                        property <bool> here: i == Windows.picker-current;
+                        changed here => {
+                            if !self.here { return; }
+                            if self.y < -flick.content-y { flick.content-y = -self.y; }
+                            else if self.y + self.height > -flick.content-y + flick.height { flick.content-y = flick.height - self.y - self.height; }
+                        }
+                        height: 30px;
+                        border-radius: 4px;
+                        background: self.here ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: w.name + ", " + w.subject;
+                        accessible-item-selected: self.here;
+                        accessible-action-default => { root.take(i); }
+                        ta := TouchArea { clicked => { root.take(i); } }
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 12px;
+                            spacing: 9px;
+                            Text { width: 16px; text: w.icon; font-family: Theme.icons; font-size: 14px; color: Theme.accent; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: w.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                            Text { text: w.subject; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width;
+                height: parent.height;
+                content-y <=> flick.content-y;
+                content-height: flick.content-height;
+                visible-height: flick.height;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------- the start page --
+
+component WindowCard inherits Rectangle {
+    in property <WindowItem> w;
+    in property <bool> here;            // the keys are on it
+    in property <bool> missing;         // it needs a Gw2.dat, and none is open
+    border-radius: Theme.radius;
+    border-width: root.here ? 2px : 1px;
+    border-color: root.here ? Theme.accent : Theme.hairline;
+    background: touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.selected : Theme.panel;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.w.name;
+    accessible-description: root.w.line + "." + (root.missing ? " Needs Gw2.dat." : "");
+    accessible-action-default => { Windows.open(root.w.id); }
+    touch := TouchArea { clicked => { Windows.open(root.w.id); } }
+    Text {
+        x: 12px;
+        y: 11px;
+        text: root.w.icon;
+        font-family: Theme.icons;
+        font-size: 18px;
+        color: root.missing ? Theme.muted : Theme.accent;
+    }
+    VerticalLayout {
+        x: 42px;
+        y: 8px;
+        width: parent.width - 42px - 32px;
+        height: parent.height - 14px;
+        alignment: start;
+        spacing: 1px;
+        Text { text: root.w.name; color: Theme.text; font-size: Theme.body; font-weight: 600; overflow: elide; }
+        Text { max-height: 33px; text: root.w.line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; overflow: elide; }
+        if root.missing : Text { text: "Needs Gw2.dat"; color: Theme.warning; font-size: Theme.small; }
+    }
+    pin := Rectangle {
+        x: parent.width - 30px;
+        y: 4px;
+        width: 26px;
+        height: 26px;
+        border-radius: Theme.radius;
+        background: pin-touch.has-hover ? Theme.hover : transparent;
+        accessible-role: checkbox;
+        accessible-label: root.w.name + " on the hotbar";
+        accessible-checked: root.w.pinned;
+        accessible-action-default => { Windows.pin(root.w.id, !root.w.pinned); }
+        Text {
+            text: root.w.pinned ? Icons.pinned : Icons.pin;
+            font-family: Theme.icons;
+            font-size: 13px;
+            color: root.w.pinned ? Theme.accent : pin-touch.has-hover ? Theme.text : Theme.muted;
+            opacity: root.w.pinned || pin-touch.has-hover || touch.has-hover || root.here ? 1 : 0.55;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        pin-touch := TouchArea { clicked => { Windows.pin(root.w.id, !root.w.pinned); } }
+    }
+}
+
+export component StartPage inherits Rectangle {
+    in property <bool> closable;        // a file is on show under it
+    callback closed();                  // by its button or a key: the keys need a new place
+    property <length> gap: 10px;
+    property <length> side: 18px;
+    property <length> inner: root.width - 2 * root.side;
+    property <int> cols: max(1, floor((root.inner + root.gap) / (218px + root.gap)));
+    property <length> card-w: (root.inner - (root.cols - 1) * root.gap) / root.cols;
+    property <length> card-h: Windows.archive ? 64px : 84px;
+    property <int> pin-asked;           // counts up: the card the keys are on answers
+    property <int> asked: Windows.page-focus;
+    changed asked => { search.focus-input(); }
+    init => { if Windows.page-asked { search.focus-input(); } }
+    function close() {
+        if !root.closable { return; }
+        root.closed();
+        Windows.page-asked = false;
+    }
+    function step(key: int) {
+        Windows.current = Windows.step(Windows.current, key, root.cols);
+        if Windows.current < 0 {
+            Windows.current = 0;
+            search.focus-input();
+        }
+    }
+    function show(top: length, height: length) {
+        // The first row shows its heading too.
+        if top - 34px < -flick.content-y { flick.content-y = min(0px, 34px - top); }
+        else if top + height + 8px > -flick.content-y + flick.height { flick.content-y = flick.height - top - height - 8px; }
+    }
+
+    background: Theme.bg;
+    accessible-role: groupbox;
+    accessible-label: "All windows";
+    TouchArea { }      // nothing under it is clicked
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            height: 44px;
+            Text {
+                x: root.side;
+                text: "All windows";
+                height: parent.height;
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if root.closable : IconButton {
+                x: parent.width - self.width - 12px;
+                glyph: Glyph.dismiss;
+                tip: "Back to the file (Esc)";
+                clicked => { root.close(); }
+            }
+        }
+        if !Windows.archive : VerticalLayout {
+            vertical-stretch: 0;
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-bottom: 14px;
+            spacing: 10px;
+            Text {
+                text: "First open Gw2.dat. It is in your game folder and has the whole game in it.";
+                color: Theme.text;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                open := FocusScope {
+                    width: open-button.width;
+                    height: 34px;
+                    key-pressed(e) => {
+                        if e.text == Key.Return || e.text == " " { Windows.run("file.open"); return accept; }
+                        reject
+                    }
+                    open-button := PButton { x: 0px; y: 2px; text: "Open Gw2.dat"; primary: true; clicked => { Windows.run("file.open"); } }
+                    if open.has-focus : Rectangle { border-width: 2px; border-color: Theme.text; border-radius: Theme.radius; }
+                }
+                set-up := FocusScope {
+                    width: set-up-button.width;
+                    height: 34px;
+                    key-pressed(e) => {
+                        if e.text == Key.Return || e.text == " " { Windows.run("tools.setup"); return accept; }
+                        reject
+                    }
+                    set-up-button := PButton { x: 0px; y: 2px; text: "Set up castlemist"; clicked => { Windows.run("tools.setup"); } }
+                    if set-up.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; border-radius: Theme.radius; }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-bottom: 8px;
+            alignment: start;
+            search := SearchBox {
+                width: min(520px, root.inner);
+                text <=> Windows.query;
+                placeholder: "Find a window";
+                name: "Find a window";
+                edited(t) => { flick.content-y = 0px; Windows.query-edited(t); }
+                key(e) => {
+                    if e.text == Key.Escape && Windows.query == "" && root.closable { root.close(); return accept; }
+                    if e.text == Key.DownArrow && Windows.groups.length > 0 {
+                        if Windows.query == "" { Windows.current = 0; }
+                        keys.focus();
+                        return accept;
+                    }
+                    if e.text == Key.Return {
+                        if Windows.query != "" { Windows.enter(); }
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            Text {
+                visible: Windows.groups.length == 0;
+                x: root.side;
+                y: 12px;
+                text: "No window like that.";
+                color: Theme.muted;
+                font-size: Theme.body;
+            }
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.modifiers.control || e.modifiers.alt || Windows.groups.length == 0 { return reject; }
+                    if e.text == Key.LeftArrow { root.step(0); return accept; }
+                    if e.text == Key.RightArrow { root.step(1); return accept; }
+                    if e.text == Key.UpArrow { root.step(2); return accept; }
+                    if e.text == Key.DownArrow { root.step(3); return accept; }
+                    if e.text == Key.Home { root.step(4); return accept; }
+                    if e.text == Key.End { root.step(5); return accept; }
+                    if e.text == Key.Escape && root.closable { root.close(); return accept; }
+                    if e.text == Key.Return { Windows.enter(); return accept; }
+                    if e.text == " " { root.pin-asked += 1; return accept; }
+                    reject
+                }
+                flick := Flickable {
+                    content-height: col.preferred-height;
+                    col := VerticalLayout {
+                        alignment: start;
+                        padding-bottom: 8px;
+                        for g in Windows.groups : section := Rectangle {
+                            height: 30px + ceil(g.items.length / root.cols) * (root.card-h + root.gap);
+                            Text {
+                                x: root.side;
+                                y: 4px;
+                                text: g.name;
+                                color: Theme.accent;
+                                font-size: Theme.body;
+                                font-weight: 600;
+                            }
+                            for w[i] in g.items : card := WindowCard {
+                                property <int> pin-asked: root.pin-asked;
+                                changed pin-asked => { if self.here { Windows.pin(w.id, !w.pinned); } }
+                                changed here => { if self.here { root.show(section.y + self.y, self.height); } }
+                                x: root.side + Math.mod(i, root.cols) * (root.card-w + root.gap);
+                                y: 28px + floor(i / root.cols) * (root.card-h + root.gap);
+                                width: root.card-w;
+                                height: root.card-h;
+                                w: w;
+                                here: (keys.has-focus || Windows.query != "") && Windows.current == w.at;
+                                missing: w.needs && !Windows.archive;
+                            }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> flick.content-y;
+                content-height: flick.content-height;
+                visible-height: flick.height;
+            }
+        }
+        Rectangle {
+            height: 26px;
+            Rectangle { y: 0px; height: 1px; background: Theme.hairline; }
+            Text {
+                x: root.side;
+                width: parent.width - 2 * root.side;
+                height: parent.height;
+                text: "Help > All windows brings this page back. Keys: arrows move, Enter opens, Space puts it on the hotbar.";
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

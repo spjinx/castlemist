@@ -52,6 +52,8 @@ export struct ImageFrame {
     saving: bool,       // paged: a map is being saved; the Save button stops it
     tiles-alone: bool,  // paged: the tiles are see-through and all there: `image` is not drawn under them
     tiles: [ImageTile], // paged: the sharper pieces for what is on screen, drawn over `image`
+    water: bool,        // a world map picture: its alpha is the depth of the water
+    game-water: bool,   // the water is painted as the game does it; else the stored colours
 }
 
 export global ImageViews {
@@ -69,6 +71,8 @@ export global ImageViews {
     // A paged slot shows this now: slot, zoom, then the part of the map on screen in
     // the map's pixels (x, y, width, height).
     callback view-changed(int, float, float, float, float, float);
+    // World map pictures: the game's water (true) or the stored colours.
+    callback map-water(bool);
     // Save a paged slot's map as pictures: slot, then where the menu goes.
     callback save-requested(int, length, length);
 }
@@ -153,6 +157,12 @@ export component ImageViewer inherits Rectangle {
     in property <int> slot;
     // Narrow: the buttons lose their words and the detail is left out.
     in property <bool> compact;
+    // A world map picture's extra buttons need room: one that switches in place of two, then
+    // no word on the save button.
+    out property <bool> water: root.frame.water;
+    in property <length> room: 2000px;
+    property <bool> one-water: root.compact || root.room < 900px;
+    property <bool> short-save: root.compact || (root.frame.water && root.room < 780px);
     // Narrower still: no zoom buttons. The wheel and the keys (+, - and 1) do the same.
     in property <bool> tiny;
     // More for the corner, after the size and format ("10 mips").
@@ -292,7 +302,7 @@ export component ImageViewer inherits Rectangle {
                     tone: #7f8794;
                     on: root.channel-on(8);
                     faded: root.has-image && root.frame.opaque;
-                    tip: root.frame.opaque ? "Alpha (A): this image is opaque" : "Alpha: transparency (A)";
+                    tip: root.frame.water ? "Alpha (A): how deep the water is. Turn R, G and B off to see it alone" : root.frame.opaque ? "Alpha (A): this image is opaque" : "Alpha: transparency (A)";
                     clicked => { root.toggle-channel(8); }
                 }
                 if root.channels : ToolSep { }
@@ -350,16 +360,30 @@ export component ImageViewer inherits Rectangle {
                 if !root.compact : Swatch { kind: 2; tip: "White background"; current: ImageViews.background == 2; clicked => { root.set-background(2); } }
                 colour-button := Swatch {
                     kind: 3;
-                    text: root.compact ? "" : "Colour\u{2026}";
-                    tip: "Pick a background colour";
+                    text: root.compact ? "" : "Color\u{2026}";
+                    tip: "Pick a background color";
                     current: ImageViews.background == 3;
                     clicked => { root.pick-colour(); }
                 }
                 @children
-                if root.frame.paged : ToolSep { }
+                // A world map picture's look. Narrow: one button that switches.
+                if root.frame.water && !root.compact : ToolSep { }
+                if root.frame.water : ToolButton {
+                    text: root.one-water ? "Water" : "Game's water";
+                    tip: root.one-water ? "Water painted as in the game. Off: the file's own colors" : "Water painted as in the game";
+                    checked: root.frame.game-water;
+                    clicked => { ImageViews.map-water(root.one-water ? !root.frame.game-water : true); }
+                }
+                if root.frame.water && !root.one-water : ToolButton {
+                    text: "As stored";
+                    tip: "The file's own colors: the ground under the water shows";
+                    checked: !root.frame.game-water;
+                    clicked => { ImageViews.map-water(false); }
+                }
+                if root.frame.paged && !(root.frame.water && root.compact) : ToolSep { }
                 if root.frame.paged : ToolButton {
-                    glyph: !root.compact ? "" : root.frame.saving ? Glyph.stop : Glyph.export;
-                    text: root.compact ? "" : root.frame.saving ? "Cancel save" : "Save picture…";
+                    glyph: !root.short-save ? "" : root.frame.saving ? Glyph.stop : Glyph.export;
+                    text: root.short-save ? "" : root.frame.saving ? "Cancel save" : "Save picture…";
                     tip: root.frame.saving ? "Stop saving the map" : "Save this map as a PNG picture, at a size you pick";
                     clicked => { ImageViews.save-requested(root.slot, self.absolute-position.x, self.absolute-position.y + self.height); }
                 }

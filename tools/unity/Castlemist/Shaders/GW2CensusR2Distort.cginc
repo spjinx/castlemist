@@ -205,7 +205,8 @@ fixed4 CM_CensusR2Distort(v2f i, fixed facing)
             float2 F = R2TEX(_DistortTex2, u1).rg * 2 - 1;
             float2 um = u2 + R2U(_R2C.x * F + _R2C.yz);
             a = R2TEX(_MaskTex, um).r * _Tint.a * sf;
-            if (sub > 2.5) a *= R2TEX(_RampTex, abs(dot(wn, v)).xx).r;
+            float nv = abs(dot(wn, v));
+            if (sub > 2.5) a *= R2TEX(_RampTex, float2(nv, 1 - nv)).r;   // GW2 reads (n, n), v down
             C = 2 * G * R2G(_Tint.rgb);
         }
         else

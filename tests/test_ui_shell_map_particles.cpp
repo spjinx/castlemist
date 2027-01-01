@@ -53,6 +53,7 @@ const std::vector<ClassicId>& map_window_ids() {
     static const std::vector<ClassicId> k = {
         {static_cast<unsigned>(ID_MW_WALK), "Walk"},
         {static_cast<unsigned>(ID_MW_FLY), "Fly"},
+        {static_cast<unsigned>(ID_MW_WHO), "Who walks"},
         {static_cast<unsigned>(ID_MW_TERRAIN), "Terrain"},
         {static_cast<unsigned>(ID_MW_PROPS), "Props"},
         {static_cast<unsigned>(ID_MW_COLLISION), "Collision"},
@@ -63,6 +64,8 @@ const std::vector<ClassicId>& map_window_ids() {
         {static_cast<unsigned>(ID_MW_STATUS), "status line"},
         {static_cast<unsigned>(ID_MW_WARN_EDIT), "warnings pane"},
         {static_cast<unsigned>(ID_MW_MATERIALS), "Materials"},
+        {static_cast<unsigned>(ID_MW_ECHO), "Echo"},
+        {static_cast<unsigned>(ID_MW_WALLS), "Walls"},
         {static_cast<unsigned>(ID_MW_MOTION), "Motion"},
         {static_cast<unsigned>(ID_MW_SHADER), "Shader"},
         {static_cast<unsigned>(ID_MW_SKY), "Sky"},
@@ -72,6 +75,10 @@ const std::vector<ClassicId>& map_window_ids() {
         {static_cast<unsigned>(ID_MW_SKY_APPROX), "Approx sky"},
         {static_cast<unsigned>(ID_MW_INGAME), "In-game"},
         {static_cast<unsigned>(ID_MW_FOG), "Fog"},
+        {static_cast<unsigned>(ID_MW_WIND), "Wind"},
+        {static_cast<unsigned>(ID_MW_FILTER), "Filter"},
+        {static_cast<unsigned>(ID_MW_PICTURE), "Picture"},
+        {static_cast<unsigned>(ID_MW_EVENT), "Event weather"},
         {static_cast<unsigned>(ID_MW_EFFECTS), "Effects"},
         {static_cast<unsigned>(ID_MW_SOUNDS), "Sounds"},
         {static_cast<unsigned>(ID_MW_HOMESTEAD), "Homestead"},
@@ -79,6 +86,14 @@ const std::vector<ClassicId>& map_window_ids() {
         {static_cast<unsigned>(ID_MW_HOMESTEAD_FRAME), "Frame layout"},
         {static_cast<unsigned>(ID_MW_HOMESTEAD_OFF), "Take layout away"},
         {static_cast<unsigned>(ID_MW_HOMESTEAD_TEXT), "what a layout came to"},
+        {static_cast<unsigned>(ID_MW_MARKERS), "Markers"},
+        {static_cast<unsigned>(ID_MW_MARKER_KINDS), "Marker kinds"},
+        {static_cast<unsigned>(ID_MW_SHADOWS), "Shadows"},
+        {static_cast<unsigned>(ID_MW_FOLLOW), "Follow me"},
+        {static_cast<unsigned>(ID_MW_GAME_VIEW), "Game view"},
+        {static_cast<unsigned>(ID_MW_TRAVEL), "On foot"},
+        {static_cast<unsigned>(ID_MW_FOLLOW_HOW), "Follow how"},
+        {static_cast<unsigned>(ID_MW_STATES), "On the map"},
         {0u, "keys line"},
     };
     return k;
@@ -134,7 +149,7 @@ ModelPreview steady_model() {
 }
 
 std::vector<fxsim::Particle> run_for(const pv::Scene& scene, int steps, uint32_t seed = 1) {
-    fxsim::Sim sim(scene.input, seed, false);
+    fxsim::Sim sim = pv::preview_sim(scene, seed);
     for (int i = 0; i < steps; ++i) sim.step(pv::kStep);
     return sim.frame().particles;
 }
@@ -375,15 +390,19 @@ CM_TEST(shell_particles, lists_and_choices_are_the_classic_ones) {
     const auto& models = shell::particle_columns(shell::ParticleTab::Models);
     const auto& effects = shell::particle_columns(shell::ParticleTab::Effects);
     CHECK_EQ(models.size(), size_t{9});
-    CHECK_EQ(effects.size(), size_t{7});
-    CHECK_EQ(std::string(models[0].title), std::string("fileId"));
-    CHECK_EQ(std::string(models[8].title), std::string("tracks"));
-    CHECK_EQ(std::string(effects[0].title), std::string("uid"));
-    CHECK_EQ(std::string(effects[6].title), std::string("codename"));
+    CHECK_EQ(effects.size(), size_t{8});
+    CHECK_EQ(std::string(models[0].title), std::string("File ID"));
+    CHECK_EQ(std::string(models[8].title), std::string("Tracks"));
+    CHECK_EQ(std::string(effects[0].title), std::string("ID"));
+    CHECK_EQ(std::string(effects[4].title), std::string("Size"));
+    CHECK_EQ(std::string(effects[7].title), std::string("Code name"));
+    int before = 0;
+    for (const auto& c : effects) before += c.width;
+    CHECK(before - effects[7].width + 12 + 60 <= 496);   // the last column's text starts well inside the list
     CHECK_EQ(shell::particle_alignment_items().size(), size_t{7});   // any + the six sprite cases
-    CHECK_EQ(std::string(shell::particle_alignment_items()[0]), std::string("any alignment"));
+    CHECK_EQ(std::string(shell::particle_alignment_items()[0]), std::string("Any alignment"));
     CHECK_EQ(shell::particle_class_items().size(), size_t{8});
-    CHECK_EQ(std::string(shell::particle_class_items()[0]), std::string("any class"));
+    CHECK_EQ(std::string(shell::particle_class_items()[0]), std::string("Any class"));
     CHECK_EQ(shell::particle_speed_items().size(), size_t{6});
     CHECK_EQ(std::string(shell::particle_speed_items()[3]), std::string("1x"));
     CHECK_EQ(shell::kParticleTimeSteps, 600);   // 10 s at 1/60 s, as the classic slider
@@ -484,7 +503,7 @@ CM_TEST(particle_preview, scene_frames_the_effect_and_says_what_is_unproven) {
     for (const std::string& n : scene->notes) {
         CHECK_MSG(n.rfind("UNPROVEN: ", 0) == 0 || n.rfind("Warning: ", 0) == 0, "a note without its mark: " + n);
         if (n.find("no render state") != std::string::npos) says_stand_in = true;
-        if (n.find("game shader") != std::string::npos) says_shader = true;
+        if (n.find("their shader's own rule") != std::string::npos) says_shader = true;
     }
     CHECK(says_stand_in);
     CHECK(says_shader);
@@ -526,6 +545,53 @@ CM_TEST(particle_preview, scene_frames_the_effect_and_says_what_is_unproven) {
     CHECK(has("refraction emitter(s) are not drawn"));
     CHECK(has("effect light(s)"));
     CHECK(has("burst emitter(s)"));
+}
+
+// The preview stands still in still air: what waits for wind or speed is counted, and shown all the same if it is all there is.
+CM_TEST(particle_preview, an_effect_that_waits_for_wind_is_shown_and_named) {
+    ModelPreview m = steady_model();
+    m.emitters[0].emitterFlags = 0x2;
+    m.emitters[0].spawnWindSpeed[1] = 100, m.emitters[0].spawnWindEmit[1] = 3;
+    const auto says = [](const pv::Scene& s, const char* text) {
+        return std::any_of(s.notes.begin(), s.notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+    };
+    const auto alone = pv::make_scene(m, 1);
+    CHECK(says(*alone, "only in the wind") && alone->silent == 0);
+    CHECK(!run_for(*alone, 30).empty());
+    ParticleEmitterCPU other = steady_model().emitters[0];
+    m.emitters.push_back(other);
+    m.clouds[0].emitterIndices.push_back(1);
+    const auto two = pv::make_scene(m, 1);
+    CHECK(says(*two, "1 of 2 emitters are silent") && two->silent == 1);
+    fxsim::Sim s = pv::preview_sim(*two, 1);
+    for (int i = 0; i < 30; ++i) s.step(1.0f / 60);
+    for (const auto& p : s.frame().particles) CHECK_EQ(int(p.emitter), 1);
+    CHECK(!s.frame().particles.empty());
+}
+
+// What waits for a clip stays away, and is counted; if it is all there is, it is shown.
+CM_TEST(particle_preview, an_effect_that_waits_for_a_clip_is_shown_and_named) {
+    ModelPreview m = steady_model();
+    ModelJoint bone;
+    bone.name = "fx";
+    m.joints = {bone};
+    m.emitters[0].boneJoint = 0;
+    castlemist::granny::Anim rest;
+    rest.name = "zeropose";
+    m.animClips = {rest};
+    m.animClipVis = {{{castlemist::model::tokenizeBoneName("fx"), {0.0f}}}};
+    const auto says = [](const pv::Scene& s, const char* text) {
+        return std::any_of(s.notes.begin(), s.notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+    };
+    CHECK(fxsim::make_input(m, fxsim::Bones::AtRest).emitters[0].hidden);
+    const auto alone = pv::make_scene(m, 1);
+    CHECK(says(*alone, "only in the model's clips"));
+    CHECK(!run_for(*alone, 30).empty());
+    m.emitters.push_back(steady_model().emitters[0]);
+    m.clouds[0].emitterIndices.push_back(1);
+    const auto two = pv::make_scene(m, 1);
+    CHECK(says(*two, "1 of 2 emitters are hidden"));
+    for (const auto& p : run_for(*two, 30)) CHECK_EQ(int(p.emitter), 1);
 }
 
 CM_TEST(particle_preview, renderer_draws_the_sims_particles) {
@@ -585,6 +651,86 @@ CM_TEST(particle_preview, renderer_draws_the_sims_particles) {
     pv::RenderStats st_other;
     pv::render(*scene, parts, turned, {}, plain_options(), 160, 120, other, st_other);
     CHECK(other.rgba != img.rgba);
+}
+
+// The game's up, -Z, is up: what rises is above the middle, from whatever side one looks, and the grid lies under it.
+CM_TEST(particle_preview, up_is_the_games_up) {
+    const auto scene = pv::make_scene(steady_model(), 1);
+    std::vector<fxsim::Particle> parts = run_for(*scene, 30);
+    parts.resize(1);
+    CHECK(scene->ground > scene->centre[2]);
+    pv::RenderStats st;
+    pv::Image bg, img;
+    // Where the light it adds lies in the picture: right and up of the middle.
+    const auto seen = [&](float x, float y, float z, const pv::Camera& cam) {
+        parts[0].pos = {scene->centre[0] + x, scene->centre[1] + y, scene->centre[2] + z};
+        pv::render(*scene, {}, cam, {}, plain_options(), 160, 120, bg, st);
+        pv::render(*scene, parts, cam, {}, plain_options(), 160, 120, img, st);
+        double sum = 0, right = 0, up = 0;
+        for (int row = 0; row < 120; ++row)
+            for (int col = 0; col < 160; ++col) {
+                const size_t i = static_cast<size_t>(row * 160 + col) * 4;
+                const double add = img.rgba[i] - bg.rgba[i];
+                sum += add, right += add * (col - 79.5), up += add * (59.5 - row);
+            }
+        return sum > 0 ? std::pair(right / sum, up / sum) : std::pair(0.0, 0.0);
+    };
+    const float far_off = scene->radius * 0.6f;
+    for (const float yaw : {0.0f, 0.45f, 2.0f, 4.0f}) {
+        pv::Camera cam;
+        cam.yaw = yaw;
+        CHECK(seen(0, 0, -far_off, cam).second > 10);
+        CHECK(seen(0, 0, far_off, cam).second < -10);
+    }
+    pv::Camera front;
+    front.yaw = front.pitch = 0;
+    CHECK(seen(far_off, 0, 0, front).first > 10);
+    CHECK(std::abs(seen(far_off, 0, 0, front).second) < 2);
+}
+
+// A shake moves the eye and nothing else: the picture shifts, and is as it was when the shake is over.
+CM_TEST(particle_preview, a_shake_moves_the_eye) {
+    const auto scene = pv::make_scene(steady_model(), 1);
+    const std::vector<fxsim::Particle> parts = run_for(*scene, 30);
+    pv::RenderStats st;
+    pv::Image still, side, up, after;
+    pv::Camera cam;
+    pv::render(*scene, parts, cam, {}, plain_options(), 160, 120, still, st);
+    cam.shake = {scene->radius * 0.5f, 0};
+    pv::render(*scene, parts, cam, {}, plain_options(), 160, 120, side, st);
+    CHECK(st.pixels > 0);
+    cam.shake = {0, scene->radius * 0.5f};
+    pv::render(*scene, parts, cam, {}, plain_options(), 160, 120, up, st);
+    cam.shake = {};
+    pv::render(*scene, parts, cam, {}, plain_options(), 160, 120, after, st);
+    CHECK(side.rgba != still.rgba && up.rgba != still.rgba && side.rgba != up.rgba);
+    CHECK(after.rgba == still.rgba);
+}
+
+// The effect's own shake plays only with the switch on.
+CM_TEST(particle_preview, the_player_shakes_when_told_to) {
+    castlemist::skillfx::CameraShake rattle;   // holds for a minute
+    rattle.reach = 500, rattle.peak = rattle.level = 400, rattle.rise_ms = 0, rattle.fall_ms = 0, rattle.hold_ms = 60000, rattle.out_ms = 0;
+    pv::Player player;
+    player.set_size(96, 64);
+    player.set_scene(pv::make_scene(steady_model(), 1));
+    player.set_shakes({{rattle, 0.1f}});
+    const auto at_a_second = [&] {
+        player.seek(1.0f);
+        const uint64_t before = player.stats().frame_serial;
+        CHECK(wait_for([&] { return player.stats().frame_serial > before && std::fabs(player.stats().time - 1.0f) < 1e-3f; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        pv::Image img;
+        player.orbit(0, 0);
+        CHECK(wait_for([&] { return player.take_frame(img); }));
+        return img.rgba;
+    };
+    const auto still = at_a_second();
+    player.set_shaking(true);
+    const auto shaken = at_a_second();
+    player.set_shaking(false);
+    CHECK(still != shaken);
+    CHECK(at_a_second() == still);
 }
 
 CM_TEST(particle_preview, the_materials_blend_changes_the_picture) {
@@ -701,7 +847,7 @@ CM_TEST(particle_preview, cards_show_each_emitters_texture_blend_colour_and_size
         CHECK(!c.title.empty() && !c.kind.empty() && !c.blend.empty() && !c.spawn.empty());
         CHECK(!c.lifetime.empty() && !c.looping.empty() && !c.colour.empty() && !c.size.empty());
         CHECK(c.texture.find("file 777") != std::string::npos);
-        CHECK(c.thumb.w > 0 && c.thumb.w <= 64 && c.thumb.h > 0 && c.thumb.h <= 64);
+        CHECK_EQ(std::max(c.thumb.w, c.thumb.h), pv::kCardPicture);
         CHECK_EQ(c.thumb.rgba.size(), static_cast<size_t>(c.thumb.w) * c.thumb.h * 4);
         CHECK_EQ(c.colour_strip.w, 120);
         CHECK_EQ(c.colour_strip.rgba.size(), static_cast<size_t>(c.colour_strip.w) * c.colour_strip.h * 4);
@@ -814,7 +960,7 @@ CM_TEST(particle_preview, player_caps_its_image_and_its_catch_up) {
 /// others and prints what each drew.
 CM_TEST(particle_preview, real_effects_load_play_and_draw) {
     const char* dat_path = castlemist::test_ripper::real_dat();
-    std::vector<uint32_t> ids = {81603, 81365};   // two that light a few percent of the frame (5 and 10 emitters)
+    std::vector<uint32_t> ids = {2212721, 1601555};   // two that light a few percent of the frame (2 and 4 emitters)
     const char* named = std::getenv("GW2_TEST_FX_MODELS");
     if (named && *named) {
         ids.clear();

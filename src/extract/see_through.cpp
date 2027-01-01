@@ -3,7 +3,10 @@
 
 #include "castlemist/extract/see_through.h"
 
+#include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/shader_recipe.h"
+#include "castlemist/native/gw2model_types.hpp"
 #include "dxbc_run_wide.h"
 
 #include <algorithm>
@@ -25,8 +28,11 @@ namespace dx = castlemist::dxbc;
 using Vec4 = std::array<float, 4>;
 
 constexpr int kMaxSide = 2048, kMinSide = 64;   // the atlas is 2048
-constexpr float kEyeDistance = 60.0f;
+constexpr float kEyeDistance = 60.0f, kFarEyeDistance = 10000.0f;
 constexpr float kFarDepth = 1.0e6f;   // nothing behind the model, as the Shader look has it
+/// Where the Shader look and Game 1:1 stand a model, as the game stands its own preview: this far up
+/// (z points down). At 0 is the sea, and AMAT 543769's holograms fade out within 24 units of it.
+constexpr float kAboveSea = -10000.0f, kAlsoAboveSea = -7321.0f;
 /// The angle a surface is seen from, and how much it counts: a rim that only shows from the side
 /// is neither lost nor drawn as if it always showed. A preview choice, not the game's.
 struct View { float tilt, turn, weight; };
@@ -45,6 +51,8 @@ struct How {
     bool dark = false;    ///< with no light at all
     uint32_t uv = 0;
     int side = 0;
+    float eye = kEyeDistance;   ///< how far off it is seen from
+    bool sunny = false;         ///< in the light of bake_lit()
     std::vector<uint8_t>* covered = nullptr;
     bool* turns = nullptr;   ///< the views do not show the same colours
 };
@@ -71,7 +79,14 @@ struct Stage {
     std::vector<float> cb;
     int eye = -1;   ///< float index of CameraPosition
     std::vector<int> suns, backs;   ///< and of the directions to the sun and the back light, where they are
+    std::vector<int> up, down;      ///< and of the heights the matrices move the model to, and back from
     bool ok() const { return run.ok() && fits; }
+
+    /// Stands the model at height @p z. What the shaders see of it from the camera stays as it is.
+    void stand(float z) {
+        for (int i : up) cb[size_t(i)] = z;
+        for (int i : down) cb[size_t(i)] = -z;
+    }
 
     Stage(const std::vector<uint8_t>& code, const std::vector<GameShaderUniform>& uniforms, const std::vector<GameConstOverride>& own,
           bool dark = false, bool sunny = false)
@@ -102,6 +117,8 @@ private:
         float* at = &cb[size_t(u.byteOff) / 4];
         if (u.name == "World" || u.name == "View" || u.name == "WorldView" || u.name == "ViewProjection" || u.name == "WorldViewProjection") {
             for (int i = 0; i < std::min(u.vec4s, 4); ++i) at[i * 5] = 1.0f;
+            if (u.vec4s >= 3 && u.name == "World") up.push_back(u.byteOff / 4 + 11);
+            if (u.vec4s >= 3 && (u.name == "View" || u.name == "ViewProjection")) down.push_back(u.byteOff / 4 + 11);
         } else if (u.name.rfind("TexTransform", 0) == 0 && !u.name.empty()) {
             at[u.name.back() == 'B' ? 1 : 0] = 1.0f;
         } else if (const auto it = kValues.find(u.name); it != kValues.end()) {
@@ -392,7 +409,7 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
     const Blend blend = blend_of(g.renderState);
     const bool blended = blend.src || blend.dst;
     const Mix mix = mix_of(blend);
-    Stage vs(g.vsDXBC, g.vsUniforms, g.vsConsts, how.dark, how.solid), ps(g.psDXBC, g.psUniforms, g.psConsts, how.dark, how.solid);
+    Stage vs(g.vsDXBC, g.vsUniforms, g.vsConsts, how.dark, how.solid || how.sunny), ps(g.psDXBC, g.psUniforms, g.psConsts, how.dark, how.solid || how.sunny);
     if (!vs.ok() || !ps.ok()) return false;
 
     // The textures. Only a shader that reads by angle or place needs the model under it.
@@ -482,16 +499,21 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
     }
 
     // The vertex shader once per vertex and view.
-    const View* views = by_place || how.solid ? kViews : kOneView;
-    const size_t nviews = by_place || how.solid ? std::size(kViews) : 1;
+    bool turned = by_place || how.solid || how.sunny;
+    const View* views = turned ? kViews : kOneView;
+    size_t nviews = turned ? std::size(kViews) : 1;
     // The lights over a point with this normal, tangent and bitangent, to both sides of the eye of view w.
     struct Angle {
         float c, s, across, along;
         Angle(float tilt, float turn) : c(std::cos(tilt)), s(std::sin(tilt)), across(std::cos(turn)), along(std::sin(turn)) {}
     };
     std::vector<std::array<Angle, 3>> angles;   // by view: the eye, the sun, the back light
-    for (size_t w = 0; w < nviews; ++w)
-        angles.push_back({Angle(views[w].tilt, views[w].turn), Angle(kSunTilt, views[w].turn + 1.57f), Angle(kBackTilt, views[w].turn - 1.57f)});
+    const auto set_angles = [&] {
+        angles.clear();
+        for (size_t w = 0; w < nviews; ++w)
+            angles.push_back({Angle(views[w].tilt, views[w].turn), Angle(kSunTilt, views[w].turn + 1.57f), Angle(kBackTilt, views[w].turn - 1.57f)});
+    };
+    set_angles();
     // @p put(at, v): float @p at of the constant buffer.
     const auto shine = [&](const Stage& stage, const auto& put, size_t w, const float* n, const float* t, const float* b) {
         const auto aim = [&](const std::vector<int>& to, const Angle& a) {
@@ -509,29 +531,120 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
                 if (!have) links.push_back({o.reg, in.reg});
             }
     const size_t row = links.size();
+    // The vertex shader's answer for vertex v from view w, for the pixel shader, with the model at height z.
+    const auto shade = [&](ShaderRun::State& st, std::vector<float>& cb, const GVertex& v, size_t w, float z, Reg4* to) {
+        if (vs.eye >= 0) {
+            const float s = std::sin(views[w].tilt), c = std::cos(views[w].tilt);
+            const float t = s * std::cos(views[w].turn), b = s * std::sin(views[w].turn);
+            cb[size_t(vs.eye)] = v.px + how.eye * (c * v.nx + t * v.tx + b * v.bx);
+            cb[size_t(vs.eye) + 1] = v.py + how.eye * (c * v.ny + t * v.ty + b * v.by);
+            cb[size_t(vs.eye) + 2] = v.pz + how.eye * (c * v.nz + t * v.tz + b * v.bz) + z;
+        }
+        vertex_inputs(vs.run.program(), v, st.in);
+        shine(vs, [&](size_t at_, float f) { cb[at_] = f; }, w, &v.nx, &v.tx, &v.bx);
+        if (!vs.run.run(st, cb, [](uint32_t, const float*, float* o) { std::fill_n(o, 4, 0.0f); })) return false;
+        for (size_t l = 0; l < row; ++l) to[l] = st.out[links[l].from];
+        return true;
+    };
+    uint32_t target = 0;
+    for (const dx::SigElement& e : ps.run.program().osgn)
+        if ((e.semantic == "SV_TARGET" || e.semantic == "SV_Target") && e.semanticIndex == 0) target = e.reg;
+    if (target >= 32) return false;
+    const bool placed = ps.eye >= 0 || !ps.suns.empty() || !ps.backs.empty();
+    // What the pixel shader reads at a point of triangle t, from view w, with the model at height z:
+    // @p in(register, component, value), @p put(at, value) as shine() has it. @p corner: shade() of the three.
+    const auto set_up = [&](const Tri& t, float b, float c, size_t w, float z, const Reg4* const* corner, const auto& in, const auto& put) {
+        const float bary[3] = {1 - b - c, b, c};
+        for (size_t i = 0; i < row; ++i)
+            for (int k = 0; k < 4; ++k) in(links[i].to, k, bary[0] * corner[0][i].f[k] + bary[1] * corner[1][i].f[k] + bary[2] * corner[2][i].f[k]);
+        if (!placed) return;
+        // The same eye for the pixel: over the point's own place.
+        float p[3] = {}, n[3] = {}, ta[3] = {}, bi[3] = {};
+        for (size_t v = 0; v < 3; ++v) {
+            const GVertex& gv = verts[t.v[v]];
+            for (size_t k = 0; k < 3; ++k) {
+                p[k] += bary[v] * (&gv.px)[k]; n[k] += bary[v] * (&gv.nx)[k];
+                ta[k] += bary[v] * (&gv.tx)[k]; bi[k] += bary[v] * (&gv.bx)[k];
+            }
+        }
+        shine(ps, put, w, n, ta, bi);
+        const Angle& a = angles[w][0];
+        for (size_t k = 0; ps.eye >= 0 && k < 3; ++k)
+            put(size_t(ps.eye) + k, p[k] + how.eye * (a.c * n[k] + a.s * a.across * ta[k] + a.s * a.along * bi[k]) + (k == 2 ? z : 0.0f));
+    };
+    // The inputs that are the same for every pixel.
+    const auto system_inputs = [&](const auto& in) {
+        for (const dx::SigElement& e : ps.run.program().isgn) {
+            if (e.reg >= 32 || e.semantic.rfind("SV_", 0) != 0) continue;
+            Reg4 v{{512.5f, 512.5f, 0.5f, 1.0f}};
+            if (e.semantic == "SV_IsFrontFace") v = Reg4{}, v.u[0] = UINT32_MAX;
+            for (int k = 0; k < 4; ++k) in(e.reg, k, v.f[k]);
+        }
+    };
+
+    // Whether the surface fades at the sea: at height 0 it does not look as it does high above it, where the
+    // height is all the same. Asked at a few points. One that only takes a pattern from its place is not that.
+    const auto fades_at_sea = [&] {
+        if (how.solid || (vs.up.empty() && ps.up.empty())) return false;
+        constexpr size_t kAsked = 128;
+        std::vector<Seen> seen[3];
+        const float heights[3] = {0.0f, kAboveSea, kAlsoAboveSea};
+        for (size_t h = 0; h < 3; ++h) {
+            vs.stand(heights[h]);
+            ps.stand(heights[h]);
+            ShaderRun::State vst = vs.run.make_state(), pst = ps.run.make_state();
+            std::vector<float> vcb = vs.cb, pcb = ps.cb;
+            std::vector<Reg4> made(3 * row);
+            const Reg4* const corner[3] = {made.data(), made.data() + row, made.data() + 2 * row};
+            const auto in = [&](uint32_t reg, int k, float v) { pst.in[reg].f[k] = v; };
+            for (size_t i = 0; i < kAsked; ++i) {
+                const Tri& t = tris[i * tris.size() / kAsked];
+                float b = std::fmod(0.5f + 0.7549f * float(i), 1.0f), c = std::fmod(0.5f + 0.5698f * float(i), 1.0f);
+                if (b + c > 1) b = 1 - b, c = 1 - c;
+                for (size_t k = 0; k < 3; ++k)
+                    if (!shade(vst, vcb, verts[t.v[k]], i % nviews, heights[h], made.data() + k * row)) return false;
+                system_inputs(in);
+                set_up(t, b, c, i % nviews, heights[h], corner, in, [&](size_t at_, float v) { pcb[at_] = v; });
+                if (!ps.run.run(pst, pcb, [&](uint32_t slot, const float* uv, float* o) {
+                        if (slot < slots.size()) read_texture(slots[slot], uv, o, 0.0f);
+                    }))
+                    return false;
+                seen[h].push_back(mixed(mix, blended, pst.out[target].f, pst.out[target].f, pst.discarded));
+            }
+        }
+        const auto apart = [](const Seen& a, const Seen& b) {
+            float d = 0;
+            for (size_t k = 0; k < 3; ++k) d = std::max({d, std::fabs(a.add[k] - b.add[k]), std::fabs(a.through[k] - b.through[k])});
+            return d > 0.02f;
+        };
+        bool fades = false;
+        for (size_t i = 0; i < kAsked; ++i) {
+            if (apart(seen[1][i], seen[2][i])) return false;
+            fades |= apart(seen[0][i], seen[1][i]);
+        }
+        return fades;
+    };
+    const float height = fades_at_sea() ? kAboveSea : 0.0f;
+    if (height != 0.0f && !turned) {   // the holograms have a rim too, which only shows from the side
+        turned = true;
+        views = kViews;
+        nviews = std::size(kViews);
+        set_angles();
+    }
+    vs.stand(height);
+    ps.stand(height);
+
     std::vector<Reg4> shaded(verts.size() * nviews * row);
     Halt halt{stop};
     constexpr int kChunk = 512;
     in_parallel(int((verts.size() + kChunk - 1) / kChunk), halt, [&](int chunk) {
         ShaderRun::State st = vs.run.make_state();
         std::vector<float> cb = vs.cb;
-        for (size_t i = size_t(chunk) * kChunk; i < std::min(verts.size(), size_t(chunk + 1) * kChunk); ++i) {
-            const GVertex& v = verts[i];
-            vertex_inputs(vs.run.program(), v, st.in);
+        for (size_t i = size_t(chunk) * kChunk; i < std::min(verts.size(), size_t(chunk + 1) * kChunk); ++i)
             for (size_t w = 0; w < nviews; ++w) {
-                if (vs.eye >= 0) {
-                    const float s = std::sin(views[w].tilt), c = std::cos(views[w].tilt);
-                    const float t = s * std::cos(views[w].turn), b = s * std::sin(views[w].turn);
-                    cb[size_t(vs.eye)] = v.px + kEyeDistance * (c * v.nx + t * v.tx + b * v.bx);
-                    cb[size_t(vs.eye) + 1] = v.py + kEyeDistance * (c * v.ny + t * v.ty + b * v.by);
-                    cb[size_t(vs.eye) + 2] = v.pz + kEyeDistance * (c * v.nz + t * v.tz + b * v.bz);
-                }
-                shine(vs, [&](size_t to, float f) { cb[to] = f; }, w, &v.nx, &v.tx, &v.bx);
-                if (!vs.run.run(st, cb, [](uint32_t, const float*, float* o) { std::fill_n(o, 4, 0.0f); })) halt.bad = true;
+                if (!shade(st, cb, verts[i], w, height, &shaded[(i * nviews + w) * row])) halt.bad = true;
                 if (halt.bad.load(std::memory_order_relaxed)) return;
-                for (size_t l = 0; l < row; ++l) shaded[(i * nviews + w) * row + l] = st.out[links[l].from];
             }
-        }
     });
     if (halt.now()) return false;
 
@@ -559,47 +672,16 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
 
     std::vector<float> px(hits.size() * 4, 0.0f);
     std::vector<uint8_t> on(hits.size(), 0);
-    uint32_t target = 0;
-    for (const dx::SigElement& e : ps.run.program().osgn)
-        if ((e.semantic == "SV_TARGET" || e.semantic == "SV_Target") && e.semanticIndex == 0) target = e.reg;
-    if (target >= 32) return false;
     std::atomic<size_t> turning{0}, shown{0};
-    const bool placed = ps.eye >= 0 || !ps.suns.empty() || !ps.backs.empty();
     const WideRun wide(ps.run, ps.cb.size());
     constexpr int kLanes = WideRun::kLanes;
     /// One look at a texel: which triangle, where on it, from which view.
     struct Look { int x; const Hit* hit; size_t view; Seen seen; };
-    // What the shader reads of its place: @p in(register, component, value), @p put(at, value) as shine() has it.
-    const auto set_up = [&](const Look& l, const auto& in, const auto& put) {
+    const auto look_at = [&](const Look& l, const auto& in, const auto& put) {
         const Tri& t = tris[l.hit->tri];
-        const float bary[3] = {1 - l.hit->b - l.hit->c, l.hit->b, l.hit->c};
         const Reg4* corner[3];
         for (size_t c = 0; c < 3; ++c) corner[c] = shaded.data() + (size_t(t.v[c]) * nviews + l.view) * row;
-        for (size_t i = 0; i < row; ++i)
-            for (int k = 0; k < 4; ++k) in(links[i].to, k, bary[0] * corner[0][i].f[k] + bary[1] * corner[1][i].f[k] + bary[2] * corner[2][i].f[k]);
-        if (!placed) return;
-        // The same eye for the pixel: over the point's own place.
-        float p[3] = {}, n[3] = {}, ta[3] = {}, bi[3] = {};
-        for (size_t c = 0; c < 3; ++c) {
-            const GVertex& gv = verts[t.v[c]];
-            for (size_t k = 0; k < 3; ++k) {
-                p[k] += bary[c] * (&gv.px)[k]; n[k] += bary[c] * (&gv.nx)[k];
-                ta[k] += bary[c] * (&gv.tx)[k]; bi[k] += bary[c] * (&gv.bx)[k];
-            }
-        }
-        shine(ps, put, l.view, n, ta, bi);
-        const Angle& a = angles[l.view][0];
-        for (size_t k = 0; ps.eye >= 0 && k < 3; ++k)
-            put(size_t(ps.eye) + k, p[k] + kEyeDistance * (a.c * n[k] + a.s * a.across * ta[k] + a.s * a.along * bi[k]));
-    };
-    // The inputs that are the same for every pixel.
-    const auto system_inputs = [&](const auto& in) {
-        for (const dx::SigElement& e : ps.run.program().isgn) {
-            if (e.reg >= 32 || e.semantic.rfind("SV_", 0) != 0) continue;
-            Reg4 v{{512.5f, 512.5f, 0.5f, 1.0f}};
-            if (e.semantic == "SV_IsFrontFace") v = Reg4{}, v.u[0] = UINT32_MAX;
-            for (int k = 0; k < 4; ++k) in(e.reg, k, v.f[k]);
-        }
+        set_up(t, l.hit->b, l.hit->c, l.view, height, corner, in, put);
     };
     const int passes = scene ? 2 : 1;   // with a black scene behind it, and a white one
     in_parallel(h, halt, [&](int y) {
@@ -618,7 +700,7 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
                 if (halt.now()) return;
                 const int n = int(std::min(looks.size() - from, size_t(kLanes)));
                 for (int i = 0; i < kLanes; ++i)   // the lanes left over do the first one's work again
-                    set_up(looks[from + size_t(i < n ? i : 0)], [&](uint32_t reg, int k, float v) { st.in(reg).c[k].f[i] = v; },
+                    look_at(looks[from + size_t(i < n ? i : 0)], [&](uint32_t reg, int k, float v) { st.in(reg).c[k].f[i] = v; },
                            [&](size_t at_, float v) { wide.set_constant(st, at_, i, v); });
                 float drawn[2][kLanes][4];
                 for (int behind = 0; behind < passes; ++behind) {
@@ -647,7 +729,7 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
             for (size_t j = 0; j < looks.size(); ++j) {
                 if (halt.bad.load(std::memory_order_relaxed) || (j % 64 == 0 && halt.now())) return;
                 Look& l = looks[j];
-                set_up(l, [&](uint32_t reg, int k, float v) { st.in[reg].f[k] = v; }, [&](size_t at_, float v) { cb[at_] = v; });
+                look_at(l, [&](uint32_t reg, int k, float v) { st.in[reg].f[k] = v; }, [&](size_t at_, float v) { cb[at_] = v; });
                 float drawn[2][4] = {};
                 for (int behind = 0; behind < passes; ++behind) {
                     if (!ps.run.run(st, cb, [&](uint32_t slot, const float* c, float* o) {
@@ -724,6 +806,36 @@ bool bake(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, con
         const float v = std::clamp(px[i], 0.0f, 1.0f) * 255.0f;
         const int n = int(v);
         out.tex.rgba[i] = uint8_t(n + (v - float(n) >= 0.5f));
+    }
+    return true;
+}
+
+/// Nothing of it can be made out.
+bool is_empty(const ModelTextureCPU& t) {
+    for (size_t i = 3; i < t.rgba.size(); i += 4) if (t.rgba[i] >= 8) return false;
+    return true;
+}
+
+/// bake() of a see-through surface. One that is empty in an even light from near by is looked at from far off, and
+/// then in the sun as well: far rocks and haze show only from there (AMAT 189639, 288244), and the light that plays
+/// on a sea bed (87345) is the sun's colour and nothing else.
+bool bake_shown(const ModelPreview& model, size_t at, const ModelMaterialCPU& mat, const ModelTextureCPU* atlasDiffuse,
+                const ModelTextureCPU* atlasNormal, const StopFn& stop, Blocks* read, Surface& out) {
+    if (!bake(model, at, mat, atlasDiffuse, atlasNormal, stop, read, out)) return false;
+    const auto asks = [&](const char* name) {
+        const auto is = [&](const GameShaderUniform& u) { return u.type && u.name == name; };
+        return std::ranges::any_of(mat.seeThrough->vsUniforms, is) || std::ranges::any_of(mat.seeThrough->psUniforms, is);
+    };
+    How how;
+    how.eye = kFarEyeDistance;
+    for (bool sunny : {false, true}) {
+        if (!is_empty(out.tex)) break;
+        if (sunny ? !asks("shSunColor") && !asks("BacklightColor") : !asks("CameraPosition")) continue;   // the same again
+        how.sunny = sunny;
+        Surface again;
+        if (!bake(model, at, mat, atlasDiffuse, atlasNormal, stop, read, again, how) || is_empty(again.tex)) continue;
+        out.uv = again.uv;
+        out.tex = std::move(again.tex);
     }
     return true;
 }
@@ -807,7 +919,7 @@ Surface make_surface(const ModelPreview& model, size_t at, const ModelMaterialCP
             if (c.materialId == mat.materialId) return out;
     try {
         if (!cache) {
-            out.ok = bake(model, at, mat, atlasDiffuse, atlasNormal, stop, nullptr, out);
+            out.ok = bake_shown(model, at, mat, atlasDiffuse, atlasNormal, stop, nullptr, out);
             return out;
         }
         SurfaceCache::Impl& c = cache->impl();
@@ -825,7 +937,7 @@ Surface make_surface(const ModelPreview& model, size_t at, const ModelMaterialCP
             return out;
         }
         Blocks read[2];
-        out.ok = bake(model, at, mat, atlasDiffuse, atlasNormal, stop, read, out);
+        out.ok = bake_shown(model, at, mat, atlasDiffuse, atlasNormal, stop, read, out);
         if (stop && stop()) return out;   // given up, maybe: not its answer
         for (int k = 0; k < 2; ++k) {
             e.read[k].assign(read[k].on.begin(), read[k].on.end());
@@ -871,6 +983,64 @@ bool bake_surface(ModelPreview& model, size_t at, const ModelTextureCPU* atlasDi
     if (at >= model.materials.size()) return false;
     put_surface(model, make_surface(model, at, model.materials[at], atlasDiffuse, atlasNormal, stop, cache));
     return model.materials[at].surfaceTex >= 0;
+}
+
+bool surface_moves(const ModelPreview& model, const ModelMaterialCPU& mat) {
+    if (!mat.seeThrough) return false;
+    if (material_has_clip_anims(model.animClipUvs, model.animClipConsts, mat.materialId, mat.uvAnimBindings)) return true;
+    for (const ModelTexTransformCPU& t : mat.texTransforms) if (t.scroll[0] != 0 || t.scroll[1] != 0) return true;
+    for (const auto* list : {&mat.seeThrough->vsUniforms, &mat.seeThrough->psUniforms})
+        for (const GameShaderUniform& u : *list) if (u.type && u.name == "Time") return true;
+    return false;
+}
+
+Surface surface_at(const ModelPreview& model, size_t at, int clip, float seconds, const StopFn& stop) {
+    Surface out;
+    out.material = uint32_t(at);
+    if (at >= model.materials.size() || !model.materials[at].seeThrough) return out;
+    ModelMaterialCPU mat = model.materials[at];
+    GameMaterial g = *mat.seeThrough;
+    ClipMaterialFrame frame;
+    eval_clip_material(model.animClipUvs, model.animClipConsts, rest_clip_index(model.animClips), clip, seconds, mat.materialId, mat.uvAnimBindings, frame);
+
+    float moved[kClipUvSets][2] = {};
+    uint32_t scrolled = 0;   // the first entry of a UV set counts, as in the views
+    for (const ModelTexTransformCPU& t : mat.texTransforms) {
+        if (t.uvIndex >= kClipUvSets || (scrolled >> t.uvIndex & 1u) || (t.scroll[0] == 0 && t.scroll[1] == 0)) continue;
+        scrolled |= 1u << t.uvIndex;
+        for (int k = 0; k < 2; ++k) moved[t.uvIndex][k] = t.scroll[k] * seconds - std::floor(t.scroll[k] * seconds);
+    }
+    for (int n = 0; n < kClipUvSets; ++n)
+        for (int k = 0; k < 2; ++k) moved[n][k] += frame.uvOffset[n][k];
+
+    const auto set = [&](const std::vector<GameShaderUniform>& uniforms, std::vector<GameConstOverride>& consts) {
+        for (const GameShaderUniform& u : uniforms) {
+            if (u.type == 0 || u.byteOff < 0) continue;
+            if (u.name == "Time") consts.push_back({u.byteOff, {1 + seconds, 1 + seconds, 1 + seconds, 1 + seconds}});   // 1: as without a moment
+            if (u.name.size() == 14 && u.name.rfind("TexTransform", 0) == 0 && u.name[12] >= '0' && u.name[12] < '0' + kClipUvSets) {
+                const float* m = moved[u.name[12] - '0'];
+                if (u.name[13] == 'A') consts.push_back({u.byteOff, {1, 0, m[0], 0}});
+                if (u.name[13] == 'B') consts.push_back({u.byteOff, {0, 1, m[1], 0}});
+            }
+        }
+        for (const ClipMaterialFrame::Const& c : frame.consts) {
+            const std::string name = castlemist::model::decodeToken23(c.token);
+            for (const GameShaderUniform& u : uniforms) {
+                if (name.empty() || u.type == 0 || u.byteOff < 0 || is_engine_uniform(u.name) || castlemist::model::canonicalTokenName23(u.name) != name) continue;
+                consts.push_back({u.byteOff, {c.value[0], c.value[1], c.value[2], c.value[3]}});
+                break;   // the first of that name, as in the views
+            }
+        }
+    };
+    set(g.vsUniforms, g.vsConsts);
+    set(g.psUniforms, g.psConsts);
+    mat.seeThrough = std::make_shared<const GameMaterial>(std::move(g));
+    try {
+        out.ok = bake_shown(model, at, mat, nullptr, nullptr, stop, nullptr, out);
+    } catch (const std::exception&) {
+        out.ok = false;   // no memory: as a material that has none
+    }
+    return out;
 }
 
 std::vector<uint32_t> surfaces_to_bake(const ModelPreview& model) {

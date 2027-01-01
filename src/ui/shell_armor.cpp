@@ -20,6 +20,7 @@
 #include "castlemist/ripper/vrchat.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_tools.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -190,11 +191,11 @@ ArmorTool::Host ArmorTool::app_host() {
     h.compose = compose_set;
     h.write = write_set;
     h.get_names = [] {
-        if (g_app && g_app->hwnd_main) SendMessageW(g_app->hwnd_main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, 0);
+        if (g_app && g_app->hwnd_main) SendMessageW(g_app->hwnd_main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, kNamesAsked);
     };
     h.getting_names = [] { return names_download_active(); };
     h.icon_files = char_editor::skin_icon_files;
-    h.read_icon = [](Gw2Dat* dat, const std::vector<uint32_t>& files) { return dat ? char_editor::read_icon(*dat, files) : Icon{}; };
+    h.read_icon = [](Gw2Dat* dat, const std::vector<uint32_t>& files, int side) { return dat ? char_editor::read_icon(*dat, files, side) : Icon{}; };
     return h;
 }
 
@@ -213,6 +214,10 @@ ArmorTool::ArmorTool(HWND top, Host host) : impl_(std::make_unique<Impl>()), hos
         why_empty_ = "The content map could not be built. Click Try again.";
         set_status(why_empty_);
         emit(Sets);
+    };
+    impl_->worker.on_archive = [this](bool another) {
+        if (another) archive_changed();
+        else if (!loaded()) start();   // it waited for the index
     };
     fill_page();
     fill_dyes();
@@ -258,18 +263,38 @@ std::string ArmorTool::body_name() const { return races()[static_cast<size_t>(ra
 
 void ArmorTool::start() {
     if (busy()) return;
-    const char* why = kNoFile;
+    std::string why = kNoFile;
     if (!host_.dat_path().empty())
         switch (host_.ensure_map(impl_->worker.window())) {
         case Map::Ready: return load();
         case Map::Building: why = kMapBuilding; break;
         case Map::NeedDat: break;
-        case Map::NeedIndex: why = "Open or build an index first (File menu). The armor sets are read with it."; break;
+        case Map::NeedIndex: why = needs_index(); break;
         case Map::InUse: why = "The content map is in use. Click Try again in a moment."; break;
         }
     why_empty_ = why;
     set_status(why);
     emit(Sets);
+}
+
+// The sets are the old archive's. The search, the race and the dyes stay, and so does the set on show
+// when the open archive has it.
+void ArmorTool::archive_changed() {
+    Impl& im = *impl_;
+    if (entry()) kept_key_ = entry()->set->key, kept_variant_ = entry()->variant;
+    im.entries.clear();
+    im.shown.clear();
+    im.current = -1;
+    im.cat.reset();
+    im.comp.reset();
+    im.dat.clear();
+    row_ = -1;
+    hidden_.clear();
+    why_empty_ = "Reading the armor sets...";
+    fill_page();
+    emit(Sets | Page);
+    request_preview(true);
+    start();
 }
 
 void ArmorTool::load() {
@@ -281,7 +306,7 @@ void ArmorTool::load() {
     emit(Sets);
     const std::filesystem::path names = std::filesystem::path(cmap_cache_path()).replace_filename(L"content_names.tsv");
     auto reader = std::make_shared<MapReader>();
-    impl_->worker.post(kLoadJob, host_.dat_path(), [this, names, reader, path = host_.dat_path()](Gw2Dat* dat) mutable -> ToolWorker::Done {
+    impl_->worker.post(kLoadJob, host_.dat_path(), [this, names, reader, path = host_.dat_path(), archive = archive_generation()](Gw2Dat* dat) mutable -> ToolWorker::Done {
         std::shared_ptr<ar::Catalogue> cat;
         std::shared_ptr<const composite::Composite> comp;
         std::string error;
@@ -298,18 +323,15 @@ void ArmorTool::load() {
             error = e.what();
         }
         reader.reset();
-        return [this, path = std::move(path), cat = std::move(cat), comp = std::move(comp), error = std::move(error)] {
+        return [this, path = std::move(path), archive, cat = std::move(cat), comp = std::move(comp), error = std::move(error)] {
             --busy_;
             impl_->loading = false;
+            if (path != host_.dat_path() || archive != archive_generation()) return start();   // another one was opened meanwhile
             if (!cat || cat->sets.empty()) {
                 why_empty_ = "No armor sets were found. " +
-                             (error.empty() ? std::string("The content map may be out of date: see Tools > Data status.") : error);
+                             (error.empty() ? "The content map may be out of date: see " + menu_place("tools.data-status") + "." : error);
                 set_status(why_empty_);
                 emit(Sets);
-                return;
-            }
-            if (path != host_.dat_path()) {   // another archive was opened meanwhile
-                start();
                 return;
             }
             set_catalogue(cat, comp);
@@ -320,7 +342,8 @@ void ArmorTool::load() {
 
 void ArmorTool::set_catalogue(std::shared_ptr<const ar::Catalogue> sets, std::shared_ptr<const composite::Composite> comp) {
     Impl& im = *impl_;
-    const std::string key = entry() ? entry()->set->key : std::string(), variant = entry() ? entry()->variant : std::string();
+    const std::string key = entry() ? entry()->set->key : kept_key_, variant = entry() ? entry()->variant : kept_variant_;
+    kept_key_.clear();
     im.entries.clear();
     im.shown.clear();
     im.current = -1;
@@ -381,6 +404,7 @@ void ArmorTool::set_catalogue(std::shared_ptr<const ar::Catalogue> sets, std::sh
                                : "Pick a set to see it.");
     emit(Page | Dyes | Palette);
     request_preview(true);   // or no model, when the set on show is gone
+    show_waiting();
 }
 
 bool ArmorTool::names_missing() const {
@@ -469,6 +493,47 @@ int ArmorTool::find_row(const std::string& name, int weight) const {
         if (lower(e.label) == want && (weight < 0 || e.set->weight == weight)) return static_cast<int>(i);
     }
     return -1;
+}
+
+std::optional<character::FavoriteThing> ArmorTool::picked_thing() const {
+    const Entry* e = entry();
+    if (!e) return std::nullopt;
+    uint32_t icon = 0;
+    if (host_.icon_files && host_.map_ready && host_.map_ready())
+        for (const PieceRow& p : pieces_)
+            if (!icon && p.skin)
+                if (const std::vector<uint32_t> files = host_.icon_files(p.skin); !files.empty()) icon = files.front();
+    return favorite_thing(favorite::kArmorSet, id_of(*e), title(), icon);
+}
+
+int64_t ArmorTool::id_of(const Entry& e) { return favorite_id_of_words(e.variant.empty() ? e.set->key : e.set->key + "\n" + e.variant); }
+
+void ArmorTool::show_favorite(const std::string& kind, int64_t id) {
+    wait_.ask(kind, id);
+    show_waiting();
+}
+
+void ArmorTool::show_waiting() {
+    if (!loaded()) return;
+    const auto want = wait_.take();
+    if (!want) return;
+    const Impl& im = *impl_;
+    const auto it = std::ranges::find_if(im.entries, [&](const Entry& e) { return id_of(e) == want->second; });
+    if (it == im.entries.end()) {
+        wait_.missing(*want);
+        return set_status(wait_.gone());
+    }
+    const auto at = static_cast<uint32_t>(it - im.entries.begin());
+    const auto row = [&] { return static_cast<int>(std::ranges::find(im.shown, at) - im.shown.begin()); };
+    if (static_cast<size_t>(row()) == im.shown.size()) {
+        filter_.clear();
+        weight_ = -1;
+        full_only_ = false;
+        refill();
+    }
+    select_set(row(), true);
+    emit(Sets | Page);
+    if (on_shown) on_shown(row());
 }
 
 // Whether the set's piece with this skin is for the race (a piece with no mark is for all).
@@ -604,6 +669,14 @@ void ArmorTool::fill_page() {
     ask_icons();
 }
 
+void ArmorTool::set_icon_side(int side) {
+    if (std::exchange(icon_side_, side) == side) return;
+    impl_->icons = char_editor::RecentCache<Icon>(kIconLimit);
+    impl_->icons_asked.clear();
+    ++impl_->icon_gen;
+    ask_icons();
+}
+
 // The icons the page shows and that are not there yet, in one job.
 void ArmorTool::ask_icons() {
     Impl& im = *impl_;
@@ -616,12 +689,12 @@ void ArmorTool::ask_icons() {
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> files;
     for (uint32_t skin : skins) files.emplace_back(skin, host_.icon_files(skin));
     im.icon_worker.post(kIconJob, im.dat, [this, gen = im.icon_gen, skins = std::move(skins), files = std::move(files),
-                                           read = host_.read_icon](Gw2Dat* dat) -> ToolWorker::Done {
+                                           read = host_.read_icon, side = icon_side_](Gw2Dat* dat) -> ToolWorker::Done {
         std::vector<std::pair<uint32_t, Icon>> icons;
         for (const auto& [skin, f] : files) {
             Icon icon;
             try {
-                icon = read(dat, f);
+                icon = read(dat, f, side);
             } catch (const std::exception&) {   // the row stays without one
             }
             icons.emplace_back(skin, std::move(icon));

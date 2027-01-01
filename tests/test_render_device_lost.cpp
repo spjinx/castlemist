@@ -7,9 +7,11 @@
 #include "removable_device.h"
 #include "world_export_synthetic.h"
 
+#include "castlemist/extract/clip_shapes.h"
 #include "castlemist/render/d3d_renderer.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/render/model_view.h"
+#include "castlemist/render/photo.h"
 #include "detail/view_state.h"
 
 #include <cstring>
@@ -44,7 +46,13 @@ CM_TEST(device_lost, the_model_is_there_again_as_it_was) {
     r::ViewScope scope(own.view);
     if (!r::initialize(h.wnd)) SKIP_NO_DEVICE("no software D3D12 device");
     CHECK_FALSE(r::device_lost());
-    const ModelPreview model = castlemist::test_world::skinned_cube();
+    ModelPreview model = castlemist::test_world::skinned_cube();
+    auto shapes = std::make_shared<castlemist::extract::FileShapes>();
+    castlemist::extract::ShapeOffset up;
+    up.place[2] = 2;
+    shapes->shapes = {{7, "open", {{0, up}}}};
+    shapes->vertices = {1};
+    model.meshes[0].fileShapes = shapes;
     r::set_model(model);
     r::orbit(0.4f, 0.2f);
     r::zoom(1.5f);
@@ -74,6 +82,9 @@ CM_TEST(device_lost, the_model_is_there_again_as_it_was) {
     r::set_animation(0);
     r::set_anim_time(time);
     r::set_part_shown(0, false);
+    r::hold_shape("open", 0.5f);
+    r::set_ground_picture(1, {255, 255, 255, 255});
+    CHECK_EQ(r::shape_weight("open"), 0.5f);
     devices.remove_all();
     CHECK(r::recover_device(h.wnd, &model));
     const r::Camera after = r::camera();
@@ -81,7 +92,10 @@ CM_TEST(device_lost, the_model_is_there_again_as_it_was) {
     CHECK_EQ(r::current_animation(), 0);
     CHECK_NEAR(r::anim_time(), time, 1e-5);
     CHECK_FALSE(r::part_shown(0));
+    CHECK(r::has_ground_picture());
     r::render();
+    CHECK_EQ(r::shape_weight("open"), 0.5f);   // still held, and added once
+    CHECK_EQ(r::model_vertices()[1].pz, model.meshes[0].vertices[1].pz);
 
     // No device to be had: no crash, and it can be tried again.
     devices.remove_all();

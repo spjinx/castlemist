@@ -7,7 +7,10 @@
 // and their clip, GW2's crossfade times, transitions with their transition clips (starts, stops,
 // landings), the yaw a diagonal state turns its straight clip by, each clip's authored ground speed
 // in m/s, and the stance's draw / stow clips (src/ripper/animator.cpp,
-// docs/research/gw2-anim-blend-trees.md). The clips are Humanoid, so the controller this builds
+// docs/research/gw2-anim-blend-trees.md). Where a stance has no clip of its own, the plan already
+// names the one that plays: the game's own stand-in ("source": "game"), or, where the game plays
+// nothing, one Castlemist picked ("guess"). This builder plays what the plan names and picks no
+// stand-ins; a plan from before that ("source" not there) builds the same way. The clips are Humanoid, so the controller this builds
 // drives any humanoid avatar, not only the exported one.
 //
 // Layout of "<name> GW2 Locomotion.controller":
@@ -32,8 +35,7 @@
 //   Water Surface (Bool GW2Swim) and Water Under (Bool GW2Dive) at the top: GW2's surface
 //   breaststroke and underwater swim, directional trees again.
 // Every transition takes GW2's own time (the transition's blendIn, else the target state's).
-// Loop: off for clips GW2 flags 0x10 and for every transition clip -- inferred from which clips
-// carry the flag, not read from the client.
+// Loop: off for clips GW2 flags 0x10 (the client plays those once) and for every transition clip.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -114,7 +116,9 @@ namespace Castlemist.Avatar
         public static EmoteInfo[] Emotes(string assetPath) => Load(assetPath, out _, out _, out _)?.emotes ?? new EmoteInfo[0];
 
         public static bool Loops(EmoteInfo e) => !string.IsNullOrEmpty(e.loop);
-        [Serializable] class StancePlan { public string stance; public ClipInfo[] clips; public StateInfo[] states; public TransInfo[] transitions; public string[] missing; public Extras extras; }
+        [Serializable] class StancePlan { public string stance; public ClipInfo[] clips; public StateInfo[] states; public TransInfo[] transitions; public string[] missing; public Extras extras; public StandInInfo[] guesses; }
+        /// A clip Castlemist picked where GW2 plays none: the name asked for, the clip, and what plays it.
+        [Serializable] class StandInInfo { public string wanted; public string clip; public string[] states; public int transitions; }
         [Serializable] class ClipInfo { public string name; public float duration; public float moveSpeed; }
         [Serializable] class StateInfo { public string name; public string clip; public float blendIn; public long flags; public float yawDegrees; }
         [Serializable] class TransInfo { public string from; public string to; public string @event; public string clip; public float blendIn; public float blendOut; }
@@ -231,7 +235,20 @@ namespace Castlemist.Avatar
             AssetDatabase.SaveAssets();
             built = ac;
             return "gw2 locomotion: " + path + " -- stances " + string.Join("/", plan.stances.Select(s => StanceLabel(s.stance))) +
-                   ", " + b.turned + " turned clips" + (b.missing.Count > 0 ? ", missing clips: " + string.Join(", ", b.missing.Distinct()) : "");
+                   ", " + b.turned + " turned clips" + Guessed(plan, stem) + (b.missing.Count > 0 ? ", missing clips: " + string.Join(", ", b.missing.Distinct()) : "");
+        }
+
+        /// What the plan says about clips Castlemist picked itself; empty for none (or an older plan).
+        static string Guessed(Plan plan, string stem)
+        {
+            var parts = new List<string>();
+            foreach (StancePlan s in plan.stances)
+            {
+                int moves = (s.guesses ?? new StandInInfo[0]).Where(g => g.states != null).SelectMany(g => g.states).Distinct().Count();
+                if (moves > 0) parts.Add(StanceLabel(s.stance) + " " + moves);
+            }
+            return parts.Count == 0 ? "" : ", moves GW2 has no animation for that play a similar one: " + string.Join(", ", parts) +
+                                           " (listed under \"guesses\" in " + stem + ".animator.json)";
         }
 
         class Builder

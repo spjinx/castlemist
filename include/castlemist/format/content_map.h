@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,6 +34,7 @@ namespace castlemist::cmap {
 constexpr uint32_t CONTENT_TYPE_ITEM = 35;
 constexpr uint32_t CONTENT_TYPE_OUTFIT = 51;
 constexpr uint32_t CONTENT_TYPE_SKIN = 66;
+constexpr uint32_t CONTENT_TYPE_CREATURE = 67;     // an NPC, a pet, an enemy
 constexpr uint32_t CONTENT_TYPE_CONTAINER = 240;   // a container item's contents list
 constexpr uint32_t CONTENT_TYPE_MOUNT_SKIN = 302;  // dataId = /v2/mounts/skins id
 
@@ -113,12 +115,28 @@ struct SkinFacts {
     /// 0 sword, 1 hammer, 2 longbow, 3 short bow, 4 axe, 5 dagger, 6 greatsword, 7 mace,
     /// 8 pistol, 10 rifle, 11 scepter, 12 staff, 13 focus, 14 torch, 15 warhorn, 16 shield,
     /// 17 and 18 bundles, 19 spear, 20 harpoon gun, 21 trident; the rest are what only NPCs hold.
+    /// Back item: how it is worn; see kOnBodyBones.
     uint8_t part = kUnknown;
+    static constexpr uint8_t kOnBodyBones = 2;   ///< in a back item's `part`: it moves with the body's own bones, as a cape
     uint8_t weight = kUnknown;   ///< armor: 0 clothing, 1 light, 2 medium, 3 heavy
+    uint8_t place = 0;           ///< weapon: where it hangs when put away, by the client's number (extract/weapon_place.h);
+                                 ///< 0 = as its type. Eight skins of the live game name one.
     bool operator==(const SkinFacts&) const = default;
 };
 /// Every skin's, by skin id. Part of the disk cache.
 const std::unordered_map<uint32_t, SkinFacts>& skin_facts();
+
+/// The sound script (AMSP) a record names as its own, 0 = none: a skin's (what a weapon plays when it is drawn and
+/// put away), a creature's, a mount skin's. Part of the disk cache. docs/research/gw2-engine-character-effects.md.
+uint32_t own_sound(uint32_t content_type, uint32_t id);
+/// The script of the skins, creatures and mount skins that name @p file among their files. Where they differ:
+/// the one most of them name, then the lowest id.
+struct ModelSound {
+    uint32_t script = 0;         ///< 0: none names one
+    uint32_t content_type = 0;   ///< whose it is
+    bool operator==(const ModelSound&) const = default;
+};
+ModelSound sound_of_model(uint32_t file);
 
 /// What the dat says about one armor skin (cntc type 66 whose skin type at +128 is 0).
 /// Measured 2026-12-19 (docs/research/gw2-armor-skins-and-dyes.md): the appearance block the
@@ -223,6 +241,13 @@ uint32_t pick_back_model(const std::vector<BackModel>& models, std::string_view 
 /// pick_back_model() over back_models(skin_id).
 uint32_t back_model(uint32_t skin_id, std::string_view race_key);
 
+/// Whether the game puts a back item on the body's own bones (true) or hangs it from the back (false): what
+/// skin @p skin_id says, or, for 0, what the skins with model @p file say. Nothing when they do not say.
+std::optional<bool> back_on_body(uint32_t skin_id, uint32_t file);
+
+/// What a weapon's skin says of it, found the same way: its type (SkinFacts::part) and its place.
+std::optional<SkinFacts> weapon_facts(uint32_t skin_id, uint32_t file);
+
 /// The armor skins an outfit is made of, in record order: a coat (most cover the whole body)
 /// and a helm, or up to five pieces. Each has its own skin_token(), skin_facts() and
 /// outfit_dyes(). Empty when the outfit is unknown or names none. Part of the disk cache.
@@ -239,6 +264,62 @@ struct SkinDye {
 /// The own dyes of a skin that is part of an outfit, by channel. Empty for any other skin.
 /// Part of the disk cache.
 const std::vector<SkinDye>& outfit_dyes(uint32_t skin_id);
+
+/// One thing an armor skin hangs on whoever wears it, or does to its own piece: sparks at the wrists, wings in a
+/// fight (docs/research/gw2-engine-body-and-gear.md, section 5).
+struct ArmorEffect {
+    /// Bits of `when`; none = always.
+    static constexpr uint8_t kInCombat = 1, kOutOfCombat = 2, kOnce = 4;
+    uint8_t when = 0;
+    uint32_t file = 0;          ///< the model; 0: the piece's own glow changes to `glow` instead
+    uint64_t at = 0, clip = 0;  ///< token64: the body's bone it hangs on, and its clip
+    float scale = 1, speed = 1;
+    uint32_t glow = 0;          ///< without a model: ARGB
+    bool operator==(const ArmorEffect&) const = default;
+};
+/// What armor skin @p skin_id shows, in the skin's own order; empty for most. Its sounds are left out. Part of the
+/// disk cache.
+const std::vector<ArmorEffect>& armor_effects(uint32_t skin_id);
+/// The same by a skin's token, for a piece whose skin is not known: what every skin with that token shows. Empty
+/// when they differ.
+const std::vector<ArmorEffect>& armor_effects_of(uint64_t token);
+
+/// One model a character shows for another reason than its armor (docs/research/gw2-engine-character-effects.md, part 3).
+struct ShownEffect {
+    ArmorEffect shows;               ///< always with a file; `when` is a weapon's in combat or out of it
+    /// Bits of `races`, for the races of a player; all of them: 0x1f.
+    static constexpr uint8_t kAsura = 1, kCharr = 2, kHuman = 4, kNorn = 8, kSylvari = 16;
+    uint8_t races = 0x1f;
+    uint8_t sexes = 3;               ///< bits: 1 male, 2 female
+    bool off_hand = false;           ///< shown by the weapon in the off hand
+    bool stays = false;              ///< it does not go along with the character
+    bool fades = false;              ///< an emote's: at its end the model is taken away softly
+    uint32_t pause_ms = 0;           ///< not again before that
+    uint32_t length_ms = 0;          ///< 0: as long as its clip, or while its cause lasts (`shows.when` without kOnce)
+    std::array<float, 3> offset{};   ///< from its place, in the character's own directions
+    bool operator==(const ShownEffect&) const = default;
+};
+/// What a weapon skin shows around the character. Part of the disk cache.
+const std::vector<ShownEffect>& weapon_effects(uint32_t skin_id);
+/// What it leaves at every step, in place of dust and prints. Part of the disk cache.
+const std::vector<ShownEffect>& weapon_steps(uint32_t skin_id);
+/// What the clip of an emote shows, by the clip's name (token64). Many emotes can share a clip: what most of those say
+/// that show something, when they are half of them or more. Part of the disk cache.
+const std::vector<ShownEffect>& emote_effects(uint64_t clip);
+/// A sound the effects of an emote start.
+struct ShownSound {
+    ShownEffect by;                  ///< the effect; without a file it is only a sound
+    uint32_t script = 0;             ///< file id; 0: the script of the body
+    std::vector<std::pair<uint64_t, float>> cues;   ///< what it fires there, and after how many seconds; none: the whole script
+    uint32_t delay_ms = 0;           ///< the effect starts so long after the emote
+    bool operator==(const ShownSound&) const = default;
+};
+/// The sounds of the emote that emote_effects() shows for this clip; one that shows nothing may have some, too. Part of
+/// the disk cache.
+const std::vector<ShownSound>& emote_sounds(uint64_t clip);
+/// The effects the program itself names, by its own numbers.
+enum class FixedEffect : uint8_t { DustDirt = 1, DustMud = 4, DustSand = 5, DustSnow = 6, StepInWater = 7, StepWading = 10, HandSplash = 14 };
+const std::vector<ShownEffect>& fixed_effect(FixedEffect which);
 
 constexpr uint32_t CONTENT_TYPE_COLOR = 9;
 constexpr uint32_t CONTENT_TYPE_PALETTE = 147;

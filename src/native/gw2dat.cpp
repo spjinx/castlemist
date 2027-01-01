@@ -2,26 +2,54 @@
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <exception>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string_view>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 namespace {
+
+/// What load_dat_file() reads once for all.
+struct DatTables {
+    DatHeader dat_header{};
+    MftHeader mft_header{};
+    std::vector<MftData> mft_data_list;
+    std::vector<MftFileIdData> mft_file_id_data_list;
+    std::vector<MftBaseIdData> mft_base_id_data_list;
+};
+using Tables = std::shared_ptr<const DatTables>;
+
+/// The tables while they are read.
+struct DatReading : DatTables {
+    std::ifstream dat_file;
+    FileInfo file_info;
+};
 
 constexpr uint64_t kMftHeaderBytes = 24, kMftRowBytes = 24;   // as stored in the file
 
 // Bytes from `offset` to the end of the file; 0 when `offset` is past it.
-uint64_t bytes_after(const Gw2Dat& d, uint64_t offset) {
+uint64_t bytes_after(const DatReading& d, uint64_t offset) {
     return offset < d.file_info.file_size ? d.file_info.file_size - offset : 0;
 }
 
-[[noreturn]] void not_a_dat(const Gw2Dat& d) {
+[[noreturn]] void not_a_dat(const DatReading& d) {
     throw std::runtime_error("This is not a Guild Wars 2 data file (Gw2.dat): " + d.file_info.file_path);
 }
 
-[[noreturn]] void damaged_dat(const Gw2Dat& d, const char* what) {
+[[noreturn]] void damaged_dat(const DatReading& d, const char* what) {
     throw std::runtime_error(std::string("The data file is damaged or cut short (") + what + "): " + d.file_info.file_path);
 }
 
-void parse_dat_header(Gw2Dat& data_gw2) {
+void parse_dat_header(DatReading& data_gw2) {
     if (data_gw2.file_info.file_size < sizeof(DatHeader)) not_a_dat(data_gw2);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.version);
     read_from_file(data_gw2.dat_file, data_gw2.dat_header.identifier);
@@ -44,7 +72,7 @@ void parse_dat_header(Gw2Dat& data_gw2) {
     }
 }
 
-void parse_mft_header(Gw2Dat& data_gw2) {
+void parse_mft_header(DatReading& data_gw2) {
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.identifier);
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.unknown_field);
     read_from_file(data_gw2.dat_file, data_gw2.mft_header.mft_entry_size);
@@ -79,7 +107,7 @@ void read_block(std::ifstream& file, T* out, size_t count) {
         throw std::runtime_error("Failed to read binary data from file.");
 }
 
-void parse_mft_data(Gw2Dat& data_gw2) {
+void parse_mft_data(DatReading& data_gw2) {
     if (data_gw2.mft_header.mft_entry_size == 0) {
         throw std::runtime_error("MFT reports zero entries.");
     }
@@ -125,7 +153,7 @@ void parse_mft_data(Gw2Dat& data_gw2) {
     }
 }
 
-void parse_mft_file_id_data(Gw2Dat& data_gw2) {
+void parse_mft_file_id_data(DatReading& data_gw2) {
     if (MFT_ENTRY_INDEX_NUM >= data_gw2.mft_data_list.size()) {
         throw std::runtime_error("MFT_ENTRY_INDEX_NUM is out of bounds.");
     }
@@ -248,28 +276,193 @@ private:
     size_t pos_ = 0, have_ = 0;
 };
 
-} // namespace
+/// Which file, in which state.
+struct FileState {
+    uint64_t volume = 0, file = 0, size = 0, written = 0;
+    // The archive's header and the start of its file table: the game can hold the file open for
+    // hours, and Windows may date its writes only when it lets go.
+    std::array<char, sizeof(DatHeader) + kMftHeaderBytes + 4 * kMftRowBytes> head{};
 
-void load_dat_file(Gw2Dat& data_gw2, const std::string& file_path) {
-    data_gw2.dat_file.open(file_path, std::ios::binary | std::ios::ate);
-    if (!data_gw2.dat_file.is_open()) {
+    bool operator==(const FileState&) const = default;
+};
+
+/// Nothing when Windows cannot tell.
+std::optional<FileState> state_of(const std::string& path) {
+    const HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    const std::unique_ptr<void, decltype(&CloseHandle)> closes(h, &CloseHandle);
+    const auto read_at = [h](uint64_t offset, char* out, size_t n) {   // less than n at the end of the file
+        OVERLAPPED at{};
+        at.Offset = static_cast<DWORD>(offset);
+        at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD got = 0;
+        return ReadFile(h, out, static_cast<DWORD>(n), &got, &at) || GetLastError() == ERROR_HANDLE_EOF;
+    };
+    FileState s;
+    DatHeader header{};
+    if (!read_at(0, s.head.data(), sizeof header)) return std::nullopt;
+    std::memcpy(&header, s.head.data(), sizeof header);
+    BY_HANDLE_FILE_INFORMATION i;
+    if (!GetFileInformationByHandle(h, &i)) return std::nullopt;
+    const auto wide = [](DWORD high, DWORD low) { return uint64_t{high} << 32 | low; };
+    s.volume = i.dwVolumeSerialNumber;
+    s.file = wide(i.nFileIndexHigh, i.nFileIndexLow);
+    s.size = wide(i.nFileSizeHigh, i.nFileSizeLow);
+    s.written = wide(i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime);
+    if (header.mft_offset < s.size &&
+        !read_at(header.mft_offset, s.head.data() + sizeof header, s.head.size() - sizeof header))
+        return std::nullopt;
+    return s;
+}
+
+/// Written in the last two seconds: a second write could still carry the same time.
+bool just_written(const FileState& s) {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return s.written + 20'000'000 > (uint64_t{now.dwHighDateTime} << 32 | now.dwLowDateTime);
+}
+
+void read_tables(DatReading& r, const std::string& file_path) {
+    r.dat_file.open(file_path, std::ios::binary | std::ios::ate);
+    if (!r.dat_file.is_open()) {
         throw std::runtime_error("Failed to open file: " + file_path);
     }
 
-    data_gw2.file_info.file_path = file_path;
-    data_gw2.file_info.file_size = static_cast<uint64_t>(data_gw2.dat_file.tellg());
-    data_gw2.dat_file.seekg(0, std::ios::beg);
+    r.file_info.file_path = file_path;
+    r.file_info.file_size = static_cast<uint64_t>(r.dat_file.tellg());
+    r.dat_file.seekg(0, std::ios::beg);
 
-    parse_dat_header(data_gw2);
-    parse_mft_header(data_gw2);
-    parse_mft_data(data_gw2);
-    parse_mft_file_id_data(data_gw2);
+    parse_dat_header(r);
+    parse_mft_header(r);
+    parse_mft_data(r);
+    parse_mft_file_id_data(r);
+}
 
-    // Entry bytes are read on demand through their own independent handles
-    // (see read_entry_bytes) -- nothing needs this open past this point, and
-    // leaving a 40+ GB archive's handle open for the app's whole lifetime for
-    // no reason is just asking for trouble if it ever needs to be replaced.
-    data_gw2.dat_file.close();
+/// Puts @p t into @p dat. One owner for all three lists: they live and go together.
+void hand_out(Gw2Dat& dat, const Tables& t, FileInfo info) {
+    dat.file_info = std::move(info);
+    dat.dat_header = t->dat_header;
+    dat.mft_header = t->mft_header;
+    dat.mft_data_list = SharedList<MftData>({t, &t->mft_data_list});
+    dat.mft_file_id_data_list = SharedList<MftFileIdData>({t, &t->mft_file_id_data_list});
+    dat.mft_base_id_data_list = SharedList<MftBaseIdData>({t, &t->mft_base_id_data_list});
+}
+
+/// Reads the tables from the file into @p dat. After an error @p dat has what was read before
+/// it: some callers go on with that.
+Tables read_anew(Gw2Dat& dat, const std::string& file_path) {
+    for (int tries_left = 3;; --tries_left) {
+        const std::optional<FileState> before = state_of(file_path);
+        DatReading r;
+        std::exception_ptr failed;
+        try {
+            read_tables(r, file_path);
+        } catch (const std::exception&) {
+            failed = std::current_exception();
+        }
+        const std::optional<FileState> after = before ? state_of(file_path) : std::nullopt;
+        if (before != after) {
+            // Written to meanwhile: these can be half the old and half the new tables.
+            if (tries_left) {
+                Sleep(100);
+                continue;
+            }
+            // The game can write files for minutes; only new tables stand in the way.
+            if (!failed && !(after && after->head == before->head && after->file == before->file))
+                throw std::runtime_error("The data file is being changed right now. Try again when the update is done: " + file_path);
+        }
+        const Tables t = std::make_shared<const DatTables>(std::move(static_cast<DatTables&>(r)));
+        hand_out(dat, t, std::move(r.file_info));
+        if (failed) std::rethrow_exception(failed);
+        return t;
+    }
+}
+
+/// Tables somebody has, or reads right now.
+struct Opened {
+    FileState state;
+    std::weak_ptr<const DatTables> tables;
+    std::shared_future<Tables> reading;   // valid only until they are read: it would keep them
+};
+std::mutex g_opened_mutex;   // held for a look at the list, never while a file is read
+std::vector<Opened> g_opened;
+
+/// A place in the list while its tables are read; gone again when that fails.
+class Reader {
+public:
+    /// With g_opened_mutex held.
+    explicit Reader(const FileState& s) : state_(s) { g_opened.push_back({s, {}, promise_.get_future().share()}); }
+    ~Reader() {
+        if (!done_) finish(nullptr);
+        SetThreadPriority(GetCurrentThread(), priority_);
+    }
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+    /// @p t null: whoever waits looks at the file again.
+    void finish(const Tables& t) {
+        done_ = true;
+        {
+            const std::lock_guard lock(g_opened_mutex);
+            const auto it = std::find_if(g_opened.begin(), g_opened.end(),
+                                         [&](const Opened& o) { return o.reading.valid() && o.state == state_; });
+            if (t) it->tables = t, it->reading = {};
+            else g_opened.erase(it);
+        }
+        promise_.set_value(t);
+    }
+
+private:
+    FileState state_;
+    std::promise<Tables> promise_;
+    bool done_ = false;
+    // A quiet worker reads at the usual speed here: a window may be waiting for the same tables.
+    int priority_ = [] {
+        const int was = GetThreadPriority(GetCurrentThread());
+        if (was < THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        return was;
+    }();
+};
+
+} // namespace
+
+void load_dat_file_anew(Gw2Dat& data_gw2, const std::string& file_path) { read_anew(data_gw2, file_path); }
+
+size_t open_dat_tables() {
+    const std::lock_guard lock(g_opened_mutex);
+    return static_cast<size_t>(std::count_if(g_opened.begin(), g_opened.end(),
+                                             [](const Opened& o) { return o.reading.valid() || !o.tables.expired(); }));
+}
+
+void load_dat_file(Gw2Dat& data_gw2, const std::string& file_path) {
+    for (;;) {
+        const std::optional<FileState> state = state_of(file_path);
+        if (!state || just_written(*state)) {
+            read_anew(data_gw2, file_path);
+            return;
+        }
+        Tables tables;
+        std::shared_future<Tables> reading;
+        std::optional<Reader> reader;
+        {
+            const std::lock_guard lock(g_opened_mutex);
+            std::erase_if(g_opened, [](const Opened& o) { return !o.reading.valid() && o.tables.expired(); });
+            const auto it = std::find_if(g_opened.begin(), g_opened.end(), [&](const Opened& o) { return o.state == *state; });
+            if (it == g_opened.end()) reader.emplace(*state);
+            else if (it->reading.valid()) reading = it->reading;
+            else tables = it->tables.lock();
+        }
+        if (reader) {
+            tables = read_anew(data_gw2, file_path);
+            // Changed while it was read: these are for this caller alone.
+            reader->finish(state_of(file_path) == state ? tables : nullptr);
+            return;
+        }
+        if (reading.valid()) tables = reading.get();
+        if (!tables) continue;   // it failed for the other thread, or the last user just left
+        hand_out(data_gw2, tables, FileInfo{file_path, state->size});
+        return;
+    }
 }
 
 std::vector<uint8_t> read_entry_bytes(const std::string& file_path, const MftData& entry) {

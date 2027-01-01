@@ -24,8 +24,9 @@ public:
     MapPropsList(const MapPropsList&) = delete;
     MapPropsList& operator=(const MapPropsList&) = delete;
 
-    /// Connects the window's callbacks. @p hwnd gives the Slint window's own handle, or null.
-    void wire(std::function<HWND()> hwnd);
+    /// Connects the window's callbacks. @p hwnd gives the Slint window's own handle, or null. @p opening
+    /// is called before the list opens: the marker list has the same place.
+    void wire(std::function<HWND()> hwnd, std::function<void()> opening);
     bool is_open() const;
     /// Shows or hides the list. Hiding it takes the choice off.
     void show(bool on);
@@ -33,6 +34,8 @@ public:
     void tick();
     /// The hosted view is gone (or another map takes its place): forget the map.
     void forget();
+    /// The window went to a screen of another scale.
+    void rescaled();
 
     /// A click in the view on placement @p prop. False: not ours (the list is closed).
     bool picked(uint32_t prop);

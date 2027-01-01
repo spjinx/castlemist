@@ -5,6 +5,7 @@
 
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/world/dat_read.h"
+#include "castlemist/world/decal_mesh.h"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,24 @@ const std::array<float, 4>* constant(const MapDecal& d, const std::string& name)
     return nullptr;
 }
 
+/// The game hands the motion to the material, which moves only the pictures its vertex shader has a TexTransform for.
+DecalMotion motion_of(const MapDecal& d, const RecipeSampler& colour, const RecipeSampler* mask) {
+    DecalMotion m;
+    if (!(d.flags & kDecalMoves)) return m;
+    float sum = d.animRotation;
+    for (int k = 0; k < 2; ++k) sum += d.animTranslation[k] + d.animScaleRangeX[k] + d.animScaleRangeY[k] + d.animScaleSpeed[k];
+    if (!std::isfinite(sum)) return m;
+    m.colour = !colour.uvTransforms.empty();
+    m.mask = mask && !mask->uvTransforms.empty();
+    if (!m.any()) return m;
+    std::copy_n(d.animTranslation, 2, m.slide);
+    std::copy_n(d.animScaleRangeX, 2, m.sizeU);
+    std::copy_n(d.animScaleRangeY, 2, m.sizeV);
+    std::copy_n(d.animScaleSpeed, 2, m.sizeSpeed);
+    m.turn = d.animRotation;
+    return m;
+}
+
 DecalLook no(std::string why) {
     DecalLook l;
     l.why = std::move(why);
@@ -48,6 +67,21 @@ DecalLook no(std::string why) {
 }
 
 } // namespace
+
+void DecalMotion::at(double seconds, float m[6]) const {
+    const auto size = [seconds](const float range[2], float speed) {
+        const double far = std::fabs(static_cast<double>(range[1]) - range[0]);
+        return far > 0 ? std::sin(speed / far * seconds) * far + range[1] : 1.0;
+    };
+    const double su = size(sizeU, sizeSpeed[0]), sv = size(sizeV, sizeSpeed[1]), c = std::cos(turn * seconds), s = std::sin(turn * seconds);
+    const double to[2] = {std::fmod(slide[0] * seconds, 1.0), std::fmod(slide[1] * seconds, 1.0)};
+    m[0] = static_cast<float>(su * c);
+    m[1] = static_cast<float>(-sv * s);
+    m[2] = static_cast<float>(to[0] + 0.5 - (su * c - sv * s) * 0.5);
+    m[3] = static_cast<float>(su * s);
+    m[4] = static_cast<float>(sv * c);
+    m[5] = static_cast<float>(to[1] + 0.5 - (su * s + sv * c) * 0.5);
+}
 
 DecalLook decal_look(const MapDecal& d, const ShaderRecipe& r, uint64_t renderState, uint8_t sortOrder) {
     if (!r.decoded) return no("the shader could not be read");
@@ -91,6 +125,7 @@ DecalLook decal_look(const MapDecal& d, const ShaderRecipe& r, uint64_t renderSt
         if (l.maskUv > 2) return no("its mask's UV set is not known");
     }
     l.lit = is_lit(*colour);
+    l.motion = motion_of(d, *colour, mask);
     const RecipeChannelUse& a = colour->channels[3];
     if (l.blend != DecalBlend::Relief && (has(a.uses, "opacity") || (l.blend == DecalBlend::Cut && has(a.uses, "discard"))))
         l.alpha = has(a.curves, "sat(2a)") ? DecalAlpha::Twice : DecalAlpha::Raw;

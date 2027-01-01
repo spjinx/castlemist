@@ -9,13 +9,13 @@
 /// Pure name logic, no bgfx and no archive: the Game 1:1 surface
 /// (gw2bgfx_view.h) and the editor's controller both use it, and the tests
 /// check it data-free. The pairs are the Character Ripper's
-/// (ripper/assemble.cpp kRightHand / kLeftHand / kStow / kBackStow), so the
-/// editor holds a weapon where the export puts it. The slot list and the
+/// (extract/weapon_place.h), so the editor holds a weapon where the export puts it. The slot list and the
 /// "equip a slot with a model, socket and grip" shape follow upstream
 /// castlemist 2d56a6f (Ridwan Hidayatullah, MIT); see
 /// docs/research/character-editor.md.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,8 +43,8 @@ Slot slot_for_composite_type(unsigned type);
 
 /// How an item in a socket slot is worn.
 enum class Wield : int {
-    Held,    ///< in the hand (main hand right, off hand and shield left)
-    Stowed,  ///< on its holster: the back, as the export places a kit's spare weapons
+    Held,    ///< in the hand, a shield on the arm
+    Stowed,  ///< put away: on the hip or the back
 };
 
 /// One candidate pairing: the item's bone and the character's bone.
@@ -53,13 +53,10 @@ struct BonePair {
     std::string_view socket;  ///< on the character's rig, e.g. "actionpoint:RightHand"
 };
 
-/// The pairs to try for @p slot worn @p wield, best first. Empty for a
-/// non-socket slot. Held main hand: RGripHand -> RightHand, then LGripHand.
-/// Held off hand: LGripHand -> LeftHand, then RGripHand -> LeftHand (off-hands
-/// often carry only RGripHand). A shield: ShieldGrip / LGripHand -> LeftHand.
-/// Stowed: RStowBack -> RHolsterBack, LStowBack -> LHolsterBack, CStowBack ->
-/// CHolsterBack. Back items always stow on CHolsterBack.
-std::vector<BonePair> bone_pairs(Slot slot, Wield wield);
+/// The pairs to try for @p slot worn @p wield, best first, by the client's rule for the kind of weapon
+/// (extract/weapon_place.h): @p weapon is its type (cmap::SkinFacts::part), empty when it is not known, @p own_place SkinFacts::place. Empty for a
+/// non-socket slot. Back items always stow on CHolsterBack.
+std::vector<BonePair> bone_pairs(Slot slot, Wield wield, std::optional<uint8_t> weapon = {}, uint8_t own_place = 0);
 
 /// Index of the bone named exactly @p name in @p bones, -1 if none (or an
 /// empty name).
@@ -83,7 +80,7 @@ struct Pairing {
 /// when the item has it; the item's origin otherwise.
 Pairing pair_bones(Slot slot, Wield wield, const std::vector<std::string>& character_bones,
                    const std::vector<std::string>& item_bones, std::string_view socket_override = {},
-                   std::string_view grip_override = {});
+                   std::string_view grip_override = {}, std::optional<uint8_t> weapon = {}, uint8_t own_place = 0);
 
 /// Row-vector 4x4 (bx convention: v * M): the item's model space carried onto
 /// the animated socket. @p inverse_grip is the grip bone's inverse bind (item

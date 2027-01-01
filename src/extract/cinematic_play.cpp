@@ -11,6 +11,7 @@
 namespace castlemist::extract {
 namespace {
 
+constexpr uint8_t kFilterMix = 7;   // the property of a colour filter that says how it mixes; 0: laid over
 constexpr double kRad = 3.14159265358979323846 / 180.0;
 
 template <class Key>
@@ -93,6 +94,13 @@ int cinematic_file_property(int version) {
     if (version == 25) return 32;
     if (version >= 15 && version <= 18) return 29;
     return version == 9 ? 27 : -1;
+}
+
+int cinematic_animation_property(int version) {
+    // Always the one before the model file: a file of clips without a mesh in 196 of the 200 actors of v33 to
+    // v36 that name one, and in the one of v17.
+    const int model = cinematic_file_property(version);
+    return model < 0 ? -1 : model - 1;
 }
 
 int cinematic_space_property(int version) {
@@ -216,6 +224,34 @@ std::array<float, 3> CinePlayLight::at(double time) const {
     return out;
 }
 
+std::array<float, 4> CinePlayFilter::at(double time) const {
+    std::array<float, 4> out{};
+    for (size_t k = 0; k < 3; ++k) out[k] = static_cast<float>(std::clamp(rgb[k].at(time), 0.0, 255.0) / 255.0);
+    if (shown.empty() || cinematic_flag_at(shown, time) != 0.0f) out[3] = static_cast<float>(std::clamp(amount.at(time) / 100.0, 0.0, 1.0));
+    return out;
+}
+
+std::array<float, 4> CinematicPlay::filter_at(double time) const {
+    std::array<float, 4> all{};
+    for (const CinePlayFilter& f : filters) {
+        if (f.special) continue;
+        const std::array<float, 4> c = f.at(time);
+        const float a = c[3] + all[3] * (1 - c[3]);   // laid over what the ones before made
+        if (!(a > 0)) continue;
+        for (size_t k = 0; k < 3; ++k) all[k] = (c[k] * c[3] + all[k] * all[3] * (1 - c[3])) / a;
+        all[3] = a;
+    }
+    return all;
+}
+
+std::array<float, 4> CinematicPlay::fade_at(double time) const { return covered ? std::array<float, 4>{} : filter_at(time); }
+
+bool CinematicPlay::adjusts_light(double time) const {
+    return std::none_of(effects.begin(), effects.end(), [&](const CinePlayScreenEffect& e) {
+        return (e.shown.empty() || cinematic_flag_at(e.shown, time) != 0.0f) && cinematic_flag_at(e.adjusts, time) == 0.0f;
+    });
+}
+
 int CinematicPlay::camera_at(double time) const {
     if (cameras.empty()) return -1;
     if (cuts.empty()) return 0;  // one camera; where a scene has more and no cut list, its first
@@ -246,7 +282,8 @@ CinematicPlay make_cinematic_play(const CinematicView& view, int sequence) {
     out.map = s.map;
     out.environmentMap = s.environmentMap;
     double last = std::isfinite(s.length) ? std::max(0.0f, s.length) : 0.0;
-    const int fileProp = cinematic_file_property(view.version), spaceProp = cinematic_space_property(view.version),
+    const int fileProp = cinematic_file_property(view.version), animProp = cinematic_animation_property(view.version),
+              spaceProp = cinematic_space_property(view.version),
               playerProp = cinematic_player_property(view.version);
     std::map<uint64_t, int> cameraOf;
     std::vector<std::pair<double, uint64_t>> cuts;
@@ -281,6 +318,7 @@ CinematicPlay make_cinematic_play(const CinematicView& view, int sequence) {
             uint64_t who = 0;
             for (const CinematicProperty& p : g.prop) {
                 if (p.type == fileProp && p.fileId) a.fileId = p.fileId;
+                if (p.type == animProp && p.fileId) a.animFileId = p.fileId;
                 if (p.type == playerProp) who = p.value;
                 if (p.type == spaceProp) a.screen = p.value == 1;
             }
@@ -311,6 +349,33 @@ CinematicPlay make_cinematic_play(const CinematicView& view, int sequence) {
             out.lights.push_back(std::move(l));
             break;
         }
+        case CinematicGroupKind::ColourFilter: {
+            CinePlayFilter f;
+            f.group = static_cast<int>(gi);
+            for (const CinematicProperty& p : g.prop) f.special = f.special || (p.type == kFilterMix && p.value != 0);
+            f.rgb = three(t, 9, 8, 7);
+            f.amount = curve_of(t, 22);
+            if (const auto k = t.find(0); k != t.end()) {
+                f.shown = k->second->flagKey;
+                std::erase_if(f.shown, [](const CinematicFlagKey& x) { return !std::isfinite(x.value); });
+                sort_keys(f.shown);
+            }
+            out.filters.push_back(std::move(f));
+            break;
+        }
+        case CinematicGroupKind::ScreenEffect: {
+            CinePlayScreenEffect e;
+            e.group = static_cast<int>(gi);
+            for (const auto& [type, keys] : {std::pair{0, &e.shown}, {58, &e.adjusts}}) {
+                const auto k = t.find(type);
+                if (k == t.end()) continue;
+                *keys = k->second->flagKey;
+                std::erase_if(*keys, [](const CinematicFlagKey& x) { return !std::isfinite(x.value); });
+                sort_keys(*keys);
+            }
+            out.effects.push_back(std::move(e));
+            break;
+        }
         case CinematicGroupKind::Image: ++out.images; break;
         case CinematicGroupKind::Video: ++out.videos; break;
         default: break;
@@ -336,8 +401,23 @@ CinematicPlay make_cinematic_play(const CinematicView& view, int sequence) {
         out.why = "This scene has no length.";
         return out;
     }
+    constexpr int kSteps = 200;
+    int all = 0;
+    for (int i = 0; i <= kSteps && !out.filters.empty(); ++i) all += out.filter_at(out.length * i / kSteps)[3] > 0.95f;
+    out.covered = all * 2 > kSteps;
     out.ok = true;
     return out;
+}
+
+int cinematic_camera_sequence(const CinematicView& view) {
+    const auto has = [&](int i) {
+        const auto& g = view.sequence[static_cast<size_t>(i)].trackGroup;
+        return std::any_of(g.begin(), g.end(), [](const CinematicGroupView& x) { return x.kind == CinematicGroupKind::Camera; });
+    };
+    if (view.startIndex >= 0 && static_cast<size_t>(view.startIndex) < view.sequence.size() && has(view.startIndex)) return view.startIndex;
+    for (size_t i = 0; i < view.sequence.size(); ++i)
+        if (has(static_cast<int>(i))) return static_cast<int>(i);
+    return -1;
 }
 
 std::string cinematic_map_codename(const std::wstring& path) {

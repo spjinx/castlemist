@@ -130,6 +130,49 @@ CM_TEST(shader_dye, set_writes_game_constants_and_bakes_full_mode) {
     CHECK_EQ(m.materials[0].diffuseTex, 0);
 }
 
+// Where the mask's channels overlap, the shader's form shows: one dye after the other (channels 3 and 4 dye what 1 and 2
+// made), or all four averaged. The order of the uniforms says which.
+CM_TEST(shader_dye, overlapping_channels_mix_as_the_shader_does) {
+    ModelPreview raw = springer_like();
+    raw.textures[1].rgba = {255, 0, 255, 0, 128, 128, 0, 0};
+    const ColorMatrix a = red_dye(), b = dye_matrix(DyeShift{-20, 1.0f, 200, 1.3f, 0.9f});
+    const ShaderUniforms u = shader_dye_uniforms({a, a, b, b});
+    const auto dyed = [&](const ModelPreview& from) {
+        ModelPreview m = from;
+        set_shader_dyes(m, from, u);
+        return m.textures[static_cast<size_t>(m.materials[0].diffuseTex)].rgba;
+    };
+    const std::array<uint8_t, 3> base = {200, 100, 50};
+    const auto both = apply_dye(b, apply_dye(a, base)), one = apply_dye(a, base);
+    const std::vector<uint8_t> after = dyed(raw);
+    for (size_t i = 0; i < 3; ++i) CHECK(std::abs(int(after[i]) - int(both[i])) <= 2);
+
+    for (GameShaderUniform& un : raw.gameMaterials[0].psUniforms)
+        for (int ch = 0; ch < 4; ++ch)
+            for (int row = 0; row < 3; ++row)
+                if (un.name == kDyeUniforms[ch][row]) un.byteOff = 144 + 16 * (row * 4 + ch);
+    const std::vector<uint8_t> mean = dyed(raw);
+    // The shader averages before anything is cut to 0..255.
+    const auto s1 = shade(dye_shader_rows(a), base), s2 = shade(dye_shader_rows(b), base);
+    for (size_t i = 0; i < 3; ++i) CHECK_NEAR(float(mean[i]), std::clamp((s1[i] + s2[i]) / 2, 0.0f, 255.0f), 1.0f);
+    // Half of each of two equal dyes: the whole dye averaged, three quarters of it one after the other.
+    for (size_t i = 0; i < 3; ++i) CHECK(std::abs(int(mean[4 + i]) - int(one[i])) <= 2);
+    for (size_t i = 0; i < 3; ++i) CHECK(std::abs(int(after[4 + i]) - (int(base[i]) + 3 * int(one[i])) / 4) <= 2);
+}
+
+// The client hands its matrix over column by column. That is the rows of the matrix read from the other end: it turns
+// colours about the grey axis, and both ways of turning it round reverse the turn.
+CM_TEST(shader_dye, the_rows_are_the_ones_the_client_sets) {
+    for (const DyeShift& s : {DyeShift{10, 1.2f, 30, 0.8f, 1.1f}, {-20, 1.0f, 200, 1.3f, 0.9f}, {0, 0.7f, 317, 0.2f, 1.6f}}) {
+        const ColorMatrix m = dye_matrix(s);
+        const DyeRows r = dye_shader_rows(m);
+        for (size_t row = 0; row < 3; ++row) {
+            for (size_t k = 0; k < 3; ++k) CHECK_NEAR(r[row][k], float(m[k][row]), 1e-5f);
+            CHECK_NEAR(r[row][3], float(m[0][3] / 255), 1e-5f);
+        }
+    }
+}
+
 // A back item's manifest dyes: into the diffuse, marked so nothing dyes it twice, and no longer shared as the file's
 // texture (the glTF writer shares images by fileId).
 CM_TEST(shader_dye, manifest_dyes_are_baked_once_and_marked) {

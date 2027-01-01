@@ -19,6 +19,7 @@
 
 #include "detail/app_state.h"
 #include "detail/asset_age_view.h"
+#include "detail/map_notes_job.h"
 #include "detail/posted_result.h"
 
 #include "castlemist/db/asset_age.h"
@@ -203,6 +204,8 @@ void launch(const std::wstring& index_path, const std::string& expected_revision
                         age::run_asset_age_job(std::filesystem::path(index_path),
                                                static_cast<int64_t>(std::time(nullptr)), expected_revision,
                                                &job->cancel));
+                    if (result->ages && !job->cancel.load())
+                        result->maps = maps_to_write_down(std::filesystem::path(index_path), expected_revision);
                 }
             } catch (...) {
                 // Only an allocation can throw here; report nothing rather than crash.
@@ -295,6 +298,8 @@ void handle_result(std::unique_ptr<AssetAgesResult> result) {
     update_controls();
     if (g_app->hwnd_status_label) SetWindowTextW(g_app->hwnd_status_label, status.c_str());
     refresh_entry_info();
+    write_maps_down(std::filesystem::path(result->index_path), std::move(result->maps), g_app->data_gw2.file_info.file_path, castlemist::db::status().revision,
+                    g_revisions.empty() ? static_cast<int64_t>(std::time(nullptr)) : g_revisions.back().observed_at_utc, tell_whats_new);
 }
 
 age::AgeLookup lookup() {
@@ -312,6 +317,7 @@ void start_asset_ages(const std::wstring& index_path) {
     if (!g_app || g_stopped) return;
     ++g_generation;  // a job still running for an earlier index is now stale
     cancel_job();
+    stop_map_notes();
     drop_ages();
     g_state = AgeState::Building;
     g_unavailable.clear();
@@ -326,6 +332,7 @@ void start_asset_ages(const std::wstring& index_path) {
 void reset_asset_ages(const wchar_t* why_unavailable, bool refilter_now) {
     ++g_generation;
     cancel_job();
+    stop_map_notes();
     g_pending = false;
     drop_ages();
     if (why_unavailable == nullptr) {
@@ -349,6 +356,15 @@ void on_asset_ages_done(WPARAM serial, LPARAM lparam) {
     g_job.reset();
     if (g_app && g_app->hwnd_main) KillTimer(g_app->hwnd_main, kWatchdogTimer);
     handle_result(std::move(result));
+}
+
+bool while_index_stays(const std::atomic<bool>& stop, const std::function<void()>& read) {
+    if (!g_gate.enter_reader(stop)) return false;
+    struct Leave {
+        ~Leave() { g_gate.leave_reader(); }
+    } leave;
+    read();
+    return true;
 }
 
 void hold_asset_ages_for_publish() {
@@ -376,6 +392,7 @@ void stop_asset_ages() {
     g_pending = false;
     ++g_generation;
     cancel_job();
+    stop_map_notes();
     if (g_app && g_app->hwnd_main) KillTimer(g_app->hwnd_main, kWatchdogTimer);
     if (g_worker.joinable() && g_job) {
         // Cancelled, it stops after its current step. Wait briefly so a quick one is joined
@@ -400,6 +417,7 @@ void finish_asset_ages_on_shutdown() {
     cancel_job();
     if (g_worker.joinable()) g_worker.join();
     g_job.reset();
+    finish_map_notes();
 }
 
 bool age_filter_active() { return current_filter().active(); }

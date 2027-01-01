@@ -7,6 +7,7 @@
 #include "image_view.h"
 #include "shell_app.h"
 #include "shell_pane_viewers.h"
+#include "shown_text.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_tools.h"
@@ -32,7 +33,7 @@ const float kSizes[] = {14, 20, 28, 40, 64};
 const char kSample[] = "The quick brown fox jumps over the lazy dog 0123456789";
 const char kBitmapSample[] = "The quick brown fox\njumps over the lazy dog\n0123456789";
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
 slint::Image image_of(const cm::ImagePixels& p) {

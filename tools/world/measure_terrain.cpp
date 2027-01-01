@@ -136,9 +136,7 @@ int main(int argc, char** argv) {
         }
         Grid g{(int)t.dimX / seg, (int)t.dimY / seg, seg, seg + 3, {t.rect[0], t.rect[1], t.rect[2], t.rect[3]},
                &t.heights};
-        double t3dChunks = std::sqrt((double)t.dimX * (g.cX * g.cY) / t.dimY);
-        std::cout << "  chunks " << g.cX << " x " << g.cY << " (T3D sqrt rule " << t3dChunks << ")  stored " << g.S
-                  << "\n";
+        std::cout << "  chunks " << g.cX << " x " << g.cY << "  stored " << g.S << "\n";
         for (int k = 0; k < 3; ++k) {
             size_t eq = 0, n = 0;
             double mx = 0;
@@ -192,7 +190,7 @@ int main(int argc, char** argv) {
             std::cout << "  control: column-major chunk order x-neigh equal " << eq << "/" << n << "\n";
         }
         const Hyp hyps[] = {
-            {"T3D: inner ring, chunks+rows north-first", 1, true, true, false},
+            {"inner ring, chunks+rows north-first", 1, true, true, false},
             {"offset 0 (castlemist old), north-first", 0, true, true, false},
             {"offset 2, north-first", 2, true, true, false},
             {"south-first (chunks+rows), inner", 1, false, false, false},

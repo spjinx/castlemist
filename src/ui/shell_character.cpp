@@ -8,13 +8,12 @@
 /// T09b-F04). Results come back through the tool's ToolWorker, which drops them
 /// when the tool is gone, so nothing here is posted as a pointer.
 
-#include "castlemist/ui/export_jobs.h"
+#include "castlemist/ui/char_closet.h"
 #include "castlemist/ui/shell_character.h"
 
 #include "detail/app_state.h"
 #include "detail/character_state.h"
 #include "detail/tool_worker.h"
-#include "detail/unity_export.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +21,6 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <set>
 #include <tuple>
@@ -30,7 +28,7 @@
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
-#include "castlemist/character/manifest_json.h"
+#include "castlemist/extract/worn_live.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/face_morphs.h"
@@ -38,9 +36,10 @@
 #include "castlemist/ripper/look.h"
 #include "castlemist/ripper/piece_export.h"
 #include "castlemist/ripper/thumbnail.h"
-#include "castlemist/ripper/vrchat.h"
+#include "castlemist/ui/model_sounds.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_tools.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -266,6 +265,9 @@ KeysTool::~KeysTool() {
     impl_->store.clear();   // wiped; reloaded from the file when the window opens again
 }
 
+bool KeysTool::ask_guild_emblem() { return castlemist::ui::ask_guild_emblem(); }
+void KeysTool::set_ask_guild_emblem(bool on) { castlemist::ui::set_ask_guild_emblem(on); }
+
 std::vector<std::string> KeysTool::names() const {
     std::vector<std::string> out;
     for (const ch::ApiKey& k : impl_->store.list()) out.push_back(k.name);
@@ -408,6 +410,9 @@ void KeysTool::set_field_text(const std::wstring& text) {
 // ====================================================================== ripper ==
 
 struct RipperTool::Impl {
+    SoundGear sound_gear;          // and its weapons' own sounds
+    SoundWearer sound_who;         // follow_sounds(): who the picture number sound_picture shows
+    unsigned sound_picture = 0;
     ch::KeyStore keys;
     RipperState st;                // names / shown character / their key
     unsigned request = 0;          // newest request id; stale results are dropped
@@ -415,8 +420,30 @@ struct RipperTool::Impl {
     // completion carries only the request id, so a result still queued when the tool closes
     // holds no key.
     PendingKey pending_key;
-    std::map<std::string, std::vector<rp::ImageRgba>> thumbs;   // by thumbnail key
-    unsigned thumbs_request = 0;
+    // The look pictures of one tab, by looks_key(). A job off the UI thread fills them in.
+    struct Looks {
+        int tab = 0;
+        std::vector<rp::ImageRgba> pictures;
+        bool done = false;
+        bool quiet = false;                        // the status line does not speak of them
+        std::shared_ptr<std::atomic<bool>> stop;   // its job's
+    };
+    std::map<std::string, Looks> looks;
+    // The pictures in view: the first one and how many, for the job of the moment.
+    std::shared_ptr<std::atomic<uint64_t>> in_view = std::make_shared<std::atomic<uint64_t>>(0);
+    void drop_looks(const std::function<bool(const std::string& key, const Looks&)>& which) {
+        for (auto it = looks.begin(); it != looks.end();) {
+            if (!which(it->first, it->second)) {
+                ++it;
+                continue;
+            }
+            *it->second.stop = true;
+            it = looks.erase(it);
+        }
+    }
+    void drop_looks() {
+        drop_looks([](const std::string&, const Looks&) { return true; });
+    }
     unsigned preview_gen = 0;
     // Keeps the character's models and textures: a change reads only what is new.
     std::shared_ptr<rp::CharacterComposer> composer = std::make_shared<rp::CharacterComposer>();
@@ -430,6 +457,7 @@ struct RipperTool::Impl {
     rp::AssemblyReport report;     // `model`'s; fill_parts reads it
     bool report_weapons = true;    // composed with weapons
     std::vector<std::string> taken_off;   // pieces the View page took off for `model`: the file has them
+    std::map<std::string, std::vector<std::string>> piece_hides;   // by slot, as last seen on: the bare parts the piece hides
     std::string model_of;          // the character `model` shows: its next composition keeps the view
     std::vector<std::string> no_names;
     ToolWorker worker;             // last: its results use everything above
@@ -437,10 +465,29 @@ struct RipperTool::Impl {
 
 RipperTool::RipperTool(HWND top) : impl_(std::make_unique<Impl>()) {
     if (top) surface_ = ModelSurface::create(top);
+    if (surface_) surface_->set_character_view(view_);
     dress_ = std::make_unique<DressTool>(DressTool::Host{make_http, [this] { return impl_->st.current_key; }});
     dress_->on_look = [this] {
         emit(View);
         request_preview(true);
+    };
+    CharacterExporter::Host files;
+    files.nobody = [this] { return impl_->st.current ? std::string() : std::string("Fetch a character first."); };
+    files.not_yet = [this] { return busy_ ? std::string("Wait for the work in progress to finish.") : dress_->blocker(); };
+    files.manifest = [this] { return dressed_manifest(); };
+    files.look = [this] { return body_options(); };
+    files.say = [this](const std::string& text) { set_status(text); };
+    files.busy_changed = [this] { emit(Status); };
+    exporter_ = std::make_unique<CharacterExporter>(std::move(files));
+    // Open model is about the worn pieces: what the look or its outfit put on is not theirs.
+    exporter_->on_pieces = [this](const ch::CharacterManifest& manifest, const rp::CharacterExportReport& report) {
+        RipperState& st = impl_->st;
+        st.exported_mesh.clear();
+        if (!st.current) return;
+        for (const auto& [slot, pr] : report.pieces)
+            for (const ch::ManifestPiece& p : st.current->manifest.pieces)
+                for (const ch::ManifestPiece& q : manifest.pieces)
+                    if (p.slot == slot && q.slot == slot && q.skin_id == p.skin_id) st.exported_mesh.emplace_back(slot, pr.ok ? pr.mesh : 0);
     };
     impl_->worker.on_timer = [this](UINT_PTR id) {
         if (id == kPreviewTimer) load_preview();
@@ -449,9 +496,25 @@ RipperTool::RipperTool(HWND top) : impl_(std::make_unique<Impl>()) {
         set_status("Content map built.");
         if (impl_->st.current) fetch_character(impl_->st.current->manifest.tab_id);
     };
+    impl_->worker.on_archive = [this](bool another) { archive_changed(another); };
+}
+
+// The character and what was changed on it stay: they are numbers. The models and the pictures are the
+// open archive's.
+void RipperTool::archive_changed(bool another) {
+    Impl& im = *impl_;
+    if (another) {
+        im.composer = std::make_shared<rp::CharacterComposer>();   // it keeps files by their path
+        im.drop_looks();
+        shown_looks_.clear();
+    }
+    if (!im.st.current) return;
+    request_preview(true);
+    if (another && look_tab_ != kFaceDetailsTab) start_thumbs(/*quiet=*/true);
 }
 
 RipperTool::~RipperTool() {
+    impl_->drop_looks();
     // T09b-F04: no key outlives the tool; both are reloaded when it opens again.
     impl_->pending_key.clear();
     ch::secure_wipe(impl_->st.current_key);
@@ -531,7 +594,7 @@ void RipperTool::select_key(int row) {
 
 void RipperTool::fetch_characters() {
     Impl& im = *impl_;
-    if (busy_) return;
+    if (busy()) return;
     if (key_ < 0 || static_cast<size_t>(key_) >= im.keys.list().size())
         return set_status("Pick an API key first (Manage keys... to add one).");
     std::string key = im.keys.list()[static_cast<size_t>(key_)].key;
@@ -575,7 +638,7 @@ void RipperTool::fetch_characters() {
 }
 
 void RipperTool::select_character(int row) {
-    if (busy_ || row < 0 || static_cast<size_t>(row) >= impl_->st.names.size()) return;
+    if (busy() || row < 0 || static_cast<size_t>(row) >= impl_->st.names.size()) return;
     character_ = row;
     emit(Characters);
     fetch_character(std::nullopt);
@@ -583,7 +646,7 @@ void RipperTool::select_character(int row) {
 
 void RipperTool::select_tab(int row) {
     Impl& im = *impl_;
-    if (busy_ || !im.st.current || row < 0 || static_cast<size_t>(row) >= im.st.current->tabs.size()) return;
+    if (busy() || !im.st.current || row < 0 || static_cast<size_t>(row) >= im.st.current->tabs.size()) return;
     fetch_character(im.st.current->tabs[static_cast<size_t>(row)].tab);
 }
 
@@ -609,7 +672,7 @@ void RipperTool::fetch_character(std::optional<int> tab) {
             ch::CmapAssetLookup cmap_assets;
             NoMapLookup no_map;
             const ch::AssetLookup& assets = had_map ? static_cast<const ch::AssetLookup&>(cmap_assets) : no_map;
-            result = ch::fetch_character(api, name, tab, assets);
+            result = ch::fetch_character(api, name, tab, assets, KeysTool::ask_guild_emblem());
             rp::show_worn_infusion(result->manifest, result->infusions, dat);
         } catch (const std::exception& e) {
             error = e.what();
@@ -649,12 +712,10 @@ void RipperTool::show_character(ch::FetchResult result) {
 void RipperTool::fetched() {
     Impl& im = *impl_;
     fill_rows();
-    im.thumbs.clear();
-    ++im.thumbs_request;
-    shown_key_thumbs_.clear();
-    pending_key_thumbs_.clear();
+    im.drop_looks();
+    shown_looks_.clear();
     palette_target_ = -1;
-    physique_count_ = 0;
+    body_types_.clear();
     im.slider_reach.clear();   // the last character's
     im.face_rig.reset();
     dress_->set_character(im.st.current ? &im.st.current->manifest : nullptr);
@@ -669,10 +730,9 @@ void RipperTool::fetched() {
         if (have_dat()) {
             im.worker.run([this, req = im.request, manifest = m, dat = g_app->data_gw2.file_info.file_path]() -> ToolWorker::Done {
                 std::string err;
-                const int n = rp::physique_count(manifest, dat, &err);
-                return [this, req, n] {
+                return [this, req, types = rp::body_types(manifest, dat, &err)] {
                     if (req != impl_->request) return;
-                    physique_count_ = n;
+                    body_types_ = types;
                     emit(Look);
                 };
             });
@@ -730,190 +790,44 @@ void RipperTool::open_model() {
     navigate_to_file_id(mesh);
 }
 
-std::string RipperTool::export_blocker() const {
-    if (!impl_->st.current) return "Fetch a character first.";
-    if (!have_dat()) return "Open Gw2.dat first (File > Open) - the models and textures come from it.";
-    if (busy_) return "Wait for the work in progress to finish.";
-    if (const std::string why = dress_->blocker(); !why.empty()) return why;
-    return {};
-}
-
-std::wstring RipperTool::file_name() const {
-    return impl_->st.current ? file_safe_name(utf8_to_wide(impl_->st.current->manifest.name)) : std::wstring();
-}
-
-void RipperTool::save_manifest(const std::wstring& path) {
-    if (!impl_->st.current) return set_status("Fetch a character first.");
-    if (const std::string why = dress_->blocker(); !why.empty()) return set_status(why);
-    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
-    out << ch::manifest_to_json(dressed_manifest()).dump(2) << '\n';
-    set_status((out ? "Saved " : "Could not write ") + wide_to_utf8(path));
-}
+std::string RipperTool::export_blocker() const { return exporter_->blocker(); }
+std::wstring RipperTool::file_name() const { return exporter_->file_name(); }
+void RipperTool::save_manifest(const std::wstring& path) { exporter_->save_manifest(path); }
 
 namespace {
-std::string after(const std::string& note) { return note.empty() ? note : " " + note; }
-
-// What of the infusion is not in the file.
-std::string infusion_note(const rp::AssemblyReport& r) {
-    std::string out;
-    for (const std::string& n : r.infusion_notes) out += after(n);
-    return out;
+uint32_t back_skin(const ch::CharacterManifest& m) {
+    for (const ch::ManifestPiece& p : m.pieces)
+        if (p.slot == "Backpack") return p.skin_id;
+    return 0;
 }
 } // namespace
 
-// Exports every piece of the shown character into a folder the user picked.
-void RipperTool::export_pieces(const std::wstring& folder) {
-    Impl& im = *impl_;
-    if (const std::string why = export_blocker(); !why.empty()) return set_status(why);
-    const std::string dir = wide_to_utf8(folder);
-    const std::string dat_path = g_app->data_gw2.file_info.file_path;
-    ch::CharacterManifest manifest = dressed_manifest();
-    // Open model is about the worn pieces: what the look or its outfit put on is not theirs.
-    std::vector<std::string> as_worn;
-    for (const ch::ManifestPiece& p : im.st.current->manifest.pieces)
-        for (const ch::ManifestPiece& q : manifest.pieces)
-            if (q.slot == p.slot && q.skin_id == p.skin_id) as_worn.push_back(p.slot);
-    const unsigned req = ++im.request;
-    set_busy(true);
-    set_status("Exporting " + std::to_string(manifest.pieces.size()) + " pieces to " + dir + "...");
-    const ExportJob job = begin_export_job(ExportOwner::Character, "Pieces export: " + manifest.name, true);
-    job->next("Saving the pieces");
-    im.worker.run([this, req, manifest = std::move(manifest), as_worn = std::move(as_worn), dat_path, dir, job]() mutable -> ToolWorker::Done {
-        rp::CharacterExportReport report;
-        try {
-            report = rp::export_character(manifest, dat_path, dir, job.get());
-        } catch (const std::exception& e) {   // never let a bad texture or full disk take the app down
-            report.error = std::string("Export failed: ") + e.what();
-        }
-        const bool cancelled = job->cancelled() && !report.error.empty();
-        job->finish();
-        return [this, req, dir, cancelled, as_worn = std::move(as_worn), report = std::move(report)] {
-            Impl& im = *impl_;
-            busy_ = false;
-            if (cancelled) return set_status("Export cancelled. The pieces saved so far are in " + dir + ".");
-            if (!report.error.empty()) return set_status(report.error);
-            if (req == im.request) {
-                im.st.exported_mesh.clear();
-                for (const auto& [slot, pr] : report.pieces)
-                    if (std::find(as_worn.begin(), as_worn.end(), slot) != as_worn.end()) im.st.exported_mesh.emplace_back(slot, pr.ok ? pr.mesh : 0);
-            }
-            set_status("Exported " + std::to_string(report.exported()) + " of " + std::to_string(report.pieces.size()) +
-                       " pieces to " + dir + " (details: export_report.json)." + after(report.note));
-        };
-    });
-}
+void RipperTool::export_pieces(const std::wstring& folder) { exporter_->export_pieces(folder); }
+void RipperTool::export_character(const std::wstring& target) { exporter_->export_character(target); }
+void RipperTool::export_vrchat(const std::wstring& folder) { exporter_->export_vrchat(folder); }
+void RipperTool::export_unity(HWND owner) { exporter_->export_unity(owner); }
 
-rp::AssemblyOptions RipperTool::assembly_options(bool vrchat) const {
+rp::AssemblyOptions RipperTool::assembly_options(bool vrchat) const { return exporter_->options(vrchat); }
+
+// The look on show, for the exporter.
+rp::AssemblyOptions RipperTool::body_options() const {
     rp::AssemblyOptions opt;
-    if (vrchat) opt.weapons = rp::WeaponPlacement::None;   // an avatar, not a loadout
-    opt.hide_covered_body = !vrchat && hide_covered_;
     if (!impl_->st.current) return opt;
+    if (back_skin(dressed_manifest()) == back_skin_) opt.back_parts = back_shown_;
     const ch::CharacterManifest& m = impl_->st.current->manifest;
     // The look, resolved here: palettes are read on the UI thread only.
     if (have_map()) rp::apply_look(opt, look_, m.race, m.gender);
     else {
         // No colours without the content map; the rest of the look does not need it.
         opt.face = look_.face, opt.hair = look_.hair, opt.ears = look_.ears, opt.pattern = look_.pattern;
-        opt.beard = look_.beard, opt.physique = look_.physique, opt.face_sliders = look_.sliders;
+        opt.beard = look_.beard, opt.physique = look_.physique, opt.skin_style = look_.skin_style, opt.face_sliders = look_.sliders;
     }
     return opt;
 }
 
-// The character as body.glb + one file per piece (default), or as one combined .glb when
-// "Combine into one file" is on.
-void RipperTool::export_character(const std::wstring& target) {
-    Impl& im = *impl_;
-    if (const std::string why = export_blocker(); !why.empty()) return set_status(why);
-    const bool combined = combine_;
-    // Separate: the character's own subfolder (body.glb, 01_Coat_...).
-    const std::string out = wide_to_utf8(combined ? target : target + L"\\" + file_name());
-    const std::string dat_path = g_app->data_gw2.file_info.file_path;
-    ch::CharacterManifest manifest = dressed_manifest();
-    rp::AssemblyOptions opt = assembly_options(false);
-    ++im.request;
-    set_busy(true);
-    set_status("Assembling " + manifest.name + "...");
-    const ExportJob job = begin_export_job(ExportOwner::Character, "Character export: " + manifest.name, true);
-    job->next("Building the character");
-    opt.cancel = job->cancel_flag();   // the worker holds the job
-    im.worker.run([this, manifest = std::move(manifest), dat_path, out, combined, opt, job]() -> ToolWorker::Done {
-        rp::AssemblyReport report;
-        try {
-            report = combined ? rp::assemble_character(manifest, dat_path, out, opt)
-                              : rp::assemble_character_separate(manifest, dat_path, out, opt);
-        } catch (const std::exception& e) {
-            report.error = std::string("Assembly failed: ") + e.what();
-        }
-        const bool cancelled = job->cancelled() && !report.ok;
-        job->finish();
-        return [this, out, combined, cancelled, report = std::move(report)] {
-            busy_ = false;
-            if (cancelled) return set_status(combined ? "Export cancelled. No file was saved." : "Export cancelled. The folder is not complete: " + out);
-            if (!report.ok) return set_status(report.error);
-            size_t used = 0;
-            std::set<std::string> files;
-            for (const auto& p : report.parts) {
-                used += p.status == "used";
-                if (!p.file.empty()) files.insert(p.file);
-            }
-            set_status("Saved " + out + " (" + std::to_string(used) + " parts" +
-                       (files.empty() ? std::string() : " in " + std::to_string(files.size()) + " files") + ", " +
-                       std::to_string(report.joints) + " joints)." + infusion_note(report));
-        };
-    });
-}
-
-// The character as a VRChat avatar (.glb, .fbx via Blender, setup notes) in a folder the
-// user picked, with the look on show.
-void RipperTool::export_vrchat(const std::wstring& folder) {
-    Impl& im = *impl_;
-    if (const std::string why = export_blocker(); !why.empty()) return set_status(why);
-    const std::string out = wide_to_utf8(folder + L"\\" + file_name() + L" (VRChat)");
-    const std::string dat_path = g_app->data_gw2.file_info.file_path;
-    ch::CharacterManifest manifest = dressed_manifest();
-    const rp::AssemblyOptions opt = assembly_options(true);
-    ++im.request;
-    set_busy(true);
-    set_status("Building the VRChat avatar of " + manifest.name + " (Blender runs in the background)...");
-    const ExportJob job = begin_export_job(ExportOwner::Character, "VRChat export: " + manifest.name, true);
-    im.worker.run([this, manifest = std::move(manifest), dat_path, out, opt, job]() -> ToolWorker::Done {
-        rp::VrchatReport report;
-        try {
-            rp::VrchatOptions vrc;
-            vrc.progress = job.get();
-            vrc.cancel = job->cancel_flag();
-            report = rp::export_vrchat(manifest, dat_path, out, opt, vrc);
-        } catch (const std::exception& e) {
-            report.error = std::string("VRChat export failed: ") + e.what();
-        }
-        const bool cancelled = job->cancelled() && report.fbx.empty();
-        job->finish();
-        return [this, out, cancelled, report = std::move(report)] {
-            busy_ = false;
-            if (cancelled) return set_status("Export cancelled. The folder is not complete: " + out);
-            if (!report.ok) return set_status(report.error);
-            const std::string infusion = infusion_note(report.assembly);
-            if (!report.fbx.empty()) set_status("Saved " + report.fbx + " - see the VRChat setup notes beside it." + infusion);
-            else set_status("Saved " + report.glb + " - no .fbx: " + report.blender + infusion);
-        };
-    });
-}
-
-void RipperTool::export_unity(HWND owner) {
-    Impl& im = *impl_;
-    if (const std::string why = export_blocker(); !why.empty()) return set_status(why);
-    ++im.request;
-    export_unity_avatar(owner, dressed_manifest(), assembly_options(true), g_app->data_gw2.file_info.file_path,
-                        [this, life = std::weak_ptr<int>(life_)](bool busy, const std::string& status) {
-                            if (life.expired()) return;
-                            set_busy(busy);
-                            set_status(status);
-                        });
-}
-
 void RipperTool::build_map() {
     Impl& im = *impl_;
-    if (busy_ || !g_app) return;
+    if (busy() || !g_app) return;
     const CmapEnsure r = castlemist::cmap::built() ? rebuild_content_map(im.worker.window()) : ensure_content_map(im.worker.window());
     switch (r) {
     case CmapEnsure::Ready:
@@ -925,7 +839,7 @@ void RipperTool::build_map() {
     case CmapEnsure::InUse: set_status("Wait for the current fetch or preview to finish, then Build map."); break;
     case CmapEnsure::NeedDat: set_status("Open Gw2.dat first (File > Open), then Build map. Current map kept."); break;
     case CmapEnsure::NeedIndex:
-        set_status("Open the Gw2.dat index DB first (File > Open Index DB), then Build map. Current map kept.");
+        set_status(needs_index());
         break;
     }
 }
@@ -948,8 +862,8 @@ void RipperTool::request_preview(bool at_once) {
 }
 
 void RipperTool::set_hide_covered(bool on) {
-    if (on == hide_covered_) return;
-    hide_covered_ = on;
+    if (on == hide_covered()) return;
+    exporter_->set_hide_covered(on);
     fill_parts();   // the picture is the same; what the file holds is not
     emit(Status | Preview);
 }
@@ -968,20 +882,26 @@ RipperTool::PartRow RipperTool::part_row(const rp::AssemblyPart& p, bool hide_co
 void RipperTool::fill_parts() {
     parts_.clear();
     size_t used = 0, covered = 0, left_out = 0;
+    for (const rp::AssemblyPart& p : impl_->report.parts)
+        if (p.status == "used" && p.covered_by.empty()) impl_->piece_hides[p.name] = p.hides;
     for (const rp::AssemblyPart& p : impl_->report.parts) {
-        parts_.push_back(part_row(p, hide_covered_));
+        parts_.push_back(part_row(p, hide_covered()));
         // Bare in the picture only since the View page took its piece off: the file has the piece over it.
         // The underwear alone over it means the same: the armor is off.
         const bool bare = p.covered_by.empty() ? p.status == "used" : p.covered_by == std::vector<std::string>{"underwear"};
-        const std::string over = bare ? rp::slot_over(p.name) : std::string();
+        std::string over = bare ? rp::slot_over(p.name) : std::string();
+        // Not under bracelets: their piece leaves the hands in view.
+        if (const auto it = impl_->piece_hides.find(over); it != impl_->piece_hides.end() && p.name.starts_with("body ") &&
+                                                           std::find(it->second.begin(), it->second.end(), p.name) == it->second.end())
+            over.clear();
         if (std::find(impl_->taken_off.begin(), impl_->taken_off.end(), over) != impl_->taken_off.end()) {
-            parts_.back().status = hide_covered_ ? "hidden" : "used";
-            parts_.back().reason = hide_covered_ ? "not in the file: under the " + over : "in the file, under the " + over;
+            parts_.back().status = hide_covered() ? "hidden" : "used";
+            parts_.back().reason = hide_covered() ? "not in the file: under the " + over : "in the file, under the " + over;
         }
         const bool in_file = parts_.back().status == "used";
         used += in_file;
         left_out += !in_file;
-        covered += in_file && !p.covered_by.empty() && !hide_covered_;
+        covered += in_file && !p.covered_by.empty() && !hide_covered();
     }
     if (!impl_->report.ok) return;
     for (const std::string& slot : impl_->taken_off) {
@@ -1048,7 +968,7 @@ void RipperTool::load_preview() {
                        reader.reset();
                        return [this, gen, taken_off = std::move(taken_off), model = std::move(model), report = std::move(report),
                                reach = std::move(reach), sliders = std::move(opt.face_sliders),
-                               name = std::move(manifest.name)]() mutable {
+                               name = std::move(manifest.name), race = manifest.race + manifest.gender]() mutable {
                            if (gen != impl_->preview_gen) return;   // a newer choice is being composed
                            preview_busy_ = false;
                            ++previews_done_;
@@ -1063,6 +983,10 @@ void RipperTool::load_preview() {
                                preview_note_ = "No preview: " + report.error;
                            } else {
                                impl_->model = std::move(model);
+                               if (impl_->model_of != name) {
+                                   view_->set_race(race);
+                                   view_->reset(true);
+                               }
                                if (surface_) surface_->set_model(impl_->model, impl_->model_of == name);
                                impl_->model_of = name;
                                impl_->model_sliders = std::move(sliders);
@@ -1077,11 +1001,18 @@ void RipperTool::load_preview() {
                    });
 }
 
+void RipperTool::set_camera(CharacterView::Camera camera) {
+    view_->set_camera(camera);
+    if (surface_) surface_->camera_changed();
+    emit(View);
+}
+
 PhotoSource RipperTool::photo() {
     PhotoSource src;
     if (!impl_->st.current) return src;
     src.name = impl_->st.current->manifest.name;
-    src.view = [this] { return surface_.get(); };
+    src.follow([this] { return surface_.get(); });
+    src.character = [this] { return *view_; };
     src.stop_load = [this] {
         if (impl_->photo_stop) *impl_->photo_stop = true;
     };
@@ -1158,6 +1089,7 @@ rp::AssemblyOptions RipperTool::preview_options() const {
     opt.hide_covered_body = true;   // the in-game look, whatever the file will hold
     opt.keep_covered_body = true;
     opt.game_materials = true;
+    opt.live = true;
     opt.animations = moves_ != Moves::None;
     if (moves_ == Moves::Idle) opt.clip_prefixes = {"ugmidle"};
     return opt;
@@ -1171,7 +1103,9 @@ ch::CharacterManifest RipperTool::preview_manifest() const {
 // The armor stays with the outfit apart, so that it is there when the outfit comes off.
 ch::WornOutfit RipperTool::preview_outfit() const {
     const std::set<std::string>& off = armor_.off();
-    return {off.count("Coat") || dress_->dressed().outfit.empty() ? 0u : outfit(), outfit_helm_shown() && !off.count("Helm")};
+    ch::WornOutfit out{off.count("Coat") || dress_->dressed().outfit.empty() ? 0u : outfit(), outfit_helm_shown() && !off.count("Helm")};
+    for (const ch::ManifestPiece& p : dress_->dressed().outfit) out.dyes[p.slot] = p.dyes;   // the ones picked on Dress up too
+    return out;
 }
 
 ch::CharacterManifest RipperTool::dressed_manifest() const {
@@ -1223,6 +1157,29 @@ void RipperTool::set_all_armor(bool on) {
     if (armor_ == before) return;
     emit(View);
     request_preview(true);
+}
+
+std::vector<rp::BackPart> RipperTool::back_parts() const {
+    std::vector<rp::BackPart> parts = impl_->report.back_parts;
+    const bool own = impl_->st.current && back_skin(dressed_manifest()) == back_skin_;
+    for (rp::BackPart& p : parts) p.shown = own && back_shown_.count(p.bone);
+    return parts;
+}
+
+void RipperTool::show_back_part(int row, bool on) {
+    const std::vector<rp::BackPart> parts = back_parts();
+    if (!impl_->st.current || parts.empty() || row >= static_cast<int>(parts.size())) return;
+    if (const uint32_t skin = back_skin(dressed_manifest()); skin != back_skin_) {
+        back_skin_ = skin;
+        back_shown_.clear();
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (row >= 0 && i != static_cast<size_t>(row)) continue;
+        if (on) back_shown_.insert(parts[i].bone);
+        else back_shown_.erase(parts[i].bone);
+    }
+    emit(View);
+    request_preview(false);
 }
 
 void RipperTool::set_light(const preview::Light& light) {
@@ -1338,9 +1295,47 @@ int RipperTool::frame() const {
     return preview::frame_at(t, clips_[static_cast<size_t>(pose_.clip)].seconds);
 }
 
+void RipperTool::follow_sounds() {
+    const ModelPreview* m = surface_ ? surface_->model() : nullptr;
+    if (!m || !impl_->st.current) return stop_sounds();
+    const size_t clip = pose_.clip < 0 ? m->animClipTokens.size() : static_cast<size_t>(pose_.clip);
+    const bool has = clip < m->animClipTokens.size();
+    if (!has && !sounds_) return;
+    SoundWearer& who = impl_->sound_who;
+    if (!sounds_ || impl_->sound_picture != previews_done_) {   // what the picture on show wears
+        impl_->sound_picture = previews_done_;
+        const ch::CharacterManifest worn = preview_manifest();
+        who = sound_wearer(worn.race + worn.gender);
+        impl_->sound_gear = {};
+        for (const rp::AssemblyPart& p : impl_->report.parts) {
+            if (p.name == "Coat") who.chest = p.mesh;
+            if (p.name == "Leggings") who.legs = p.mesh;
+            if (p.name == "Boots") who.boots = p.mesh;
+        }
+        for (const ch::ManifestPiece& p : worn.pieces) {
+            if (!impl_->report_weapons) break;
+            if (p.slot != "WeaponA1" && p.slot != "WeaponA2") continue;
+            const bool main = p.slot == "WeaponA1";
+            (main ? who.mainHand : who.offHand) = weapon_word_of_skin(p.skin_id);
+            impl_->sound_gear.script[main ? 0 : 1] = castlemist::cmap::own_sound(castlemist::cmap::CONTENT_TYPE_SKIN, p.skin_id);
+        }
+    }
+    if (!sounds_) sounds_ = std::make_unique<CharacterSounds>();
+    const bool playing = pose_.kind == preview::Pose::Kind::Playing;
+    sounds_->follow(who, impl_->sound_gear, has ? m->animClipTokens[clip] : 0, playing ? surface_->clip_time() : pose_.time,
+                    has ? surface_->clip_duration(pose_.clip) : 0.0f, playing, 1.0f,
+                    clip < m->animClipMoveSpeed.size() ? m->animClipMoveSpeed[clip] : 0.0f, m->live ? m->live->more : nullptr);
+}
+
+void RipperTool::stop_sounds() {
+    if (sounds_) sounds_->stop();
+}
+
+std::string RipperTool::sound_note() const { return sounds_ ? sounds_->note() : std::string(); }
+
 void RipperTool::open_game11() {
     if (!impl_->st.current) return set_status("Pick a character first.");
-    if (!have_dat()) return set_status("Open Gw2.dat first (File > Open).");
+    if (!have_dat()) return set_status(needs_dat());
     if (const std::string why = dress_->blocker(); !why.empty()) return set_status(why);
     const ch::CharacterManifest worn = preview::without_hidden(dress_->dressed().under, armor_);
     if (on_open_game11) return on_open_game11(worn, assembly_options(!preview_weapons_), preview_outfit());
@@ -1348,8 +1343,24 @@ void RipperTool::open_game11() {
     if (!o.char_editor || !o.char_editor_build) return set_status("Game 1:1 needs the browser shell.");
     // Says why when it cannot open.
     if (!open_character_editor(g_app->hwnd_main)) return set_status("Game 1:1 did not open.");
-    o.char_editor_build(worn, assembly_options(!preview_weapons_), preview_outfit());
+    o.char_editor_build(worn, assembly_options(!preview_weapons_), preview_outfit(), nullptr);
     set_status("Sent " + impl_->st.current->manifest.name + " to Character Creation. That window says when it is built.");
+}
+
+bool RipperTool::add_to_closet() {
+    if (!impl_->st.current) return set_status("Pick a character first."), false;
+    if (!have_dat()) return set_status(needs_dat()), false;
+    if (const std::string why = dress_->blocker(); !why.empty()) return set_status(why), false;
+    std::string error;
+    const auto comp = castlemist::ripper::load_composite(g_app->data_gw2, &error);
+    if (!comp) return set_status("The game's list of body parts did not read: " + error), false;
+    ch::ClosetStore closet(ch::default_closet_file());
+    closet.load(error);
+    ch::ClosetLook look = char_editor::closet_look_of(preview::without_hidden(dress_->dressed().under, armor_), assembly_options(!preview_weapons_), preview_outfit(), *comp);
+    look.name = char_editor::closet_name_for(look, closet.looks());
+    if (!closet.add(look, error)) return set_status(error), false;
+    set_status("Added \"" + look.name + "\" to the closet of Character Creation.");
+    return true;
 }
 
 // ---- the look --------------------------------------------------------------------------
@@ -1370,7 +1381,7 @@ uint32_t& colour_of(ch::CharacterLook& l, int which) {
 const castlemist::cmap::Palette* palette_of(const ch::CharacterManifest& m, int which) {
     if (!have_map()) return nullptr;
     const rp::RacePalettes p = rp::race_palettes(m.race, m.gender);
-    const uint32_t uid = which == 0 ? p.skin : which <= 2 ? p.hair : which == 3 ? p.eye : which == 4 ? p.pattern : p.glow;
+    const uint32_t uid = which == 0 ? p.skin : which == 1 ? p.hair : which == 2 ? p.accessory : which == 3 ? p.eye : which == 4 ? p.pattern : p.glow;
     return uid ? castlemist::cmap::palette(uid) : nullptr;
 }
 
@@ -1383,9 +1394,9 @@ std::optional<std::array<uint8_t, 3>> swatch_of(const ch::CharacterManifest& m, 
 }
 
 std::string colour_name(int which, uint32_t id) {
-    if (!id) return which == 2 ? "same as hair" : which == 5 ? "no glow" : "default";
+    if (!id) return which == 2 ? "none" : which == 5 ? "no glow" : "default";
     const std::string n = rp::color_name(id);
-    return n.empty() ? "colour " + std::to_string(id) : n;
+    return n.empty() ? "color " + std::to_string(id) : n;
 }
 
 // Glow swatches are stored dim; show them lit, the way they glow.
@@ -1396,16 +1407,20 @@ std::array<uint8_t, 3> lit(std::array<uint8_t, 3> rgb) {
     return rgb;
 }
 
+std::string type_name(const rp::BodyType& t) {
+    return "Physique " + std::to_string(t.physique + 1) + (t.skin_style >= 0 ? ", other skin" : "");
+}
+
 // The status line under a tab's pictures.
 std::string pick_hint(int tab, bool none) {
     return tab == RipperTool::kBeardTab && none ? std::string("This race has no beard options.")
-                                                : std::string("Pick ") + kPick[tab] + ". Colours are beside the pictures.";
+                                                : std::string("Pick ") + kPick[tab] + ". Colors are beside the pictures.";
 }
 
 // Everything that changes how a tab's pictures look.
-std::string thumbs_key(const ch::CharacterLook& l, int tab) {
+std::string looks_key(const ch::CharacterLook& l, int tab, int side) {
     char k[256];
-    std::snprintf(k, sizeof k, "%d|%d|%d|%d|%u|%u|%u|%u|%d|%u|%d", tab, tab == 0 ? -1 : l.face, tab == 1 ? -1 : l.hair,
+    std::snprintf(k, sizeof k, "%d|%d|%d|%d|%d|%u|%u|%u|%u|%d|%u|%d", side, tab, tab == 0 ? -1 : l.face, tab == 1 ? -1 : l.hair,
                   tab == 2 ? -1 : l.ears, l.skin_color, l.hair_color, l.hair_color2, l.eye_color,
                   tab == RipperTool::kPatternTab ? -1 : l.pattern, l.pattern_color,
                   (tab == RipperTool::kBeardTab || tab == RipperTool::kPatternTab) ? -1 : l.beard);
@@ -1425,8 +1440,27 @@ int& option_of(ch::CharacterLook& l, int tab) {
 } // namespace
 
 const std::vector<rp::ImageRgba>* RipperTool::options() const {
-    const auto it = impl_->thumbs.find(shown_key_thumbs_);
-    return it == impl_->thumbs.end() ? nullptr : &it->second;
+    const auto it = impl_->looks.find(shown_looks_);
+    return it == impl_->looks.end() || (!it->second.done && it->second.pictures.empty()) ? nullptr : &it->second.pictures;
+}
+
+bool RipperTool::options_pending() const {
+    const auto it = impl_->looks.find(shown_looks_);
+    return it != impl_->looks.end() && !it->second.done;
+}
+
+void RipperTool::set_look_side(int side) {
+    side = std::clamp(side, 16, 1024);
+    if (side == look_side_) return;
+    look_side_ = side;
+    if (look_tab_ == kFaceDetailsTab) shown_looks_.clear();
+    else start_thumbs(/*quiet=*/true);   // the ones on show stay until the new ones come
+    const std::string size = std::to_string(side) + "|";
+    impl_->drop_looks([&](const std::string& key, const Impl::Looks&) { return !key.starts_with(size) && key != shown_looks_; });
+}
+
+void RipperTool::set_options_in_view(int first, int count) {
+    *impl_->in_view = static_cast<uint64_t>(static_cast<uint32_t>(std::max(0, first))) << 32 | static_cast<uint32_t>(std::max(0, count));
 }
 
 bool RipperTool::option_available(int index) const {
@@ -1468,11 +1502,14 @@ std::vector<RipperTool::PaletteCell> RipperTool::palette() const {
     if (!p) return out;
     ch::CharacterLook copy = look_;
     const uint32_t chosen = colour_of(copy, palette_target_);
-    out.push_back(PaletteCell{0, 0, "Default (as the texture is authored)", chosen == 0});
+    const char* none = palette_target_ == 2 ? "None (as the texture is made)"
+                       : palette_target_ == 3 ? "Default (a new character's)"
+                                              : "Default (as the texture is authored)";
+    out.push_back(PaletteCell{0, 0, none, chosen == 0});
     for (const auto& c : p->colors) {
         const auto rgb = rp::swatch_rgb(*p, c);
         const std::string n = rp::color_name(c.id);
-        out.push_back(PaletteCell{c.id, rgb_of(palette_target_ == 5 ? lit(rgb) : rgb), n.empty() ? "Colour " + std::to_string(c.id) : n,
+        out.push_back(PaletteCell{c.id, rgb_of(palette_target_ == 5 ? lit(rgb) : rgb), n.empty() ? "Color " + std::to_string(c.id) : n,
                                   c.id == chosen});
     }
     return out;
@@ -1516,8 +1553,8 @@ std::string RipperTool::glow_note() const {
     if (!impl_->st.current) return {};
     const ch::CharacterManifest& m = impl_->st.current->manifest;
     if (rp::race_palettes(m.race, m.gender).glow == 0) return "Only sylvari glow.";
-    if (!have_map()) return "Build map first: the colours come from it.";
-    if (look_.glow_color == 0) return "Pick a Glow colour first.";
+    if (!have_map()) return "Build map first: the colors come from it.";
+    if (look_.glow_color == 0) return "Pick a Glow color first.";
     return {};
 }
 
@@ -1525,8 +1562,21 @@ int RipperTool::glow_percent() const { return static_cast<int>(look_.glow_intens
 
 std::vector<std::string> RipperTool::physiques() const {
     std::vector<std::string> out{"Not set"};
-    const int n = std::max(physique_count_, look_.physique + 1);
-    for (int i = 1; i <= n; ++i) out.push_back("Physique " + std::to_string(i));
+    for (const rp::BodyType& t : listed_types()) out.push_back(type_name(t));
+    return out;
+}
+
+int RipperTool::physique() const {
+    if (look_.physique < 0) return 0;
+    const std::vector<rp::BodyType> types = listed_types();
+    const auto it = std::find(types.begin(), types.end(), rp::BodyType{look_.physique, look_.skin_style});
+    return it == types.end() ? look_.physique + 1 : static_cast<int>(it - types.begin()) + 1;
+}
+
+// The race's body types; until they are read, the ones up to the look's.
+std::vector<rp::BodyType> RipperTool::listed_types() const {
+    std::vector<rp::BodyType> out = body_types_;
+    for (int i = static_cast<int>(out.size()); i <= look_.physique; ++i) out.push_back({i, -1});
     return out;
 }
 
@@ -1547,28 +1597,40 @@ void RipperTool::set_look_tab(int tab) {
         emit(Look | Options | Palette);
         return set_status("Drag a slider to change the face. The export gets the same face.");
     }
-    shown_key_thumbs_.clear();
+    shown_looks_.clear();
     emit(Look | Options | Palette);
     start_thumbs();
-    if (const auto* shown = options()) set_status(pick_hint(tab, shown->empty()));   // already rendered
+    if (const auto* shown = options(); shown && !options_pending()) set_status(pick_hint(tab, shown->empty()));   // already rendered
 }
 
 void RipperTool::start_thumbs(bool quiet) {
     Impl& im = *impl_;
     if (!im.st.current) return;
-    const std::string key = thumbs_key(look_, look_tab_);
-    if (im.thumbs.count(key)) {
-        shown_key_thumbs_ = key;
+    const int tab = look_tab_;
+    const std::string key = looks_key(look_, tab, look_side_);
+    const auto rendering = [&] { set_status(std::string("Rendering the ") + kTabNames[tab] + " pictures..."); };
+    if (const auto there = im.looks.find(key); there != im.looks.end()) {
+        shown_looks_ = key;
+        if (!there->second.done && !quiet) {
+            there->second.quiet = false;
+            rendering();
+        }
         return emit(Options);
     }
     if (!have_dat()) {
         if (!quiet) set_status("Open Gw2.dat first (File > Open) - the pictures come from it.");
         return;
     }
-    if (pending_key_thumbs_ == key) return;
-    pending_key_thumbs_ = key;
-    const unsigned req = ++im.thumbs_request;
-    const int tab = look_tab_;
+    // Until a new one comes, the tab shows the one from before in its place.
+    Impl::Looks next;
+    next.tab = tab;
+    next.quiet = quiet;
+    next.stop = std::make_shared<std::atomic<bool>>(false);
+    if (const auto before = im.looks.find(shown_looks_); before != im.looks.end() && before->second.tab == tab) next.pictures = before->second.pictures;
+    im.drop_looks([tab](const std::string&, const Impl::Looks& l) { return l.tab == tab && !l.done; });
+    const auto stop = next.stop;
+    im.looks[key] = std::move(next);
+    shown_looks_ = key;
     const ch::CharacterManifest& m = im.st.current->manifest;
     // Colours resolve here: palettes are read on the UI thread only.
     rp::AssemblyOptions opt;
@@ -1581,40 +1643,70 @@ void RipperTool::start_thumbs(bool quiet) {
     const auto skin = swatch_of(m, 0, look_.skin_color).value_or(std::array<uint8_t, 3>{190, 160, 120});
     const auto pattern = swatch_of(m, 4, look_.pattern_color).value_or(std::array<uint8_t, 3>{40, 70, 40});
     emit(Options);
-    if (!quiet) set_status(std::string("Rendering the ") + kTabNames[tab] + " pictures...");
-    im.worker.run([this, req, tab, key, opt, skin, pattern, quiet, manifest = m,
+    if (!quiet) rendering();
+    // Runs on the UI thread, while the pictures are still wanted.
+    const auto with = [this, key, stop, archive = archive_generation()](const std::function<void(Impl::Looks&)>& fn) {
+        const auto it = impl_->looks.find(key);
+        if (archive == archive_generation() && it != impl_->looks.end() && it->second.stop == stop) fn(it->second);
+    };
+    im.worker.run([this, tab, key, opt, skin, pattern, stop, with, side = look_side_, manifest = m, in_view = im.in_view, post = im.worker.poster(),
                    dat = g_app->data_gw2.file_info.file_path]() -> ToolWorker::Done {
-        std::vector<rp::ImageRgba> images;
         std::string error;
+        size_t count = 0;
         try {
-            if (tab == kPatternTab) images = rp::pattern_thumbnails(manifest, dat, skin, pattern, kThumb * 2, &error);
-            else {
-                const rp::LookPart part = tab == 0   ? rp::LookPart::Face
-                                          : tab == 1 ? rp::LookPart::Hair
-                                          : tab == 2 ? rp::LookPart::Ears
-                                                     : rp::LookPart::Beard;
-                images = rp::look_thumbnails(manifest, dat, part, opt, kThumb, &error);
+            const std::unique_ptr<rp::LookPictures> from =
+                tab == kPatternTab ? std::make_unique<rp::LookPictures>(manifest, dat, skin, pattern)
+                                   : std::make_unique<rp::LookPictures>(manifest, dat,
+                                                                        tab == 0   ? rp::LookPart::Face
+                                                                        : tab == 1 ? rp::LookPart::Hair
+                                                                        : tab == 2 ? rp::LookPart::Ears
+                                                                                   : rp::LookPart::Beard,
+                                                                        opt);
+            error = from->error();
+            count = from->count();
+            post([this, key, with, count] {
+                with([&](Impl::Looks& l) {
+                    l.pictures.resize(count);
+                    if (count && shown_looks_ == key) emit(Options);
+                });
+            });
+            std::vector<bool> drawn(count);
+            const auto draw = [&](size_t i) {
+                drawn[i] = true;
+                post([this, key, with, i, picture = from->draw(i, tab == kPatternTab ? side * 2 : side)]() mutable {
+                    with([&](Impl::Looks& l) {
+                        l.pictures[i] = std::move(picture);
+                        if (shown_looks_ == key && on_option) on_option(static_cast<int>(i));
+                    });
+                });
+            };
+            for (size_t i = 0; i < count; ++i)   // what cannot be picked is known at once
+                if (!from->has_model(i)) draw(i);
+            while (!*stop) {
+                const uint64_t seen = *in_view;
+                size_t i = std::min<size_t>(seen >> 32, count);
+                const size_t end = std::min<size_t>(i + static_cast<uint32_t>(seen), count);
+                while (i < end && drawn[i]) ++i;
+                if (i == end) i = static_cast<size_t>(std::ranges::find(drawn, false) - drawn.begin());
+                if (i == count) break;
+                draw(i);
             }
         } catch (const std::exception& e) {
             error = e.what();
         }
-        return [this, req, tab, key, quiet, images = std::move(images), error = std::move(error)]() mutable {
-            Impl& im = *impl_;
-            if (!im.st.current) return;
-            if (key == pending_key_thumbs_) pending_key_thumbs_.clear();
-            if (!error.empty() && images.empty()) {
-                emit(Options);
-                return set_status("Could not render the pictures: " + error);
-            }
-            const bool none = images.empty();
-            im.thumbs[key] = std::move(images);
-            if (tab == look_tab_ && key == thumbs_key(look_, look_tab_)) {
-                shown_key_thumbs_ = key;
-                emit(Options);
-                if (!quiet) set_status(pick_hint(tab, none));
-            } else if (req == im.thumbs_request) {
-                start_thumbs();   // the look changed meanwhile
-            }
+        return [this, key, tab, with, count, error] {
+            with([&](Impl::Looks& l) {
+                const bool shown = shown_looks_ == key, say = shown && !l.quiet;
+                if (!error.empty()) {
+                    impl_->looks.erase(key);
+                    if (shown) shown_looks_.clear();
+                    if (shown) emit(Options);
+                    return set_status("Could not render the pictures: " + error);
+                }
+                l.done = true;
+                if (shown) emit(Options);
+                if (say) set_status(pick_hint(tab, count == 0));
+            });
         };
     });
 }
@@ -1640,8 +1732,10 @@ void RipperTool::open_palette(int which) {
         palette_target_ = -1;
         return emit(Palette);
     }
+    if (which == 2 && have_map() && !palette_of(impl_->st.current->manifest, which))
+        return set_status("This race has one hair color.");
     if (!palette_of(impl_->st.current->manifest, which))
-        return set_status("The colours come from the content map - Build map first.");
+        return set_status("The colors come from the content map - Build map first.");
     palette_target_ = which;
     emit(Palette);
 }
@@ -1658,15 +1752,18 @@ void RipperTool::pick_colour(int cell) {
 }
 
 void RipperTool::set_glow(int percent) {
-    look_.glow_intensity = static_cast<float>(std::clamp(percent, 0, 100)) / 100.0f;
+    look_.glow_intensity = static_cast<float>(std::clamp(percent, 0, static_cast<int>(rp::kMostGlow * 100))) / 100.0f;
     look_changed("Glow intensity " + std::to_string(glow_percent()) + "%", false);
 }
 
 void RipperTool::set_physique(int index) {
     // Item 0 = not set (the models as they come), then Physique 1..N.
-    if (index < 0 || index > std::max(physique_count_, look_.physique + 1)) return;
-    look_.physique = index - 1;
-    look_changed(index == 0 ? "Physique not set" : "Physique " + std::to_string(index), false);
+    const std::vector<rp::BodyType> types = listed_types();
+    if (index < 0 || static_cast<size_t>(index) > types.size()) return;
+    const rp::BodyType type = index ? types[static_cast<size_t>(index) - 1] : rp::BodyType{};
+    look_.physique = type.physique;
+    look_.skin_style = type.skin_style;
+    look_changed(index == 0 ? "Physique not set" : type_name(type), false);
 }
 
 void RipperTool::set_face_slider(int index, int percent, bool final) {

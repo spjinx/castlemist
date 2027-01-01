@@ -32,7 +32,8 @@ Mat4 giz_view_transform() {
     return mul(translate({-g_center.x, -g_center.y, -g_center.z}), mul(g_rot, translate(g_center)));
 }
 Mat4 model_matrix() {
-    const Mat4 m = gizmo_identity() ? giz_view_transform() : mul(object_matrix(), giz_view_transform());
+    Mat4 m = gizmo_identity() ? giz_view_transform() : mul(object_matrix(), giz_view_transform());
+    if (g_guest_place) m = mul(*g_guest_place, m);   // a rider: its seat first
     return g_copy_offset_x != 0.0f ? mul(m, translate({g_copy_offset_x, 0.0f, 0.0f})) : m;
 }
 Mat4 compute_giz_mvp() {
@@ -144,24 +145,40 @@ void build_gizmo_verts(std::vector<ColVtx>& v, size_t* gridVerts) {
     // (set_grid_under_feet) has it on the XY plane at the model's feet instead: the
     // archive's models stand along -Z.
     if (g_show_grid) {
-        const bool feet = g_grid_under_feet;
+        const bool stands = g_stand.on(), feet = g_grid_under_feet || stands;
         const float level = feet ? g_center.z + g_half_extent[2] : g_center.y - g_radius;
+        const float ext = g_radius * 3.0f;
         const auto at = [&](float u, float w) {
+            // The ground the model stands on (render/ground_view.h) goes through its origin.
+            if (stands) return Vec3{g_center.x + u, g_center.y + w, -g_stand.ground().height(g_center.x + u, g_center.y + w)};
             return feet ? Vec3{g_center.x + u, g_center.y + w, level} : Vec3{g_center.x + u, level, g_center.z + w};
         };
-        float ext = g_radius * 3.0f;
+        const auto across = [&](float w, float r, float gr, float b, float alpha) {
+            const float edge = -g_center.x;   // where its step is
+            if (!stands || g_stand.ground().step <= 0.0f || std::fabs(edge) >= ext) return push_line(v, at(-ext, w), at(ext, w), r, gr, b, alpha);
+            const Vec3 low = at(edge - ext * 1e-4f, w), high = at(edge + ext * 1e-4f, w);
+            push_line(v, at(-ext, w), low, r, gr, b, alpha);
+            push_line(v, low, high, r, gr, b, alpha);
+            push_line(v, high, at(ext, w), r, gr, b, alpha);
+        };
         int n = 12;
         float step = (ext * 2.0f) / n;
+        // A ground that passes: the lines slide by less than one square and none is an axis.
+        const std::array<float, 2> clips = g_ground_pass.by_clips();
+        const float gone[2] = {g_ground_offset[0] + clips[0], g_ground_offset[1] + clips[1]};
+        const bool passes = feet && (gone[0] != 0.0f || gone[1] != 0.0f);
+        const auto part = [&](float by) { return passes ? by - step * std::floor(by / step) : 0.0f; };
+        const float slide_u = part(gone[0]), slide_w = part(gone[1]);
         for (int i = 0; i <= n; ++i) {
             float o = -ext + step * i;
-            bool axisX = std::fabs(o) < step * 0.25f; // line running along Z through x=0
+            bool axisX = !passes && std::fabs(o) < step * 0.25f; // line running along Z through x=0
             float a = axisX ? 0.35f : 0.16f;
             float cr = axisX ? 0.30f : 0.55f, cg = axisX ? 0.45f : 0.55f, cb = axisX ? 0.95f : 0.55f;
-            push_line(v, at(o, -ext), at(o, ext), cr, cg, cb, a);
-            bool axisZ = std::fabs(o) < step * 0.25f;
+            if (o + slide_u <= ext) push_line(v, at(o + slide_u, -ext), at(o + slide_u, ext), cr, cg, cb, a);
+            bool axisZ = !passes && std::fabs(o) < step * 0.25f;
             float ar = axisZ ? 0.92f : 0.55f, ag = axisZ ? 0.24f : 0.55f, ab = axisZ ? 0.30f : 0.55f;
             float aa = axisZ ? 0.35f : 0.16f;
-            push_line(v, at(-ext, o), at(ext, o), ar, ag, ab, aa);
+            if (o + slide_w <= ext) across(o + slide_w, ar, ag, ab, aa);
         }
     }
     if (gridVerts) *gridVerts = v.size();

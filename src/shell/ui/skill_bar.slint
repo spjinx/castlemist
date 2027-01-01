@@ -1,0 +1,168 @@
+// The skill row over the animation timeline: whether the bar below runs the skill at its
+// real speed or the plain clip, the attack speed, and how often the repeating part runs.
+// C++ fills SkillView (src/shell/shell_anim_skill_bar.cpp).
+
+import { Theme } from "theme.slint";
+import { ToolButton, ChoiceButton, Slider } from "viewer.slint";
+
+export global SkillView {
+    in property <bool> has;             // a skill is on show
+    in property <bool> real: true;      // its real speed; false = the plain clip
+    in property <int> speed;            // the attack speed in percent
+    in property <string> speed-label: "1.00\u{00D7}";
+    in property <int> slowest: 50;
+    in property <int> fastest: 200;
+    in property <bool> has-repeat;
+    in property <string> repeat-label;
+    in property <bool> holding;         // held until the button lets go
+    in property <string> facts;
+    in property <string> note;
+
+    callback mode-selected(bool);
+    callback speed-moved(int);          // percent
+    callback repeat-open(length, length);
+    callback let-go();
+}
+
+component ModeSwitch inherits Rectangle {
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    row := HorizontalLayout {
+        ToolButton {
+            text: "Skill";
+            tip: "Play the skill as the game does: every step at its own speed";
+            checked: SkillView.real;
+            clicked => { SkillView.mode-selected(true); }
+        }
+        ToolButton {
+            text: "Clip";
+            tip: "Play the plain clip, all of it at one speed";
+            checked: !SkillView.real;
+            clicked => { SkillView.mode-selected(false); }
+        }
+    }
+}
+
+// The slider, with a mark at Slow, at normal and at Quickness.
+component SpeedSlider inherits Rectangle {
+    property <int> span: SkillView.fastest - SkillView.slowest;
+    height: 28px;
+    min-width: 90px;
+    for at in [67, 100, 150] : Rectangle {
+        x: 6px + (root.width - 12px) * (at - SkillView.slowest) / root.span - 1px;
+        y: 1px;
+        width: 2px;
+        height: 7px;
+        background: at == 150 ? Theme.accent : Theme.muted;
+    }
+    Slider {
+        y: 5px;
+        width: 100%;
+        max: root.span;
+        value: SkillView.speed - SkillView.slowest;
+        tip: "Attack speed";
+        moved(v, done) => { SkillView.speed-moved(v + SkillView.slowest); }
+    }
+}
+
+component SpeedRow inherits HorizontalLayout {
+    in property <bool> tight;
+    spacing: 6px;
+    if !root.tight : Text {
+        text: "Attack speed";
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    SpeedSlider { horizontal-stretch: 1; }
+    Text {
+        width: 44px;
+        text: SkillView.speed-label;
+        color: Theme.text;
+        font-size: Theme.small;
+        font-family: "Consolas";
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    ToolButton {
+        text: "Slow";
+        tip: "0.67\u{00D7}: a character with Slow";
+        checked: SkillView.speed == 67;
+        clicked => { SkillView.speed-moved(67); }
+    }
+    ToolButton {
+        text: "Normal";
+        tip: "1.00\u{00D7}: a character without effects";
+        checked: SkillView.speed == 100;
+        clicked => { SkillView.speed-moved(100); }
+    }
+    ToolButton {
+        text: "Quickness";
+        tip: "1.50\u{00D7}: a character with Quickness. A few skills ignore it in the game.";
+        checked: SkillView.speed == 150;
+        clicked => { SkillView.speed-moved(150); }
+    }
+}
+
+component RepeatRow inherits HorizontalLayout {
+    spacing: 6px;
+    ChoiceButton {
+        width: 128px;
+        text: SkillView.repeat-label;
+        tip: "How often the repeating part runs";
+        open(x, y) => { SkillView.repeat-open(x, y); }
+    }
+    if SkillView.holding : ToolButton {
+        text: "Let go";
+        tip: "End the repeating part after this pass";
+        clicked => { SkillView.let-go(); }
+    }
+}
+
+export component SkillBar inherits Rectangle {
+    // A narrow pane puts the speed on a line of its own.
+    property <bool> narrow: root.width < 700px;
+    property <length> line: 34px;
+    height: 1px + root.line * (SkillView.real && root.narrow ? 2 : 1) + 22px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        y: 1px;
+        height: root.line;
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 5px;
+        padding-bottom: 1px;
+        spacing: 12px;
+        ModeSwitch { }
+        if SkillView.real && !root.narrow : SpeedRow { horizontal-stretch: 1; }
+        if SkillView.real && SkillView.has-repeat : RepeatRow { }
+        if !SkillView.real || root.narrow : Rectangle { horizontal-stretch: 1; }
+    }
+    if SkillView.real && root.narrow : HorizontalLayout {
+        y: 1px + root.line;
+        height: root.line;
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 5px;
+        padding-bottom: 1px;
+        SpeedRow { tight: root.width < 480px; horizontal-stretch: 1; }
+    }
+    Text {
+        x: 12px;
+        y: root.height - 22px;
+        width: root.width - 24px;
+        height: 22px;
+        text: SkillView.real ? SkillView.facts + (SkillView.note != "" ? "  \u{00B7}  " + SkillView.note : "")
+                             : "The plain clip, all of it at one speed. Pick Skill for the speed in the game.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

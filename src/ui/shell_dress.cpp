@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "castlemist/character/guild_emblem.h"
 #include "castlemist/character/gw2_api.h"
 #include "castlemist/character/key_source.h"
 #include "castlemist/ripper/armor_preview.h"
@@ -22,6 +23,7 @@
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/research.h"
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_windows.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -138,6 +140,7 @@ void DressTool::set_character(const ch::CharacterManifest* worn) {
     dressed_ = {};
     if (worn_) dressed_.manifest = dressed_.under = *worn_;
     if (worn_ && look_.infusion && *look_.infusion == worn_->infusion) look_.infusion.reset();
+    if (worn_ && look_.emblem && *look_.emblem == worn_->emblem) look_.emblem.reset();
     if (page_open_ || !look_.empty()) ensure();
     if (ready() && worn_) {
         // Against what this tab wears: a skin that is on anyway is no change.
@@ -306,6 +309,14 @@ bool DressTool::slot_worn() const {
     return slot_key() == ar::kOutfitSlot ? outfit() != 0 : ar::worn_piece(dressed_.under, slot_key()) != nullptr;
 }
 
+WikiThing DressTool::wiki() const {
+    if (!worn_) return {};
+    if (on_infusion()) return infusion() ? WikiThing{WikiKind::Item, infusion(), name_of(cmap::CONTENT_TYPE_ITEM, infusion())} : WikiThing{};
+    if (slot_key() == ar::kOutfitSlot) return outfit() ? WikiThing{WikiKind::Outfit, outfit(), name_of(cmap::CONTENT_TYPE_OUTFIT, outfit())} : WikiThing{};
+    const ch::ManifestPiece* p = ar::worn_piece(dressed_.under, slot_key());
+    return p ? WikiThing{WikiKind::Skin, p->skin_id, p->skin_name} : WikiThing{};
+}
+
 void DressTool::take_off() {
     if (!worn_ || !ready_now() || !slot_worn()) return;
     if (slot_key() == ar::kOutfitSlot) return set_outfit(0);
@@ -389,6 +400,23 @@ void DressTool::set_infusion(uint32_t item) {
     look_done();
 }
 
+// ---- the guild emblem ------------------------------------------------------------------
+
+bool DressTool::takes_emblem() const { return worn_ && ch::shows_guild_emblem(dressed_.manifest); }
+
+void DressTool::set_emblem(const ch::GuildEmblem& e) {
+    if (!worn_ || !ready_now() || e == emblem()) return;
+    if (e == worn_->emblem) look_.emblem.reset();
+    else look_.emblem = e;
+    note_.clear();
+    refresh(Slots | Looks | Note);
+    look_done();
+}
+
+void DressTool::reset_emblem() {
+    if (worn_) set_emblem(worn_->emblem);
+}
+
 // ---- skins -----------------------------------------------------------------------------
 
 const std::vector<ce::WardrobeRow>& DressTool::rows() const {
@@ -456,7 +484,7 @@ void DressTool::download_names() {
 
 std::string DressTool::skins_empty_text() const {
     if (!worn_) return "Pick a character first.";
-    if (!have_dat()) return "Open Gw2.dat first (File > Open).";
+    if (!have_dat()) return needs_dat();
     if (!impl_->comp_error.empty()) return "The game's pieces could not be read.";
     if (!wardrobe_) return "Making the list...";
     if (rows().empty()) return wardrobe_->note();

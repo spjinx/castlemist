@@ -1,0 +1,10 @@
+// The cinematic card alone in a window, for tests/test_shell_ui_cinematic.cpp.
+import { CineCard, CineView } from "../../src/shell/ui/cinematic.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { CineView, Theme }
+
+export component CineCardWindow inherits Window {
+    background: Theme.bg;
+    default-font-family: "Segoe UI";
+    CineCard { width: parent.width; height: parent.height; }
+}

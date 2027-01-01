@@ -17,13 +17,13 @@ endfunction()
 
 file(MAKE_DIRECTORY "${DIR}")
 set(verify --namespaces --verify-names)
-check_error("content requires --namespaces or --objects" --verify-names)
-check_error("content takes --namespaces or --objects, not both" --namespaces --objects)
+check_error("content requires --namespaces, --objects or --fields" --verify-names)
+check_error("content takes one of --namespaces, --objects and --fields" --namespaces --objects)
 check_error("--verify-names and --max-name-attempts go with --namespaces" --objects --verify-names)
 check_error("--verify-names and --max-name-attempts go with --namespaces" --objects --max-name-attempts 5)
-check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects"
+check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects (--type and --limit with --fields too)"
             --namespaces --type 35)
-check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects"
+check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects (--type and --limit with --fields too)"
             --namespaces --guess-names)
 check_error("name source options require --guess-names" --objects --name-source devtools)
 check_error("name source options require --guess-names" --objects --literal-words)

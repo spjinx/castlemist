@@ -7,6 +7,7 @@
 
 #include "castlemist/format/content_names.h"
 #include "castlemist/format/content_schema.h"
+#include "castlemist/format/content_type_names.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace castlemist::cschema {
@@ -76,19 +78,38 @@ std::vector<uint32_t> read_content_file_refs(std::span<const uint8_t> decompress
 struct ContentObjectFile {
     uint32_t row = 0;
     uint32_t file_id = 0;
+    uint32_t at = 0;      ///< where in the object its (first) reference lies
 };
 
 /// The files each object of a pack uses, by row, each file once per object in the order the
 /// object holds them. A reference (array 6) belongs to the object whose bytes it lies in: a
-/// file used by a part is the part's. Nullopt when an array runs outside the chunk.
+/// file used by a part is the part's. @p every: every reference, so a file the object names
+/// twice is there twice. Nullopt when an array runs outside the chunk.
 std::optional<std::vector<ContentObjectFile>> read_content_object_files(
-    std::span<const uint8_t> decompressed, std::span<const uint32_t> file_refs);
+    std::span<const uint8_t> decompressed, std::span<const uint32_t> file_refs, bool every = false);
 
-/// The name of a content type where one is known ("Skill"), else null. The one table for the
-/// program and the command line.
-const char* known_content_type_name(uint32_t type);
-/// known_content_type_name, or "Type 106".
-std::string content_type_label(uint32_t type);
+/// Fields that hold a folder's code and nothing else, such as a map's to the folder with its
+/// world: the place in the pack's content and the code, by place. Empty when it does not read.
+std::vector<std::pair<uint32_t, std::string>> read_content_folder_codes(std::span<const uint8_t> decompressed);
+
+/// The pack's content (array 10), which the objects' offsets count into. A view of
+/// @p decompressed; empty when it is no pack.
+std::span<const uint8_t> content_bytes(std::span<const uint8_t> decompressed);
+
+/// A pointer in the object at index row @c row to a place in a content pack.
+struct ContentObjectLink {
+    uint32_t row = 0;
+    uint32_t at = 0;      ///< where in the object the pointer lies
+    uint32_t pack = 0;    ///< the target's pack, counted from the root pack
+    uint32_t offset = 0;  ///< the target's place in that pack's content
+};
+
+/// Every pointer of a pack's objects, by row and place: those inside the pack (array 4), to
+/// other packs (array 5) and to objects the game keeps track of (array 8). The pack itself is
+/// @p pack. The pointers inside an object, to its own parts, are among them. Nullopt when an
+/// array runs outside the chunk.
+std::optional<std::vector<ContentObjectLink>> read_content_object_links(
+    std::span<const uint8_t> decompressed, uint32_t pack);
 
 /// The recovered object names that ship with the program (tools/object_names/recover.py).
 /// Lines: "@code" starts the folder whose namespace row carries that code; a plain line is

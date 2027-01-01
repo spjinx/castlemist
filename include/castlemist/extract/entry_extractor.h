@@ -109,6 +109,15 @@ struct ExtractedEntry {
     /// @brief With pimg_paged: the preview pixels hold no textured page (300 or more
     ///        of them: left to the viewer).
     bool pimg_pages_deferred = false;
+    /// @brief A world map picture, or a page of one, whose alpha is the depth of the water:
+    ///        the preview pixels are painted as the game shows them, solid, and
+    ///        @ref stored_pixels holds the same picture as stored (RGBA8).
+    ///        Known only once format::loaded_map_pictures() is there (@ref map_pictures_known).
+    bool map_water = false;
+    std::vector<uint8_t> stored_pixels;
+    /// @brief Whether format::loaded_map_pictures() was there when this was drawn. If not, a
+    ///        paged picture or a page of one is worth drawing again when it comes.
+    bool map_pictures_known = false;
     /// @}
 
     /// @brief Filled for PreviewKind::Text and PreviewKind::Strs.
@@ -313,6 +322,9 @@ castlemist::extract::MissingTextureReason missing_texture_reason(Gw2Dat& dat, ui
 /// 2026-10-27: @p full takes the full-resolution member of a reduced / full pair (the VRChat world
 /// export, whose maxSize bounds it anyway); false (the Map Window) keeps the reduced one.
 bool decode_texture_capped(Gw2Dat& dat, uint32_t fileId, int maxSize, CappedTexture& out, bool full = false);
+/// @brief The size and mips of @p out from RGBA8 pixels: halved until neither side passes @p maxSize.
+///        False without a usable picture.
+bool cap_texture(std::vector<uint8_t> px, int w, int h, int maxSize, CappedTexture& out);
 
 /// @brief The model at `file_id`, built against the already-open `dat` --
 ///        unlike extract_entry(), which reopens (re-parses) the whole dat for
@@ -331,6 +343,7 @@ public:
         bool modelColorAll = false;      ///< ... and it colours the whole texture (placement_colours_all)
         std::shared_ptr<const castlemist::extract::ColorLayerRules> layers;   ///< its colour layers; never null once read
         bool neverCut = false;           ///< its shaders never discard by a texture (ModelMaterialCPU::neverCut)
+        uint8_t plant = 0;               ///< ModelMaterialCPU::plant
     };
     Word get(Gw2Dat& dat, uint32_t amatFile, uint64_t materialToken);
 
@@ -358,11 +371,15 @@ struct ModelLoadOptions {
     ///        view and the single-model exports. Off for maps, worlds and the character
     ///        ripper, whose meshes carry keys of their own.
     bool blendShapes = false;
+    /// @brief true = also ModelMeshCPU::fileShapes, so that the clips move the shapes: the model view.
+    bool clipShapes = false;
     /// @brief true = the model's cloth is among its meshes, in the shape it rests in
     ///        (extract/cloth_mesh.h): the model view and whatever shows or exports one model. Off for
     ///        maps and worlds, which add it themselves (exportgltf::append_cloth_meshes), and for the
     ///        character ripper. ModelPreview::clothPieces has the pieces either way.
     bool clothMeshes = false;
+    /// @brief true = a rig with eyes gets ModelPreview::aimSettings: for a model that is looked at.
+    bool aimSettings = false;
     /// @brief Fill ModelMaterialCPU::colorLayers through this cache, and with wantGame false also blendWord,
     ///        modelColor and neverCut.
     MaterialBlendWords* blendWords = nullptr;
@@ -378,6 +395,9 @@ struct ModelLoadOptions {
     bool bakeSurfaces = true;
     /// @brief Asked while the surfaces are baked, from several threads: true = the model is not wanted any more.
     std::function<bool()> stop;
+    /// @brief true = the reduced member of every full/reduced texture pair, whatever set_texture_full_res() says:
+    ///        for a load that only measures its textures.
+    bool reducedTextures = false;
 };
 
 /// @brief As the bool overload, with explicit options.

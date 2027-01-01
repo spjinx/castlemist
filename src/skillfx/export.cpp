@@ -24,6 +24,9 @@ namespace {
 
 std::string hex(const Guid& g) { return guid_hex(g); }
 
+/// A float as a short number: 0.8, not 0.800000011920929.
+double tidy(float v) { return std::round(static_cast<double>(v) * 1e4) / 1e4; }
+
 // R10: the export's own JSON goes through the shared atomic writer too (write_json_atomic), so a
 // retry that fails (a full disk) leaves the previous skill.json / skill_set.json / profession.json
 // whole instead of truncated, and a failure is an error, not a silently short file. LF line endings.
@@ -192,6 +195,15 @@ struct Writer {
             j["clip"] = f.clip;
             j["clip_token"] = t[1];
         }
+        if (f.decal[0] > 0 && f.decal[1] > 0) j["decal"] = {f.decal[0], f.decal[1], f.decal[2]};
+        else if (f.model) {
+            const std::array<float, 2> range = f.size.range();
+            j["size"] = {{"usual", tidy(f.size.at())}, {"least", tidy(range[0])}, {"most", tidy(range[1])},
+                         {"smallest", tidy(f.size.smallest)}, {"largest", tidy(f.size.largest)},
+                         {"grows_with_body", f.size.with_body}, {"grows_with_distance", f.size.by_distance}};
+            j["speed"] = tidy(f.speed);
+        }
+        if (f.delay_ms) j["delay_ms"] = f.delay_ms;
         add_files(j, f.model, f.sound);
         return j;
     }

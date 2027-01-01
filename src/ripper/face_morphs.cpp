@@ -12,7 +12,7 @@
 #include "castlemist/format/content_schema.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::ripper {
 namespace {
@@ -385,6 +385,22 @@ std::shared_ptr<const std::vector<face::SliderSet>> face_slider_sets(Gw2Dat& dat
     cached = std::make_shared<const Sets>(std::move(found));
     cached_for = key;
     return cached;
+}
+
+int skin_style_of(const face::SliderSet* set, const composite::CompositeRace& race, int physique, int chosen) {
+    if (chosen >= 0) return chosen;
+    if (!set || physique < 0 || static_cast<size_t>(physique) >= race.body_bone_scale_files.size()) return 0;
+    for (const face::Body& b : set->bodies)
+        if (b.name == race.body_bone_scale_files[static_cast<size_t>(physique)])
+            return b.skin_style < race.skin_styles.size() ? static_cast<int>(b.skin_style) : 0;
+    return 0;
+}
+
+int skin_style_of(Gw2Dat& dat, const composite::CompositeRace& race, int physique, int chosen) {
+    if (chosen >= 0 || physique < 0) return std::max(chosen, 0);
+    const auto sets = face_slider_sets(dat);
+    const auto it = std::find_if(sets->begin(), sets->end(), [&](const face::SliderSet& s) { return s.race == race.name; });
+    return skin_style_of(it == sets->end() ? nullptr : &*it, race, physique, chosen);
 }
 
 std::shared_ptr<const FaceRig> load_face_rig(Gw2Dat& dat, const composite::CompositeRace& race, int face_index) {

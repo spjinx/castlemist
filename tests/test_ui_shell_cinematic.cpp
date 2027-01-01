@@ -278,6 +278,35 @@ CM_TEST(shell_cinematic, the_movie_choice_is_saved_and_read_back) {
     shell::set_cinematic_movie_store(before);
 }
 
+CM_TEST(shell_cinematic, the_look_is_remembered_on_its_own) {
+    using castlemist::render::WorldShading;
+    auto saved = std::make_shared<int>(-1);
+    auto writes = std::make_shared<int>(0);
+    shell::CineLookStore store;
+    store.read = [saved] { return *saved; };
+    store.write = [saved, writes](int look) { *saved = look, ++*writes; };
+    const shell::CineLookStore before = shell::set_cinematic_look_store(store);
+    CHECK(shell::cinematic_look() == WorldShading::Materials);   // nothing saved
+    shell::set_cinematic_look(WorldShading::InGame);
+    shell::set_cinematic_look(WorldShading::InGame);
+    CHECK_EQ(*writes, 1);
+    shell::set_cinematic_look_store(store);                      // the next run
+    CHECK(shell::cinematic_look() == WorldShading::InGame);
+    for (const int bad : {-7, 4, 1000}) {
+        *saved = bad;
+        shell::set_cinematic_look_store(store);
+        CHECK(shell::cinematic_look() == WorldShading::Materials);
+    }
+    *saved = 3;
+    shell::set_cinematic_look_store({});                         // the tours: in memory only
+    CHECK(shell::cinematic_look() == WorldShading::Materials);
+    shell::set_cinematic_look(WorldShading::Geometry);
+    CHECK(shell::cinematic_look() == WorldShading::Geometry);
+    CHECK_EQ(*saved, 3);
+    CHECK_EQ(shell::cinematic_look_registry_store().read(), -1);  // no application runs
+    shell::set_cinematic_look_store(before);
+}
+
 CM_TEST(shell_cinematic, resource_rows_say_what_names_each_file) {
     const auto v = the_scene(34);
     const auto res = ex::cinematic_resources(v);

@@ -186,7 +186,7 @@ on 20 prop models:
   `blitTextures`, `constants` and `permutation`. MODL has no field that
   references another model as a LOD. **All LODs are index-buffer LODs inside
   the same file and share vertices and materials.**
-- There is no impostor or billboard LOD. No field or struct name matches
+- There is no impostor or billboard LOD. (Single **bones** can face the camera, `boneFlags`: [gw2-engine-model-parts.md](gw2-engine-model-parts.md) §3.) No field or struct name matches
   `impost`, `billb` or `sprite` in the Model/Prop structs. The only `*Card*`
   types are the sky cards in `env`. Distant props fade out (`NO_FADE` and
   `STIPPLE_FADE` exist) instead of being swapped for a card. Some models are
@@ -300,8 +300,9 @@ same vertex attributes and materials.
 2. Otherwise use the model's `ModelFileData.lodOverride[0..1]`. This needs a
    new parse in `Extractor`, since only the raw parse dump shows it today.
 3. Otherwise default to 3500 / 7500 inches (≈ 89 m / 190 m).
-4. Bit 7 `DISABLE_LOD`: LOD0 only. Bit 4 `DROP_LOD_2`: drop LOD2. Treat both
-   as tentative until the flag table is verified.
+4. Bit 7 `DISABLE_LOD`: LOD0 only. Bit 4 `DROP_LOD_2`: the prop is hidden beyond
+   `d2`. Both names are in the program's own table; what bit 4 does was read there
+   ([gw2-engine-gadgets.md](gw2-engine-gadgets.md) §1).
 
 Convert to metres with ×0.0254.
 
@@ -414,9 +415,9 @@ repeating its coarser one):
 **Still open.** Whether a mesh without its own `lods` is hidden at LOD1/LOD2
 (the export repeats its coarser level, `settings.lodMissingLevel`); the
 runtime value of `G`; GW2's prop fade/cull distance (the export never culls a
-prop, `settings.lodPropCullHeight` 0); what `DROP_LOD_2` (bit 4) and
-`DISABLE_LOD` (bit 7) do (bit 4 is tested near the prop's fade code at
-`0x140cb49ec`; not acted on).
+prop, `settings.lodPropCullHeight` 0); what
+`DISABLE_LOD` (bit 7) does. `DROP_LOD_2` (bit 4, 112,025 placements) is settled: hidden beyond the
+second distance times the scale. Castlemist does not act on it yet.
 
 ## Amendment 2026-10-21: "lod" stand-in meshes, and props cull
 
@@ -488,3 +489,26 @@ with folded wings.
 show together with the larger mesh. The ones looked at are layers, not copies: the body under fur (3372465), a rock
 creature's core under its plates (3443043), a blade under its wrapping (218037), ropes (740656), the second side of
 ribbons, glows. Hiding by shape would take parts away.
+
+**The rule, built the same day.** `markNamedFarCopies` (`gw2model.hpp`) marks an unmarked mesh when its name or
+visibility bone has "lod" (not "lodge"), it uses one of the twelve materials, and the model has another ordinary mesh
+that has a material. The mark is made where both readers (`extract`, `extractGeosetsRaw`) hand out their meshes, so
+all that skips marked stand-ins skips these too. Beside flag 0x4 (or 0x1, when all the model's own stand-ins are of that
+kind) they carry bit 31, `kMeshFlagLodByName`, which no marked mesh of the game has.
+
+| Model | Marked by the rule |
+|---|---|
+| 81039 | lod |
+| 526023 | baselod, halflod (a platform the ballista stands on; the full one is not in this file) |
+| 1769316 | loddemo |
+| 2202263 | lod01 (0x1: with the marked "lod" it makes two crossed squares) |
+| 3135489 | wizardpiece (one part of a gate) |
+| 3374302 | lod01 |
+| 3730978 | lod01 |
+| 3806917 | lodab, lodc, lodd, lod01 |
+
+- The Parts list has every far copy at every level, unticked, after the ordinary parts: the marked ones and these.
+- 3135489's copy covers one of 71 parts. As the last level of a world export it would make the gate vanish far away, so
+  a copy known by its name only whose box falls short of the model's goes to `hiddenMeshes`
+  (`named_far_copies_cover`). The other seven cover their model or have a marked stand-in as well.
+- `name_guess_reader.cpp` reads the file's own flags and does not use the rule: its prints are only compared with each other.

@@ -282,7 +282,7 @@ PagedSource::CellCount PagedSource::render_cell(const PagedImage& image, int col
     CellCount count;
     const size_t n = size_t(w) * h;
     std::memset(rgba, 0, n * 4);
-    auto draw = [&](uint8_t* o, const uint8_t* s) { image.data ? (void)std::memcpy(o, s, 4) : paged_blend(o, s); };
+    auto draw = [&](uint8_t* o, const uint8_t* s) { image.values() ? (void)std::memcpy(o, s, 4) : paged_blend(o, s); };
     int guard = 0;  // a damaged chain cannot loop
     for (const PagedImage::Page* p = image.at(col, row); p && guard <= int(image.pages.size()); ++guard) {
         if (p->file_id == 0) {
@@ -290,11 +290,13 @@ PagedSource::CellCount PagedSource::render_cell(const PagedImage& image, int col
         } else {
             ++count.textured;
             scratch.resize(n * 4);
-            if (decode(*p, w, h, scratch.data(), image.data)) {
+            if (decode(*p, w, h, scratch.data(), image.values())) {
                 for (size_t k = 0; k < n; ++k) draw(rgba + k * 4, scratch.data() + k * 4);
             } else {
                 ++count.missing;
                 paged_missing_block(w, h, rgba);
+                if (image.water)   // depth 0: it keeps its colour
+                    for (size_t k = 0; k < n; ++k) rgba[k * 4 + 3] = 0;
             }
         }
         p = p->next >= 0 && size_t(p->next) < image.pages.size() ? &image.pages[size_t(p->next)] : nullptr;
@@ -362,7 +364,7 @@ bool paged_render(const PagedImage& image, const PagedSource& source, int level,
     if (error) std::rethrow_exception(error);
     out.textured = textured.load();
     out.missing = missing.load();
-    for (size_t i = 3; i < out.rgba.size() && !out.any_alpha; i += 4) out.any_alpha = out.rgba[i] != 255;
+    for (size_t i = 3; i < out.rgba.size() && !out.any_alpha && !image.water; i += 4) out.any_alpha = out.rgba[i] != 255;
     return !(cancel && cancel->load());
 }
 

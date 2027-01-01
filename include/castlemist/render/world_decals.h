@@ -25,6 +25,7 @@ struct DecalVtx {
 struct DecalPart {
     uint32_t decal = 0;       ///< index in the scene's decals
     bool terrain = false;
+    uint32_t prop = UINT32_MAX;   ///< index in the scene's props of the one it lies on
     std::vector<DecalVtx> verts;
     std::vector<uint32_t> idx;
 };
@@ -32,7 +33,7 @@ struct DecalPart {
 /// @brief The parts on the terrain, one per drawn decal that has any.
 std::vector<DecalPart> terrain_decal_parts(const castlemist::world::WorldScene& s);
 
-/// @brief The parts on the props of scene model @p model, one per decal (extras.decalProps).
+/// @brief The parts on the props of scene model @p model, one per decal and prop (extras.decalProps).
 std::vector<DecalPart> model_decal_parts(const castlemist::world::WorldScene& s, uint32_t model, const ModelPreview& m);
 
 /// @brief The colour and mask fileIds of the drawn decals, once each, in decal order.

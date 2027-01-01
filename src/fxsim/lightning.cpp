@@ -4,10 +4,11 @@
 #include "castlemist/fxsim/lightning.h"
 
 #include "castlemist/extract/clip_visibility.h"
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace castlemist::fxsim {
 
@@ -64,17 +65,24 @@ float bolt_colour_weight(float frac, float perPeriod, const float falloff[2]) {
     return span == 0 ? 0.0f : std::clamp((f - falloff[0]) / span, 0.0f, 1.0f);
 }
 
-Lightning::Lightning(const ModelPreview& model, uint32_t seed) : rng_{seed} {
+Lightning::Lightning(const ModelPreview& model, uint32_t seed, bool from_start) : rng_{seed} {
+    uint32_t system = 0;
     for (const LightningBoltCPU& b : model.lightning) {
-        if ((b.flags & 0x40) || b.materialIndex >= model.materials.size() || b.nodes.empty() || !sane(b)) continue;
+        if (&b != model.lightning.data() && b.system != (&b - 1)->system) ++system;
+        const size_t first_name = named_.size();
+        for (size_t i = 0; b.system && i < b.nodes.size() && i <= 0xffff; ++i) named_.push_back({b.system, b.nodes[i].bone, -1, uint16_t(i), system});
+        if (((b.flags & 0x40) && !from_start) || b.materialIndex >= model.materials.size() || b.nodes.empty() || !sane(b)) continue;
         if (!(b.probability > 0) || !(std::max(b.lifetime[0], b.lifetime[1]) > 0) || b.groupMax == 0) continue;
         Def d;
         d.b = b;
         for (size_t i = 0; i < b.nodes.size() && i <= 0xffff; ++i)
             if ((b.nodes[i].flags & 3) == 2) d.roots.push_back(static_cast<uint16_t>(i));
         d.interval = 1 / std::max(b.frequency, 0.01f);
-        d.since = d.interval * rng_.u01();   // bolts of one map do not all strike together
-        if (!d.roots.empty()) defs_.push_back(std::move(d));
+        d.since = from_start ? d.interval : d.interval * rng_.u01();   // bolts of one map do not all strike together
+        d.once = b.flags & 0x40;
+        if (d.roots.empty()) continue;
+        for (size_t i = first_name; i < named_.size(); ++i) named_[i].def = static_cast<int>(defs_.size());
+        defs_.push_back(std::move(d));
     }
     if (defs_.empty()) return;
     std::vector<castlemist::granny::PoseBone> bones(model.joints.size());
@@ -84,7 +92,7 @@ Lightning::Lightning(const ModelPreview& model, uint32_t seed) : rng_{seed} {
     }
     std::vector<castlemist::granny::PoseXform> bind;
     castlemist::granny::composePose(bones, nullptr, 0, bind);
-    joints_.resize(model.joints.size());
+    joints_.resize(own_joints_ = model.joints.size());
     for (size_t i = 0; i < joints_.size(); ++i) joints_[i].pos = {model.joints[i].pos[0], model.joints[i].pos[1], model.joints[i].pos[2]};
     set_joints(bind);
     const int rest = castlemist::extract::rest_visibility_clip(
@@ -98,7 +106,7 @@ Lightning::Lightning(const ModelPreview& model, uint32_t seed) : rng_{seed} {
 }
 
 void Lightning::set_joints(const std::vector<castlemist::granny::PoseXform>& world) {
-    for (size_t i = 0; i < joints_.size() && i < world.size(); ++i) {
+    for (size_t i = 0; i < own_joints_ && i < world.size(); ++i) {
         const auto& w = world[i];
         if (!std::all_of(w.pos, w.pos + 3, [](float v) { return std::isfinite(v); }) ||
             !std::all_of(w.lin, w.lin + 9, [](float v) { return std::isfinite(v); }))
@@ -106,6 +114,25 @@ void Lightning::set_joints(const std::vector<castlemist::granny::PoseXform>& wor
         joints_[i].pos = {w.pos[0], w.pos[1], w.pos[2]};
         std::copy_n(w.lin, 9, joints_[i].lin);
     }
+}
+
+bool Lightning::tie(uint64_t system, uint64_t node, size_t slot) {
+    const auto first = std::ranges::find(named_, system, &Named::system);
+    const auto n = std::find_if(first, named_.end(), [&](const Named& x) { return x.system_index != first->system_index || x.node == node; });
+    if (n == named_.end() || n->system_index != first->system_index) return false;
+    if (n->def >= 0) defs_[static_cast<size_t>(n->def)].b.nodes[n->index].joint = static_cast<int>(own_joints_ + slot);
+    if (joints_.size() <= own_joints_ + slot) joints_.resize(own_joints_ + slot + 1);
+    return true;
+}
+
+void Lightning::set_tied(size_t slot, const castlemist::granny::PoseXform& at) {
+    if (own_joints_ + slot >= joints_.size()) return;
+    if (!std::all_of(at.pos, at.pos + 3, [](float v) { return std::isfinite(v); }) ||
+        !std::all_of(at.lin, at.lin + 9, [](float v) { return std::isfinite(v); }))
+        return;
+    Joint& j = joints_[own_joints_ + slot];
+    j.pos = {at.pos[0], at.pos[1], at.pos[2]};
+    std::copy_n(at.lin, 9, j.lin);
 }
 
 void Lightning::set_hidden(const std::function<bool(int)>& hidden) {
@@ -204,7 +231,9 @@ void Lightning::step(float dt) {
         d.since += dt;
         for (int k = 0; d.since >= d.interval && k < kMaxStrikesPerStep; ++k) {
             d.since -= d.interval;
-            if (!d.hidden) strike(i);
+            if (d.hidden) continue;
+            strike(i);
+            if (d.once) d.interval = std::numeric_limits<float>::max(), d.since = 0;
         }
         d.since = std::min(d.since, d.interval);
     }

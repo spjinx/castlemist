@@ -33,7 +33,7 @@ and all 21,201 sound scripts; each has a dated line below, and [gw2-proofs.md](g
 | `env` (spawns, audio) | `PackMapEnvData{Global,Local,Override}*` | `parseMapEnvSpawns` | `environment.spawns`, `audio.envTokens` |
 
 All five chunks are in load_world's read set, so the manifest `chunks` block marks them `read` and the
-"chunk ... not read" lines for them are gone. Still unread: trni, octm, exp (no owner). shex is the map's
+"chunk ... not read" lines for them are gone. trni is empty in all maps and exp is one yes/no number ([gw2-map-metadata.md](gw2-map-metadata.md)). octm hides what cannot be seen ([gw2-engine-map-parts.md](gw2-engine-map-parts.md) §7). shex is the map's
 baked sun shadow; it is decoded in [gw2-map-shadows.md](gw2-map-shadows.md).
 
 ### audi (MapAudio_48740)
@@ -48,7 +48,8 @@ Janthir Syntri 3415804, the Labyrinth 2499169, the Mad realm maps 506592 / 50673
 Comosus Isle 3718508; 191000 has one dep. **All maps (2026-12-22, PROVEN): none of the 289 map files sets any
 of the four ambient slots or has a region; the only audi data in the archive is 81 `audioDepArray` rows.**
 So the map ambience comes from elsewhere (below). Region semantics
-(prism of points + height vs sphere of radius, overrideMode, priority blending) are UNPROVEN.
+(prism of points + height vs sphere of radius, overrideMode, priority blending) do not matter then. The areas the
+game does use are content type 106: [gw2-sound-areas.md](gw2-sound-areas.md).
 
 ### Map content objects (cntc type 45) -- "MapDef"
 
@@ -91,7 +92,7 @@ ScriptFileDataV33 has `musicCue` (token64), `scriptRef[] {name, fileName}`, `han
 AudioSettingsDataV31 holds `distanceScale` and `musicPlaylist[] {name, category, primary/secondaryPlaylistId,
 fileName[] {fileName, weight, volume}, fadeInTime, fadeOutTime, flags, initialSilence / intervalSilence /
 maxPlayLength (RangeData: the first `min` is the float), volume (DynamicParam value), fileIterateMode}` and
-`musicCondition[]` (names; bytecode not decoded). `--audio-settings` overrides the id; an AMSP whose
+`musicCondition[]` (empty in the archive, and no list's file names a condition). `--audio-settings` overrides the id; an AMSP whose
 `audioSettings` is null is warned.
 
 Music resolution (`resolve_map_music`), first rule that finds anything wins:
@@ -115,7 +116,8 @@ type 266 has exactly 8 objects, in the folder `Gw2.Common.Audio`; each is 88 byt
 offset 40 and a token at offset 48, and the 8 tokens are 8 of those ten words, one each (rainheavy 42803,
 rainlight 42799, raindrop 42815, rainfire 42814, sandstormhv 819343, snowheavy 710696, dustlight 710698,
 dustheavy 710695). A random 64-bit token would match none. The scripts hold rain, wind, sand and snow
-loops. `rnrklt` and `rnrkhd` (11 uses on 5 maps) have no object and no script names them: OPEN.
+loops. `rnrklt` and `rnrkhd` (11 uses on 5 maps) have no object, and neither a
+script nor the program names them: they play nothing (PROVEN 2026-12-29).
 
 The Labyrinth's hand tables (Ambience.cs 888745, Music.cs madkingmaze) were found by name searches over
 every AMSP, not from map data: Ambience.cs itself says the Labyrinth's map object 866 names 499710. So the
@@ -139,18 +141,22 @@ propIds join to `cells[].instances[].guid`.
 ### msn, area, surf
 
 - msn: `interestPoint[] {position, forward, description}`; 0 points on both Janthir maps (2 on 191000).
-  Waypoints, vistas, hearts and hero points are not in the map file.
+  Waypoints, vistas, hearts and hero points are not in the map file: see [gw2-map-markers.md](gw2-map-markers.md).
 - area: `areas[] {token, type, floor, flags, polygon {points[], height}, volume {portals[] {position,
   extents, rotation}, position, extents, pointInterior, pointExterior}}`, `areaTools[] {annotation,
-  renderOffset}`. Lowland Shore 37 areas, Syntri 0. Meaning UNPROVEN.
+  renderOffset}`. Lowland Shore 37 areas, Syntri 0. Meaning proven 2026-12-30: they say which floor of the world map
+  you are on and which building you are in, see [gw2-engine-world-map.md](gw2-engine-world-map.md), section 4.
 - surf: `attributeData[] {Id, Sound (token64), flags}`, `toolData[] {name, category, color}`,
   `terrainArray[] {chunkCoord, overrideArray[] {surfaceId, bitArray[]}}`, `propArray[] {propId,
   overrideArray[]}`. Exported report-only (attributes and override counts; the bit arrays are not decoded).
-  **`Sound` is a three-letter ground code (2026-12-22, LIKELY):** the 289 maps use 27 codes (`rck`, `stn`,
+  **`Sound` is a three-letter ground code (PROVEN 2026-12-29; `trn` names one per ground texture, [gw2-proofs-sound.md](gw2-proofs-sound.md) §4.3):** the 289 maps use 27 codes (`rck`, `stn`,
   `wds`, `drt`, `mts`, `wdh`, `mth`, `grs`, `clo`, `gla`, `snd`, `crm`, `mtg`, `lvs`, `wtr`, `wdt`, `brd`,
   `mud`, `wed`, `ice`, `snw`, `wad`, `lav`, `pud`, `con`, `jad`, `cla`). Footstep sounds are named
   `footsm<code>` and `footlg<code>`, and their handlers `runtoe<code>`, `walkheel<code>` and so on: 13 of
   the codes end the footstep sound names of about 210 scripts each. So the code picks the footstep sound.
+  **It also picks what a wall swallows of the echo (2026-12-29, PROVEN):** the collision's `surfaces` numbers are
+  rows of `attributeData`, and the audio settings have a material for 18 of the 27 codes. See
+  [gw2-sound-echo.md](gw2-sound-echo.md).
 
 ### env spawn lists and audio tokens
 
@@ -180,19 +186,65 @@ without it: 1226352 has `on` 4 (`turnon`) and `on` 8 (`onloop`), 3378353 has two
 are compared exactly. Some cues name a handler. Its bytecode is `04 02 <token> 12 01 00 00 00` (play that sound),
 often after `04 02 <token> 12 0d ... 0f 24 00` (skip it when it plays already: the 0x24 is the jump to the end).
 Only these two shapes are followed (`hfire` in 1195463, `hloopa` in 1948096); `12 09` with one token and `12 08`
-alone are in the handlers named *stop and stopall. LIKELY, read from the data.
+alone are in the handlers named *stop and stopall. The code itself is read since 2026-12-29
+([gw2-sound-scripts.md](gw2-sound-scripts.md), "The byte code"): `12 01` plays a sound, `12 0d` asks if it plays,
+`12 09` stops one and `12 08` all.
 
 A prop can have two scripts with one file (flags: 978637 and 1820102 both loop 44077). The export keeps the first.
 A model's own script can hold the same loop too (torch 72618: own 72615 and bound 3728929 both loop 72614); the
 Unity importer then drops the model's own. Model 71947's own script 71946 has a `zeropose` key that only stops all
 sounds, while the bound 1188117 loops another file (44313, own 70396): nothing doubles, both are kept.
 
-A sound's range comes from its volume envelope over distance; a sound without one takes its category's
+A sound's range comes from its volume envelope over distance; a sound whose flags do not name its own takes its category's
 (`propsmall`, `propmed`, `ambient`, ...) from the audio settings script.
 
-Not known: where a local environment block's area lies (its weather sound starts switched off in Unity), and
-the words `rnrklt` and `rnrkhd` (no object).
+Not known: where a local environment block's area lies (its weather sound starts switched off in Unity).
 
 The Labyrinth's two scripts by content: 499710, which its map object names, holds wind loops, wolves, crows,
 thunder and bats. 888745 holds a hollow wind loop and one-shots of the Mad King, ghosts and a waterphone behind
 the handler `hmadkingmaze`; no map data names it. The importer takes 499710.
+
+## Music: which files, and which map they are of (2026-12-29)
+
+Read by `castlemist/extract/music.h` for Pictures and sound > Music player. Counted on the 2026-12 archive.
+
+**What is music (PROVEN by the game's own mark).** Every sound has a category, and only the category `music`
+is in the volume group `music`. It is on two kinds of things:
+
+- the playlists of the global audio settings (file 184774): 1,819, each with a name of its own, 1,815 files;
+- 143 sounds in 28 sound scripts, 225 files, 175 of them in no playlist.
+
+That is 1,990 files. None has a title: no ID3 title, no Ogg `TITLE`. All that names them is the playlist.
+The length is in the first bytes of the file (`ASND`: length minus offset).
+
+**What a playlist is for.** Its primary category is a word: `ambient` 396, `battle` 356, `bossbattle` 179,
+`jukebox` 460, `vista` 98, `sab` 47, `mainmenu` 11, `nighttime` 7, `victory` 5, `underwater` 2, `defeated` 1, some
+cities, none 252. The player shows it as Kind.
+
+**Which map plays it.** Three ties, the best one first. A map can have more than one.
+
+| tie | how | playlists on maps | files |
+|---|---|---|---|
+| script | the map's object (type 45) names a sound script, and that script starts the playlist | 160 | 91 |
+| place | a sound script of a content object (type 257 under 106) whose folder is the map's: `Gw2.World.<Tyria or Mists>.<region>.<zone>` | 83 | 131 |
+| name | the playlist's name is short for the map's code name (`wilddeltaday01`, `WildDelta`) | 161 | 463 |
+
+Together: 567 files on 136 of 288 map files, 1,423 on none.
+
+- The first two are LIKELY: read from the data, not seen in the client. A script starts a playlist with
+  `04 02 <list> 12 0e`, or sets the map's day or night music with `04 02 <list> 04 02 <daymusic or nightmusic> 12 06`.
+  A list's name in any other place is not music: `underwater` is a state's name too. By this strict rule 434
+  scripts start 343 playlists; 572 of the 1,145 map objects have such a script.
+- The folder tie was checked by the props that lie in both the folder and the map: 38 maps agree, 3 do not,
+  32 have no such prop. Eight maps have a folder with another name (`CanthaKaineng` is `Jade.City`); they are in a
+  small table.
+- The name tie is a **guess**. The app marks it with `~`. Only exploring, night and vista lists are matched, never
+  battle or boss ones. When one word alone fits, the files must come from the same update as the map (ids less than
+  130,000 apart).
+- `musicScriptFileName` of the settings (105242) starts lists for every map, so it ties nothing.
+
+**Day and night.** Shown when a script says so, or when a `...day` list has a `...night` list beside it.
+Newer maps have a `...day1` list alone, and it has no mark. The game's day and night script (1007316) stops the music
+when the map gives it no night list, so a quiet night is LIKELY there ([gw2-engine-sound.md](gw2-engine-sound.md) §8).
+
+**Not known.** What starts most battle and boss lists: they are named by skills, events and creatures, not by maps.

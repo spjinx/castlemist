@@ -23,8 +23,8 @@ half4 CensusR7Particle(v2fP i, half4 vc, half4 vcG, half soft, float t, out bool
         //      1 (UNPROVEN: no particle shadow here)
         //  1 = 515981 (52ba; opaque): 44558 with the cut on sat(2 T.a) vc.a < 0.5; rgb = 2 T vc
         //  2 = 59136 (1920; opaque, frame-blended): rgb = 2 X lerp(0.5, vc, k), k = the mask t1 .g (_MaskTex) at both frames; cut X.a vc.a
-        //  3 = 1507969 (0339): T vc (2, 2, 2, 1) x TimeOfDay.x (read as 1 = day, UNPROVEN), AlphaRef
-        //  4 = 1762774 (batch 45 c231): a = T.a vc.a mask(uv1).r (_MaskTex at the particle's uv1, UNPROVEN stream), no soft; rgb = 2 T vc
+        //  3 = 1507969 (0339): T vc (2, 2, 2, 1) x TimeOfDay.x (1 = day), AlphaRef
+        //  4 = 1762774 (batch 45 c231): a = T.a vc.a mask(uv1).r (_MaskTex at the particle's uv1; the emitter's flag decides), no soft; rgb = 2 T vc
         //  5 = 2503202 (ab12): a = soft T.a vc.a ramp(N.V).r; a billboard has no normal: the ramp (_MaskTex) at u = 1 (UNPROVEN)
         //  6 = 3806530 (batch 48 da82): 991036's band + perturbed tap (_PerturbTex, _PtcPert.x, _PtcPertSpeed.xy) for the alpha (t0.r);
         //      colour 2 t2 (_LayerTex) at the view-space offset from the object origin x projuv.xy 0.001 + t projuv.zw (_PtcRotB) x vc
@@ -158,7 +158,7 @@ half4 CensusR7Particle(v2fP i, half4 vc, half4 vcG, half soft, float t, out bool
     {
         // 704: 2778577 (batch 45 566e, B45-NOISESTEP; SrcAlpha / InvSrcAlpha, AlphaRef, fog colour): t0 diffuse (uv2, _MainTex), t1 mask
         // (uv1 .r, _MaskTex), t2 noise colour (uv0 .rgb, _LayerTex), t3 noise mask (uv1 .r, _AddTex), t4 noise amount (uv1 .r,
-        // _PerturbTex) (the particle uv1 / uv2 streams UNPROVEN). _StepMin step, _AlphaScale fadedif, _PtcPert (NoiseCa, noiseba, noiseam,
+        // _PerturbTex) (particle uv1 / uv2: the emitter's flag decides). _StepMin step, _AlphaScale fadedif, _PtcPert (NoiseCa, noiseba, noiseam,
         // apowcol), _PtcColor modxcol (gamma), _PtcMlt.x ColorMA
         half3 P = CM_FIRE_TEX(_LayerTex, g0).rgb - 1;
         half mk = (1 + CM_FIRE_TEX(_AddTex, g1).r * P.r) * CM_FIRE_TEX(_MaskTex, g1).r;

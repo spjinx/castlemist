@@ -69,7 +69,8 @@ void upload(const CB& cb) {
     g_ctx->Unmap(g_cb.Get(), 0);
 }
 
-/// Copies the depth buffer the normal maps were drawn with into g_nvDepth.
+}  // namespace
+
 bool copy_depth() {
     ComPtr<ID3D11Resource> depth;
     ComPtr<ID3D11Texture2D> tex;
@@ -96,9 +97,17 @@ bool copy_depth() {
     return true;
 }
 
+void restore_depth() {
+    ComPtr<ID3D11Resource> depth;
+    if (!g_dsv || !g_nvDepth) return;
+    g_dsv->GetResource(&depth);
+    g_ctx->CopyResource(depth.Get(), g_nvDepth.Get());
+}
+
+namespace {
+
 ID3D11Buffer* skinned_vertices() {
-    const bool posed = g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size());
-    if (g_skin_ok && g_vb_skinned && posed && cpu_skin_into(g_vb_skinned.Get())) return g_vb_skinned.Get();
+    if (g_skin_ok && g_vb_skinned && rig_posed() && cpu_skin_into(g_vb_skinned.Get())) return g_vb_skinned.Get();
     return g_vb.Get();
 }
 
@@ -209,9 +218,7 @@ bool normal_view_drawable() {
 void draw_normal_maps(ID3D11Buffer* vbUse, const Mat4& model, const Mat4& mvp) {
     const float bf[4] = {0, 0, 0, 0};
     bind_mesh(vbUse);
-    ID3D11SamplerState* samps[16];
-    for (auto& s : samps) s = g_samp.Get();
-    g_ctx->PSSetSamplers(0, 16, samps);
+    bind_game_samplers(nullptr);
     g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
     bind_cutoff();
@@ -227,6 +234,7 @@ void draw_normal_maps(ID3D11Buffer* vbUse, const Mat4& model, const Mat4& mvp) {
             g_ctx->VSSetConstantBuffers(0, 1, g->vcb.GetAddressOf());
             g_ctx->PSSetConstantBuffers(0, 1, g->pcb.GetAddressOf());
             g_ctx->PSSetShaderResources(0, 16, srvs);
+            bind_game_samplers(g);
         } else {
             const MaterialGPU* m = plain_mat(s);
             CB cb{};
@@ -243,6 +251,7 @@ void draw_normal_maps(ID3D11Buffer* vbUse, const Mat4& model, const Mat4& mvp) {
             g_ctx->VSSetConstantBuffers(0, 1, g_cb.GetAddressOf());
             g_ctx->PSSetConstantBuffers(0, 1, g_cb.GetAddressOf());
             g_ctx->PSSetShaderResources(0, 2, srvs);
+            bind_game_samplers(nullptr);
         }
         // Of a double-sided surface the same copy as the material pass keeps, in both passes here.
         draw_game_geometry(s, g ? g->passFlags : 0);

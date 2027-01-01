@@ -6,6 +6,7 @@
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/world/frame.h"
 #include "castlemist/world/map_sounds.h"
+#include "castlemist/world/sound_curves.h"
 
 #include "internal.h"
 #include "long_path.h"
@@ -25,19 +26,7 @@ namespace cw = castlemist::world;
 
 namespace {
 
-/// A {value, type, random} param as a [min, max] factor: type 1 its random range, else its value;
-/// 0 (the "unset" value) is 1. The rule the Unity importer has used for model sounds since 2026-10-25.
-json factor_range(const cm::SoundParam& p) {
-    float lo = 1, hi = 1;
-    if (p.type == 1 && (p.randomMin != 0 || p.randomMax != 0)) {
-        lo = std::min(p.randomMin, p.randomMax);
-        hi = std::max(p.randomMin, p.randomMax);
-    } else if (p.value != 0) {
-        lo = hi = p.value;
-    }
-    if (!std::isfinite(lo) || !std::isfinite(hi)) lo = hi = 1;
-    return {lo, hi};
-}
+json pair_json(const std::pair<float, float>& p) { return {p.first, p.second}; }
 
 json finite_pair(float lo, float hi) { return {std::isfinite(lo) ? lo : 0.0f, std::isfinite(hi) ? hi : 0.0f}; }
 
@@ -88,25 +77,22 @@ json sound_json(const cm::MetaSound& m, size_t index, const std::function<std::s
     }
     const std::string name = cm::detokenizeName64(m.name);
     const bool loop = m.loopMode == 1;
-    // The range: the sound's own falloff envelope, else its category's (the audio settings), else none.
+    // The falloff that counts in the game: the sound's own or its category's, as its flags say. "flat": it does
+    // not get quieter with distance; null: the audio settings do not have its category.
     json range = nullptr, rolloff = nullptr, rangeFrom = nullptr;
-    auto take = [&](float offset, float scale, const std::vector<std::pair<float, float>>& points, const char* from) {
-        if (!std::isfinite(offset) || !std::isfinite(scale) || scale <= 0) return;
-        range = {{"min", std::max(offset, 0.0f)}, {"max", std::max(offset, 0.0f) + scale}};
-        rangeFrom = from;
-        json pts = json::array();
-        for (const auto& [o, v] : points)
-            if (std::isfinite(o) && std::isfinite(v)) pts.push_back({o, v});
-        if (pts.size() >= 2) rolloff = pts;
-    };
-    if (m.hasAttenuation && m.attenuationVolume.hasEnvelope) {
-        const cm::SoundEnvelope& e = m.attenuationVolume.envelope;
-        take(e.inputOffset, e.inputScale, e.points, "sound");
-    }
-    if (range.is_null()) {
-        const auto it = categories.find(m.category);
-        if (it != categories.end() && it->second.hasRange)
-            take(it->second.rangeOffset, it->second.rangeScale, it->second.points, "category");
+    const auto it = categories.find(m.category);
+    if (const cm::SoundParam* p = cw::sound_curve(m, cm::kCurveVolumeA, it != categories.end() ? &it->second : nullptr)) {
+        const cm::SoundEnvelope& e = p->envelope;
+        if (p->type != 2) {
+            rangeFrom = "flat";
+        } else if (p->hasEnvelope && std::isfinite(e.inputOffset) && std::isfinite(e.inputScale) && e.inputScale > 0) {
+            range = {{"min", std::max(e.inputOffset, 0.0f)}, {"max", std::max(e.inputOffset, 0.0f) + e.inputScale}};
+            rangeFrom = cw::sound_has_own_curve(m.flags, cm::kCurveVolumeA) ? "sound" : "category";
+            json pts = json::array();
+            for (const auto& [o, v] : e.points)
+                if (std::isfinite(o) && std::isfinite(v)) pts.push_back({o, e.outputOffset + e.outputScale * v});
+            if (pts.size() >= 2) rolloff = pts;
+        }
     }
     return {{"index", index},
             {"name", name},
@@ -115,8 +101,8 @@ json sound_json(const cm::MetaSound& m, size_t index, const std::function<std::s
             {"files", files},
             {"pick", m.files.size() > 1 ? "random" : "single"},
             {"fileIterateMode", m.fileIterateMode},
-            {"volume", factor_range(m.volume)},
-            {"pitch", factor_range(m.pitch)},
+            {"volume", pair_json(cw::sound_volume_range(m.volume))},
+            {"pitch", pair_json(cw::sound_pitch_range(m.pitch))},
             {"range", range},
             {"rangeFrom", rangeFrom},
             {"rolloff", rolloff},

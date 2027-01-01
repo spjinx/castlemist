@@ -267,18 +267,71 @@ Census (1500 models / 3168 materials): 11 materials carry a second pass.
 
 Three more things that glow needs, each general:
 
-- **AMAT role 35 (slot 12) is scene depth.** Of the 2271 pixel shaders that
-  sample it in the same census, most linearise it (`d * ScreenDims.w -
-  ScreenDims.z`, minus the pixel's own depth) for a soft-particle fade; the
-  rest use it as a stipple dither against `|fxclr.x - fxclr.w|`. Offline the
-  stand-in is a far depth: the fade reads 1, and with `fxclr = 1` the stipple
-  test gives the same answer as before.
+- **AMAT role 35 (slot 12) is scene depth**, or a stipple's noise: see the next
+  section.
 - **`q` and `v` share a token digit.** The alphabet puts `v` where `q` would
   sit, so the uniform `stafreq` is fed by a MODL constant that decodes to
   `stafrev`. Compare names through `canonicalTokenName23`.
 - **Absolute world position matters.** ps 58 fades within ~24 units of
   `z = 0`. The client parks its preview 10 000 units down Z
   ([[gw2-preview-render]]); both castlemist views now do the same.
+  Full does so for its baked pictures ([[gw2-proofs-materials]]).
+
+## Texture role 35: the scene's depth, for soft edges
+
+(2026-12-29) The client's shader library is in `Gw2-64.exe` as HLSL source, and
+says what the slot holds and how it is read:
+
+```hlsl
+uniform Texture2D texNoiseDepth : register(t12) < string Name = "!-texNoiseDepth"; >
+float DepthFade (float depthBuffer, float depth, float fadeDistance) {
+    depthBuffer *= ScreenDims.w;
+    depthBuffer -= ScreenDims.z;
+    float cutOut = saturate((depthBuffer - depth)/fadeDistance);
+    return smoothstep(0.0f, 1.0f, cutOut);
+}
+float UnprojectZ (float z) { return (ScreenDims.z * ScreenDims.w)/(ScreenDims.w - z * (ScreenDims.w - ScreenDims.z)); }
+```
+
+So `ScreenDims.zw` is (near, far) there, and a texel is distance / far. `depth`
+is the pixel's own clip z (`o.pos.z` before the divide). The water of AMAT 187551
+(PS 3) compares the texel with `near / (far - ndc * (far - near))`: the same.
+
+**Who reads it.** Every pixel shader of the 2,865 AMATs that declares
+`ScreenDims` or samples role 35 (32,287 different ones), disassembled:
+
+| pixel shaders | |
+|---|---|
+| 9,595 | read the depth: `ScreenDims`, z and w used, no `StippleDensity` |
+| 6,957 | read a stipple's noise: 5,507 with `StippleDensity` (`ceil(max(abs(fxclr.x - fxclr.w) - t, 0))`), 1,450 without `ScreenDims` (`t + fxclr.x * 0.01`) |
+| 15,735 | have `ScreenDims` without role 35, and read only x and y |
+
+`reads_scene_depth` (`shader_recipe.h`) is that rule. No vertex shader declares
+`ScreenDims`. With `fxclr = 1` a stipple gives the same answer for any texel of 0
+or more. The stipples sit in prepass shaders: no colour pass that a model
+material picks is one.
+
+**How much.** Over 201,165 models: 19,502 mesh materials in 12,211 models, and
+67,416 of 76,370 particle materials (88%) in 22,440 models; 27,207 models in all.
+1,265 of the mesh ones are glass that does not blend (they read role 36 too).
+
+**What the viewer does.** The model views draw the solid parts, turn their depth
+buffer into `(clip z + near) / far` (`shaders.h` PSDepth), and bind that with
+`ScreenDims` = (1/w, 1/h, near, far). A pixel that touches a solid part reads
+exactly 0 before it. Clip z runs `far / (far - near)` faster than the distance,
+which is nothing with the client's near plane; the views bring theirs close for a
+model that reads the depth, or its edges would be too sharp from afar. Nothing
+solid behind it, a bake and the material preview: a far depth, so the fade reads 1.
+In Game 1:1 the solid pass of a mesh that also reads the depth in a later pass
+leaves none (AMAT 543769, above): its glow lies on it and would be gone.
+Castlemist's own sprites take the width from the material's shader
+(`shader_depth_fade`: a constant such as `depfade`, `depdist`, or a number, most
+often 17) and fade the same way. The map windows still use the far depth for props
+and hard edges for effects; the water there had the depth already.
+
+A depth pass of its own, and only when something on screen reads it, is an idea
+from upstream castlemist (Ridwan Hidayatullah, MIT), 3d27797. The encoding here
+is another: theirs keeps (width, height) in `ScreenDims`.
 
 ## Consequence: the vertex buffer needs no repacking
 

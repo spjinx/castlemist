@@ -4,12 +4,15 @@
 
 #include "tool_windows.h"
 
+#include "drawn_side.h"
 #include "shell_app.h"
 #include "shell_tools.h"
 #include "shell_win32.h"
+#include "shown_text.h"
 
 #include "manifests.h"  // generated from ui/manifests.slint, in namespace cmmanifests
 
+#include "castlemist/ui/frame_pacer.h"
 #include "castlemist/ui/shell_manifests.h"
 
 #include <commdlg.h>
@@ -26,7 +29,7 @@ namespace mui = cmmanifests;
 using std::chrono::milliseconds;
 using Tool = cm::ManifestTool;
 
-slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
+slint::SharedString ss(const std::string& s) { return castlemist::shell::shown_text(s); }
 std::string str(const slint::SharedString& s) { return std::string(std::string_view(s)); }
 
 slint::Image to_image(const castlemist::ripper::ImageRgba& im) {
@@ -108,7 +111,8 @@ struct ManifestWin {
         ui->set_can_open(p.can_open);
         ui->set_can_open_larger(p.can_open_larger);
         ui->set_can_play(p.can_play);
-        ui->set_picture(p.state == Tool::PictureState::Ready ? to_image(p.picture) : slint::Image());
+        const auto& drawn = ui->global<mui::Drawn>();
+        ui->set_picture(p.state == Tool::PictureState::Ready ? fitted_image(ui, drawn.get_preview_w(), drawn.get_preview_h(), p.picture.w, p.picture.h, p.picture.px) : slint::Image());
         ui->set_picture_state(static_cast<int>(p.state));
         ui->set_file_at(tool->picked_row());
         ui->set_picked(p.any);
@@ -242,6 +246,7 @@ struct ManifestWin {
         ui->on_play([this] { act([](Tool& t) { t.play(); }); });
         ui->on_choose_file([this] { act([this](Tool&) { choose(); }); });
         ui->on_read_again([this] { act([](Tool& t) { t.start(); }); });
+        ui->global<mui::Theme>().on_rescaled([this] { act([this](Tool&) { show_picked(); }); });
         ui->on_close_window([] { slint::invoke_from_event_loop([] { close_manifests_window(); }); });
         ui->window().on_close_requested([] {
             slint::invoke_from_event_loop([] { close_manifests_window(); });
@@ -267,6 +272,7 @@ struct ManifestWin {
             open_timer.stop();
             top = h;
             make_window_opaque(top);
+            castlemist::ui::pace_paints(top);
             if (app.top && app.top != top) SetWindowLongPtrW(top, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(app.top));
             dress_tool_window(top, app.top);
             if (g_place) place_manifests_window(g_place->left, g_place->top, g_place->right, g_place->bottom);

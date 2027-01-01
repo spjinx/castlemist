@@ -2,6 +2,7 @@
 // See include/castlemist/exportgltf/world_splats.h for the output format.
 #include "castlemist/exportgltf/world_splats.h"
 
+#include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/terrain_blend.h"
@@ -137,8 +138,15 @@ TerrainSplatReport export_terrain_splats(const cw::WorldScene& scene, ModelSourc
                     if (v.empty()) v.assign(static_cast<size_t>(A) * A, 0.0f);
                 }
             const int ox = (c->cx - cx0) * T, oy = (c->cy - cy0) * T;
+            // Of a piece of a map, only the texels that touch it (and one more around them, for smooth sampling).
+            const float tw = (c->rect[2] - c->rect[0]) / T, th = (c->rect[3] - c->rect[1]) / T;
+            const auto outside = [&](int i, int j) {
+                const float x = c->rect[0] + i * tw, y = c->rect[3] - j * th;   // the texel's north-west corner
+                return x - tw > scene.bounds[2] || x + 2 * tw < scene.bounds[0] || y + th < scene.bounds[1] || y - 2 * th > scene.bounds[3];
+            };
             for (int j = 0; j < T; ++j)
                 for (int i = 0; i < T; ++i) {
+                    if (scene.piece && outside(i, j)) continue;
                     const float sx = (i + 0.5f) / T, ty = (j + 0.5f) / T;
                     float puv[2];
                     cw::page_uv(m, sx, ty, puv);
@@ -225,6 +233,7 @@ TerrainSplatReport export_terrain_splats(const cw::WorldScene& scene, ModelSourc
         Layer& l = layers[i];
         json e{{"index", i}, {"colorFileId", l.color}, {"normalFileId", l.normal}, {"chunks", l.chunks},
                {"coverage", total > 0 ? l.coverage / total : 0.0}};
+        if (scene.piece && !(l.coverage > 0)) { jlayers.push_back(std::move(e)); continue; }   // seen only outside the piece: no pictures
         if (auto tex = src.texture(l.color, opts.maxTextureSize); tex && !tex->mips.empty()) {
             const int tw = tex->width, th = tex->height;
             const std::vector<uint8_t>& px = tex->mips[0];
@@ -264,6 +273,7 @@ TerrainSplatReport export_terrain_splats(const cw::WorldScene& scene, ModelSourc
     j["castlemist"] = "terrain-splats";
     j["version"] = 1;
     j["map"] = scene.mapFileId;
+    if (scene.piece) j["piece"] = map_piece_json(*scene.piece);
     j["format"] = {
         {"weights", "splat_<tile>_L<layer index>.png: 8-bit grey, one per layer with any weight on the tile; "
                     "per texel the layers' weights sum to 1 (255) up to rounding"},

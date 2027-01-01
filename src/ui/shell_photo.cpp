@@ -13,8 +13,10 @@
 #include <filesystem>
 #include <new>
 #include <sstream>
+#include <utility>
 
 #include "castlemist/exportgltf/png_cache.h"
+#include "castlemist/render/pose_view.h"
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ui/shell_tools.h"
 #include "detail/app_state.h"
@@ -23,7 +25,7 @@
 namespace castlemist::ui::shell {
 namespace {
 
-constexpr UINT_PTR kShootTimer = 1;
+constexpr UINT_PTR kShootTimer = 1, kSoftTimer = 2;
 constexpr float kDegree = 3.14159265f / 180.0f;
 
 std::string lower(std::string s) {
@@ -169,6 +171,18 @@ std::function<std::optional<std::wstring>(HWND, const std::wstring&)> PhotoTool:
     return path;
 };
 
+void PhotoSource::follow(std::function<ModelSurface*()> view) {
+    version = [view]() -> uint64_t {
+        const ModelSurface* v = view();
+        return v && v->has_model() ? v->version() : 0;
+    };
+    look = [view] {
+        Look l;
+        if (const ModelSurface* v = view()) l.view = v->snapshot();
+        return l;
+    };
+}
+
 struct PhotoTool::Asking {
     std::atomic<DWORD> thread{0};
     HANDLE over = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -181,6 +195,10 @@ PhotoTool::PhotoTool(HWND top, PhotoSource source)
     : top_(top), source_(std::move(source)), surface_(ModelSurface::create(top)), worker_(std::make_unique<ToolWorker>()) {
     worker_->on_timer = [this](UINT_PTR id) {
         if (id == kShootTimer) shoot();
+        if (id == kSoftTimer) {
+            soft_tick();
+            if (soft_on_) worker_->set_timer(kSoftTimer, soft_state_ == SoftState::Drawing ? 1 : 30);
+        }
     };
     if (!surface_) {
         status_ = "The 3D view could not be made.";
@@ -188,6 +206,7 @@ PhotoTool::PhotoTool(HWND top, PhotoSource source)
     }
     surface_->set_free_camera(true);
     surface_->set_grid(false);
+    take_camera();
     surface_->on_key = [this](WPARAM vk) { return key(vk, GetKeyState(VK_SHIFT) < 0); };
     apply_backdrop();
 }
@@ -215,6 +234,7 @@ PhotoTool::~PhotoTool() {
             PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | (QS_SENDMESSAGE << 16));
         }
     }
+    soft_job_.reset();
     worker_.reset();
     surface_.reset();
 }
@@ -230,42 +250,88 @@ void PhotoTool::say(std::string text) {
 
 void PhotoTool::start() {
     if (!surface_) return emit(~0u);
-    show_source(true);
+    show_source();
     load_moves();
     emit(~0u);
 }
 
 void PhotoTool::poll() {
     if (!surface_ || busy_ == Busy::Shooting) return;
-    if (playing()) emit(Pose);
-    ModelSurface* v = source_.view ? source_.view() : nullptr;
-    if (!v || !v->has_model() || v->version() == seen_) return;
+    unsigned bent = bent_;
+    surface_->in_view([&] { bent = castlemist::render::hand_pose_version(); }, false);
+    if (std::exchange(bent_, bent) != bent || playing()) emit(Pose);
+    // A picture that is taken already is saved first.
+    if (busy_ == Busy::No && source_.gone && source_.gone()) {
+        if (on_leave) on_leave();
+        return;
+    }
+    const uint64_t now = source_.version ? source_.version() : 0;
+    if (now == 0 || now == seen_) return;
     const auto before = shown_;
-    show_source(!surface_->has_model());
+    show_source();
     if (shown_ != before) load_moves();
 }
 
-void PhotoTool::show_source(bool first) {
-    ModelSurface* v = source_.view ? source_.view() : nullptr;
-    if (!v || !v->has_model()) return;
-    const ModelSurface::Snapshot s = v->snapshot();
-    seen_ = v->version();
+// The source's camera, and the place Reset view goes back to; again when it shows another race.
+void PhotoTool::take_camera() {
+    if (!source_.character) return;
+    const CharacterView now = source_.character();
+    const auto& had = surface_->character_view();
+    if (had && had->race() == now.race()) return;
+    surface_->set_character_view(std::make_shared<CharacterView>(now));
+    if (now.on()) surface_->camera_changed();
+}
+
+void PhotoTool::show_source() {
+    seen_ = source_.version ? source_.version() : 0;
+    if (seen_ == 0 || !source_.look) return;
+    const PhotoSource::Look now = source_.look();
+    const ModelSurface::Snapshot& s = now.view;
+    if (!s.model) return;
+    const bool first = !surface_->has_model(), edited = now.edits != edits_;
+    const auto edits = std::exchange(edits_, now.edits);
+    if (!now.name.empty()) source_.name = now.name;
+    surface_->set_in_combat(s.in_combat);
     if (first) {
+        if (s.camera.portrait.on) width_ = height_ = 2048;   // the game's portraits are square
         surface_->show(s);
         light_ = source_light_ = surface_->light();
+        source_studio_ = s.studio;
         fill_poses();
-    } else if (s.model != shown_) {
+    } else if (now.subject != subject_) {
+        // The light, the background, the size and how it is drawn are the user's by now.
+        ModelSurface::Snapshot next = s;
+        next.mode = surface_->mode();
+        next.light = light_;
+        next.studio.reset();
+        const auto studio = surface_->studio_light();
+        surface_->show(next);
+        surface_->set_studio_light(studio);
+        fill_poses();
+    } else if (s.model != shown_ || now.edits.upload != edits.upload) {
         const Held pose = held();
         surface_->set_model(s.model, true);
+        take_camera();
         surface_->update_vertices(s.moved);
+        if (s.look) surface_->set_look(*s.look);
         fill_poses();
         hold(pose);
     } else {
-        surface_->update_vertices(s.moved);
+        if (edited && now.edits.materials != edits.materials) surface_->refresh_materials();
+        if (edited && now.edits.clips != edits.clips) {
+            const Held pose = held();
+            surface_->set_clips(*s.model);
+            fill_poses();
+            hold(pose);
+        }
+        if (!edited || now.edits.vertices != edits.vertices) surface_->update_vertices(s.moved);
+        if (s.look) surface_->set_look(*s.look);
+        if (edited) emit(Poses | Pose | Look);
         return;
     }
     shown_ = s.model;
-    emit(Poses | Pose | Light | Look);
+    subject_ = now.subject;
+    emit(Name | Poses | Pose | Light | Look);
 }
 
 void PhotoTool::load_moves() {
@@ -288,6 +354,7 @@ void PhotoTool::loaded(std::shared_ptr<const ModelPreview> model, const std::str
     }
     if (busy_ == Busy::Shooting) {   // new clips would change the picture half way
         surface_->drop_photo();
+        save_waits_ = false;
         busy_ = Busy::No;
         say("The poses came in while the picture was taken. Click Save picture again.");
     }
@@ -325,6 +392,7 @@ void PhotoTool::set_filter(const std::string& text) {
 
 PhotoTool::Held PhotoTool::held() const {
     Held h;
+    h.by_hand = surface_->snapshot().by_hand;
     const int clip = surface_->clip();
     if (clip < 0 || static_cast<size_t>(clip) >= clip_names_.size()) return h;
     h.clip = clip_names_[static_cast<size_t>(clip)];
@@ -335,12 +403,38 @@ PhotoTool::Held PhotoTool::held() const {
 
 void PhotoTool::hold(const Held& pose) {
     const auto at = pose.clip.empty() ? clip_names_.end() : std::find(clip_names_.begin(), clip_names_.end(), pose.clip);
-    if (at == clip_names_.end()) return surface_->pose_clip(-1, 0);
-    surface_->pose_clip(static_cast<int>(at - clip_names_.begin()), pose.time);
-    if (pose.playing) surface_->set_playing(true);
+    if (at == clip_names_.end()) {
+        surface_->pose_clip(-1, 0);
+    } else {
+        surface_->pose_clip(static_cast<int>(at - clip_names_.begin()), pose.time);
+        if (pose.playing) surface_->set_playing(true);
+    }
+    if (pose.by_hand) surface_->in_view([&] { castlemist::render::show_hand_pose(*pose.by_hand); }, true);
+}
+
+bool PhotoTool::by_hand() const {
+    bool on = false;
+    if (surface_) surface_->in_view([&] { on = castlemist::render::hand_pose() != nullptr; }, false);
+    return on;
+}
+
+bool PhotoTool::pose_ok() const {
+    bool ok = false;
+    if (surface_) surface_->in_view([&] { ok = castlemist::render::can_pose_by_hand(); }, false);
+    return ok;
+}
+
+PoseView PhotoTool::pose_view() {
+    PoseView v;
+    v.run = [this, life = std::weak_ptr<int>(life_)](const std::function<void()>& what, bool edits) {
+        return !life.expired() && surface_ && surface_->in_view(what, edits);
+    };
+    v.name = [this, life = std::weak_ptr<int>(life_)] { return life.expired() ? std::string() : source_.name; };
+    return v;
 }
 
 int PhotoTool::pose_row() const {
+    if (by_hand()) return -1;
     const int clip = surface_ ? surface_->clip() : -1;
     for (size_t i = 0; i < poses_.size(); ++i)
         if (poses_[i].clip == clip) return static_cast<int>(i);
@@ -354,6 +448,7 @@ void PhotoTool::pick_pose(int row) {
 }
 
 std::string PhotoTool::pose_name() const {
+    if (by_hand()) return "Your own pose";
     if (!has_clip()) return "Rest pose";
     const std::string& raw = clip_names_[static_cast<size_t>(surface_->clip())];
     const std::string label = castlemist::ripper::emote_label(raw);
@@ -464,6 +559,7 @@ void PhotoTool::set_light(const preview::Light& light) {
 void PhotoTool::pick_light(int preset) {
     if (!surface_ || preset < 0 || static_cast<size_t>(preset) >= photo_lights().size() || busy_ == Busy::Shooting) return;
     set_light(preset == 0 ? source_light_ : photo_lights()[static_cast<size_t>(preset)].light);
+    if (preset == 0 && source_studio_) surface_->set_studio_light(*source_studio_);
     light_preset_ = preset;
     emit(Light);
 }
@@ -474,6 +570,15 @@ bool PhotoTool::in_game_look() const { return surface_ && surface_->mode() == Mo
 void PhotoTool::set_in_game_look(bool on) {
     if (!surface_ || busy_ == Busy::Shooting) return;
     surface_->set_mode(on ? ModelSurface::Mode::Shader : ModelSurface::Mode::Full);
+    emit(Look);
+}
+
+bool PhotoTool::at_camera_available() const { return surface_ && surface_->can_look_at_camera(); }
+bool PhotoTool::at_camera() const { return at_camera_available() && surface_->looks_at_camera(); }
+
+void PhotoTool::set_at_camera(bool on) {
+    if (!at_camera_available() || busy_ == Busy::Shooting) return;
+    surface_->set_look_at_camera(on);
     emit(Look);
 }
 
@@ -508,18 +613,51 @@ RECT PhotoTool::frame_in(const RECT& host) const {
 void PhotoTool::save() {
     if (busy_ != Busy::No) return;
     if (!surface_) return say("The 3D view could not be made.");
-    std::string error;
     clear_shot_ = background_ == Backing::Clear;
-    if (!surface_->begin_photo(width_, height_, clear_shot_, error)) return say(error);
+    if (soft_on_ && surface_->can_soft_light()) {   // of this moment, with the light there is by now
+        if (playing()) surface_->set_playing(false);
+        soft_tick();
+        busy_ = Busy::Shooting;
+        save_waits_ = true;
+        emit(Pose);
+        say("Working out the light for the picture...");
+        worker_->set_timer(kShootTimer, 1);
+        return;
+    }
+    std::string error;
+    if (!begin_shot(error)) return say(error);
     busy_ = Busy::Shooting;
     say("Taking the picture...");
     worker_->set_timer(kShootTimer, 1);
+}
+
+void PhotoTool::set_soft(bool on) {
+    if (!surface_ || on == soft_on_ || busy_ == Busy::Shooting) return;
+    soft_on_ = on;
+    soft_restart();
+    if (on) worker_->set_timer(kSoftTimer, 1);
+    else soft_state(SoftState::Off);
 }
 
 // One frame a turn, so the window answers in between.
 void PhotoTool::shoot() {
     if (busy_ != Busy::Shooting) return;
     std::string error;
+    if (save_waits_) {
+        if (soft_state_ == SoftState::Failed) {
+            busy_ = Busy::No;
+            save_waits_ = false;
+            return say(soft_error_);
+        }
+        if (soft_progress() >= 0 || soft_state_ == SoftState::Done) emit(Status);
+        if (!soft_enough()) return worker_->set_timer(kShootTimer, 30);
+        save_waits_ = false;
+        if (!begin_shot(error)) {
+            busy_ = Busy::No;
+            return say(error);
+        }
+        say("Taking the picture...");
+    }
     if (!surface_->step_photo(error)) {
         busy_ = Busy::No;
         return say(error);
@@ -528,24 +666,23 @@ void PhotoTool::shoot() {
         worker_->set_timer(kShootTimer, 1);
         return emit(Status);
     }
-    ask_and_write(surface_->take_photo());
+    if (soft_shot_) return ask_and_write(soft_picture());
+    ask_and_write([taken = std::make_shared<castlemist::render::PhotoSums>(surface_->take_photo())] { return std::move(*taken); });
 }
 
-void PhotoTool::ask_and_write(castlemist::render::PhotoSums sums) {
+void PhotoTool::ask_and_write(std::function<castlemist::render::PhotoSums()> make) {
     busy_ = Busy::Asking;
     say("Pick where the picture goes.");
     asking_ = std::make_shared<Asking>();
     const std::wstring file = file_safe_name(utf8_to_wide(source_.name.empty() ? "Model" : source_.name)) + L" photo.png";
     const bool clear = clear_shot_;
-    auto taken = std::make_shared<castlemist::render::PhotoSums>(std::move(sums));   // a Task is copied
-    worker_->run([this, clear, file, owner = top_, asking = asking_, taken]() -> ToolWorker::Done {
+    worker_->run([this, clear, file, owner = top_, asking = asking_, make = std::move(make)]() -> ToolWorker::Done {
         asking->thread = GetCurrentThreadId();
         auto picture = std::make_shared<castlemist::render::PhotoPixels>();
         try {
-            *picture = castlemist::render::resolve_photo(*taken);
+            *picture = castlemist::render::resolve_photo(make());
         } catch (const std::bad_alloc&) {   // the picture stays empty and save_photo says why
         }
-        *taken = {};
         std::optional<std::wstring> path = ask ? ask(owner, file) : std::nullopt;
         SetEvent(asking->over);
         return [this, clear, picture, path = std::move(path)] {

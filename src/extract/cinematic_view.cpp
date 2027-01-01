@@ -639,7 +639,7 @@ std::string cinematic_file_kind(const uint8_t* b, size_t n) {
         if (is(8, "MODL")) return "model";
         if (is(8, "ASND") || is(8, "ABNK")) return "sound";
         if (is(8, "AMSP")) return "sound script";
-        if (is(8, "AMAT")) return "material";
+        if (is(8, "AMAT")) return "shader";
         if (is(8, "mapc")) return "map";
         if (is(8, "CINP")) return "cinematic";
         if (is(8, "PIMG")) return "image";

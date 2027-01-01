@@ -10,6 +10,7 @@
 
 #include "castlemist/core/text.h"
 #include "castlemist/exportgltf/sky_project.h"
+#include "castlemist/format/map_pictures.h"
 #include "castlemist/ui/shell_image.h"
 
 namespace castlemist::ui::shell {
@@ -414,22 +415,24 @@ PagedShow paged_refresh(PagedLoader& loader, PagedTileCache& cache, const PagedV
 // ---------------------------------------------------------------- channels --
 
 void paged_compose(const uint8_t* src, size_t pixels, unsigned channels, uint8_t* out) {
-    if ((channels & kImageAll) == kImageAll) {
+    if ((channels & (kImageAll | kImageDepth)) == kImageAll) {
         std::memcpy(out, src, pixels * 4);
         return;
     }
     const bool r = channels & kImageR, g = channels & kImageG, b = channels & kImageB, a = channels & kImageA;
     const int colours = int(r) + int(g) + int(b);
     const int grey = colours == 1 ? (r ? 0 : g ? 1 : 2) : (colours == 0 && a) ? 3 : -1;
-    const bool keep_alpha = a && colours > 0;
+    const bool keep_alpha = a && colours > 0 && !(channels & kImageDepth), paint = colours > 0 && (channels & kImageGameWater);
     const uint8_t mr = r ? 0xFF : 0, mg = g ? 0xFF : 0, mb = b ? 0xFF : 0;
     for (size_t i = 0; i < pixels; ++i, src += 4, out += 4) {
+        uint8_t from[4] = {src[0], src[1], src[2], src[3]};
+        if (paint) castlemist::format::paint_map_water(from);
         if (grey >= 0) {
-            out[0] = out[1] = out[2] = src[grey];
+            out[0] = out[1] = out[2] = from[grey];
         } else {
-            out[0] = src[0] & mr;
-            out[1] = src[1] & mg;
-            out[2] = src[2] & mb;
+            out[0] = from[0] & mr;
+            out[1] = from[1] & mg;
+            out[2] = from[2] & mb;
         }
         out[3] = keep_alpha ? src[3] : 255;
     }
@@ -495,6 +498,7 @@ PagedExportResult paged_export(const ex::PagedImage& image, const std::string& d
                     return r;
                 }
                 r.pages_missing += static_cast<size_t>(pixels.missing);
+                if (image.water) image_apply_water(pixels.rgba.data(), pixels.rgba.size() / 4);
                 castlemist::exportgltf::sky::Image img;
                 img.width = pixels.width;
                 img.height = pixels.height;

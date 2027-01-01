@@ -92,6 +92,28 @@ std::vector<std::pair<uint32_t, std::string>> profession_pictures(const std::str
     return out;
 }
 
+uint32_t api_list_number(const std::string& api_id) {
+    uint32_t n = 2166136261u;   // FNV-1a
+    for (const char c : api_id) n = (n ^ static_cast<uint8_t>(c >= 'a' && c <= 'z' ? c - 32 : c)) * 16777619u;
+    return n;
+}
+
+std::vector<std::pair<uint32_t, std::string>> api_list_names(const std::string& json) {
+    std::vector<std::pair<uint32_t, std::string>> out;
+    const auto list = nlohmann::json::parse(json, nullptr, false);
+    if (!list.is_array()) return out;
+    for (const auto& o : list) {
+        if (!o.is_object() || !o.contains("id") || !o.contains("name") || !o["name"].is_string()) continue;
+        std::string name = o["name"].get<std::string>();
+        if (name.empty()) continue;
+        if (o["id"].is_number_unsigned()) out.emplace_back(o["id"].get<uint32_t>(), std::move(name));
+        else if (o["id"].is_string()) out.emplace_back(api_list_number(o["id"].get<std::string>()), std::move(name));
+    }
+    return out;
+}
+
+bool gadget_query(const std::wstring& key) { return key == L"gadget" || key == L"gadgets"; }
+
 ProfessionQuery profession_query(const std::wstring& key) {
     ProfessionQuery q;
     const auto stop = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'[' || c == L']' || c == L','; };

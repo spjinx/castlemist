@@ -1,0 +1,453 @@
+// Tools > Collectibles: mount skins, minis, novelties, gliders and outfits as pictures
+// (castlemist/ui/shell_collectibles.h).
+//
+// Left the kinds, in the middle the pictures, on the right the one picked in 3D. The 3D view is
+// a native window over `host`. Only the pictures on show exist: C++ (src/shell/collectibles_window.cpp)
+// fills them in whenever `first`, `shown` or the list changes.
+
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton, StarButton, SideStop } from "widgets.slint";
+import { PButton, PCheck, PScroll, PCombo } from "popup_widgets.slint";
+import { WikiButton, WikiTip, Wiki } from "wiki.slint";
+import { AboutButton } from "star.slint";
+
+export { Theme, Wiki }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> cell: 96px;
+}
+
+export struct CoSide {
+    kind: int,         // -1: all
+    group: int,        // -1: the whole kind
+    label: string,
+    count: string,
+    current: bool,
+    empty: bool,
+}
+
+export struct CoCell {
+    at: int,           // its place in the list
+    name: string,
+    faint: bool,       // no open name
+    number: string,
+    picture: image,
+    state: int,        // 0 loading, 1 there, 2 none
+}
+
+component Line inherits Rectangle { background: Theme.hairline; }
+
+export component CollectiblesWindow inherits Window {
+    title: "Collectibles";
+    preferred-width: 1320px;
+    preferred-height: 800px;
+    min-width: 1000px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[CoSide]> side;
+    in property <[CoCell]> cells;
+    in property <int> count;
+    in property <int> current: -1;
+    in property <string> empty-text;
+    in-out property <string> search-text;
+    in property <bool> not-public;
+
+    in property <bool> picked;
+    in property <string> picked-title;
+    in property <int> star;            // StarButton.state
+    callback star-clicked();
+    callback about-clicked();          // its page in Tools > All about it
+    in property <string> picked-line;
+    in property <string> picked-about;
+    in property <string> picked-not-public;
+    in property <string> picked-files;
+    in property <string> picked-link;
+    in property <string> link-note;
+    in property <int> models;
+    in property <int> model-at;
+    in property <bool> worn;
+    in property <[string]> bodies;
+    in property <int> body;
+    in property <bool> can-open;
+    in property <bool> copied;           // for a moment, after Copy link
+    in property <string> view-text;
+    in property <string> view-note;
+    in property <bool> view-there;
+    in property <bool> can-move;
+    in property <bool> moving;
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <float> progress: -1;
+
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+    // The pictures on show: from which, and how many.
+    out property <int> first: grid.top * grid.cols;
+    out property <int> shown: (grid.shown-rows + 1) * grid.cols;
+
+    callback side-picked(int, int);
+    callback search-edited(string);
+    callback not-public-toggled();
+    callback cell-picked(int);
+    callback cell-opened(int);
+    callback cells-moved();
+    callback model-stepped(int);
+    callback body-picked(int);
+    callback moving-toggled();
+    callback view-reset();
+    callback open-model();
+    callback show-object();
+    callback copy-link();
+    callback close-window();
+    init => { search-box.focus-input(); }
+    ScaleWatch { }
+    changed first => { root.cells-moved(); }
+    changed shown => { root.cells-moved(); }
+
+    public function to-top() { grid.scroll-to(0); }
+    public function reveal(at: int) { grid.reveal(at); }
+    public function scroll-to(row: int) { grid.scroll-to(row); }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The kinds.
+            Rectangle {
+                width: 196px;
+                background: Theme.panel;
+                PScroll {
+                    content-height: side-box.preferred-height;
+                    side-box := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        for s[i] in root.side : Rectangle {
+                            height: s.group < 0 ? 30px : 24px;
+                            background: s.current ? Theme.selected : side-touch.has-hover ? Theme.hover : transparent;
+                            opacity: s.empty && !s.current ? 0.5 : 1;
+                            accessible-role: tab;
+                            accessible-label: s.label + ", " + s.count;
+                            accessible-item-selected: s.current;
+                            accessible-action-default => { root.side-picked(s.kind, s.group); }
+                            side-touch := TouchArea { clicked => { root.side-picked(s.kind, s.group); } }
+                            SideStop { current: s.current; step(d) => { if i + d < 0 || i + d >= root.side.length { return false; } root.side-picked(root.side[i + d].kind, root.side[i + d].group); return true; } }
+                            Rectangle { x: 0; width: 2px; background: s.current ? Theme.accent : transparent; }
+                            Text {
+                                x: s.group < 0 ? 14px : 28px;
+                                width: parent.width - self.x - 66px;
+                                height: parent.height;
+                                text: s.label;
+                                color: s.group < 0 || s.current ? Theme.text : Theme.muted;
+                                font-size: s.group < 0 ? Theme.body : Theme.small;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 66px;
+                                width: 52px;
+                                height: parent.height;
+                                text: s.count;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The pictures.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding: 9px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 14px;
+                        search-box := SearchBox {
+                            horizontal-stretch: 1;
+                            text <=> root.search-text;
+                            placeholder: "Name, number or chat link";
+                            name: "Search the collectibles";
+                            key(e) => {
+                                if e.text == Key.DownArrow { keys.focus(); grid.move-to(root.current < 0 ? 0 : root.current + grid.cols); return accept; }
+                                reject
+                            }
+                            edited(t) => { root.search-edited(t); }
+                        }
+                        PCheck {
+                            text: "Not in the public list";
+                            checked: root.not-public;
+                            toggled => { root.not-public-toggled(); }
+                        }
+                    }
+                    Line { y: parent.height - 1px; height: 1px; }
+                }
+                grid := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    property <length> cell-w: 124px;
+                    property <length> cell-h: 164px;
+                    property <length> x0: max(4px, (self.width - 12px - self.cols * self.cell-w) / 2);
+                    property <length> scroll-y;      // <= 0; whole rows are shown from `top`
+                    property <length> wheel;
+                    property <int> cols: max(1, floor((self.width - 16px) / self.cell-w));
+                    property <int> total-rows: ceil(root.count / self.cols);
+                    property <int> full-rows: max(1, floor(self.height / self.cell-h));
+                    property <int> shown-rows: max(1, ceil(self.height / self.cell-h));
+                    property <int> max-top: max(0, self.total-rows - self.full-rows);
+                    property <int> top: clamp(round(-self.scroll-y / self.cell-h), 0, self.max-top);
+                    property <int> under: !touch.has-hover || touch.mouse-x < self.x0 || touch.mouse-x >= self.x0 + self.cols * self.cell-w ? -1
+                        : (self.top + floor(touch.mouse-y / self.cell-h)) * self.cols + floor((touch.mouse-x - self.x0) / self.cell-w);
+                    function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.cell-h; }
+                    function reveal(at: int) {
+                        if at < 0 { return; }
+                        if floor(at / self.cols) < self.top {
+                            self.scroll-to(floor(at / self.cols));
+                        } else if floor(at / self.cols) >= self.top + self.full-rows {
+                            self.scroll-to(floor(at / self.cols) - self.full-rows + 1);
+                        }
+                    }
+                    function move-to(at: int) {
+                        if root.count == 0 { return; }
+                        self.reveal(clamp(at, 0, root.count - 1));
+                        root.cell-picked(clamp(at, 0, root.count - 1));
+                    }
+
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.LeftArrow { grid.move-to(root.current - 1); return accept; }
+                            if e.text == Key.RightArrow { grid.move-to(root.current + 1); return accept; }
+                            if e.text == Key.UpArrow { grid.move-to(max(0, root.current - grid.cols)); return accept; }
+                            if e.text == Key.DownArrow { grid.move-to(root.current + grid.cols); return accept; }
+                            if e.text == Key.PageUp { grid.move-to(max(0, root.current - grid.full-rows * grid.cols)); return accept; }
+                            if e.text == Key.PageDown { grid.move-to(root.current + grid.full-rows * grid.cols); return accept; }
+                            if e.text == Key.Home { grid.move-to(0); return accept; }
+                            if e.text == Key.End { grid.move-to(root.count - 1); return accept; }
+                            if e.text == Key.Return && root.current >= 0 { root.cell-opened(root.current); return accept; }
+                            return reject;
+                        }
+                    }
+
+                    for c in root.cells : Rectangle {
+                        x: grid.x0 + mod(c.at, grid.cols) * grid.cell-w + 3px;
+                        y: (floor(c.at / grid.cols) - grid.top) * grid.cell-h + 4px;
+                        width: grid.cell-w - 6px;
+                        height: grid.cell-h - 6px;
+                        border-radius: 6px;
+                        border-width: c.at == root.current ? 1px : 0px;
+                        border-color: Theme.accent;
+                        background: c.at == root.current ? Theme.selected : c.at == grid.under ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: c.name + ", " + c.number;
+                        accessible-item-selected: c.at == root.current;
+                        accessible-item-index: c.at;
+                        accessible-action-default => { root.cell-picked(c.at); }
+                        if c.state == 1 : Image {
+                            x: (parent.width - Drawn.cell) / 2;
+                            y: 6px;
+                            width: Drawn.cell;
+                            height: Drawn.cell;
+                            source: c.picture;
+                            image-fit: contain;
+                        }
+                        if c.state != 1 : Rectangle {
+                            x: (parent.width - Drawn.cell) / 2;
+                            y: 6px;
+                            width: Drawn.cell;
+                            height: Drawn.cell;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            Text {
+                                text: c.state == 0 ? "\u{2026}" : "No picture";
+                                color: Theme.muted;
+                                font-size: 11px;
+                            }
+                        }
+                        Text {
+                            x: 4px;
+                            y: 105px;
+                            width: parent.width - 8px;
+                            height: 32px;
+                            text: c.name;
+                            color: c.faint ? Theme.muted : Theme.text;
+                            font-size: Theme.small;
+                            horizontal-alignment: center;
+                            vertical-alignment: TextVerticalAlignment.top;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: 4px;
+                            y: 139px;
+                            width: parent.width - 8px;
+                            height: 14px;
+                            text: c.number;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    touch := TouchArea {
+                        width: parent.width - 12px;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                keys.focus();
+                                if grid.under >= 0 && grid.under < root.count { root.cell-picked(grid.under); }
+                            }
+                        }
+                        double-clicked => {
+                            if grid.under >= 0 && grid.under < root.count { root.cell-opened(grid.under); }
+                        }
+                        scroll-event(e) => {
+                            // A row a notch; a touchpad's small steps add up.
+                            grid.wheel += e.delta-y;
+                            if abs(grid.wheel / 1px) >= 50 {
+                                grid.scroll-to(grid.top - round(grid.wheel / 60px));
+                                grid.wheel = 0;
+                            }
+                            return accept;
+                        }
+                    }
+
+                    if root.count == 0 : Text {
+                        width: parent.width - 48px;
+                        text: root.empty-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> grid.scroll-y;
+                        content-height: grid.total-rows * grid.cell-h;
+                        visible-height: grid.full-rows * grid.cell-h;
+                    }
+                }
+            }
+            Line { width: 1px; }
+            // The one picked.
+            VerticalLayout {
+                width: max(380px, root.width * 0.36);
+                host := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 160px;
+                    background: Theme.panel;
+                    if !root.view-there : Text {
+                        width: parent.width - 48px;
+                        text: root.view-text;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Line { height: 1px; }
+                HorizontalLayout {
+                    height: 42px;
+                    padding: 6px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    PCheck {
+                        text: "Moving";
+                        checked: root.moving && root.can-move;
+                        enabled: root.can-move;
+                        toggled => { root.moving-toggled(); }
+                    }
+                    PButton { text: "Reset view"; enabled: root.view-there; clicked => { root.view-reset(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.worn : PCombo {
+                        width: 150px;
+                        items: root.bodies;
+                        current: root.body;
+                        label: "Worn by";
+                        selected(i) => { root.body-picked(i); }
+                    }
+                    if root.models > 1 : HorizontalLayout {
+                        spacing: 4px;
+                        IconButton { glyph: Glyph.chevron-left; tip: "The model before"; clicked => { root.model-stepped(-1); } }
+                        Text {
+                            text: "Model " + (root.model-at + 1) + " of " + root.models;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                        }
+                        IconButton { glyph: Glyph.chevron-right; tip: "The next model"; clicked => { root.model-stepped(1); } }
+                    }
+                }
+                Line { height: 1px; }
+                if root.picked : VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.star != 0 : VerticalLayout {
+                            alignment: start;
+                            StarButton { state: root.star; clicked => { root.star-clicked(); } }
+                        }
+                        if root.star != 0 : VerticalLayout {
+                            alignment: start;
+                            AboutButton { clicked => { root.about-clicked(); } }
+                        }
+                        Text { horizontal-stretch: 1; text: root.picked-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; vertical-alignment: center; }
+                    }
+                    Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if root.picked-about != "" : Text { text: root.picked-about; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                    if root.picked-not-public != "" : Text { text: root.picked-not-public; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+                    if root.view-there && root.view-note != "" : Text { text: root.view-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if root.picked-files != "" : Text { text: root.picked-files; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if root.link-note != "" : Text { text: root.link-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    HorizontalLayout {
+                        padding-top: 4px;
+                        spacing: 8px;
+                        alignment: start;
+                        PButton { text: "Open model"; primary: true; enabled: root.can-open; clicked => { root.open-model(); } }
+                        PButton { text: "Show in object tree"; clicked => { root.show-object(); } }
+                        PButton { text: root.copied ? "Copied" : "Copy link"; enabled: root.picked-link != ""; clicked => { root.copy-link(); } }
+                        WikiButton { }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Line { y: 0; height: 1px; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.busy : VerticalLayout {
+                    alignment: center;
+                    ProgressBar { progress: root.progress; }
+                }
+            }
+        }
+    }
+
+    if Wiki.tip : WikiTip { room: root.width; }
+}

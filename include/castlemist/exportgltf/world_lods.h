@@ -63,6 +63,12 @@ int append_cloth_meshes(ModelPreview& m);
 ///        clip, so a part that comes and goes is kept. Far stand-ins are not listed.
 std::vector<int> placed_hidden_parts(const ModelPreview& m, uint64_t animSequence);
 
+/// @brief The parts of @p m that none of @p clips (places in ModelPreview::animClips) ever shows, as
+///        placed_hidden_parts lists them.
+std::vector<int> clips_hidden_parts(const ModelPreview& m, const std::vector<int>& clips);
+/// @brief The parts of @p m that are hidden at @p seconds of clip @p clip, as placed_hidden_parts lists them.
+std::vector<int> clip_hidden_parts_at(const ModelPreview& m, int clip, float seconds);
+
 /// @brief Leaves @p m with the meshes its placements draw up close: empty ones go, its far stand-ins go (they
 ///        lie over the real meshes; a model of stand-ins only keeps the nearest), and so do the
 ///        parts every placement hides. @p sequences: the placements' clips, each once, 0 for
@@ -125,13 +131,19 @@ bool model_is_standins_only(const ModelPreview& m);
 ///        (model_is_standins_only): then every level is its farTriangles, what Unity draws (R13-3).
 std::vector<uint64_t> model_lod_triangles(const ModelPreview& m, int levels);
 
+/// @brief False when all far stand-ins of @p m are marked by their name only (kMeshFlagLodByName)
+///        and their box falls short of the ordinary meshes' box by more than a tenth of its
+///        diagonal on some side: a copy of one part (3135489, one of a gate's 71). As the far
+///        level it would make the rest of the model vanish far away.
+bool named_far_copies_cover(const ModelPreview& m);
+
 /// @brief The manifest's models[].lods: {levels, distances [2], distanceSource
 ///        ["lodOverride" | "default"] x2, lodOverride ([2] as stored, or null when
 ///        the MODL version has no field), triangles [levels], farMeshes [the node
 ///        names of the stand-in meshes, mesh_node_name with @p stem], farTriangles,
 ///        hiddenMeshes [the flag-1 stand-ins of a model that also has flag-4 ones: drawn
 ///        at no level]}. farMeshes are the flag-4 stand-ins, or the flag-1 ones when there
-///        are none.
+///        are none. Stand-ins that do not cover the model (named_far_copies_cover) are hidden too.
 nlohmann::json model_lods_json(const ModelPreview& m, const std::string& stem = std::string());
 
 } // namespace castlemist::exportgltf

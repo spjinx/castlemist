@@ -11,10 +11,17 @@ provenance:
   - "GW2 packfile template, SceneDataV6 through SceneDataV36"
   - "2026-12-17 archive census and independent packed-field comparison"
   - "2026-12-21 census of v6 to v29: record end and pointer table of every file"
+  - "2026-12-31 census of the triggers of all audio groups, run through the sound scripts they name"
+  - "2026-12-31 comparison of 18 films' own sound with the music their scenes start"
+  - "2026-12-31 census of the lights of all scenes, for the shadows"
+  - "2026-12-31 reading of the 64-bit client's text: how a scene is drawn, and what its screen effects switch off"
+  - "2026-12-31 census of the screen effect groups and of two properties of the model groups"
   - "2026-12-23 checks of curves, axes and angles against 63 maps and the 64-bit client"
 implementation:
   - src/extract/cinematic.cpp
   - src/extract/cinematic_play.cpp
+  - src/extract/cinematic_music.cpp
+  - src/render/cine_view.cpp
   - src/ui/video_ui.cpp
   - tools/gw2dat_cli/main.cpp
 samples:
@@ -269,7 +276,8 @@ collected its clip names, its own and those its animation imports declare.
 That is 3,825 of the 4,033 that could be tested (94.8 %). The commonest names are
 `all`, `zeropose`, `castw`, `ugmidle` and `ugmwalk   f`. The misses are names like
 `flight`, `up` and `areas`, likely clips of a file the probe did not follow (imports of
-imports, the species' own banks).
+imports, the species' own banks). *(They are mostly clips of the actor's animation file: see the
+amendment of 2026-12-30.)*
 
 **What Castlemist uses today.** The cinematic viewer reads all of it (v30 to v36,
 and the older layouts) and shows it as lists: actors, tracks by type
@@ -371,7 +379,8 @@ long. Flag 3 is not known.
 1,026 have one and no cuts, 161 have a cut list, and 17 have several cameras and no list
 (Castlemist uses the first). Track 13 is the vertical field of view, 75 when absent.
 Track 49 (48 up to v31) makes a camera follow a target; five cameras use it and
-Castlemist does not do it.
+Castlemist does not do it. Which files are the flights of vistas, and the camera of the character creation screen:
+[gw2-engine-cameras.md](gw2-engine-cameras.md).
 
 **Lights.** 9, 8, 7 are red, green, blue. **Not settled:** whether a directional light's
 angles point to the light or away from it. Counts of lit faces gave .62, .52 and .44 for
@@ -381,3 +390,186 @@ without one it lights from the viewer with the scene's colour and strength.
 **The map.** The sequence's map path ends in the map's codename, found in the content
 database without regard to case. Of the sequences with a camera or a model, 988 lead to
 135 maps, about 95 name 27 maps that are not there, and 259 name none.
+
+## Amendment 2026-12-30: a second file of clips, and the big dragons
+
+**PROVEN: a model actor can name an animation file.** Its property number is always one below the
+model file's (37 where the model file is 38). The client gives the model file to the model
+(0x140a62599) and then this file to the model's list of animation files (0x140a6267d, which ends in
+0x140cdff90). The property in all packs, where it names a file: 13 files in v33, 80 in v35, 278 in
+v36, one in v17 (13376, the human male's animations), none in the others. 200 actors have one that
+is not the model itself; 196 of those files have bones and clips and no mesh.
+
+The 4,526 type 3 triggers of all 1,457 packs, clip looked for in the model, then in that file:
+
+| | Count |
+|---|---:|
+| No name (token 0): the actor goes back to rest | 401 |
+| No model file, or a bare body the game dresses | 158 |
+| **A clip of the model's own** | **3,633** |
+| **A clip of the animation file** (54 scenes) | **259** |
+| Neither has it | 75 |
+
+54 of the last 75 are on models without any clip. The other 21 name one their model does not have.
+Four clips are listed in a model but did not decode (models 44373, 47098, 48485 and 49761).
+
+22 triggers have the name in both files. The clips are equally long but for two (44165 `fight` 7.00
+and 6.67 s, 44585 `zeropose`). LIKELY the model's own goes first; the client's order was not traced.
+
+**Models of more than 256 bones.** Vertices kept a bone number in one byte, so such a model stood
+at rest. That was 195 of the found triggers, on 20 models in 30 scenes. A number has 16 bits now.
+The game's own skinned shaders hold 255 bones at a time (`grbones`), so for the Shader and In-game
+looks a model is cut into parts of at most 255 bones each. (How the client cuts them was not read.)
+
+**Base 611301, Soo-Won.** She is two models, one after the other: 2586609 (305 bones, clips `shotA`
+to `shotD`) and 2586615 (311 bones, `shotE` to `shotO`). Aurene is 2586566 and 2586612 with the same
+clip names. The people are one model (2586563 `da_hee`, 440 bones, one clip of 108 s), and 915412 plays
+`toopc` from animation file 2586646. Each `shot` clip starts on a camera cut and is as long as that
+shot (within 0.3 s), all but the last, which outlasts the scene. Soo-Won's head moves at most
+1.8 units where one clip follows the other, mostly 0.0 to 0.3. That checks the clips' start times, speed,
+hold and order on real data.
+
+Aurene's clips at 54.30 and 57.27 are `shotJ` and `shotI`, the other way round from the cameras
+and Soo-Won, and `shotI` starts at 4.00 s though it is 2.93 s long, so it shows its last pose.
+Castlemist plays what the file says. OPEN: whether the game does the same.
+
+**Not played yet.** 289 of the found clips (62 scenes) also move a glow, a colour or a texture of
+their model (`matConstAnims`, `uvAnims`). A cinematic's actors keep the values the file gives at rest.
+
+**Haze and glass on actors.** 41 of the 755 actor models have a material that reads the picture behind
+it (AMAT texture role 36). The Shader and In-game looks give it that picture. The Materials look does
+not read the shaders, so there such a sheet is solid: in base 548248 it hides the people inside it.
+
+**Helpers of the editor.** AMAT 46230 and 560816 (one constant, `dcolor`, and no texture) have a colour
+shader: light x `dcolor`. The grey dome of base 537321, 6,000 units wide, came from something else. Two of its
+models (1893461, 1893462) have a mesh whose material index is past their material list. That is a helper of
+the editor: nothing draws it in the game. Castlemist leaves such a mesh out, of the actors of a scene and of
+the bodies on a map (`cine_drop_standins`, `src/ui/cinematic_player.cpp`). A model with no materials at all
+keeps its meshes.
+
+## Amendment 2026-12-31: music
+
+**PROVEN: the files say which music a scene starts.** Every `audio` group names a sound script (its property
+of type 5, 891 of them). A trigger of that group names a program or a sound of the script by `token1`, the way an
+animation event does. The program may call `PlayMusic(list, rank)`, `StopMusic` or `StopAllMusic`
+([gw2-proofs-sound.md](gw2-proofs-sound.md), section 5), and the list is one of the sound settings (184774).
+
+All 1,457 packs, each trigger run through the script it names:
+
+| | Count |
+|---|---:|
+| Packs with an audio group | 820 |
+| Triggers in them | 935 |
+| ... that name a program | 633 |
+| ... that name a sound (one names both) | 257 |
+| ... that name neither | 46 |
+| **Packs that start a music list** | **597** |
+
+Most of the 597 are vistas: the shared scripts 105242, 432935 and 1057184 have a program for each `vista` list, at
+rank 3. Of the others, 24 calls start `silence` and 10 `sabloading`, both at rank 4, and about 40 lists are made for one scene
+(`cindragdeath`, `cinfinalea`, `lcfear`, `questdanger`). `StopMusic` comes 7 times, `StopAllMusic` once.
+
+**LIKELY: a script's new list takes the place of its own last one**, also when it ranks lower. Pack 930185 calls
+`silence` (rank 4) at 0 s, `cindragdeath` (rank 3) at 0.01 s and `StopMusic` at 10 s: by rank alone the second one would
+never be heard. Between two scripts the higher rank is on, and of equal ones the newer
+([gw2-engine-sound.md](gw2-engine-sound.md), chapter 8).
+
+**What Castlemist plays.** The lists as above, at the list's own volume, with its first silence, its loops and its fade out. A
+vista list has the flags 2, 4 and 8, so it plays once. The mix of a scene (`cinematicsct`) takes voices and music
+down by the same 7 dB, so the two stand to each other as in the game. While a line is spoken the music is 3 dB softer: 0.25 s
+down, 1 s back. The game does that only for a story line; which lines of a scene are such lines was not looked at, so
+here it is every one. When the time jumps, the music starts at the place it would have reached.
+
+558 of the 597 have a camera, so they play in the 3D tab.
+
+### Films
+
+138 packs have a video, 40 of them start a music list too (38 without a camera). In two ways:
+
+| | Packs |
+|---|---:|
+| the list `silence`, at 0 s: its file 184698 is 2 s of zeros. It keeps the map's music away, and the film brings all of its own sound | 21 |
+| a real list, nearly always made for that film; 12 are as long as it to half a second (`cinmeetup`, `cinbberry`) | 19 |
+
+**PROVEN: no film with a real list has that music in its own sound** (18 films; the 19th is a test, below). Each film's sound was laid over its track at every
+offset, in two ways: sample by sample (at most r = 0.06, no peak above its neighbours), and the change of 400 pitches over
+time (no offset stands out, z at most 2.6). To test the test, the same track was mixed into a film: at 0, 10 and 20 dB below the film's own sound it was
+found at 0.00 s with r = 0.10 to 0.70. So the film holds voices and noises, and the music comes from the list. The 19th pack is a test
+(1757819, `cinaudiotest`): ten seconds of the same tone, in the film from 0 s and as music from 20 s, so not twice at a time.
+
+**What Castlemist plays.** The film's own sound as it is, and the list beside it with the rules above, but 3 dB softer: that is what the mix for films,
+`cinematics`, does to the music ([gw2-engine-sound.md](gw2-engine-sound.md), chapter 3). LIKELY the film's sound goes past that mix. A film's first
+picture is where its group is switched on, which can be later than the music: 1.49 s in pack 1726308. The 3 dB under a line are kept too. In
+a film the voice is in the film's own sound, so the game may not do that here: OPEN.
+
+**Music that is a plain sound.** One pack in all has it: 757077 starts sound `music` of script 824852, the only sound of the kind `music` among the 264
+that the triggers play. It plays in the 3D tab.
+
+**Not played:** the other 263 sounds of these scripts (258 of the kind `cinematics`), and the world's own sounds.
+
+## Amendment 2026-12-31: which light throws the shadows
+
+Read from all 1,457 packs, of which 1,342 scenes can play.
+
+- **The file does not say which light casts.** A directional light has six tracks (colour, strength, two angles), no fixed
+  property at all in any of the 1,134, and its flags are 0 in all but two.
+- Lights with a direction are in 129 scenes, most of them painted scenes over the screen. They come in sets: 4 in 43
+  scenes, 8 in 26, up to 37. No one of them is a sun.
+- **Which way they shine is still open.** The brightest light of a scene has a pitch below -5 in 81 scenes, above 5 in 38
+  and about 0 in 10. That leans to "below 0 shines down", but it proves nothing.
+
+So Castlemist takes the light it draws the scene with, in the In-game look:
+
+| The scene | The light | Shadows |
+| --- | --- | --- |
+| on a map | the map's sun | live ones near the camera, the map's baked one (`mpsd`) behind them |
+| in map space, its map not found or not named | from the viewer, a little from above, in the scene's colours | live ones, also on the plain floor |
+| on a layer over the screen | the same | none: the layer is no place, its models do not cast |
+
+How the live shadows work: [gw2-engine-last-picture.md](gw2-engine-last-picture.md), section 3. Code:
+`src/render/cine_view.cpp` (`draw_game`), `src/render/world_actors.cpp` (`cast`).
+
+## Amendment 2026-12-31: which picture steps a scene has
+
+The steps are those of [gw2-engine-last-picture.md](gw2-engine-last-picture.md): corner shadow, lift, shine, smooth edges, light
+rays, light adjustment, and the shadows of the sun and of lamps.
+
+**Read in the client's text** (64 bit):
+
+- With a map, a scene is drawn by the map's own renderer. Every step the player's settings have is there. Nothing
+  switches the corner shadow, the smooth edges or the light rays off for a scene.
+- Without a map, the scene's models are drawn first, then the last steps go over them.
+- **What lies over the screen is drawn after the last steps.** So a layer never gets them.
+- A **screen effect** group (type 10) takes some steps away while its flag track 0 is on: the light adjustment, the blur by
+  distance and the outline. Flag track 58 brings the light adjustment back.
+- A model group has a property 46 (it casts shadows) and a property 78 (it gets the corner shadow though the scene
+  draws it, not the map).
+
+**Counted** in all 1,457 packs: 263 screen effect groups in 159 packs. In 132 of them flag 0 is on at some time, and in 16
+flag 58. Property 46 is on in 265 model groups on a map and 709 on a layer. Property 78 is on in 45 on a map and one on a layer. No scene
+has a lamp of its own: its lights are directions and the light all around. So a scene's lamps are the map's and those that
+its models carry.
+
+**Guessed:** where two screen effects are on at once, one without flag 58 is enough to stop the light adjustment.
+
+**What Castlemist does** in the In-game look, in map space:
+
+| Step | In a scene |
+| --- | --- |
+| Corner shadow, lift, shine, smooth edges, live and contact shadows, lamps with their shadows | with Medium and High |
+| Light rays | with High, on a map with a sun |
+| Light adjustment | with High, unless a screen effect stops it. Always at rest, so a cut shows no change of light |
+| Layers over the screen | none of them |
+| A fade over the whole picture | laid over the finished picture, in every look: see below |
+
+**Fades.** The color filters of a scene cover the picture with their color: to black or white at a cut, at the start and at
+the end. Counted in the 1,213 sequences that can be played: 1,113 have such a filter, 1,102 are at least partly covered at
+some time, and 1,043 start fully covered. So the picture at 0 s is shown without it until Play is pressed or the bar is
+moved; otherwise most scenes would open black. The free camera shows no fades when the scene has cameras of its own.
+OPEN: 7 scenes have a filter that mixes in another way ("special"). Those are left out.
+
+Left out: the one layer model with the corner shadow, the outline and the blur by distance (Castlemist has neither), lamps of
+clips that come from a second animation file, and particles.
+
+Code: `src/ui/cinematic_player.cpp` (`take_shot`), `src/render/cine_view.cpp` (`draw_game`), `src/render/world_view.cpp`,
+`src/render/world_actors.cpp`.

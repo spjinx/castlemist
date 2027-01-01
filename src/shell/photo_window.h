@@ -9,6 +9,8 @@
 
 #include "castlemist/ui/shell_photo.h"
 
+namespace slint { class Window; }
+
 namespace castlemist::shell {
 
 class App;
@@ -20,6 +22,7 @@ void close_photo_window();
 void close_photo_of(HWND owner);
 
 HWND photo_top();
+const slint::Window* photo_ui();
 castlemist::ui::shell::PhotoTool* photo_tool();
 /// Moves and sizes the open window (physical pixels).
 void place_photo_window(int x, int y, int w, int h);

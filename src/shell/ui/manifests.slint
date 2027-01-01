@@ -5,11 +5,17 @@
 // view, so a group of 237,000 files costs what the rows on show cost.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Glyph, ScaleWatch } from "theme.slint";
 import { ScrollThumb, SearchBox, Badge, ProgressBar } from "widgets.slint";
 import { PButton, PFooter, PScroll } from "popup_widgets.slint";
 
 export { Theme }
+
+// How large the pictures are drawn; they are read as large (../drawn_side.h).
+export global Drawn {
+    out property <length> preview-w: 264px;
+    out property <length> preview-h: 264px;
+}
 
 export struct MfGroup {
     name: string,
@@ -309,7 +315,7 @@ export component ManifestWindow inherits Window {
     title: "Manifests";
     preferred-width: 1280px;
     preferred-height: 760px;
-    min-width: 1000px;
+    min-width: 1180px;
     min-height: 520px;
     background: Theme.bg;
     default-font-family: Theme.font;
@@ -363,6 +369,7 @@ export component ManifestWindow inherits Window {
     callback choose-file();
     callback read-again();
     callback close-window();
+    ScaleWatch { }
     public function files-to-top() { files-table.to-top(); }
     public function groups-to-top() { groups-list.to-top(); }
     public function reveal-group(row: int) { groups-list.reveal(row); }
@@ -470,7 +477,7 @@ export component ManifestWindow inherits Window {
                                 Text { text: root.picked-title; color: Theme.text; font-size: Theme.title; font-weight: 600; wrap: word-wrap; }
                                 Text { text: root.picked-line; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
                                 if root.picture-state != 0 : Rectangle {
-                                    height: 272px;
+                                    height: Drawn.preview-h + 8px;
                                     border-radius: Theme.radius;
                                     background: Theme.raised;
                                     clip: true;

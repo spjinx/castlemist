@@ -24,6 +24,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -31,6 +32,14 @@
 struct Gw2Dat;
 
 namespace castlemist::ui {
+
+/// What is open now. Either number is another one after a change; 0: there is none.
+struct ArchiveNow {
+    uint64_t archive = 0;   ///< archive_generation(): also moves when the same file is opened again
+    uint64_t index = 0;     ///< the index in use
+    bool operator==(const ArchiveNow&) const = default;
+};
+ArchiveNow archive_now();
 
 class ToolWorker {
 public:
@@ -48,6 +57,10 @@ public:
     void post(int key, std::string dat_path, Job job);
     void run(Task task);
 
+    /// Brings a call from any thread to the UI thread, for work that has a thread of its own. It can outlive the
+    /// ToolWorker, and does nothing then.
+    std::function<void(Done)> poster() const;
+
     /// The hidden window: content-map builds notify it (WM_APP_CMAP_DONE) and its
     /// timers are the tool's debounce timers.
     HWND window() const;
@@ -55,6 +68,12 @@ public:
     void kill_timer(UINT_PTR id);
     std::function<void()> on_content_map;       ///< a content-map build finished
     std::function<void(UINT_PTR)> on_timer;     ///< a set_timer timer fired (it is killed first: one shot)
+    /// Another archive is open, or the same file in another state (@p another), or its index came or
+    /// went. An open tool shows the archive that is open now: it reads again here, unless it looks
+    /// at archive_generation() itself, and keeps what the user chose where that is still there.
+    std::function<void(bool another)> on_archive;
+    /// Has every ToolWorker look at archive_now(), each in a message of its own.
+    static void tell_archive();
 
     /// Jobs and tasks queued or running.
     int pending() const;
@@ -67,6 +86,7 @@ private:
     void deliver();
     std::shared_ptr<State> state_;
     HWND hwnd_ = nullptr;
+    ArchiveNow seen_;
 };
 
 } // namespace castlemist::ui

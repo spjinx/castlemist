@@ -64,11 +64,18 @@ POINT tool_to_screen(HWND window, float scale, float x, float y) {
 }
 
 int pick_from_menu(HWND owner, const std::vector<const char*>& items, int current, POINT at) {
+    std::vector<MenuSwitch> v;
+    for (size_t i = 0; i < items.size(); ++i) v.push_back({items[i], static_cast<int>(i) == current});
+    return pick_from_menu(owner, v, at);
+}
+
+int pick_from_menu(HWND owner, const std::vector<MenuSwitch>& items, POINT at) {
     if (!owner || items.empty()) return -1;
     HMENU menu = CreatePopupMenu();
     if (!menu) return -1;
     for (size_t i = 0; i < items.size(); ++i)
-        AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == current ? MF_CHECKED : 0), i + 1, to_wide(items[i]).c_str());
+        AppendMenuW(menu, MF_STRING | (items[i].on ? MF_CHECKED : 0) | (items[i].enabled ? 0 : MF_GRAYED), i + 1,
+                    to_wide(items[i].text).c_str());
     // TPM_RETURNCMD: the pick comes back here; the window gets no WM_COMMAND.
     const BOOL pick =
         TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);

@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "castlemist/db/catalog_facts.h"
+#include "castlemist/db/catalog_table.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/db/type_names.h"
 
@@ -40,7 +41,7 @@ constexpr KindDef kDefs[kKinds] = {
     {{"Composite Data"}, kOther, false, ""},
     {{"Fonts", "Bitmap", "Font table (AFNT)"}, kOther, false, ""},
     {{"Fonts", "Bitmap", "Glyph pages"}, kOther, false,
-     "A glyph file the bitmap font table (AFNT) names: one range of characters. Layout in docs/research/gw2-fonts.md."},
+     "Letters of one of the game's fonts, as pictures."},
     {{"Fonts", "EOT"}, kOther, false, ""},
     {{"Fonts", "TrueType"}, kOther, false, ""},
     {{"Fonts", "WOFF"}, kOther, false, ""},
@@ -52,23 +53,23 @@ constexpr KindDef kDefs[kKinds] = {
     {{"Maps", "World map tiles (PIMG)"}, kMaps, false, ""},
     {{"Maps", "Model collision (hvkC)"}, kMaps, false, ""},
     {{"Maps", "Map metadata"}, kMaps, false, ""},
-    {{"Materials"}, kMaterials, false, ""},
     {{"Models", "Animation", "Animation sequences"}, kModels, false, ""},
     {{"Models", "Animation", "Animation sets"}, kModels, false,
-     "No meshes or bones of its own: animations for a skeleton kept elsewhere."},
+     "Only animations. Their skeleton is in another file."},
     {{"Models", "Animation", "Animations"}, kModels, false, ""},
     {{"Models", "Animation", "Bone scales"}, kModels, false, ""},
     {{"Models", "Animation", "Emote animations"}, kModels, false, ""},
     {{"Models", "Animation", "Skeletons"}, kModels, false,
-     "No meshes: a skeleton of its own (and can hold animations for it)."},
+     "Only a skeleton. It can have animations, too."},
     {{"Models", "Meshes"}, kModels, false, ""},
     {{"Models", "Meshes", "Empty"}, kModels, false,
-     "Empty: no meshes, bones, animations or materials (at most it names a rig)."},
+     "Empty: there is nothing in it to show."},
     {{"Models", "Meshes", "Models with animation"}, kModels, false,
-     "Has a clip besides zeropose, or uses a rig referenced by an animation set."},
+     "Can move: it has animations, or its skeleton has some."},
     {{"Models", "Meshes", "Models without animation"}, kModels, false, ""},
     {{"Models", "Meshes", "Only materials"}, kModels, false,
-     "No meshes or bones of its own: it lists materials (and may name a rig)."},
+     "Only materials: it has no shape of its own."},
+    {{"Shaders"}, kShaders, false, ""},
     {{"Sounds", "asndMP3"}, kAudio, false, ""},
     {{"Sounds", "asndOgg"}, kAudio, false, ""},
     {{"Sounds", "asnd"}, kAudio, false, ""},
@@ -277,15 +278,21 @@ std::string type_label(const CatalogInput& e, Kind k) {
     return out;
 }
 
-std::vector<Kind> classify_rows(std::vector<CatalogInput>& rows, int clue_revision, std::vector<uint8_t>* rig_animated) {
+namespace {
+
+const CatalogInput& input_of(const CatalogInput& e) { return e; }
+CatalogInput input_of(const CatalogTable::Row& e) { return e.input(); }
+
+template <class Row>
+std::vector<Kind> classify_all(std::vector<Row>& rows, int clue_revision, std::vector<uint8_t>* rig_animated) {
     std::unordered_set<uint32_t> rigs_with_animation_sets;
-    for (CatalogInput& e : rows) {
+    for (Row& e : rows) {
         // Before r5, meshes lacked clip facts and an animation bank with materials
         // could be just an import list (axm vs aixm). Keep these at the parent
         // until rebuilt. Inline skeletons still have an unambiguous category.
         if (clue_revision < kModelAnimationClueRevision && e.container == "MODL") {
             const auto has = [&](char part) { return e.fact.find(part) != std::string::npos; };
-            if (has('g') || (has('a') && has('m') && !has('s'))) e.fact.clear();
+            if (has('g') || (has('a') && has('m') && !has('s'))) e.fact = {};
         }
         // All banks that reference an external rig without a mesh or inline skeleton
         // contribute the rig, including the materials lists that only import clips.
@@ -296,12 +303,22 @@ std::vector<Kind> classify_rows(std::vector<CatalogInput>& rows, int clue_revisi
     std::vector<Kind> kinds(rows.size());
     if (rig_animated) rig_animated->assign(rows.size(), 0);
     for (size_t r = 0; r < rows.size(); ++r) {
-        const CatalogInput& e = rows[r];
+        const CatalogInput& e = input_of(rows[r]);
         const bool rig = e.rig_file_id && rigs_with_animation_sets.contains(e.rig_file_id);
         kinds[r] = classify(e, rig);
         if (rig_animated) (*rig_animated)[r] = rig;
     }
     return kinds;
+}
+
+} // namespace
+
+std::vector<Kind> classify_rows(std::vector<CatalogInput>& rows, int clue_revision, std::vector<uint8_t>* rig_animated) {
+    return classify_all(rows, clue_revision, rig_animated);
+}
+
+std::vector<Kind> classify_rows(std::vector<CatalogTable::Row>& rows, int clue_revision) {
+    return classify_all(rows, clue_revision, nullptr);
 }
 
 std::string file_extension(const CatalogInput& e) {
@@ -343,23 +360,25 @@ std::string file_extension(const CatalogInput& e) {
     return it == by_type.end() ? ".bin" : it->second;  // v8, binary, empty, unknown
 }
 
-const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::function<void(const char*, float)>& step) {
+template <class Row, class Store>
+static const char* read_inputs(std::vector<Row>& rows, const std::function<void(const char*, float)>& step, Store store) {
     const auto tell = [&](const char* stage, float fraction) {
         if (step) step(stage, fraction);
     };
     rows.clear();
-    rows.reserve(entry_count() + 16);
+    // Only a capacity hint. The guarded read below still decides which rows may answer.
+    rows.reserve(status().rows);
     // Each loader streams in base-id order; any SQLite failure leaves the rows
     // incomplete (the caller reports it) rather than ready with part of the archive.
     tell("Reading entries", 0.05f);
     if (!load_catalog_entries([&](const CatalogEntryRow& r) {
-            CatalogInput e;
+            Row e;
             e.base_id = r.base_id;
-            e.type = r.type;
-            e.container = r.container;
+            e.type = store(r.type);
+            e.container = store(r.container);
             // The magic where a kind, a label or an extension reads it.
             if (e.type == "texture" || e.type == "text" || e.type == "bink" || e.type == "ttf" || e.type == "woff")
-                e.magic = r.magic;
+                e.magic = store(r.magic);
             e.size = r.size > 0 ? static_cast<uint64_t>(r.size) : 0;
             e.geom = r.geom;
             rows.push_back(std::move(e));
@@ -368,14 +387,14 @@ const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::func
     // The rows are in base-id order and so is every stream below: a cursor that only moves
     // forward finds each row, with a search only when a stream is out of step.
     size_t at = 0;
-    auto find = [&](uint32_t base) -> CatalogInput* {
+    auto find = [&](uint32_t base) -> Row* {
         if (at >= rows.size() || rows[at].base_id > base) at = 0;
         if (at < rows.size() && rows[at].base_id < base) {
             if (at + 1 < rows.size() && rows[at + 1].base_id >= base) {
                 ++at;
             } else {
                 at = static_cast<size_t>(std::lower_bound(rows.begin() + static_cast<long>(at), rows.end(), base,
-                                                          [](const CatalogInput& e, uint32_t b) { return e.base_id < b; }) -
+                                                          [](const Row& e, uint32_t b) { return e.base_id < b; }) -
                                          rows.begin());
             }
         }
@@ -385,7 +404,7 @@ const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::func
     tell("Reading texture sizes", 0.40f);
     at = 0;
     if (!load_texture_sizes([&](uint32_t base, uint32_t w, uint32_t h) {
-            if (CatalogInput* e = find(base)) {
+            if (Row* e = find(base)) {
                 e->width = w;
                 e->height = h;
             }
@@ -395,9 +414,9 @@ const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::func
     tell("Reading what each entry holds", 0.55f);
     at = 0;
     if (!load_entry_facts([&](uint32_t base, const char* kind, uint32_t w, uint32_t h) {
-            CatalogInput* e = find(base);
+            Row* e = find(base);
             if (!e) return;
-            e->fact = kind ? kind : "";
+            e->fact = store(kind ? kind : "");
             if (w && h) {
                 e->width = w;
                 e->height = h;
@@ -406,21 +425,35 @@ const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::func
         return "entry facts";
     at = 0;
     if (!load_model_rig_links([&](uint32_t base, uint32_t rig_file_id) {
-            if (CatalogInput* e = find(base)) e->rig_file_id = rig_file_id;
+            if (Row* e = find(base)) e->rig_file_id = rig_file_id;
         }))
         return "model rig links";
     at = 0;
     if (!load_font_glyph_files([&](uint32_t base) {
-            if (CatalogInput* e = find(base)) e->glyphs = true;
+            if (Row* e = find(base)) e->glyphs = true;
         }))
         return "font links";
     at = 0;
     if (!load_string_languages([&](uint32_t base, int language) {
-            CatalogInput* e = find(base);
-            if (e && e->type == "strs") e->fact = language_code(language);
+            Row* e = find(base);
+            if (e && e->type == "strs") e->fact = store(language_code(language));
         }))
         return "string languages";
     return nullptr;
+}
+
+const char* load_catalog_inputs(std::vector<CatalogInput>& rows, const std::function<void(const char*, float)>& step) {
+    return read_inputs(rows, step, [](const char* s) { return s; });
+}
+
+const char* CatalogTable::read(const std::function<void(const char*, float)>& step) {
+    rows.clear();
+    strings_.clear();
+    // Rehashing an unordered_set preserves references to its strings.
+    return read_inputs(rows, step, [this](const char* s) -> Text {
+        if (!*s) return {};
+        return Text(*strings_.insert(s).first);
+    });
 }
 
 } // namespace castlemist::db

@@ -1,5 +1,5 @@
 /// @file
-/// @brief The token / filename-bytes decoder popup ("Tools > Decode Token / Filename Bytes...").
+/// @brief The token / filename-bytes decoder popup ("Tools > Decode a token").
 ///
 /// A modeless, resizable tool window bundling the small, self-contained
 /// byte<->id decoders that already exist elsewhere in the codebase as private
@@ -97,7 +97,7 @@ std::string decode_shader_token(uint32_t token) {
         out.push_back(kShaderAlpha[v % 23]);
         v /= 23;
     }
-    return out.empty() ? "(empty -- token == 0x30000000)" : out;
+    return out;
 }
 
 // Mathematical inverse of decode_shader_token: not itself lifted from the
@@ -227,12 +227,10 @@ void td_do_shader_decode() {
     std::string name = decode_shader_token(token);
     wchar_t buf[240];
     if (raw > 0xFFFFFFFFull) {
-        swprintf(buf, 240,
-                 L"token64 0x%016llX -> low32 0x%08X -> \"%hs\"  (base-23 decode "
-                 L"always uses the low 32 bits -- see the field's comment)",
-                 static_cast<unsigned long long>(raw), token, name.c_str());
+        swprintf(buf, 240, L"Token %016llX: \"%hs\"  (the name is in its last 8 digits, %08X)",
+                 static_cast<unsigned long long>(raw), name.c_str(), token);
     } else {
-        swprintf(buf, 240, L"token32 0x%08X -> \"%hs\"", token, name.c_str());
+        swprintf(buf, 240, L"Token %08X: \"%hs\"", token, name.c_str());
     }
     td_log(buf);
 }
@@ -243,14 +241,10 @@ void td_do_shader_encode() {
     auto tok = encode_shader_token(s);
     wchar_t buf[260];
     if (tok) {
-        swprintf(buf, 260,
-                 L"\"%hs\" -> token32 0x%08X  (zero-extended token64: 0x%016llX) -- "
-                 L"letters must be lowercase a-y, no j/q/z",
-                 s.c_str(), *tok, static_cast<unsigned long long>(*tok));
+        swprintf(buf, 260, L"\"%hs\": token %08X", s.substr(0, 120).c_str(), *tok);
     } else {
-        swprintf(buf, 260,
-                 L"\"%hs\" -> not encodable (only lowercase a-y, excluding j/q/z, are valid)",
-                 s.c_str());
+        swprintf(buf, 260, L"\"%hs\" has no token. Use only small letters, without j, q and z.",
+                 s.substr(0, 120).c_str());
     }
     td_log(buf);
 }
@@ -261,10 +255,8 @@ void td_do_bone_encode() {
     uint64_t tok = encode_bone_token64(s);
     uint32_t low32 = static_cast<uint32_t>(tok);
     wchar_t buf[240];
-    swprintf(buf, 240,
-             L"bone \"%hs\" -> token64 0x%016llX  (low32 0x%08X -- convenience "
-             L"truncation, not an independently verified 32-bit format)",
-             s.c_str(), static_cast<unsigned long long>(tok), low32);
+    swprintf(buf, 240, L"Bone \"%hs\": token %016llX  (its last 8 digits: %08X)", s.substr(0, 120).c_str(),
+             static_cast<unsigned long long>(tok), low32);
     td_log(buf);
 }
 
@@ -275,15 +267,13 @@ void td_do_fid_decode() {
     FilenameDecode r = decode_filename_bytes(bytes);
     wchar_t buf[240];
     if (!r.have_bytes) {
-        swprintf(buf, 240, L"filename bytes: need at least 8 hex bytes (got %zu) -- "
-                            L"paste lo,hi,third,fourth as 4 little-endian uint16 words",
-                 bytes.size());
+        swprintf(buf, 240, L"Give 8 bytes, two digits each. You gave %zu.", bytes.size());
     } else if (!r.valid) {
-        swprintf(buf, 240, L"filename bytes: fileId=0 (invalid reference)");
+        swprintf(buf, 240, L"These bytes name no file.");
     } else if (r.sub_id) {
-        swprintf(buf, 240, L"filename bytes -> fileId=%ld  subId=%u", r.file_id, r.sub_id);
+        swprintf(buf, 240, L"File ID %ld, part %u", r.file_id, r.sub_id);
     } else {
-        swprintf(buf, 240, L"filename bytes -> fileId=%ld", r.file_id);
+        swprintf(buf, 240, L"File ID %ld", r.file_id);
     }
     td_log(buf);
 }
@@ -302,10 +292,10 @@ void td_relayout(HWND hwnd) {
     constexpr int kRowH = 24;
     constexpr int kLabelH = 16;
 
-    int shader_decode_w = td_button_width(hwnd, L"Decode -> name", 70);
-    int shader_encode_w = td_button_width(hwnd, L"Encode -> hex", 70);
-    int bone_encode_w = td_button_width(hwnd, L"Encode -> token64", 70);
-    int fid_decode_w = td_button_width(hwnd, L"Decode -> fileId", 70);
+    int shader_decode_w = td_button_width(hwnd, L"To a name", 70);
+    int shader_encode_w = td_button_width(hwnd, L"To a token", 70);
+    int bone_encode_w = td_button_width(hwnd, L"To a token", 70);
+    int fid_decode_w = td_button_width(hwnd, L"To a file ID", 70);
     int close_w = td_button_width(hwnd, L"Close", 70);
 
     // Row 1: shader token, two buttons.
@@ -365,8 +355,8 @@ LRESULT CALLBACK TokenDecoderWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         // their own edit boxes -- measured once against the widest row
         // (shader: two buttons) plus a usable minimum edit width.
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
-        int shader_btns_w = td_button_width(hwnd, L"Decode -> name", 70) + 4 +
-                             td_button_width(hwnd, L"Encode -> hex", 70);
+        int shader_btns_w = td_button_width(hwnd, L"To a name", 70) + 4 +
+                             td_button_width(hwnd, L"To a token", 70);
         mmi->ptMinTrackSize.x = 20 + 150 + 4 + shader_btns_w;
         mmi->ptMinTrackSize.y = 340;
         return 0;
@@ -405,7 +395,7 @@ void open_token_decoder(HWND owner) {
     // drag it -- the earlier fixed-size window clipped its own button text
     // and had no way to grow.
     const int W = 640, H = 520;
-    g_td_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"Gw2TokenDecoderWnd", L"Decode Token / Filename Bytes",
+    g_td_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"Gw2TokenDecoderWnd", L"Decode a token",
                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner, nullptr,
                                g_hinstance, nullptr);
     if (!g_td_wnd) return;
@@ -423,25 +413,22 @@ void open_token_decoder(HWND owner) {
     };
 
     g_td_label_shader =
-        mk(L"STATIC", L"Shader/material token (hex, 32- or 64-bit, e.g. BEF8FD7F) -- or a name to encode:",
-           SS_LEFT, 0);
+        mk(L"STATIC", L"Shader or setting token, like BEF8FD7F, or a name to turn into one:", SS_LEFT, 0);
     g_td_shader_in = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ID_TD_SHADER_IN);
-    g_td_shader_decode_btn = mk(L"BUTTON", L"Decode -> name", BS_PUSHBUTTON, ID_TD_SHADER_DECODE);
-    g_td_shader_encode_btn = mk(L"BUTTON", L"Encode -> hex", BS_PUSHBUTTON, ID_TD_SHADER_ENCODE);
+    g_td_shader_decode_btn = mk(L"BUTTON", L"To a name", BS_PUSHBUTTON, ID_TD_SHADER_DECODE);
+    g_td_shader_encode_btn = mk(L"BUTTON", L"To a token", BS_PUSHBUTTON, ID_TD_SHADER_ENCODE);
 
     g_td_label_bone =
-        mk(L"STATIC", L"Bone name (e.g. bone:COG, Rig1:bone:BSpine01) -- namespace stripped automatically:",
-           SS_LEFT, 0);
+        mk(L"STATIC", L"Bone name, like bone:COG or Rig1:bone:BSpine01:", SS_LEFT, 0);
     g_td_bone_in = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ID_TD_BONE_IN);
-    g_td_bone_encode_btn = mk(L"BUTTON", L"Encode -> token64", BS_PUSHBUTTON, ID_TD_BONE_ENCODE);
+    g_td_bone_encode_btn = mk(L"BUTTON", L"To a token", BS_PUSHBUTTON, ID_TD_BONE_ENCODE);
 
     g_td_label_fid =
-        mk(L"STATIC", L"Filename record, 8 hex bytes (lo,hi,third,fourth as 4 little-endian words):", SS_LEFT,
-           0);
+        mk(L"STATIC", L"File name bytes, 8 pairs like 8F 03 01 01 00 00 00 00:", SS_LEFT, 0);
     g_td_fid_in = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ID_TD_FID_IN);
-    g_td_fid_decode_btn = mk(L"BUTTON", L"Decode -> fileId", BS_PUSHBUTTON, ID_TD_FID_DECODE);
+    g_td_fid_decode_btn = mk(L"BUTTON", L"To a file ID", BS_PUSHBUTTON, ID_TD_FID_DECODE);
 
-    g_td_label_log = mk(L"STATIC", L"Log (most recent on top):", SS_LEFT, 0);
+    g_td_label_log = mk(L"STATIC", L"Results, newest first:", SS_LEFT, 0);
     g_td_output = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                      ID_TD_OUTPUT);
     SendMessageW(g_td_output, WM_SETFONT, reinterpret_cast<WPARAM>(mono), TRUE);

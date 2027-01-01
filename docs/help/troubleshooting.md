@@ -8,7 +8,7 @@ Each problem says what you see, then the fix.
 The game or its launcher may be using it. Close Guild Wars 2 and try again.
 
 **Models and maps show hex, or "No struct template is loaded".**
-The struct template is missing. Run **Tools > Set up castlemist...**, or
+The struct template is missing. Run **Help > Set up castlemist**, or
 load it with **File > Load Struct JSON (gw2_packfile.json)...**. See
 [First run](../get-started/first-run.md).
 
@@ -21,30 +21,30 @@ No index is open. Build one in setup, or use **File > Open Index DB...**.
 
 **A `gw2_index.db.working` file was left behind.**
 The index build stopped before it finished. Close anything using the index,
-then build it again to the same place. Castlemist reuses the work it already
-did.
+then choose **File > Update the Index**, or build it again to the same place.
+Castlemist reuses the work it already did.
 
 ## Names and search
 
 **The Name column is empty.**
-The content map isn't built yet. Open **Tools > Decode Chat Link...** and press
-**Rebuild map**. It needs the index.
+The content map isn't built yet. Open **Tools > Decode a chat link** and press
+**Rebuild content map**. It needs the index.
 
 **Names fill in slowly as I scroll.**
 Those names are locked in the game's data. They come from the GW2 API. To get
-them all at once, run **Tools > Download all game names**. This is optional.
+them all at once, run **Help > Download all game names**. This is optional.
 
 **"Game names stopped early (...)".**
 The reason is in the brackets, usually no internet or the API is down. Run it
 again later. It picks up where it stopped.
 
 **A name search finds nothing.**
-Some names are locked in the game's data. The optional **Tools > Download all
+Some names are locked in the game's data. The optional **Help > Download all
 game names** adds them. Text that is only numbers searches by ID: add a word.
 
 **New items from a patch have no name.**
-Rebuild the content map (**Tools > Decode Chat Link... > Rebuild map**), then
-download the names again.
+Rebuild the content map (**Tools > Decode a chat link > Rebuild content
+map**), then download the names again.
 
 ## Character Ripper
 

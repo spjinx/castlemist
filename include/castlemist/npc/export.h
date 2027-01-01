@@ -73,6 +73,8 @@ struct ExportOptions {
     size_t look = 0;  ///< Which of the record's looks dresses a race-body NPC.
     /// A race-body NPC: leave out the body parts its armor covers in game (AssemblyOptions::hide_covered_body).
     bool hide_covered_body = false;
+    /// Keep the far copies in body.glb and the weapons (exportgltf/far_copies.h). Off: they are left out, and a note says so.
+    bool keep_far_copies = false;
     /// Set: when it becomes true the export stops between two files (ok false, the note "export cancelled").
     const std::atomic<bool>* cancel = nullptr;
 };

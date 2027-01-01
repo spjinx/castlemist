@@ -47,6 +47,9 @@ does not copy his code:
   `src/ui/detail/wardrobe.h`): match to the race once, find by a part of the name
   or by the exact number. Ours asks the content map what a skin is, not an API
   catalogue, and reads the icons on a worker (`ui/char_wardrobe.h`).
+- **Random buttons.** The idea follows his random character (`e86ebf4`). The
+  picks are our own (`ui/char_random.h`): from our wardrobe's rows and the
+  race's look options, with a seed, and one step back for each click.
 - **Our own parts.** It reuses our Composite parser (`format/composite.h`), the
   Ripper's armour atlas (`ripper/armor_preview.h`), our chat-link decoder
   (`format/chat_link.h`), the content map, and our existing Game 1:1 surface.

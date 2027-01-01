@@ -8,6 +8,7 @@
 /// @warning Not a public header -- internal to `src/render/`.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -203,11 +204,17 @@ struct GameWaterMesh {
     int cells = 0;   ///< grid cells kept (two triangles each)
 };
 
+/// Boxes around the water, one for each square of the map with some in it: the least x, y, z, then the greatest,
+/// with room for waves.
+std::vector<std::array<float, 6>> game_water_boxes(const GameWaterMesh& mesh);
+/// Whether one of @p boxes may reach into the picture; false only when none does.
+bool any_box_in_view(const std::vector<std::array<float, 6>>& boxes, const float planes[6][4]);
+
 /// COLOR.w of a water vertex @p depth map units above the ground under it:
 /// 255 saturate(depth / @p depthAttenuation), rounded; 255 when
 /// depthAttenuation <= 0. The shader squares it into the weight that tints
-/// the refraction, scales its distortion and fades the pattern
-/// (castlemist's reading of the preset's depthAttenuation, UNPROVEN).
+/// the refraction, scales its distortion and fades the pattern. The game
+/// does the same per vertex (docs/research/gw2-proofs-maps.md §1).
 uint8_t game_water_depth_alpha(float depth, float depthAttenuation);
 
 /// The water mesh over the terrain height grid @p z (@p w x @p h, row-major;
@@ -223,9 +230,14 @@ uint8_t game_water_depth_alpha(float depth, float depthAttenuation);
 GameWaterMesh game_water_mesh(const std::vector<float>& z, int w, int h, const float origin[2], const float step[2],
                               float planeZ, float depthAttenuation, int maxCells, const float* bounds = nullptr);
 
+/// Adds the extra water surfaces of @p w to @p m, each at its own height. One with a soft edge gets the depth over
+/// @p ground in COLOR.w as the plane's mesh has it, the others count as deep.
+void add_game_water_surfaces(GameWaterMesh& m, const castlemist::world::Water& w, const castlemist::world::Terrain& ground,
+                             float depthAttenuation);
+
 /// A water preset colour as the shader's wtrclrs / wtrclrd / wtrclrp: bytes
-/// 2, 1, 0 as R, G, B (the client's order for the env light and haze colours,
-/// world/surface_rules water_colour) and byte 3 / 255 as A. UNPROVEN order.
+/// 2, 1, 0 as R, G, B and byte 3 / 255 as A: the game's own order
+/// (docs/research/gw2-proofs-maps.md §1).
 void game_water_colour(const uint8_t stored[4], float out[4]);
 
 /// The client-filled uniforms of AMAT 187551 (VS wtrprmv / wtrprmd /
@@ -234,21 +246,24 @@ struct GameWaterUniforms {
     float prmv[4] = {0, 0, 0, 0};    ///< xy: bump 0 / 1 tiling; zw: pattern scroll
     float prmd[4] = {0, 0, 0, 0};    ///< bump 0 scroll (xy), bump 1 scroll (zw)
     float prme[4] = {0, 0, 0, 0};    ///< x: pattern tiling
-    float prmp[4] = {0, 0, 0, 0};    ///< bump 0 / 1 normal gain, distortion, fresnel power
+    float prmp[4] = {0, 0, 0, 0};    ///< bump 0 / 1 normal gain, screen bend, fresnel power
     float clrs[4] = {0, 0, 0, 0};    ///< shallow colour (a: pattern weight at the shore)
-    float clrd[4] = {0, 0, 0, 0};    ///< deep colour
-    float clrp[4] = {0, 0, 0, 0};    ///< pattern colour (a: pattern opacity)
+    float clrd[4] = {0, 0, 0, 0};    ///< deep colour (a: 0)
+    float clrp[4] = {0, 0, 0, 0};    ///< twice the pattern colour (a: pattern opacity)
     float blurry[4] = {0, 0, 0, 0};  ///< BlurryWater: x/y env-cube share, z its mip
 };
 
-/// GameWaterUniforms from preset @p w at @p seconds. The VS maps a bump UV
-/// as xy * tiling + scroll with no rotation (PROVEN from its DXBC), so the
-/// stored angle can only steer the scroll: tiling = bumpTile / @p tileUnit
-/// (and patternTile), scroll = speed seconds (cos, sin)(angle) frac'd, the
-/// angle in degrees when @p angleDegrees -- the units are the Materials
-/// water's (WorldMaterialSettings::waterTileUnit, waterBumpAngleDegrees),
-/// UNPROVEN. prmp = (bumpScale0, bumpScale1, distortAmount, surfaceFresnel)
-/// and BlurryWater 0 (the planar reflection alone, no env cube): UNPROVEN.
+/// Map units a water texture moves in one second at speed 1.
+inline constexpr double kWaterSpeedUnits = 32.0;
+
+/// GameWaterUniforms from preset @p w at @p seconds, as the game fills them
+/// each frame (docs/research/gw2-proofs-maps.md §1). A texture repeats
+/// bumpTile (patternTile) times per @p tileUnit = 3072 units, one ground
+/// chunk, and moves speed * kWaterSpeedUnits units a second toward the angle
+/// (degrees when @p angleDegrees); the texture itself is not turned.
+/// prmp = (bumpScale0, bumpScale1, bumpAmount / 1024, surfaceFresnel);
+/// clrs.a = patternEdge, clrd.a = 0, clrp.rgb = twice patternColor.
+/// BlurryWater is 0, the game's own default (the planar reflection alone).
 GameWaterUniforms game_water_uniforms(const castlemist::model::Extractor::MapEnvWater& w, double seconds,
                                       float tileUnit, bool angleDegrees);
 

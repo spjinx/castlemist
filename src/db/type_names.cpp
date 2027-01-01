@@ -42,8 +42,7 @@ const char* container_type_name(const std::string& container) {
     // dumps/packfile/gw2_packfile.json for that exact container) -- e.g.
     // container "anic" carries chunks mach/fall/seqn/cnfg resolving to
     // PackAnimMachine(State/Transition/Action)/PackAnimFallback/
-    // PackAnimSequence/PackAnimConfig, GW2's animation graph (what T3D calls
-    // an anim blend tree). An earlier pass here instead read
+    // PackAnimSequence/PackAnimConfig, GW2's animation graph. An earlier pass here instead read
     // gw2_packfile.json's top-level keys as if they were literal container
     // fourccs, which is wrong for several of them -- e.g. "mach"/"anim"/
     // "comp"/"havk"/"CSCN"/"GRMT"/"BKCK"/"PGTB"/"ROOT" are real fourccs, but
@@ -65,7 +64,7 @@ const char* container_type_name(const std::string& container) {
     // Composite system as "cmpc" above).
     if (container == "bone") return "Composite Bone Scale";
     if (container == "CINP") return "Cinematic Scene";        // CSCN -> SceneDataVn
-    if (container == "AMAT") return "Material";               // GRMT/BGFX/DX9S -> Amat*MaterialVn
+    if (container == "AMAT") return "Shader";                 // GRMT/BGFX/DX9S -> Amat*MaterialVn
     if (container == "hvkC") return "Map Collision";          // havk -> PackMapCollideVn (Havok)
     if (container == "mapc") return "Map";                    // area/audi/cube/dcal/env./msn. chunks
     if (container == "mpsd") return "Map Shadow";             // shad -> PackMapShadowVn

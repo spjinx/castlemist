@@ -158,8 +158,10 @@ ShownNumbers shown_numbers() {
         n.uvSets = std::max(n.uvSets, s.uvSets);
     };
     if (row_shown() && g_lod_cells.size() == g_lod_levels.size() * g_subs.size()) {
-        for (size_t c = 0; c < g_lod_cells.size(); ++c)
-            if (g_subs[c % g_subs.size()].partShown) add(g_subs[c % g_subs.size()], g_lod_cells[c].set);
+        for (size_t c = 0; c < g_lod_cells.size(); ++c) {
+            const SubMesh& s = g_subs[c % g_subs.size()];
+            if (s.partShown) add(s, g_lod_cells[c].set < 0 && s.tickedOn ? s.lod : g_lod_cells[c].set);
+        }
         return n;
     }
     for (const SubMesh& s : g_subs)

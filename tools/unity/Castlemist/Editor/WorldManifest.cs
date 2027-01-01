@@ -619,6 +619,7 @@ namespace Castlemist
             public List<string> Textures = new List<string>();
             public double[] BumpTile, BumpSpeed, BumpAngle, Deep;
             public double BumpAmount, Fresnel;
+            public double TileUnit = 3072;   // map units of BumpTile's repeats (an export without it: 3072)
             public bool HasMaterial;
             /// 2026-11-04: the rest of the preset the GW2 Water shader reads (water.shallow,
             /// water.depthAttenuation; material bumpScale, distortAmount, pattern*), as stored.
@@ -1178,6 +1179,7 @@ namespace Castlemist
                     m.Water.BumpSpeed = wm.OptVec("bumpSpeed", 2);
                     m.Water.BumpAngle = wm.OptVec("bumpAngle", 2);
                     m.Water.BumpAmount = wm.OptNum("bumpAmount", 0);
+                    m.Water.TileUnit = wm.OptNum("tileUnit", 3072);
                     m.Water.Fresnel = wm.OptNum("fresnel", 3);
                     m.Water.BumpScale = wm.OptVec("bumpScale", 2);
                     m.Water.DistortAmount = wm.OptNum("distortAmount", 0);
@@ -1293,6 +1295,7 @@ namespace Castlemist
             public string File;  // relative to the model folder (a world export's: ../../textures/gen/<sha1>_<Role>.png)
             public int Uv;
             public long FileId;          // the game file it is made from; 0 = made from several, or not said
+            public string SmoothSource;  // packed maps: sources.smooth ("mask.G", "Blinn power ...", ...); null otherwise
             public string MetalSource;   // packed maps: sources.metal ("conduct", "mtlness", "<mask>.R", ...); null otherwise
         }
 
@@ -1574,7 +1577,8 @@ namespace Castlemist
                         JObj mr = maps.OptObj(role);
                         if (mr == null || mr.IsNull("file")) continue;
                         e.Maps[role] = new MapRef { File = mr.Str("file"), Uv = (int)mr.OptNum("uv", 0), FileId = (long)mr.OptNum("fileId", 0),
-                                                    MetalSource = mr.OptObj("sources")?.OptStr("metal") };
+                                                    MetalSource = mr.OptObj("sources")?.OptStr("metal"),
+                                                    SmoothSource = mr.OptObj("sources")?.OptStr("smooth") };
                     }
                     e.HasExtras = maps.OptArr("extras").Count > 0;
                     foreach (JObj lc in maps.Objs("layerConstants"))

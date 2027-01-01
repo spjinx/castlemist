@@ -10,14 +10,16 @@
 ///
 /// A prop that plays a clip carries its effects along: every placement of a model and clip is at the same moment
 /// of it (WorldView), so they share one simulation, posed with it. Lightning and beams (fxsim/lightning.h) run and
-/// draw with the particles. The models' lights are world_lights.h's; streaks and emitted meshes are not drawn here.
+/// draw with the particles. An emitter of one time of day (fxsim::emits_at) runs always but shows only at its hour, so a
+/// click on Day or Night is right at once. So does one that belongs only over the water or only under it (fxsim::emits_in), by where
+/// the placement has it. The models' lights are world_lights.h's; emitted meshes are not drawn here. Streaks need a clip
+/// that moves their anchors.
 ///
 /// @warning Not a public header -- internal to `src/render/` (and its tests).
 
 #pragma once
 
 #include <d3d11.h>
-#include <wrl/client.h>
 
 #include <cstdint>
 #include <functional>
@@ -31,10 +33,16 @@
 #include "castlemist/extract/clip_visibility.h"
 #include "castlemist/fxsim/lightning.h"
 #include "castlemist/fxsim/sim.h"
+#include "castlemist/fxsim/streak.h"
 #include "castlemist/native/granny_pose.hpp"
 #include "castlemist/render/world_view.h"
+#include "castlemist/world/anim.h"
+#include "castlemist/world/map_wind.h"
+#include "castlemist/world/water_body.h"
 #include "detail/math.h"
 #include "detail/particle_sprites.h"
+#include "sprite_painter.h"
+#include "world_lights.h"
 
 namespace castlemist::render {
 
@@ -50,7 +58,19 @@ struct FxPlace {
     float radius = 0;
     enum class On : uint8_t { Prop, Plant, LoosePlant } on = On::Prop;   ///< LoosePlant: one without collision
     float fadeAway = 0;                ///< a plant's: where it is gone itself, at foliage scale 1 (0: nowhere)
+    bool asleep = false;               ///< nothing of it shows at this hour: never picked
+    std::vector<bool> off;             ///< by emitter: it is on the wrong side of the water; empty: none is
+    /// It is turned so that its particles go another way or have another size than in the run it shares, or the wind carries
+    /// them (fxsim::Sim::turned).
+    bool pulled = false;
+    float drift[3] = {0, 0, 0};        ///< where the wind has the middle of the sphere now, from `centre`
+    float spread = 0;                  ///< and how much wider the sphere is for it
 };
+
+/// @brief A map's wind as the simulations take it.
+inline fx::Vec3 wind_vector(const castlemist::world::WindNow& w) {
+    return {w.dir[0] * w.force(), w.dir[1] * w.force(), w.dir[2] * w.force()};
+}
 
 /// @brief Which kinds of placement are drawn now.
 struct FxKinds {
@@ -61,7 +81,7 @@ struct FxKinds {
 /// @brief How much may be shown.
 struct FxLimits {
     size_t places = 64;                ///< placements at once
-    size_t particles = 6000;           ///< live particles drawn at once
+    size_t particles = 9000;           ///< live particles drawn at once
     float fill = 12;                    ///< how many times over the sprites may cover the screen: what the GPU pays for
     /// A placement shows up to this many times its radius away, held to the two distances (map units).
     float reachPerRadius = 60, reachMin = 2500, reachMax = 15000;
@@ -77,8 +97,8 @@ struct FxPick {
     float fade = 1;                    ///< 1, falling to 0 over the last fifth of its reach and of the limits
 };
 
-/// @brief The placements to show from @p eye, nearest first: in reach, not past @p farDist, their sphere in the
-///        frustum @p planes, and no more than @p limits (a placement whose particles would pass the particle
+/// @brief The placements to show from @p eye, nearest first: in reach, not past @p farDist, their sphere (where the wind has
+///        it) in the frustum @p planes, and no more than @p limits (a placement whose particles would pass the particle
 ///        limit is left out; a smaller one behind it may still fit). The farthest of a full list are faint, so one
 ///        that no longer fits does not blink out. The nearest is always shown, whatever it needs.
 /// @param liveOf by index into @p places: its live particles now.
@@ -91,8 +111,11 @@ std::vector<FxPick> pick_effects(const std::vector<FxPlace>& places, const float
 ///        screen at most.
 float fx_fill(const SpriteSet& s, const Mat4& world, const float eye[3], const Vec3& fwd, float height, float aspect);
 
-/// @brief Adds @p bolts to @p out as sprites are drawn, facing @p toEye (both in model space). @p gain: as build_sprites'.
-void append_bolts(const fxsim::Lightning& bolts, fx::Vec3 toEye, const std::function<float(uint32_t)>& gain, SpriteSet& out);
+/// @brief Adds @p bolts to @p out as sprites are drawn, facing @p toEye (both in model space). @p ink: as build_sprites'.
+void append_bolts(const fxsim::Lightning& bolts, fx::Vec3 toEye, const std::function<SpriteInk(uint32_t)>& ink, SpriteSet& out);
+
+/// @brief The same for @p streaks, in the space they run in.
+void append_streaks(const fxsim::Streaks& streaks, fx::Vec3 toEye, const std::function<SpriteInk(uint32_t)>& ink, SpriteSet& out);
 
 /// @brief Adds @p s to @p out through @p world, its alpha times @p fade.
 void append_sprites(const SpriteSet& s, const Mat4& world, float fade, std::vector<PartVtx>& out);
@@ -105,23 +128,30 @@ Vec3 fx_to_model(const Vec3& v, const Mat4& world);
 
 inline constexpr int kFxVariants = 3;
 
-/// @brief How a cloud's material draws.
-struct FxMaterial {
-    uint32_t texture = 0;              ///< fileId, 0: the soft disc
-    float gain = 1;                    ///< build_sprites
-    bool straight = false;             ///< its blend multiplies by the alpha itself
-    bool hasRenderState = false;
-    uint64_t renderState = 0;
-};
+/// @brief The materials of @p model as its particles draw with them, by material.
+std::vector<FxMaterial> fx_materials(const ModelPreview& model);
 
 /// @brief One running copy of a model's particles and bolts.
 struct FxRun {
     std::optional<fxsim::Sim> sim;     ///< none without particles
     fxsim::Lightning bolts;
-    size_t live() const { return (sim ? sim->frame().particles.size() : 0) + bolts.segments(); }
-    void step(float dt) {
-        if (sim) sim->step(dt);
+    fxsim::Streaks streaks;            ///< in model space; only of a run that a clip moves
+    bool byHour = false;               ///< some of its emitters work only by day or only at night
+    fxsim::Came came = fxsim::Came::Moving;   ///< how a clip brought its bones to where they are, for the next step
+    float over = 0;                    ///< and in how many seconds
+    bool empty() const { return !sim && bolts.empty() && streaks.empty(); }
+    /// By emitter, whether it shows at day weight @p day but for those @p off (FxPlace::off); empty: all do.
+    std::vector<bool> emitters_at(float day, const std::vector<bool>& off = {}) const;
+    /// Whether anything of it can show then.
+    bool shows_at(float day, const std::vector<bool>& off = {}) const;
+    size_t live(float day, const std::vector<bool>& off = {}) const;   ///< the particles, bolts and streaks that show then
+    /// By emitter, whether it is on the wrong side of the water of @p water at @p world (its place at rest); empty: none is.
+    std::vector<bool> misplaced(const Mat4& world, const castlemist::world::WaterBody& water) const;
+    /// @p wind: where it blows to on the map, as long as it is fast (units a second).
+    void step(float dt, fx::Vec3 wind = {}) {
+        if (sim) sim->set_wind(wind), sim->step(dt, came, over);
         bolts.step(dt);
+        streaks.step(dt);
     }
 };
 
@@ -131,16 +161,20 @@ struct FxSphere {
     float radius = 0;
 };
 
-/// @brief A model's effects while it plays one clip: a run of its own whose bones the clip moves, shows and hides.
+/// @brief A model's effects while it plays: a run of its own whose bones the clips move, show and hide.
 class FxMotion {
 public:
-    FxMotion(const ModelPreview& model, size_t clip, uint64_t sequence);
+    FxMotion(const ModelPreview& model, const castlemist::world::PropPlay& play, uint64_t sequence);
     FxMotion(const FxMotion&) = delete;   // rig_ points into joints_
     FxMotion& operator=(const FxMotion&) = delete;
-    /// @brief Puts the bones where the clip has them at @p seconds of the view's clock (it loops).
+    /// @brief Puts the bones where the clips have them at @p seconds of the view's clock.
     void pose(double seconds);
+    /// @brief Plays from the start, at @p seconds of the view's clock: a decoration was switched. What happens
+    ///        once throws its particles anew.
+    void restart(double seconds);
 
     const uint64_t sequence;           ///< PropInstance::animSequence
+    uint32_t starts = 0;               ///< how often restart() threw its dice anew
     FxRun run;
     FxSphere sphere;
 
@@ -148,11 +182,18 @@ private:
     std::vector<ModelJoint> joints_;
     std::vector<uint64_t> tokens_;     ///< by joint
     std::vector<castlemist::granny::PoseBone> rig_;
-    castlemist::granny::Anim clip_;
-    std::unordered_map<std::string, int> tracks_;
-    castlemist::extract::ClipVisTracks shown_;
+    struct Clip {
+        castlemist::granny::Anim anim;
+        std::unordered_map<std::string, int> tracks;
+        castlemist::extract::ClipVisTracks shown;
+    };
+    std::vector<Clip> clips_;                ///< by place in play_, whose clips are 0, 1, 2
+    std::vector<float> durations_;
+    castlemist::world::PropPlay play_;
     std::vector<int> emitterBones_;
     std::vector<castlemist::granny::PoseXform> world_;
+    fxsim::ClipWay way_;
+    double last_ = 0;                        ///< the clock at the last pose
 };
 
 struct PreparedEffects {
@@ -160,7 +201,14 @@ struct PreparedEffects {
     FxSphere sphere;                   ///< of the resting model's effects over the run in
     std::vector<std::unique_ptr<FxMotion>> motions;   ///< by clip
     std::vector<FxMaterial> materials; ///< as ModelPreview::materials
-    std::vector<EffectLightCPU> lights; ///< its lights that are on, in model space (world_lights.h draws them)
+    std::vector<PropLight> lights;     ///< its lights that are on, in model space (world_lights.h draws them)
+    /// By the clip a prop plays, where that changes them (LightRun), and by the name of a decoration's state: the lights
+    /// that are on in it.
+    std::map<uint64_t, std::vector<PropLight>> clipLights;
+    const std::vector<PropLight>& lights_at(uint64_t sequence) const {
+        const auto it = clipLights.find(sequence);
+        return it == clipLights.end() ? lights : it->second;
+    }
 };
 
 /// @brief One placement for WorldFx::add.
@@ -176,7 +224,11 @@ public:
     /// Forgets every model and the device's objects (a new world, perhaps on a new device).
     void reset();
     /// @brief Gives the scene's model @p m and where it is placed. Again for the same model: replaced.
-    void add(uint32_t m, std::shared_ptr<PreparedEffects> fx, const std::vector<FxAt>& placements);
+    /// @param water where the map has water; null: nowhere.
+    void add(uint32_t m, std::shared_ptr<PreparedEffects> fx, const std::vector<FxAt>& placements,
+             const castlemist::world::WaterBody* water = nullptr);
+    /// @brief Model @p m's effects of clip @p sequence begin now, at @p clock. All its placements in it share them.
+    void restart(uint32_t m, uint64_t sequence, double clock);
 
     void set_on(bool on) { on_ = on; }
     bool on() const { return on_; }
@@ -195,6 +247,9 @@ public:
         float aspect = 1;                           ///< the surface's width / height
         double clock = 0;                           ///< WorldView::set_time: the simulations run with it
         float fogStart = 0, fogEnd = 0;             ///< the frame's fog ramp: particles go with it
+        float day = 1;                              ///< the day weight: 1 by day, 0 at night, between them at dusk
+        fx::Vec3 wind;                              ///< the map's in this picture, gust and all (units a second)
+        bool still = false;                         ///< the wind is switched off: nothing has been blown anywhere
         FxKinds kinds;
     };
     /// @brief Steps and draws what is shown over the frame as it is. @return the draw calls.
@@ -209,15 +264,13 @@ public:
         int particles = 0;    ///< drawn in the last frame
         float fill = 0;       ///< fx_fill of what was drawn in the last frame
         float ms = 0;         ///< CPU ms of the last frame's step, pick and draw
+        float mcycles = 0;    ///< and the thread's millions of cycles for it
     };
     const Stats& stats() const { return stats_; }
     /// @brief The shown sphere of the placement nearest @p from whose model is scene model @p model (-1: any). False without one.
     bool nearest(const float from[3], int model, float centre[3], float& radius) const;
 
 private:
-    bool create(ID3D11Device* dev);
-    ID3D11BlendState* blend_of(ID3D11Device* dev, const FxMaterial* m);
-
     bool on_ = false;
     FxLimits limits_;
     Stats stats_;
@@ -227,18 +280,7 @@ private:
     std::vector<uint32_t> variant_;    ///< by place: which run of its model, the motions after the resting ones
     std::vector<PartVtx> vtx_;
     double clock_ = -1;
-
-    // Direct3D, made at the first draw.
-    ID3D11Device* made_ = nullptr;     ///< the device they are of
-    bool failed_ = false;
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_, psStraight_;
-    Microsoft::WRL::ComPtr<ID3D11InputLayout> il_;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> cb_, vb_;
-    size_t vbCap_ = 0;
-    Microsoft::WRL::ComPtr<ID3D11BlendState> add_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> disc_;
-    std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11BlendState>> blends_;   ///< by render state
+    SpritePainter painter_;
 };
 
 } // namespace castlemist::render

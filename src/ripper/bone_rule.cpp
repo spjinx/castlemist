@@ -5,7 +5,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2model_types.hpp"
 
 namespace castlemist::ripper {
 namespace {

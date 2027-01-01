@@ -538,7 +538,7 @@ std::wstring name_guess_text(uint32_t mft_index) {
     s += L"Guessed from " + utf8_to_wide(g.reason) + L".\r\n";
     if (g_selected.rig && g_store.rig_pending(g_selected.rig)) s += L"Its rig is being read; the guess may gain the rig's trait.\r\n";
     s += index_note;
-    s += L"A guess, not the game's name: shown greyed with \"~\" in the list, never exported.\r\n";
+    s += L"A guess, not the game's name: shown grayed with \"~\" in the list, never exported.\r\n";
     return s;
 }
 
